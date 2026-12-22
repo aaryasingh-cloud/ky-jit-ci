@@ -1,4 +1,4 @@
-name: JX VM tests
+name: JX tests
 on:
   workflow_dispatch:
   push:
@@ -77,6 +77,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: jx-vm-linux-x64
+          path: |
+            target/release/jx
+            target/release/source-commit.txt
+            target/release/jx.sha256
+          retention-days: 7
+
+  # Full build: LLVM 21 (Metal) + Cranelift + VM. All compilation happens here
+  # on GitHub Actions — never on the developer VPS.
+  build-full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: 4
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install LLVM 21 (Metal backend)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg lsb-release
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive.gpg] http://apt.llvm.org/noble llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm21.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-21 llvm-21-dev libllvm21
+          llvm-config-21 --version
+      - name: Build full binary (LLVM + Cranelift + VM)
+        run: cargo build --locked --release --bin jx
+      - name: Record source and binary identity
+        run: |
+          git rev-parse HEAD > target/release/source-commit.txt
+          sha256sum target/release/jx > target/release/jx.sha256
+      - name: Kernels must be exact
+        run: |
+          for k in fib mandelbrot spectral fannkuch nbody; do
+            printf "%s=" "$k"; ./target/release/jx "bench/jx/$k.js" 2>/dev/null
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jx-full-linux-x64
           path: |
             target/release/jx
             target/release/source-commit.txt
