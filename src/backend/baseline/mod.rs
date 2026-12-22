@@ -2407,6 +2407,34 @@ unsafe fn prop_load_inner(
         }
         return ST_OK;
     }
+    // ---- guarded array-length lane --------------------------------------
+    // A plain dense array's `length` is its dense element count with no
+    // length override and no named `length` descriptor — exactly what the
+    // VM's own `get_prop` returns for this admission (`int_or_float` of
+    // `heap.array_length`, which is the dense prefix when the override bit
+    // is clear). The own-field lookup above cannot answer it (an array's
+    // `length` is not a shape field), so it is answered here instead of
+    // parking the frame on the VM. Every per-object fact the VM's read
+    // depends on (the `Array` shape, no override, no named properties, no
+    // indexed descriptors, not a Proxy) is re-proven on every execution by
+    // `is_plain_dense_array`; anything else declines to the shared handler.
+    if name == "length" && is_plain_dense_array(&interp.heap, h) {
+        let v = crate::vm::helpers::int_or_float(h.fields.len() as i64);
+        return if ctx.set_reg(dst, v) { ST_OK } else { ST_DECLINE };
+    }
+    // ---- guarded Array method-resolution lane ---------------------------
+    // `arr.push` read as a method reference resolves to the canonical builtin
+    // natively, so the `GetProp "push"` half of `arr.push(x)` — which the
+    // lowerer emits whenever the argument is not a literal (`GetProp` +
+    // `CallThis`) — does not park. The value is exactly the `BuiltinMethod`
+    // the VM's own `get_prop` synthesizes for this pristine receiver.
+    if name == "push" && canonical_array_push(interp, oref) {
+        if let Some(bm) =
+            crate::vm::ops_objects::builtin_method_for("Array", "push", &Value::Object(oref))
+        {
+            return if ctx.set_reg(dst, bm) { ST_OK } else { ST_DECLINE };
+        }
+    }
     if plain {
         if let Some(value) = inherited_plain_data(interp, oref, h, name) {
             if ctx.set_reg(dst, value) {
@@ -3665,7 +3693,6 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
         }
     }
     let dst = instruction_dst(instr);
-    let has_env = (*ctx.frame).env.is_some();
 
     // ---- park the native frames -----------------------------------------
     let mut frames = std::mem::take(&mut interp.frames);
@@ -3693,9 +3720,35 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
 
     // ---- build the transfer object and run the operation ------------------
     let outcome = (|| -> Result<(Result<Value, String>, Option<Value>), String> {
-        let top = frames.last().ok_or("Tier-1: no frame to resume")?;
-        let n = top.regs.len();
-        let env_val = top.env.clone();
+        // The frame this operation belongs to, read once: its register count
+        // and its environment decide the transfer object's shape. The borrow
+        // is dropped before the transfer object is filled (the fill writes the
+        // frame's own value slots through the pins).
+        let (n, env_val) = {
+            let top = frames.last().ok_or("Tier-1: no frame to resume")?;
+            (top.regs.len(), top.env.clone())
+        };
+        // The transfer object's environment slot and the `PushEnv` the
+        // synthetic body emits to restore it must come from **one** frame.
+        //
+        // They used to be derived separately: `has_env` was read from
+        // `(*ctx.frame)` *before* the frames were parked, while the value came
+        // from `frames.last()`. When those two ever named different frames the
+        // slot was left `Undefined` (the write is guarded by
+        // `(has_env, &env_val)`, which a mismatch never satisfies) while the
+        // synthetic body still pushed it, so the resumed operation died with
+        // `push_env: env must be an object, got Undefined` — a hard error, not
+        // a decline. Measured on eight regression-list tests whose shape is a
+        // `try`/`catch` function resumed after its catch while the callee runs
+        // a direct `eval` (`statements/function/13.0-7-s` and siblings).
+        //
+        // Deriving both from the parked top frame makes the invariant
+        // "`has_env` ⇒ the slot holds a value" hold by construction, and the
+        // slot is additionally required to hold an *object*: a frame
+        // environment is an object whenever it is present (the VM's own
+        // `PushEnv` refuses anything else), so a non-object slot restores no
+        // environment, exactly like a frame that has none.
+        let mut has_env = matches!(&env_val, Some(Value::Object(_)));
         let field_count = if has_env { n + 1 } else { n };
         // The holder must be an ORDINARY object (shape `shape+*`, no flags):
         // the VM's `GetProp` fast path assumes the own-data lane already ran
@@ -3711,18 +3764,91 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
         // against 0.44 s) and `addition/bigint-arithmetic` (>40 s against
         // 0.13 s) time out.
         let shape = frame_shape_of(interp, field_count, has_env);
+        // A cached shape id is only meaningful for the heap that interned it.
+        // Verify the descriptor before a transfer object is read back through
+        // it — one shape lookup on a path that is already a full VM re-entry —
+        // and rebuild without the cache if it does not describe this transfer
+        // object, so a resumed operation can never read its registers (or its
+        // environment slot) through a shape that does not name them.
+        let faithful = interp.heap.get_shape(shape).is_some_and(|s| {
+            s.field_names.len() == field_count
+                && (!has_env || s.field_names.get(n).is_some_and(|k| k == "baseline-env"))
+        });
+        let shape = if faithful {
+            shape
+        } else {
+            FRAME_SHAPES.with(|c| c.borrow_mut().clear());
+            frame_shape_of(interp, field_count, has_env)
+        };
+        if baseline_debug_enabled() {
+            let names = interp.heap.get_shape(shape).map(|s| s.field_names.len());
+            let (is_top, ctx_some, ctx_obj) = frames.last().map_or((false, false, false), |t| {
+                let ctx_env = &(*ctx.frame).env;
+                (
+                    std::ptr::eq(t as *const Frame, ctx.frame as *const Frame),
+                    ctx_env.is_some(),
+                    matches!(ctx_env, Some(Value::Object(_))),
+                )
+            });
+            eprintln!(
+                "DBG transfer pc={pc:?} n={n} has_env={has_env} \
+                 frame_is_top={is_top} ctx_env_some={ctx_some} ctx_env_obj={ctx_obj} \
+                 shape={shape} names={names:?}"
+            );
+        }
         let holder = interp.heap.try_allocate(shape, field_count)?;
+        // The allocation above can collect, and a moving collection relocates
+        // every object. The parked frames' value slots are pinned but are only
+        // rewritten by the write-back at the end of this operation, so
+        // re-resolve them **now**: the transfer object must never carry a
+        // pre-collection object index, which would hand the resumed operation
+        // another object's identity (or a released slot) — a wrong answer, not
+        // a decline.
+        for (slot, root) in pins.iter() {
+            if let Some(o) = interp.heap.resolve_root(*root) {
+                **slot = Value::Object(o);
+            }
+        }
         {
             let h = heap_get_mut(&mut interp.heap, holder)?;
-            for (i, v) in top.regs.iter().enumerate() {
+            for (i, v) in frames.last().ok_or("Tier-1: no frame to resume")?.regs.iter().enumerate() {
                 if i < h.fields.len() {
                     h.fields[i] = v.clone();
                 }
             }
-            if let (true, Some(e)) = (has_env, &env_val) {
-                if n < h.fields.len() {
-                    h.fields[n] = e.clone();
+            // `has_env` is derived from this same frame's environment, so the
+            // slot is written whenever the synthetic body will push it; the
+            // value is re-read after the re-resolve pass so it cannot be a
+            // pre-collection index either.
+            if has_env {
+                if let Some(Value::Object(e)) =
+                    frames.last().ok_or("Tier-1: no frame to resume")?.env.as_ref()
+                {
+                    if n < h.fields.len() {
+                        h.fields[n] = Value::Object(*e);
+                    }
                 }
+            }
+        }
+        // The environment slot must hold the object the synthetic body will
+        // push. If it does not — a shape that does not name the slot, a heap
+        // that refused the write — the restore is dropped instead of emitted:
+        // the operation then runs with no frame environment, exactly like a
+        // frame that has none, rather than dying in `push_env` with
+        // "env must be an object, got Undefined".
+        if has_env {
+            let slot_holds_env = heap_get(&interp.heap, holder).ok().is_some_and(|h| {
+                interp
+                    .heap
+                    .get_shape(h.shape_id)
+                    .and_then(|s| {
+                        crate::vm::ops_objects::cached_own_field_slot(&interp.heap, s, "baseline-env")
+                    })
+                    .and_then(|i| h.fields.get(i))
+                    .is_some_and(|v| matches!(v, Value::Object(_)))
+            });
+            if !slot_holds_env {
+                has_env = false;
             }
         }
         // The global environment is the channel the synthetic body reads the
@@ -3749,11 +3875,51 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
             Value::String(HOLDER_KEY.into()),
             Value::Object(holder),
         )?;
-        // Non-enumerable, so no guest enumeration can see the transfer.
+        // The transfer slot must be WRITABLE, non-enumerable and configurable.
+        //
+        // The attrs tuple is `(writable, enumerable, configurable)` and this
+        // used to be `(false, true, true)` — non-writable. The slot is removed
+        // again at the end of the operation, but *any* early return between the
+        // set and the delete (a resume-module build or verification failure, a
+        // failed allocation) skips the delete, and a leftover non-writable
+        // property then makes every later `vm_set_prop` a silent no-op (ES
+        // sloppy assignment to a read-only property). The synthetic body would
+        // then read a **previous** operation's transfer object — another
+        // frame's registers, through a shape that need not even have the
+        // `baseline-env` slot. That is exactly how
+        // `push_env: env must be an object, got Undefined` was reached, and it
+        // is a wrong-answer class rather than a refusal. Writable means a
+        // leftover is always overwritten; the read-back below turns any
+        // residual mismatch into a clean decline instead of a wrong answer.
         interp.property_attrs.insert(
             (genv_ref.0, HOLDER_KEY.to_string()),
-            (false, true, true),
+            (true, false, true),
         );
+        // Prove the slot holds *this* holder before the operation runs: the
+        // synthetic body reaches the transfer object only through this
+        // property, so a slot that does not name it must never be allowed to
+        // answer for it (that would hand the resumed operation another
+        // frame's registers — a wrong answer). This reads the same own data
+        // slot the synthetic body's `GetPropConst` reads.
+        let slot_ok = 'slot: {
+            let Ok(h) = heap_get(&interp.heap, genv_ref) else {
+                break 'slot false;
+            };
+            let Some(shape) = interp.heap.get_shape(h.shape_id) else {
+                break 'slot false;
+            };
+            let Some(idx) = crate::vm::ops_objects::cached_own_field_slot(
+                &interp.heap,
+                shape,
+                HOLDER_KEY,
+            ) else {
+                break 'slot false;
+            };
+            matches!(h.fields.get(idx), Some(Value::Object(o)) if o.0 == holder.0)
+        };
+        if !slot_ok {
+            return Err("Tier-1: the runtime-handler transfer slot is not the transfer object".into());
+        }
         // The synthetic body runs as the module's entry function, so the VM's
         // own dispatch — calls, coercions, accessors, exceptions — applies.
         if baseline_debug_enabled() {
@@ -3777,7 +3943,21 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
             }
             let h = heap_get(&interp.heap, holder).ok();
             if let Some(h) = h {
-                eprintln!("DBG holder fields[0..3]={:?} shape={:?}", h.fields.iter().take(3).collect::<Vec<_>>(), h.shape_id);
+                let env_slot = interp.heap.get_shape(h.shape_id).and_then(|s| {
+                    crate::vm::ops_objects::cached_own_field_slot(&interp.heap, s, "baseline-env")
+                });
+                let env_kind = env_slot.and_then(|i| h.fields.get(i)).map(|v| match v {
+                    Value::Object(_) => "object",
+                    Value::Undefined => "undefined",
+                    Value::Null => "null",
+                    _ => "other",
+                });
+                eprintln!(
+                    "DBG holder fields={} shape={:?} env_slot={env_slot:?} env_kind={env_kind:?} first3={:?}",
+                    h.fields.len(),
+                    h.shape_id,
+                    h.fields.iter().take(3).collect::<Vec<_>>()
+                );
             }
         }
         let unit = &mut *ctx.unit;
@@ -4381,11 +4561,169 @@ fn learn_inherited_method(
     }));
 }
 
+/// True when `oref` is a plain dense array whose prototype chain serves the
+/// **canonical** `Array.prototype.push`: the receiver is a plain dense array,
+/// and no hop of the chain carries an own DATA field `push` (a plain override),
+/// an accessor marker (`«get»push`/`«set»push`), or a deleted builtin, and some
+/// hop actually serves the `Array.push` builtin. This is the exact admission
+/// the VM's own `get_prop` applies before it synthesizes the builtin method
+/// (the canonical method is stored as the `«m»push` marker, which neither
+/// override test matches). Every fact is re-proven against the live heap; a
+/// Proxy receiver, a typed array, a replaced/deleted `push`, or a rebound
+/// prototype all return false and take the VM.
+fn canonical_array_push(interp: &Interpreter, oref: ObjectRef) -> bool {
+    let Ok(h) = heap_get(&interp.heap, oref) else {
+        return false;
+    };
+    if !is_plain_dense_array(&interp.heap, h) {
+        return false;
+    }
+    let mut cur = Some(oref);
+    let mut hops = 0u32;
+    let mut found_builtin = false;
+    while let Some(c) = cur {
+        hops += 1;
+        if hops > 256 {
+            return false;
+        }
+        let Ok(ch) = heap_get(&interp.heap, c) else {
+            return false;
+        };
+        let Some(sh) = interp.heap.get_shape(ch.shape_id) else {
+            return false;
+        };
+        if crate::vm::ops_objects::cached_own_field_slot(&interp.heap, sh, "push").is_some()
+            || crate::vm::ops_objects::shape_has_accessor_marker(&interp.heap, sh, "push")
+        {
+            return false;
+        }
+        if matches!(
+            crate::vm::ops_objects::builtin_method_for(&sh.name, "push", &Value::Object(c)),
+            Some(Value::BuiltinMethod { ref method, .. }) if method.as_str() == "Array.push"
+        ) {
+            found_builtin = true;
+        }
+        cur = crate::runtime::object::proto_of(ch);
+    }
+    found_builtin && !interp.chain_has_deleted_prop(oref, "push")
+}
+
+/// Execute `arr.push(x)` in place for a proven-canonical plain dense array.
+///
+/// All guards (canonical `push`, plain dense, extensible, one argument) must
+/// already have passed; this only reads the argument, confirms the destination
+/// and performs the VM's own `Array.push` fast path (`vm_array_push_multi`),
+/// which is a single `try_reserve` + `extend` that either fully succeeds or
+/// fails before any mutation. `None` means "fall back to the VM", which then
+/// raises the exact error (a rejected push, a bad register).
+unsafe fn do_array_push(ctx: &mut NativeCtx, oref: ObjectRef, val: u32, dst: u32) -> Option<i64> {
+    let interp = &mut *ctx.interp;
+    let v = ctx.reg(val)?;
+    // Confirm the destination *before* mutating, so a bad register can never
+    // leave a push behind without its result (which would double-apply on the
+    // VM fall-back).
+    if ctx.reg_ref(dst).is_none() {
+        return None;
+    }
+    match interp.vm_array_push_multi(Value::Object(oref), vec![v]) {
+        Ok(n) => {
+            if ctx.set_reg(dst, n) {
+                Some(ST_OK)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// `CallMethodConst` fast lane: `arr.push(x)` with a *literal* argument lowers
+/// to a fused method call; execute it in place when the receiver is a plain
+/// dense array and the callee is the canonical `Array.prototype.push`.
+unsafe fn array_method_lane(
+    ctx: &mut NativeCtx,
+    obj: u32,
+    method: u32,
+    args: &[u32],
+    dst: u32,
+) -> Option<i64> {
+    if args.len() != 1 {
+        return None;
+    }
+    let name = key_name(ctx, emitter::pack_key_src(KEY_REG_NONE, method))?;
+    if name != "push" {
+        return None;
+    }
+    let interp = &mut *ctx.interp;
+    let Value::Object(oref) = ctx.reg(obj)? else {
+        return None;
+    };
+    let h = heap_get(&interp.heap, oref).ok()?;
+    if !is_plain_dense_array(&interp.heap, h)
+        || !crate::runtime::object::is_extensible(h)
+        || !canonical_array_push(interp, oref)
+    {
+        return None;
+    }
+    do_array_push(ctx, oref, args[0], dst)
+}
+
+/// `CallThis` fast lane: `arr.push(x)` with a *non-literal* argument lowers to
+/// `GetProp "push"` + `CallThis`. The `GetProp` lane (in `prop_load_inner`)
+/// already answers the canonical `Array.push` builtin natively, so the callee
+/// register holds `BuiltinMethod { receiver: arr, method: "Array.push" }`.
+/// When that receiver is the same plain dense array `this` and the call carries
+/// one argument, the push runs in place. Every guard is re-proven; anything
+/// else falls back to the VM.
+unsafe fn array_callthis_lane(
+    ctx: &mut NativeCtx,
+    callee: u32,
+    this: u32,
+    args: &[u32],
+    dst: u32,
+) -> Option<i64> {
+    if args.len() != 1 {
+        return None;
+    }
+    // Read the callee by reference: cloning a `Value::Closure` clones its
+    // captured environment, and this runs on every one-argument method call.
+    let oref = {
+        let cv = ctx.reg_ref(callee)?;
+        let Value::BuiltinMethod { receiver, method } = cv else {
+            return None;
+        };
+        if method.as_str() != "Array.push" {
+            return None;
+        }
+        let Value::Object(o) = &**receiver else {
+            return None;
+        };
+        *o
+    };
+    // The method's own receiver must be the call's `this` (the direct
+    // `arr.push(x)` form). A rebound `this`, a plain `f(x)` (this = undefined),
+    // or any other call shape keeps the VM.
+    match ctx.reg_ref(this) {
+        Some(Value::Object(t)) if t.0 == oref.0 => {}
+        _ => return None,
+    }
+    // The callee is the `BuiltinMethod` the `GetProp` captured *before* the
+    // arguments ran (ES evaluates the method reference first), so it is the
+    // canonical `Array.push` by construction — no chain walk is needed here.
+    // What CAN have changed while the arguments ran is the receiver, so its
+    // plain-dense and extensible facts are re-checked freshly.
+    let interp = &mut *ctx.interp;
+    let h = heap_get(&interp.heap, oref).ok()?;
+    if !is_plain_dense_array(&interp.heap, h) || !crate::runtime::object::is_extensible(h) {
+        return None;
+    }
+    do_array_push(ctx, oref, args[0], dst)
+}
+
 unsafe fn call_inner<const DIRECT: bool, const PROFILE: bool>(ctx: *mut NativeCtx, pc: u64) -> i64 {
     let ctx = &mut *ctx;
     bump(&C_HELPER_CALLS);
     let pc = Pc::from_u64(pc);
-    let interp = &mut *ctx.interp;
     let module = &*ctx.module;
     let Some(func) = module.functions.get((*ctx.frame).func as usize) else {
         return ST_DECLINE;
@@ -4393,6 +4731,34 @@ unsafe fn call_inner<const DIRECT: bool, const PROFILE: bool>(ctx: *mut NativeCt
     let Some(instr) = func.instr_at(pc) else {
         return ST_DECLINE;
     };
+    // ---- guarded Array-mutator method lane ------------------------------
+    // `arr.push(x)` on a plain dense array is executed in place — the exact
+    // operation the VM's own `Array.push` fast path performs
+    // (`vm_array_push_multi`) — instead of parking the whole activation on
+    // the VM for one call. `DIRECT` is true for every fused method call the
+    // emitter emits (`JX_BL_REGISTER_CALLS`, the default). Every guard is
+    // re-proven per call against the live heap; any miss returns `None` and
+    // the normal resolution below (which ends in `vm_op_inner`) runs the
+    // VM's exact operation.
+    if DIRECT {
+        match instr {
+            // `arr.push(literal)` — the fused method-call form.
+            Instr::CallMethodConst { dst, obj, method, args } => {
+                if let Some(status) = array_method_lane(ctx, *obj, *method, args, *dst) {
+                    return status;
+                }
+            }
+            // `arr.push(expr)` — the `GetProp "push"` + `CallThis` form (the
+            // lowerer emits this whenever an argument is not a literal).
+            Instr::CallThis { dst, callee, this, args } => {
+                if let Some(status) = array_callthis_lane(ctx, *callee, *this, args, *dst) {
+                    return status;
+                }
+            }
+            _ => {}
+        }
+    }
+    let interp = &mut *ctx.interp;
     // A synthetic one-op VM frame has no caller arguments. Keep the
     // original activation rooted while constructing its argument objects.
     if matches!(instr, Instr::RestArgs { .. } | Instr::MakeArguments { .. }) {
