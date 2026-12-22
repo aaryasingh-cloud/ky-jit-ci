@@ -3665,7 +3665,6 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
         }
     }
     let dst = instruction_dst(instr);
-    let has_env = (*ctx.frame).env.is_some();
 
     // ---- park the native frames -----------------------------------------
     let mut frames = std::mem::take(&mut interp.frames);
@@ -3696,6 +3695,27 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
         let top = frames.last().ok_or("Tier-1: no frame to resume")?;
         let n = top.regs.len();
         let env_val = top.env.clone();
+        // The transfer object's environment slot and the `PushEnv` the
+        // synthetic body emits to restore it must come from **one** frame.
+        //
+        // They used to be derived separately: `has_env` was read from
+        // `(*ctx.frame)` *before* the frames were parked, while the value came
+        // from `frames.last()`. When those two ever named different frames the
+        // slot was left `Undefined` (the write is guarded by
+        // `(has_env, &env_val)`, which a mismatch never satisfies) while the
+        // synthetic body still pushed it, so the resumed operation died with
+        // `push_env: env must be an object, got Undefined` — a hard error, not
+        // a decline. Measured on eight regression-list tests whose shape is a
+        // `try`/`catch` function resumed after its catch while the callee runs
+        // a direct `eval` (`statements/function/13.0-7-s` and siblings).
+        //
+        // Deriving both from the parked top frame makes the invariant
+        // "`has_env` ⇒ the slot holds a value" hold by construction, and the
+        // slot is additionally required to hold an *object*: a frame
+        // environment is an object whenever it is present (the VM's own
+        // `PushEnv` refuses anything else), so a non-object slot restores no
+        // environment, exactly like a frame that has none.
+        let has_env = matches!(&env_val, Some(Value::Object(_)));
         let field_count = if has_env { n + 1 } else { n };
         // The holder must be an ORDINARY object (shape `shape+*`, no flags):
         // the VM's `GetProp` fast path assumes the own-data lane already ran
@@ -3711,7 +3731,43 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
         // against 0.44 s) and `addition/bigint-arithmetic` (>40 s against
         // 0.13 s) time out.
         let shape = frame_shape_of(interp, field_count, has_env);
+        // A cached shape id is only meaningful for the heap that interned it.
+        // Verify the descriptor before a transfer object is read back through
+        // it — one shape lookup on a path that is already a full VM re-entry —
+        // and rebuild without the cache if it does not describe this transfer
+        // object, so a resumed operation can never read its registers (or its
+        // environment slot) through a shape that does not name them.
+        let faithful = interp.heap.get_shape(shape).is_some_and(|s| {
+            s.field_names.len() == field_count
+                && (!has_env || s.field_names.get(n).is_some_and(|k| k == "baseline-env"))
+        });
+        let shape = if faithful {
+            shape
+        } else {
+            FRAME_SHAPES.with(|c| c.borrow_mut().clear());
+            frame_shape_of(interp, field_count, has_env)
+        };
+        if baseline_debug_enabled() {
+            let names = interp.heap.get_shape(shape).map(|s| s.field_names.len());
+            eprintln!(
+                "DBG transfer pc={pc:?} n={n} has_env={has_env} \
+                 frame_is_top={} shape={shape} names={names:?}",
+                std::ptr::eq(top as *const Frame, ctx.frame as *const Frame)
+            );
+        }
         let holder = interp.heap.try_allocate(shape, field_count)?;
+        // The allocation above can collect (and a moving collection relocates
+        // every object). The parked frames' value slots are pinned but are only
+        // rewritten by the write-back at the end of this operation, so
+        // re-resolve them **now**: the transfer object must never carry a
+        // pre-collection object index, which would hand the resumed operation
+        // another object's identity (or a released slot) — a wrong answer, not
+        // a decline.
+        for (slot, root) in pins.iter() {
+            if let Some(o) = interp.heap.resolve_root(*root) {
+                **slot = Value::Object(o);
+            }
+        }
         {
             let h = heap_get_mut(&mut interp.heap, holder)?;
             for (i, v) in top.regs.iter().enumerate() {
@@ -3719,9 +3775,15 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
                     h.fields[i] = v.clone();
                 }
             }
-            if let (true, Some(e)) = (has_env, &env_val) {
-                if n < h.fields.len() {
-                    h.fields[n] = e.clone();
+            // `has_env` is derived from this same frame's environment, so the
+            // slot is written whenever the synthetic body will push it; the
+            // value is re-read after the re-resolve pass so it cannot be a
+            // pre-collection index either.
+            if has_env {
+                if let Some(Value::Object(e)) = &top.env {
+                    if n < h.fields.len() {
+                        h.fields[n] = Value::Object(*e);
+                    }
                 }
             }
         }
@@ -3749,11 +3811,33 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
             Value::String(HOLDER_KEY.into()),
             Value::Object(holder),
         )?;
-        // Non-enumerable, so no guest enumeration can see the transfer.
+        // The transfer slot must be WRITABLE, non-enumerable and configurable.
+        //
+        // The attrs tuple is `(writable, enumerable, configurable)` and this
+        // used to be `(false, true, true)` — non-writable. The slot is removed
+        // again at the end of the operation, but *any* early return between the
+        // set and the delete (a resume-module build or verification failure, a
+        // failed allocation) skips the delete, and a leftover non-writable
+        // property then makes every later `vm_set_prop` a silent no-op (ES
+        // sloppy assignment to a read-only property). The synthetic body would
+        // then read a **previous** operation's transfer object — another
+        // frame's registers, through a shape that need not even have the
+        // `baseline-env` slot. That is exactly how
+        // `push_env: env must be an object, got Undefined` was reached, and it
+        // is a wrong-answer class rather than a refusal. Writable means a
+        // leftover is always overwritten; the read-back below turns any
+        // residual mismatch into a clean decline instead of a wrong answer.
         interp.property_attrs.insert(
             (genv_ref.0, HOLDER_KEY.to_string()),
-            (false, true, true),
+            (true, false, true),
         );
+        // Prove the slot holds *this* holder before the operation runs: the
+        // synthetic body reaches the transfer object only through this
+        // property, so a stale slot must never be allowed to answer for it.
+        match interp.vm_get_prop(genv.clone(), Value::String(HOLDER_KEY.into())) {
+            Ok(Value::Object(o)) if o.0 == holder.0 => {}
+            _ => return Err("Tier-1: the runtime-handler transfer slot is stale".into()),
+        }
         // The synthetic body runs as the module's entry function, so the VM's
         // own dispatch — calls, coercions, accessors, exceptions — applies.
         if baseline_debug_enabled() {
