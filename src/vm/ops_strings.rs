@@ -871,13 +871,13 @@ mod tests {
                 }
             }
         }
-        assert_eq!(vm.vm_string_trim(Value::Utf16String(vec![32,0xd800,32]),true,true).unwrap(),
-                   Value::Utf16String(vec![0xd800]));
-        assert_eq!(vm.vm_string_trim(Value::Utf16String(vec![0x61]),true,true).unwrap(),
+        assert_eq!(vm.vm_string_trim(Value::Utf16String(vec![32,0xd800,32].into()),true,true).unwrap(),
+                   Value::Utf16String(vec![0xd800].into()));
+        assert_eq!(vm.vm_string_trim(Value::Utf16String(vec![0x61].into()),true,true).unwrap(),
                    Value::String("a".into()));
         assert_eq!(vm.vm_string_well_formed(Value::String("😀".into()),false).unwrap(),Value::Bool(true));
         assert_eq!(vm.vm_string_well_formed(Value::String("😀".into()),true).unwrap(),Value::String("😀".into()));
-        assert_eq!(vm.vm_string_well_formed(Value::Utf16String(vec![0xd800]),false).unwrap(),Value::Bool(false));
+        assert_eq!(vm.vm_string_well_formed(Value::Utf16String(vec![0xd800].into()),false).unwrap(),Value::Bool(false));
     }
 
     #[test]
@@ -886,11 +886,11 @@ mod tests {
         assert_eq!(vm.vm_uri_string_builtin("decodeURI",Value::String("%2f%41".into())).unwrap(),Value::String("%2fA".into()));
         assert_eq!(vm.vm_uri_string_builtin("decodeURIComponent",Value::String("%2f%41".into())).unwrap(),Value::String("/A".into()));
         assert!(vm.vm_uri_string_builtin("decodeURI",Value::String("%".into())).is_err());
-        assert!(vm.vm_uri_string_builtin("encodeURI",Value::Utf16String(vec![0xd800])).is_err());
+        assert!(vm.vm_uri_string_builtin("encodeURI",Value::Utf16String(vec![0xd800].into())).is_err());
         assert!(vm.vm_uri_string_builtin("encodeURI",Value::Symbol(1)).is_err());
-        assert_eq!(vm.vm_uri_string_builtin("decodeURI",Value::Utf16String(vec![0xd800,37,52,49])).unwrap(),Value::Utf16String(vec![0xd800,65]));
+        assert_eq!(vm.vm_uri_string_builtin("decodeURI",Value::Utf16String(vec![0xd800,37,52,49].into())).unwrap(),Value::Utf16String(vec![0xd800,65].into()));
         assert_eq!(vm.vm_uri_string_builtin("escape",Value::String("😀".into())).unwrap(),Value::String("%uD83D%uDE00".into()));
-        assert_eq!(vm.vm_uri_string_builtin("unescape",Value::String("%uD800".into())).unwrap(),Value::Utf16String(vec![0xd800]));
+        assert_eq!(vm.vm_uri_string_builtin("unescape",Value::String("%uD800".into())).unwrap(),Value::Utf16String(vec![0xd800].into()));
     }
 
     #[test]
@@ -903,7 +903,7 @@ mod tests {
         assert!(vm.vm_string_char_at(Value::Null, Value::Symbol(1)).unwrap_err().contains("nullish"));
         assert!(vm.vm_string_char_code_at(Value::Undefined, Value::Symbol(1)).unwrap_err().contains("nullish"));
         let pair = Value::String("😀".into());
-        assert_eq!(vm.vm_string_slice(pair, Value::Int(0), Value::Int(1)).unwrap(), Value::Utf16String(vec![0xd83d]));
+        assert_eq!(vm.vm_string_slice(pair, Value::Int(0), Value::Int(1)).unwrap(), Value::Utf16String(vec![0xd83d].into()));
     }
 
     #[test]
@@ -995,8 +995,8 @@ mod tests {
     fn test_lossless_utf16_existing_opcodes() {
         let mut vm=make_interpreter();
         let s=Value::String("A😀B".into());
-        let high=Value::Utf16String(vec![0xd83d]);
-        let low=Value::Utf16String(vec![0xde00]);
+        let high=Value::Utf16String(vec![0xd83d].into());
+        let low=Value::Utf16String(vec![0xde00].into());
         assert_eq!(vm.vm_str_len_op(s.clone()).unwrap(),Value::Int(4));
         assert_eq!(vm.vm_str_char_at_op(s.clone(),Value::Int(1)).unwrap(),high);
         assert_eq!(vm.vm_str_slice_op(s.clone(),Value::Int(2),Value::Int(3)).unwrap(),low);
@@ -1009,13 +1009,13 @@ mod tests {
     #[test]
     fn migrated_utf16_literal_and_methods(){
         use crate::vm::source::run_source;
-        assert_eq!(run_source(r#"return "\uD800";"#).unwrap(),Value::Utf16String(vec![0xd800]));
+        assert_eq!(run_source(r#"return "\uD800";"#).unwrap(),Value::Utf16String(vec![0xd800].into()));
         let mut vm=make_interpreter();
         let s=Value::String("A😀B".into());
         assert_eq!(vm.vm_string_code_point_at(s.clone(),Value::Int(1)).unwrap(),Value::Int(0x1f600));
-        assert_eq!(vm.vm_string_at(s.clone(),Value::Int(-2)).unwrap(),Value::Utf16String(vec![0xde00]));
-        assert_eq!(vm.vm_string_search(s,Value::Utf16String(vec![0xde00]),Value::Undefined,true).unwrap(),Value::Int(2));
-        assert_eq!(vm.vm_string_well_formed(Value::Utf16String(vec![0xd800]),true).unwrap(),Value::String("�".into()));
+        assert_eq!(vm.vm_string_at(s.clone(),Value::Int(-2)).unwrap(),Value::Utf16String(vec![0xde00].into()));
+        assert_eq!(vm.vm_string_search(s,Value::Utf16String(vec![0xde00].into()),Value::Undefined,true).unwrap(),Value::Int(2));
+        assert_eq!(vm.vm_string_well_formed(Value::Utf16String(vec![0xd800].into()),true).unwrap(),Value::String("�".into()));
     }
 
     #[test]
@@ -1032,9 +1032,9 @@ mod tests {
         assert_eq!(vm.vm_string_search(text.clone(),Value::String("".into()),Value::Int(4),true).unwrap(),Value::Int(4));
         assert_eq!(vm.vm_string_search(text,Value::String("".into()),Value::Int(4),false).unwrap(),Value::Int(4));
         let unicode=Value::String("a😀b".into());
-        assert_eq!(vm.vm_string_slice(unicode.clone(),Value::Int(1),Value::Int(2)).unwrap(),Value::Utf16String(vec![0xd83d]));
-        assert_eq!(vm.vm_string_substring(unicode.clone(),Value::Int(2),Value::Int(1)).unwrap(),Value::Utf16String(vec![0xd83d]));
-        assert_eq!(vm.vm_string_substr(unicode,Value::Int(2),Value::Int(1)).unwrap(),Value::Utf16String(vec![0xde00]));
+        assert_eq!(vm.vm_string_slice(unicode.clone(),Value::Int(1),Value::Int(2)).unwrap(),Value::Utf16String(vec![0xd83d].into()));
+        assert_eq!(vm.vm_string_substring(unicode.clone(),Value::Int(2),Value::Int(1)).unwrap(),Value::Utf16String(vec![0xd83d].into()));
+        assert_eq!(vm.vm_string_substr(unicode,Value::Int(2),Value::Int(1)).unwrap(),Value::Utf16String(vec![0xde00].into()));
     }
 
 
@@ -1057,7 +1057,7 @@ mod tests {
             }
         }
         assert_eq!(vm.vm_string_search(Value::String("a😀".into()),
-            Value::Utf16String(vec![0xde00]),Value::Int(0),false).unwrap(),Value::Int(2));
+            Value::Utf16String(vec![0xde00].into()),Value::Int(0),false).unwrap(),Value::Int(2));
     }
 
     #[test]

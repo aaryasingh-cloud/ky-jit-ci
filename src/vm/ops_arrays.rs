@@ -5068,7 +5068,7 @@ mod tests {
         let arr=make_array(&mut vm,vec![
             Value::String("A".into()),Value::Int(2),
             Value::Null,Value::Undefined,Value::Bool(true),
-            Value::Number(2.5),Value::Utf16String(vec![0xd800]),
+            Value::Number(2.5),Value::Utf16String(vec![0xd800].into()),
         ]);
         let result=vm.vm_join_packed_primitive(&arr,7,&[b'|' as u16])
             .expect("primitive packed array").expect("join succeeds");
@@ -5177,7 +5177,7 @@ mod tests {
     fn agent2_to_sorted_ascii_packed_undefined_and_fallback() {
         let mut vm=make_interpreter();
         let mut fields=(0..96).map(|i|Value::String(
-            format!("key{:03}",(i*71)%89)
+            format!("key{:03}",(i*71)%89).into()
         )).collect::<Vec<_>>();
         fields[4]=Value::Undefined;
         fields[44]=Value::Undefined;
@@ -5188,7 +5188,7 @@ mod tests {
         let data=&vm.heap.get(sorted_o).fields;
         assert_eq!(data.len(),96);
         assert!(data[..94].windows(2).all(|pair|match (&pair[0],&pair[1]){
-            (Value::String(a),Value::String(b))=>a<=b,
+            (Value::String(a),Value::String(b))=>a.encode_utf16().le(b.encode_utf16()),
             _=>false,
         }));
         assert_eq!(&data[94..],[Value::Undefined,Value::Undefined]);
@@ -5248,7 +5248,7 @@ mod tests {
         let mut vm=make_interpreter();
         let v=vm.vm_array_slice(Value::String("A😀".into()),Value::Int(1),Value::Undefined).unwrap();
         let Value::Object(o)=v else{panic!("expected array")};
-        assert_eq!(vm.heap.get(o).fields,vec![Value::Utf16String(vec![0xd83d]),Value::Utf16String(vec![0xde00])]);
+        assert_eq!(vm.heap.get(o).fields,vec![Value::Utf16String(vec![0xd83d].into()),Value::Utf16String(vec![0xde00].into())]);
         let obj=vm.vm_new_object().unwrap();
         vm.vm_set_prop(obj.clone(),Value::String("length".into()),Value::Int(3)).unwrap();
         vm.vm_set_prop(obj.clone(),Value::String("1".into()),Value::Int(7)).unwrap();
@@ -5261,9 +5261,9 @@ mod tests {
     fn array_search_string_exotic_receiver() {
         let mut vm=make_interpreter();
         let s=Value::String("A😀A".into());
-        assert_eq!(vm.vm_array_search("Array.at",s.clone(),&[Value::Int(1)]).unwrap(),Value::Utf16String(vec![0xd83d]));
-        assert_eq!(vm.vm_array_search("Array.at",s.clone(),&[Value::Int(-2)]).unwrap(),Value::Utf16String(vec![0xde00]));
-        assert_eq!(vm.vm_array_search("Array.includes",s.clone(),&[Value::Utf16String(vec![0xde00])]).unwrap(),Value::Bool(true));
+        assert_eq!(vm.vm_array_search("Array.at",s.clone(),&[Value::Int(1)]).unwrap(),Value::Utf16String(vec![0xd83d].into()));
+        assert_eq!(vm.vm_array_search("Array.at",s.clone(),&[Value::Int(-2)]).unwrap(),Value::Utf16String(vec![0xde00].into()));
+        assert_eq!(vm.vm_array_search("Array.includes",s.clone(),&[Value::Utf16String(vec![0xde00].into())]).unwrap(),Value::Bool(true));
         assert_eq!(vm.vm_array_search("Array.indexOf",s.clone(),&[Value::String("A".into()),Value::Int(1)]).unwrap(),Value::Int(3));
         assert_eq!(vm.vm_array_search("Array.lastIndexOf",s.clone(),&[Value::String("A".into())]).unwrap(),Value::Int(3));
         assert_eq!(vm.vm_array_search("Array.lastIndexOf",s,&[Value::String("A".into()),Value::Undefined]).unwrap(),Value::Int(0));
