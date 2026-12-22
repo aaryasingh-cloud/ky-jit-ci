@@ -62,9 +62,35 @@
 
 use jx_ir::reference::interpreter::{Interpreter, Value};
 
+/// Parse a test program, tolerating a top-level `return` exactly as
+/// `vm::source::parse_src` / `e2e::parse_program` do. The corpus is written as
+/// a function body whose trailing `return` hands back the program's result; the
+/// parser is strict about a top-level `return` (node rejects it too), so such a
+/// snippet is parsed inside a throwaway function and the wrapper's body is
+/// spliced back to program level. Programs without a top-level `return` parse
+/// verbatim, so this is byte-identical for them. The reference interpreter
+/// evaluates a top-level `Stmt::Return` as its value, which is exactly the
+/// `<main>` completion the compiled path reports.
+fn parse_prog(src: &str) -> Result<jx_ir::frontend::Program, String> {
+    use jx_ir::frontend::Stmt;
+    match jx_ir::frontend::parse(src) {
+        Ok(p) => Ok(p),
+        Err(e) if e.contains("Illegal return statement") => {
+            let wrapped = format!("function __differential_wrapper__() {{ {} }}", src);
+            let mut wp = jx_ir::frontend::parse(&wrapped)?;
+            let Some(Stmt::Function(f)) = wp.body.pop() else {
+                return Err("differential: wrapper function vanished".into());
+            };
+            wp.body = f.body;
+            Ok(wp)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Ground-truth result: parse, lower onto the reference AST, and evaluate.
 fn reference(src: &str) -> Result<Value, String> {
-    let prog = jx_ir::frontend::parse(src)?;
+    let prog = parse_prog(src)?;
     let mut interp = Interpreter::new();
     // Object literals allocate their shape in the interpreter's own heap.
     let stmts = prog.to_reference(interp.heap_mut())?;
