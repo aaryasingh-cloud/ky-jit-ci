@@ -52,7 +52,7 @@ mod primitive_key_tests {
     fn wide_numeric_keys_do_not_wrap() {
         for n in [2147483648.0, 4294967296.0, -4294967297.0, 9007199254740992.0] {
             assert_eq!(primitive_key(Value::Number(n)).unwrap(),
-                Value::String(crate::runtime::number::js_number_to_string(n).into()));
+                Value::String(crate::runtime::number::js_number_to_string(n)));
         }
         assert_eq!(primitive_key(Value::Float(-0.0)).unwrap(), Value::Int(0));
         assert_eq!(primitive_key(Value::Number(1.0)).unwrap(), Value::Int(1));
