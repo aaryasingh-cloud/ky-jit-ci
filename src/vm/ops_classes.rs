@@ -575,6 +575,141 @@ pub(crate) fn is_constructor_value(heap:&crate::reference::interpreter::Heap,v:&
     false
 }
 
+// ---------------------------------------------------------------------------
+// Map / Set key index — O(1) expected SameValueZero membership
+// ---------------------------------------------------------------------------
+//
+// `Map.prototype.get/set/has/delete` and `Set.prototype.add/has/delete` used
+// to answer every membership question with a linear SameValueZero scan of the
+// `«entries»` array, so building an n-entry collection was O(n^2) (`map_find`
+// measured 83% of a 20k-entry build). The index below answers the same
+// question in O(1) expected time for hashable keys.
+//
+// What makes the acceleration observationally invisible:
+//
+//   * The index stores POSITIONS into the entries array — never a `Value`,
+//     handle or address — so it needs no GC roots, holds nothing across a
+//     safepoint and stays valid across allocation and moving compaction
+//     (positions are array slots, not object identities).
+//   * The entries array remains the single source of truth for insertion
+//     order: `size`, iteration, `forEach`, `keys`/`values`/`entries` and the
+//     iterators never consult the index.
+//   * The index is consulted only when it is PROVEN complete for the entries
+//     array being searched. The collection carries a unique `«indexId»` slot
+//     and the cached index records the entries length it covers. Any append
+//     the index did not observe changes that length and invalidates it; any
+//     other collection carries a different id, and ids are never reused, so a
+//     stale entry can never answer for a different Map.
+//   * Keys that cannot be hashed exactly (`key_hash` → `None`: object
+//     identity, BigInt digits, bound builtin methods) and every WeakMap /
+//     WeakSet receiver keep the linear SameValueZero scan — fail-closed.
+//   * Every index hit is re-confirmed with full SameValueZero against the key
+//     actually stored at that position, so a bucket collision can cost time
+//     but can never change an answer.
+
+/// Below this many entries a linear scan beats a cache probe plus hashing.
+const MAP_INDEX_MIN_ENTRIES: usize = 16;
+/// Live indexes kept at once. Eviction only ever costs a rebuild.
+const MAP_INDEX_CACHE_CAP: usize = 256;
+
+/// Open-chain bucket table of entries-array positions keyed by the mixed
+/// `key_hash`. Flat (bucket heads plus one slot array) rather than a `Vec` per
+/// bucket, so a large Map does not pay an allocation per bucket.
+#[derive(Debug, Default)]
+struct MapKeyIndex {
+    /// Bucket heads: slot index + 1; 0 means empty. Length is a power of two.
+    heads: Vec<u32>,
+    /// `(hash, entries position, next slot + 1)`.
+    slots: Vec<(u64, u32, u32)>,
+}
+
+impl MapKeyIndex {
+    fn with_capacity(n: usize) -> Self {
+        let buckets = n.saturating_mul(2).max(8).next_power_of_two();
+        Self { heads: vec![0; buckets], slots: Vec::with_capacity(n) }
+    }
+
+    /// First slot of `h`'s bucket (0 = empty).
+    #[inline]
+    fn bucket(&self, h: u64) -> u32 {
+        if self.heads.is_empty() {
+            return 0;
+        }
+        self.heads[(h as usize) & (self.heads.len() - 1)]
+    }
+
+    /// `(hash, position, next)` of a slot cursor; `None` ends the chain.
+    #[inline]
+    fn slot(&self, cursor: u32) -> Option<(u64, u32, u32)> {
+        if cursor == 0 {
+            return None;
+        }
+        self.slots.get((cursor - 1) as usize).copied()
+    }
+
+    /// Record that `pos` holds a key with hash `h`. The caller must have
+    /// established that no SameValueZero-equal key is already present, so the
+    /// bucket never needs to be searched before an insert.
+    fn insert(&mut self, h: u64, pos: u32) {
+        if self.heads.is_empty() {
+            self.heads = vec![0; 8];
+        }
+        let slot = self.slots.len() as u32;
+        let b = (h as usize) & (self.heads.len() - 1);
+        let head = self.heads[b];
+        self.slots.push((h, pos, head));
+        self.heads[b] = slot + 1;
+        // Keep the average chain short (load factor 2) without moving slots.
+        if self.slots.len() > self.heads.len().saturating_mul(2) {
+            self.regrow();
+        }
+    }
+
+    /// Widen the bucket array and relink every slot; positions are untouched.
+    fn regrow(&mut self) {
+        let want = self.slots.len().saturating_mul(2).max(8).next_power_of_two();
+        self.heads = vec![0; want];
+        let mask = want - 1;
+        for i in 0..self.slots.len() {
+            let b = (self.slots[i].0 as usize) & mask;
+            self.slots[i].2 = self.heads[b];
+            self.heads[b] = i as u32 + 1;
+        }
+    }
+}
+
+/// One cached index plus the state that proves it is still complete.
+struct MapIndexEntry {
+    /// Entries-array length this index covers. Any other length means the
+    /// entries array changed in a way the index did not observe: rebuild.
+    len: usize,
+    /// Tombstones recorded since the build. A rebuild bounds the dead-slot
+    /// growth that delete/re-add cycles would otherwise leak.
+    dead: usize,
+    idx: MapKeyIndex,
+}
+
+thread_local! {
+    /// Indexes keyed by the collection's unique `«indexId»`. Holds positions
+    /// only — no `Value`, handle or address — so a moving collection cannot
+    /// stale one and it is not a GC root.
+    static MAP_INDEXES: std::cell::RefCell<crate::vm::fast_hash::FxHashMap<u64, MapIndexEntry>> =
+        std::cell::RefCell::new(crate::vm::fast_hash::FxHashMap::default());
+    /// Monotonic `«indexId»` source. Never reused, so an id read from a live
+    /// collection always names exactly the index built for that collection.
+    static MAP_INDEX_NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Outcome of one index probe.
+enum MapProbe {
+    /// The key is stored at this entries position.
+    Hit(usize),
+    /// The index is complete for this entries array and the key is absent.
+    Miss,
+    /// No trustworthy index: build one, or fall back to the linear scan.
+    NoIndex,
+}
+
 impl Interpreter {
     /// The cached `X.prototype` object for a builtin constructor name
     /// (mirrors the reference `builtin_proto_for`): shape `"{X}Prototype"`,
@@ -5062,20 +5197,30 @@ impl Interpreter {
     /// array of `[key, value]` pair arrays; Set stores `[v, v]`), mirroring
     /// the reference interpreter. An iterable initializer is consumed when
     /// it is an array; anything else is a clean refusal.
+    ///
+    /// `«indexId»` is the key index's identity slot (0 = no index yet); see
+    /// `MapKeyIndex`. It is a hidden `«…»` field, so it is invisible to every
+    /// property operation and never changes iteration order.
     pub(crate) fn vm_construct_map_set(&mut self, name: &str, argv: &[Value]) -> Result<Value, String> {
         let entries = self.vm_new_array(0)?;
         let shape = self.heap.create_shape(
             name.to_string(),
-            vec!["«entries»".into(),"«size»".into(),"«collectionKind»".into()],
+            vec![
+                "«entries»".into(),
+                "«size»".into(),
+                "«collectionKind»".into(),
+                "«indexId»".into(),
+            ],
             vec![],
             0,
             crate::ir::types::ElemKind::PackedObject,
         );
         let proto = self.builtin_proto_for(name);
-        let obj = self.heap.allocate(shape, 3);
+        let obj = self.heap.allocate(shape, 4);
         heap_get_mut(&mut self.heap, obj)?.fields[0] = entries.clone();
         heap_get_mut(&mut self.heap, obj)?.fields[1] = Value::Int(0);
         heap_get_mut(&mut self.heap, obj)?.fields[2] = Value::String(name.into());
+        heap_get_mut(&mut self.heap, obj)?.fields[3] = Value::Int(0);
         set_proto_link(heap_get_mut(&mut self.heap, obj)?, Some(proto));
         if let Some(init) = argv.first() {
             if !matches!(init, Value::Null | Value::Undefined) {
@@ -5249,9 +5394,11 @@ impl Interpreter {
     // ------------------------------------------------------------------
     // Map / Set (ES §24.2 / §24.3). Entries live in the `«entries»` field
     // the constructor installed: an array of `[key, value]` pair arrays
-    // (Set stores `[v, v]`), in insertion order. Lookup is a linear
-    // SameValueZero scan — the reference interpreter does the same, so
-    // both tiers agree on key identity.
+    // (Set stores `[v, v]`), in insertion order — that array alone defines
+    // iteration order and `size`. Membership is answered from the `«indexId»`
+    // key index (see `MapKeyIndex`) when it is provably complete, and by a
+    // linear SameValueZero scan otherwise, so both tiers agree on key
+    // identity and the index can only ever change speed.
     // ------------------------------------------------------------------
 
     /// SameValueZero (ES §7.2.11): like `same_value` but `+0` and `-0` are
@@ -5288,8 +5435,33 @@ impl Interpreter {
     }
 
     /// Index of the entry whose key is SameValueZero-equal to `k`, if any.
-    fn map_find(&self, o: ObjectRef, k: &Value) -> Result<Option<usize>, String> {
+    ///
+    /// O(1) expected for a hashable key on a Map/Set whose index is complete;
+    /// the linear SameValueZero scan stays the correctness floor for keys
+    /// whose equality needs the heap (objects, BigInt, bound methods), for
+    /// weak collections, and for any state where the index cannot be proven
+    /// to describe the current entries array.
+    fn map_find(&mut self, o: ObjectRef, k: &Value, weak: bool) -> Result<Option<usize>, String> {
         let e = self.map_entries(o)?;
+        if !weak {
+            let len = heap_get(&self.heap, e)?.fields.len();
+            if len >= MAP_INDEX_MIN_ENTRIES && len <= u32::MAX as usize {
+                if let Some(h) = crate::vm::ops_set_algebra::coll_hash(k) {
+                    match self.map_index_probe(o, e, len, h, k)? {
+                        MapProbe::Hit(i) => return Ok(Some(i)),
+                        MapProbe::Miss => return Ok(None),
+                        MapProbe::NoIndex => {
+                            self.map_index_build(o, e, len)?;
+                            match self.map_index_probe(o, e, len, h, k)? {
+                                MapProbe::Hit(i) => return Ok(Some(i)),
+                                MapProbe::Miss => return Ok(None),
+                                MapProbe::NoIndex => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let fields = &heap_get(&self.heap, e)?.fields;
         for (i, item) in fields.iter().enumerate() {
             if let Value::Object(p) = item {
@@ -5301,6 +5473,158 @@ impl Interpreter {
             }
         }
         Ok(None)
+    }
+
+    /// `«indexId»` of a collection object: `0` when it carries no index.
+    #[inline]
+    fn collection_index_id(&self, o: ObjectRef) -> u64 {
+        let Ok(h) = heap_get(&self.heap, o) else { return 0 };
+        match h.fields.get(3) {
+            Some(Value::Float(f)) if *f > 0.0 => *f as u64,
+            Some(Value::Int(i)) if *i > 0 => *i as u64,
+            _ => 0,
+        }
+    }
+
+    /// Attach `id` to `o`'s `«indexId»` slot. A collection whose shape has no
+    /// such slot (never one built by the VM) simply keeps the linear path.
+    fn collection_set_index_id(&mut self, o: ObjectRef, id: u64) {
+        if let Ok(h) = heap_get_mut(&mut self.heap, o) {
+            if let Some(slot) = h.fields.get_mut(3) {
+                *slot = Value::Float(id as f64);
+            }
+        }
+    }
+
+    /// One index probe for `k` (hash `h`) against `e`'s first `len` entries.
+    ///
+    /// `Miss` is only ever returned for an index that is proven complete for
+    /// this exact entries array (same id, same length) *and* was built or
+    /// extended over every entry in it, so an absent key is genuinely absent.
+    fn map_index_probe(
+        &self,
+        o: ObjectRef,
+        e: ObjectRef,
+        len: usize,
+        h: u64,
+        k: &Value,
+    ) -> Result<MapProbe, String> {
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return Ok(MapProbe::NoIndex);
+        }
+        MAP_INDEXES.with(|cell| {
+            let map = cell.borrow();
+            let Some(entry) = map.get(&id) else { return Ok(MapProbe::NoIndex) };
+            if entry.len != len {
+                return Ok(MapProbe::NoIndex);
+            }
+            let mut cursor = entry.idx.bucket(h);
+            while let Some((eh, pos, next)) = entry.idx.slot(cursor) {
+                cursor = next;
+                // Bucket neighbours only share the low hash bits: confirm the
+                // full hash, then the full SameValueZero relation.
+                if eh != h {
+                    continue;
+                }
+                let pair = match heap_get(&self.heap, e)?.fields.get(pos as usize) {
+                    Some(Value::Object(p)) => *p,
+                    _ => continue,
+                };
+                let Some(ek) = heap_get(&self.heap, pair)?.fields.first() else { continue };
+                if self.same_value_zero(ek, k) {
+                    return Ok(MapProbe::Hit(pos as usize));
+                }
+            }
+            Ok(MapProbe::Miss)
+        })
+    }
+
+    /// Build the bucket index over `e`'s current entries and attach it to `o`
+    /// under a fresh id. A pure function of the entries array, so rebuilding
+    /// is always sound; entries whose key cannot be hashed exactly are left
+    /// out and stay reachable through the linear scan.
+    fn map_index_build(&mut self, o: ObjectRef, e: ObjectRef, len: usize) -> Result<(), String> {
+        let mut idx = MapKeyIndex::with_capacity(len);
+        for pos in 0..len {
+            let pair = match heap_get(&self.heap, e)?.fields.get(pos) {
+                Some(Value::Object(p)) => *p,
+                _ => continue,
+            };
+            let Some(key) = heap_get(&self.heap, pair)?.fields.first() else { continue };
+            if let Some(h) = crate::vm::ops_set_algebra::coll_hash(key) {
+                idx.insert(h, pos as u32);
+            }
+        }
+        let id = MAP_INDEX_NEXT_ID.with(|c| {
+            let v = c.get();
+            c.set(v.wrapping_add(1).max(1));
+            v
+        });
+        MAP_INDEXES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if map.len() >= MAP_INDEX_CACHE_CAP {
+                map.clear();
+            }
+            map.insert(id, MapIndexEntry { len, dead: 0, idx });
+        });
+        self.collection_set_index_id(o, id);
+        Ok(())
+    }
+
+    /// Extend an already-trusted index after the append at `pos`. A miss (no
+    /// index, stale length, unhashable key) leaves it alone: the length check
+    /// on the next lookup rebuilds instead.
+    fn map_index_note_append(&self, o: ObjectRef, pos: usize, hash: Option<u64>) {
+        let Some(h) = hash else { return };
+        if pos > u32::MAX as usize {
+            return;
+        }
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return;
+        }
+        MAP_INDEXES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(entry) = map.get_mut(&id) {
+                if entry.len == pos {
+                    entry.idx.insert(h, pos as u32);
+                    entry.len = pos + 1;
+                }
+            }
+        });
+    }
+
+    /// Record a tombstone so an index that is mostly dead slots is rebuilt
+    /// rather than growing without bound across delete/re-add cycles.
+    fn map_index_note_delete(&self, o: ObjectRef) {
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return;
+        }
+        MAP_INDEXES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let evict = match map.get_mut(&id) {
+                Some(entry) => {
+                    entry.dead += 1;
+                    entry.dead > entry.len.max(8)
+                }
+                None => false,
+            };
+            if evict {
+                map.remove(&id);
+            }
+        });
+    }
+
+    /// Drop any index for `o`: its positions no longer describe the live entry
+    /// set (`clear`). The next lookup rebuilds under a fresh id.
+    fn map_index_drop(&self, o: ObjectRef) {
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return;
+        }
+        MAP_INDEXES.with(|cell| cell.borrow_mut().remove(&id));
     }
 
     /// `Map.prototype.size` / `Set.prototype.size` (ES §24.2.3.7 /
@@ -5432,10 +5756,11 @@ impl Interpreter {
         use crate::vm::ops_async::BuiltinOutcome;
         let Value::Object(o)=receiver else{return Err("TypeError: incompatible Map receiver".into());};
         let key=crate::runtime::collections::normalize_key(key);
-        if self.collection_kind(o)==Some("WeakMap") && !self.can_be_held_weakly(&key){
+        let weak=self.collection_kind(o)==Some("WeakMap");
+        if weak && !self.can_be_held_weakly(&key){
             return Err("TypeError: Invalid value used in weak map".into());
         }
-        if let Some(i)=self.map_find(o,&key)?{
+        if let Some(i)=self.map_find(o,&key,weak)?{
             let e=self.map_entries(o)?;
             let Value::Object(pair)=heap_get(&self.heap,e)?.fields[i] else{return Err("invalid collection entry".into());};
             return Ok(BuiltinOutcome::Direct(heap_get(&self.heap,pair)?.fields[1].clone()));
@@ -5472,7 +5797,8 @@ impl Interpreter {
                     return Err("TypeError: Invalid value used in weak map".into());
                 }
                 let v = argv.get(1).cloned().unwrap_or(Value::Undefined);
-                if let Some(i) = self.map_find(o, &k)? {
+                let key_hash = crate::vm::ops_set_algebra::coll_hash(&k);
+                if let Some(i) = self.map_find(o, &k, weak)? {
                     let e = self.map_entries(o)?;
                     let pair = match heap_get(&self.heap, e)?.fields[i].clone() {
                         Value::Object(p) => p,
@@ -5484,7 +5810,9 @@ impl Interpreter {
                 } else {
                     let pair = self.vm_construct_array(&[k, v])?;
                     let e = self.map_entries(o)?;
+                    let pos = heap_get(&self.heap, e)?.fields.len();
                     heap_get_mut(&mut self.heap,e)?.fields.push(pair);
+                    self.map_index_note_append(o, pos, key_hash);
                     self.collection_change_size(o,1)?;
                 }
                 Ok(receiver)
@@ -5492,7 +5820,7 @@ impl Interpreter {
             "getOrInsert" => {
                 let key=crate::runtime::collections::normalize_key(argv.first().cloned().unwrap_or(Value::Undefined));
                 if weak && !self.can_be_held_weakly(&key){return Err("TypeError: Invalid value used in weak map".into());}
-                if let Some(i)=self.map_find(o,&key)?{
+                if let Some(i)=self.map_find(o,&key,weak)?{
                     let e=self.map_entries(o)?;
                     let Value::Object(pair)=heap_get(&self.heap,e)?.fields[i] else{
                         return Err("TypeError: corrupt Map entry".into());
@@ -5505,7 +5833,7 @@ impl Interpreter {
             }
             "get" => {
                 let k = argv.first().cloned().unwrap_or(Value::Undefined);
-                match self.map_find(o, &k)? {
+                match self.map_find(o, &k, weak)? {
                     Some(i) => {
                         let e = self.map_entries(o)?;
                         let pair = match heap_get(&self.heap, e)?.fields[i].clone() {
@@ -5523,14 +5851,15 @@ impl Interpreter {
             }
             "has" => {
                 let k = argv.first().cloned().unwrap_or(Value::Undefined);
-                Ok(Value::Bool(self.map_find(o, &k)?.is_some()))
+                Ok(Value::Bool(self.map_find(o, &k, weak)?.is_some()))
             }
             "delete" => {
                 let k = argv.first().cloned().unwrap_or(Value::Undefined);
-                match self.map_find(o, &k)? {
+                match self.map_find(o, &k, weak)? {
                     Some(i) => {
                         let e = self.map_entries(o)?;
                         heap_get_mut(&mut self.heap,e)?.fields[i]=Value::TdzSentinel;
+                        self.map_index_note_delete(o);
                         self.collection_change_size(o,-1)?;
                         Ok(Value::Bool(true))
                     }
@@ -5544,6 +5873,7 @@ impl Interpreter {
                 let e = self.map_entries(o)?;
                 heap_get_mut(&mut self.heap,e)?.fields.fill(Value::TdzSentinel);
                 heap_get_mut(&mut self.heap,o)?.fields[1]=Value::Int(0);
+                self.map_index_drop(o);
                 Ok(Value::Undefined)
             }
             "keys" | "values" | "entries" => {
@@ -5588,24 +5918,28 @@ impl Interpreter {
                 if weak && !self.can_be_held_weakly(&v) {
                     return Err("TypeError: Invalid value used in weak set".into());
                 }
-                if self.map_find(o, &v)?.is_none() {
+                let key_hash = crate::vm::ops_set_algebra::coll_hash(&v);
+                if self.map_find(o, &v, weak)?.is_none() {
                     let pair = self.vm_construct_array(&[v.clone(), v])?;
                     let e = self.map_entries(o)?;
+                    let pos = heap_get(&self.heap, e)?.fields.len();
                     heap_get_mut(&mut self.heap,e)?.fields.push(pair);
+                    self.map_index_note_append(o, pos, key_hash);
                     self.collection_change_size(o,1)?;
                 }
                 Ok(receiver)
             }
             "has" => {
                 let v = argv.first().cloned().unwrap_or(Value::Undefined);
-                Ok(Value::Bool(self.map_find(o, &v)?.is_some()))
+                Ok(Value::Bool(self.map_find(o, &v, weak)?.is_some()))
             }
             "delete" => {
                 let v = argv.first().cloned().unwrap_or(Value::Undefined);
-                match self.map_find(o, &v)? {
+                match self.map_find(o, &v, weak)? {
                     Some(i) => {
                         let e = self.map_entries(o)?;
                         heap_get_mut(&mut self.heap,e)?.fields[i]=Value::TdzSentinel;
+                        self.map_index_note_delete(o);
                         self.collection_change_size(o,-1)?;
                         Ok(Value::Bool(true))
                     }
@@ -5619,6 +5953,7 @@ impl Interpreter {
                 let e = self.map_entries(o)?;
                 heap_get_mut(&mut self.heap,e)?.fields.fill(Value::TdzSentinel);
                 heap_get_mut(&mut self.heap,o)?.fields[1]=Value::Int(0);
+                self.map_index_drop(o);
                 Ok(Value::Undefined)
             }
             "keys" | "values" => {
