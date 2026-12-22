@@ -3013,3 +3013,253 @@ VmRSS:\t     72152 kB
         assert!(rss > 0 && rss + 65536 >= rss_before.min(rss_after), "rss {rss}");
     }
 }
+
+// ===========================================================================
+// Per-object descriptor side table (`property_attrs`) and its negative memo
+// ===========================================================================
+//
+// `property_attrs` records `(writable, enumerable, configurable)` for own
+// named properties that deviate from the default `(true, true, true)` — class
+// methods, `defineProperty`, built-in `name`/`length`, frozen objects and so
+// on. Almost every ordinary own property of almost every object has NO entry,
+// so the overwhelmingly common answer to the probe is `None`, and that probe
+// sits on the property write/descriptor path.
+//
+// [`AttrTable`] is that same hashbrown map, unchanged in semantics, plus an
+// exact *negative* memo: a direct-mapped thread-local cache that answers
+// "the real table has no entry for this `(object, key)`" without hashing the
+// key against the map. The memo is filled only by an actual `None` answer
+// from the real table, so it can never invent an attribute; a positive case
+// always re-reads the table.
+//
+// ## Invalidation (why a stale negative entry is impossible)
+//
+// * Every mutation of the map — `insert`, `remove`, `entry`, `retain`,
+//   `reserve`, `get_mut`, `clear`, … — needs `&mut`, and `DerefMut`
+//   increments the global [`attrs_epoch`] *before* handing out the borrow.
+// * A memo entry is consulted only when the epoch stored in it equals the
+//   current epoch, and the epoch only ever increases.
+// * Therefore: an entry written at epoch `E` is unreachable after ANY later
+//   mutation, anywhere. A negative claim can only become false by an
+//   insertion, and an insertion is a mutation.
+// * Object indices are reused only after the old object dies; any attribute
+//   recorded for the object that takes the slot is again an insertion.
+// * A moving collection re-keys the table (`vm::helpers`), which inserts —
+//   again a mutation. When the table is empty no re-key runs, and an empty
+//   table makes every negative claim true.
+// * `get` reads the epoch once and uses that same value for the check and
+//   for the fill, so an entry can never be stored under an epoch that has
+//   already moved on.
+
+/// Backing map of the descriptor side table. `vm::fast_hash::PropertyAttrs`
+/// names [`AttrTable`], which wraps this map and adds the negative memo.
+pub type AttrMap =
+    hashbrown::HashMap<(usize, String), (bool, bool, bool), crate::vm::fast_hash::FxBuildHasher>;
+
+/// Process-wide, monotonically increasing descriptor epoch.
+///
+/// Bumped by every mutable access to an [`AttrTable`] (see `DerefMut`).
+/// Deliberately global rather than per-table or per-thread: a table can move
+/// between threads with its interpreter, and a memo entry from one interpreter
+/// must never be able to describe another interpreter's table.
+static ATTRS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Current descriptor epoch. One relaxed load.
+#[inline]
+pub fn attrs_epoch() -> u64 {
+    ATTRS_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Number of direct-mapped negative-memo slots.
+const ATTR_MEMO_ENTRIES: usize = 1024;
+/// Longest key stored inline in a memo entry; longer keys are never memoised
+/// (the real table is consulted instead — fail-closed).
+const ATTR_MEMO_KEY_INLINE: usize = 23;
+
+/// Diagnostic kill switch (`JX_ATTR_MEMO=0`), read once. When it is off the
+/// table answers exactly like the plain map it wraps, which makes an A/B of
+/// the memo possible inside a single binary — the only way to attribute a
+/// delta on a tree that other work is moving at the same time. The switch
+/// never changes an answer: the memo only ever replaces a hashbrown probe
+/// with the same `None`.
+static ATTR_MEMO_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+#[inline]
+fn attr_memo_enabled() -> bool {
+    match ATTR_MEMO_ENABLED.load(Ordering::Relaxed) {
+        u8::MAX => {
+            let on = std::env::var_os("JX_ATTR_MEMO").map_or(true, |v| v != "0");
+            ATTR_MEMO_ENABLED.store(on as u8, Ordering::Relaxed);
+            on
+        }
+        state => state != 0,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AttrMemoEntry {
+    /// Epoch at which the real table answered `None` for `(object, key)`.
+    epoch: u64,
+    object: usize,
+    key_len: u8,
+    key: [u8; ATTR_MEMO_KEY_INLINE],
+}
+
+thread_local! {
+    /// Proven-absence memo: `Some(entry)` means "at `entry.epoch` the real
+    /// table had no attribute entry for `(entry.object, entry.key)`".
+    ///
+    /// A `const`-initialised array of `Cell`s, so a probe is one TLS address
+    /// computation and one load — no lazy-init check, no borrow flag, no
+    /// heap indirection. Entries hold no `Value`, handle or address, so a
+    /// moving collection cannot leave one describing a dead payload.
+    static ATTR_MEMO: [std::cell::Cell<Option<AttrMemoEntry>>; ATTR_MEMO_ENTRIES] =
+        const { [const { std::cell::Cell::new(None) }; ATTR_MEMO_ENTRIES] };
+}
+
+/// A key that can be probed against an [`AttrTable`]. Implemented for the
+/// owned `(object, key)` tuple and for the borrowed
+/// `vm::fast_hash::PropertyAttrQuery`, so the memo sees exactly the
+/// `(object, key)` pair the real table is probed with.
+pub trait AttrMemoKey {
+    fn memo_object_and_name(&self) -> (usize, &str);
+}
+
+impl AttrMemoKey for (usize, String) {
+    #[inline]
+    fn memo_object_and_name(&self) -> (usize, &str) {
+        (self.0, self.1.as_str())
+    }
+}
+
+impl AttrMemoKey for crate::vm::fast_hash::PropertyAttrQuery<'_> {
+    #[inline]
+    fn memo_object_and_name(&self) -> (usize, &str) {
+        (self.object, self.name)
+    }
+}
+
+#[inline]
+fn attr_memo_bucket(object: usize, key: &[u8]) -> usize {
+    let first = key.first().copied().unwrap_or(0) as u64;
+    let last = key.last().copied().unwrap_or(0) as u64;
+    let h = (object as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ first.wrapping_mul(0x85eb_ca6b)
+        ^ last.wrapping_mul(0xc2b2_ae35)
+        ^ (key.len() as u64).wrapping_mul(0x27d4_eb2f);
+    ((h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize) & (ATTR_MEMO_ENTRIES - 1)
+}
+
+/// Is `(object, key)` proven to have no attribute entry at `epoch`?
+#[inline]
+fn attr_memo_absent(epoch: u64, object: usize, key: &[u8]) -> bool {
+    let idx = attr_memo_bucket(object, key);
+    ATTR_MEMO.with(|memo| match memo[idx].get() {
+        Some(e) => {
+            e.epoch == epoch
+                && e.object == object
+                && e.key_len as usize == key.len()
+                && &e.key[..key.len()] == key
+        }
+        None => false,
+    })
+}
+
+/// Record that the real table answered `None` for `(object, key)` at `epoch`.
+#[inline]
+fn attr_memo_note(epoch: u64, object: usize, key: &[u8]) {
+    let idx = attr_memo_bucket(object, key);
+    let mut entry = AttrMemoEntry {
+        epoch,
+        object,
+        key_len: key.len() as u8,
+        key: [0; ATTR_MEMO_KEY_INLINE],
+    };
+    entry.key[..key.len()].copy_from_slice(key);
+    ATTR_MEMO.with(|memo| memo[idx].set(Some(entry)));
+}
+
+/// Per-object property-attribute table with an exact negative memo.
+///
+/// Semantics are identical to the plain `hashbrown` map it wraps: same keys,
+/// same values, same answers. It adds two things:
+///
+/// * an empty table answers every probe with `None` from a single length
+///   read, and
+/// * a proven-absence memo (see the module comment above) answers the
+///   common "no attribute recorded" case without touching the map.
+pub struct AttrTable {
+    inner: AttrMap,
+}
+
+impl Default for AttrTable {
+    #[inline]
+    fn default() -> Self {
+        AttrTable { inner: AttrMap::default() }
+    }
+}
+
+impl std::ops::Deref for AttrTable {
+    type Target = AttrMap;
+    #[inline]
+    fn deref(&self) -> &AttrMap {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for AttrTable {
+    /// Every mutation needs this, so bumping the epoch here is what makes the
+    /// negative memo exactly invalidated. The bump happens *before* the
+    /// mutable borrow escapes, so no mutation can be observed by an entry
+    /// written at the previous epoch.
+    #[inline]
+    fn deref_mut(&mut self) -> &mut AttrMap {
+        ATTRS_EPOCH.fetch_add(1, Ordering::Relaxed);
+        &mut self.inner
+    }
+}
+
+impl IntoIterator for AttrTable {
+    type Item = ((usize, String), (bool, bool, bool));
+    type IntoIter = hashbrown::hash_map::IntoIter<(usize, String), (bool, bool, bool)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.into_iter()
+    }
+}
+
+impl AttrTable {
+    /// Exactly `hashbrown::HashMap::get`, except that a proven absence
+    /// recorded at the current epoch answers `None` without probing the map,
+    /// and a `None` answer records that absence for the next probe.
+    ///
+    /// Only negative answers are memoised: a key that does have attributes
+    /// always reads the real table, so every positive case keeps the exact
+    /// semantics of the map.
+    #[inline]
+    pub fn get<Q>(&self, q: &Q) -> Option<&(bool, bool, bool)>
+    where
+        Q: ?Sized + std::hash::Hash + hashbrown::Equivalent<(usize, String)> + AttrMemoKey,
+    {
+        // An empty table answers every key with `None`; one length read.
+        if self.inner.is_empty() {
+            return None;
+        }
+        if !attr_memo_enabled() {
+            return self.inner.get(q);
+        }
+        let epoch = attrs_epoch();
+        let (object, name) = q.memo_object_and_name();
+        let key = name.as_bytes();
+        let memoised = key.len() <= ATTR_MEMO_KEY_INLINE;
+        if memoised && attr_memo_absent(epoch, object, key) {
+            return None;
+        }
+        let answer = self.inner.get(q);
+        if answer.is_none() && memoised {
+            attr_memo_note(epoch, object, key);
+        }
+        answer
+    }
+}
