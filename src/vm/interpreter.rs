@@ -627,6 +627,15 @@ pub struct Interpreter {
     pub(crate) call_flags: Vec<Option<crate::vm::ops_calls::CallFlags>>,
     /// Identity of the module arena `call_flags` was built for.
     pub(crate) call_flags_mod: usize,
+    /// Per-`fid` "this frame must retain its argument list" bit: 0 unknown,
+    /// 1 needs, 2 does not. A body "needs" its argument list when it contains
+    /// `RestArgs`/`MakeArguments`. Pure function of the immutable bytecode,
+    /// cached for the same reason as `call_flags`: the register-call fast path
+    /// decides argument retention once per (module arena, fid) instead of
+    /// rescanning the callee body on every call.
+    pub(crate) arg_retention: Vec<u8>,
+    /// Identity of the module arena `arg_retention` was built for.
+    pub(crate) arg_retention_mod: usize,
     /// Per-bytecode-site own-DATA inline-cache sidecar, parallel to
     /// `module.functions`.
     ///
@@ -1181,6 +1190,8 @@ impl Interpreter {
             closure_meta_mod: 0,
             call_flags: Vec::new(),
             call_flags_mod: 0,
+            arg_retention: Vec::new(),
+            arg_retention_mod: 0,
             ic_sites: Vec::new(),
             ic_sites_mod: 0,
             decoded: crate::vm::bytecode::DecodedArena::default(),
@@ -1682,6 +1693,11 @@ impl Interpreter {
             self.decoded_span_cache = [None; 8];
             self.ic_sites.clear();
             self.ic_sites_mod = 0;
+            // A reused arena address must not serve a stale per-`fid`
+            // argument-retention bit (it drives whether the register-call
+            // fast path keeps the callee's argument list on the frame).
+            self.arg_retention.clear();
+            self.arg_retention_mod = 0;
         }
         self.module = Some(module);
         self.frames.push(frame);
@@ -3100,7 +3116,10 @@ impl Interpreter {
             let stepped = if self.predecode_on {
                 self.decoded_epoch(dispatch_module.as_deref().unwrap())
             } else {
+                // The single-step path has no pure batch to keep alive, so the
+                // "was this a fused leaf" answer is dropped here.
                 self.step_instr_cached(dispatch_module.as_deref().unwrap(), true)
+                    .map(|_| ())
             };
             match stepped {
                 Ok(()) => {}
@@ -3151,7 +3170,7 @@ impl Interpreter {
         // Nested generator continuation uses this conservative single-step
         // entry; the main loop goes through step_instr_cached instead.
         let module = self.module.clone().ok_or("interpreter: no module installed")?;
-        self.step_instr_cached(&module, true)
+        self.step_instr_cached(&module, true).map(|_| ())
     }
 
     /// True when [`Self::step_instr_cached`] executes `op` in its OWN inline
@@ -3211,8 +3230,15 @@ impl Interpreter {
     /// every instruction it dispatches itself (inline or delegated), so it
     /// passes `false` here; every other caller passes `true`. Either way the
     /// census sees exactly one increment per executed instruction.
+    ///
+    /// Returns `true` only when the instruction was a FUSED NUMERIC LEAF call,
+    /// which writes one register, advances the PC and provably touches nothing
+    /// else (no frame push/pop, no VM-heap allocation, no module/realm change,
+    /// no generator start, no deferred-eval or module boundary), so the
+    /// predecoded epoch may continue its pure batch. Every other path returns
+    /// `false` and the epoch re-runs its re-resolution checks.
     #[inline(always)]
-    fn step_instr_cached(&mut self, module: &BytecodeModule, count: bool) -> Result<(), String> {
+    fn step_instr_cached(&mut self, module: &BytecodeModule, count: bool) -> Result<bool, String> {
         {
             let (func_idx, pc) = {
                 let f = self.frames.last().ok_or("interpreter: empty frame stack")?;
@@ -3251,7 +3277,7 @@ impl Interpreter {
                             *slot = Value::String(s.clone().into());
                         }
                         f.pc = Pc::new(pc.block, pc.offset + 1);
-                        return Ok(());
+                        return Ok(false);
                     }
                     self.set_reg_step(dst, c.to_value(), pc)?;
                 }
@@ -3475,33 +3501,68 @@ impl Interpreter {
                     self.set_reg_step(*dst, Value::Closure { func: *fid as usize, env: 0 }, pc)?;
                 }
                 Instr::Call { dst, callee, args } => {
-                    let f=self.get_reg(*callee)?;
                     // A verified leaf containing ONLY non-allocating scalar
                     // bytecode may execute as one fused VM Call. It never
                     // installs an AST interpreter, guest callback or native
                     // engine; all other calls use the exact existing path.
-                    let inline_fid=match &f {
-                        Value::Closure{func,..}=>Some(*func),
-                        Value::Object(o) if crate::vm::helpers::is_closure(&self.heap,*o)=>{
-                            crate::vm::helpers::heap_get(&self.heap,*o).ok().and_then(|h|{
-                                match h.fields.first() {
-                                    Some(Value::Int(n)) if *n>=0=>Some(*n as usize),
-                                    Some(Value::Float(n)) if n.is_finite() && *n>=0.0
-                                        && n.fract()==0.0=>Some(*n as usize),
-                                    _=>None,
-                                }
-                            })
+                    //
+                    // The callee is read through ONE frame resolution, and the
+                    // owned copy `exec_call` needs is taken only when the callee
+                    // cannot possibly be a fused leaf — so a non-leaf call pays
+                    // exactly what it paid before, while a fused call skips the
+                    // `Value` clone (and its `Drop`) entirely.
+                    let mut callee_owned: Option<Value> = None;
+                    let inline_fid = {
+                        let f = self.frames.last().ok_or("empty frame stack")?;
+                        let v = f.regs.get(*callee as usize)
+                            .ok_or_else(|| format!("register r{callee} out of range"))?;
+                        let fid = match v {
+                            Value::Closure{func,..}=>Some(*func),
+                            Value::Object(o) if crate::vm::helpers::is_closure(&self.heap,*o)=>{
+                                crate::vm::helpers::heap_get(&self.heap,*o).ok().and_then(|h|{
+                                    match h.fields.first() {
+                                        Some(Value::Int(n)) if *n>=0=>Some(*n as usize),
+                                        Some(Value::Float(n)) if n.is_finite() && *n>=0.0
+                                            && n.fract()==0.0=>Some(*n as usize),
+                                        _=>None,
+                                    }
+                                })
+                            }
+                            _=>None,
+                        };
+                        if fid.is_none() {
+                            callee_owned = Some(v.clone());
                         }
-                        _=>None,
+                        fid
                     };
                     if let Some(fid)=inline_fid {
-                        if let Some(v)=self.try_inline_numeric_leaf(module,fid,args) {
-                            self.set_reg_step(*dst,v, pc)?;
-                            return Ok(());
+                        // `true` = the call was fused into this instruction and
+                        // left the world exactly as it found it (register write
+                        // + PC advance only), so a predecoded epoch may keep
+                        // dispatching without re-running its re-resolution
+                        // checks. Every other path reports `false`.
+                        if self.try_inline_numeric_leaf_step(module,fid,args,*dst,pc)? {
+                            return Ok(true);
                         }
                     }
-                    let argv=self.collect_args(args)?;
-                    self.exec_call(module,pc,*dst,f,Value::Undefined,argv)?;
+                    // A leaf-shaped callee that could not be fused (non-numeric
+                    // operand, GC due, parked continuation, depth, second
+                    // realm) takes the canonical call, which needs the owned
+                    // value: re-read it, exactly as `get_reg` would.
+                    let f = match callee_owned {
+                        Some(v) => v,
+                        None => self.get_reg(*callee)?,
+                    };
+                    // Register-source fast path: a plain guest closure fills
+                    // its frame straight from the caller's argument registers
+                    // (one clone per argument, no argument Vec). Any other
+                    // callee — builtin, bound function, Proxy, the verified
+                    // fill-pairs target — takes the canonical dispatcher,
+                    // which collects the argument Vec exactly as before.
+                    if !self.try_prepare_register_call(module, &f, Value::Undefined, args)? {
+                        let argv=self.collect_args(args)?;
+                        self.exec_call(module,pc,*dst,f,Value::Undefined,argv)?;
+                    }
                 }
                 Instr::Ret { val } => {
                     let v=self.get_reg(*val)?;
@@ -3509,7 +3570,7 @@ impl Interpreter {
                 }
                 _ => self.exec_rest(&module, instr)?,
             }
-            Ok(())
+            Ok(false)
         }
     }
 
@@ -4494,7 +4555,17 @@ impl Interpreter {
                         // not pay a fetch here only for `step_instr_cached` to
                         // repeat it.
                         if Self::step_inline_lane(op) {
-                            self.step_instr_cached(module, false)?;
+                            // A fused numeric-leaf `Call` is the ONE lane
+                            // opcode that provably leaves every re-resolution
+                            // invariant untouched (one register write and a PC
+                            // advance; no frame, heap, realm, module or
+                            // generator change), and `step_instr_cached` says
+                            // so by answering `true`. Staying in the pure batch
+                            // saves the fused call a second full dispatch plus
+                            // this loop's re-resolution checks. Every other lane
+                            // opcode answers `false`, so behaviour is exactly
+                            // what it was before the return value existed.
+                            pure = self.step_instr_cached(module, false)?;
                         } else {
                             match module
                                 .functions
@@ -4505,10 +4576,12 @@ impl Interpreter {
                                 // Unreachable in practice (`decoded_locate`
                                 // already resolved this PC); the canonical
                                 // dispatcher owns the error text.
-                                None => self.step_instr_cached(module, false)?,
+                                None => {
+                                    self.step_instr_cached(module, false)?;
+                                }
                             }
+                            pure = false;
                         }
-                        pure = false;
                     }
                 }
                 // A pure opcode leaves the world exactly as it found it, so
@@ -4528,12 +4601,31 @@ impl Interpreter {
     /// hidden user-code execution. A compiler-generated unreachable second
     /// block is accepted but never executed. All guards run before changes
     /// to guest registers/PC; a miss executes the canonical VM call.
+    ///
+    /// Returns `true` when the call was fused (the destination register holds
+    /// the result and the PC has advanced by one instruction), `false` when
+    /// nothing was touched and the caller must run the canonical VM call.
+    ///
+    /// The guards are ordered by cost, so the monomorphic fast case touches
+    /// the fewest objects:
+    ///
+    /// 1. the argument count — two register-only loads, no memory;
+    /// 2. the cached body shape — a non-leaf body bails here, before the heap
+    ///    budget, the realm stack or the caller frame's four parked-continuation
+    ///    slots are read at all;
+    /// 3. the dynamic preconditions that only a fused call needs;
+    /// 4. the operand's numeric test, which is also the register read.
+    ///
+    /// The result is written straight into the destination register and the
+    /// PC advanced in the SAME frame resolution, so a fused call costs no
+    /// `Option<Value>` round trip, no second `frames.last_mut()` and no frame
+    /// push.
     #[inline]
-    fn try_inline_numeric_leaf(
-        &mut self, _module:&BytecodeModule, fid:usize, call_args:&[Reg]
-    )->Option<Value>{
-        if self.heap.collection_due() || self.frames.len()>=8000
-            || self.realms.len()>1 || call_args.len()!=1 {return None;}
+    fn try_inline_numeric_leaf_step(
+        &mut self, _module:&BytecodeModule, fid:usize, call_args:&[Reg],
+        dst:Reg, pc:Pc,
+    )->Result<bool,String>{
+        if call_args.len()!=1 {return Ok(false);}
         // The body shape is a pure function of the (module arena, fid) pair
         // and `call_flags_for` decodes it once, so a call that is NOT a leaf
         // pays one cache read instead of re-matching the whole body — the
@@ -4541,26 +4633,55 @@ impl Interpreter {
         // Every static guard the fused path needs (register count, parameter
         // count, handler table, block layout, marker, constant kind, operand
         // order, generator/async) is re-checked nowhere: `numeric_leaf_of`
-        // applies the identical tests and `flags.leaf` is `None` otherwise.
-        let leaf = self.call_flags_for(fid).leaf?;
-        let caller=self.frames.last()?;
+        // applies the identical tests and `leaf` is `None` otherwise.
+        let leaf = match self.leaf_of(fid) { Some(l)=>l, None=>return Ok(false) };
+        // Dynamic preconditions: a collection must not be due (a fused call
+        // allocates nothing, so it may not defer one), the frame stack must
+        // have room for the call this replaces, and a second realm would make
+        // the operand's realm observable.
+        if self.heap.collection_due() || self.frames.len()>=8000
+            || self.realms.len()>1 {return Ok(false);}
+        // A parked continuation on the caller means the value this call
+        // returns is consumed by that continuation (collection callback,
+        // reflect, chained method call, iterator protocol, ShadowRealm), not
+        // written to `dst` — the fused store would be unobservable garbage.
+        let caller=self.frames.last().ok_or("empty frame stack")?;
         if !caller.pending_collection.is_empty() || !caller.pending_reflect.is_empty()
             || caller.pending_mcall.is_some() || caller.pending_iter_proto.is_some()
-            || self.sr_has_pending(){return None;}
-        let original=caller.regs.get(call_args[0] as usize)?;
-        if !matches!(original,Value::Int(_)|Value::Float(_)|Value::Number(_)){
-            return None;
-        }
+            || self.sr_has_pending(){return Ok(false);}
+        // The one argument must already be a numeric primitive: a string,
+        // BigInt, object, boolean, undefined, null or symbol operand keeps the
+        // canonical call (which owns ToPrimitive, `Symbol.toPrimitive`,
+        // BigInt mixing errors and the throwing conversions). `_` also covers
+        // an out-of-range argument register, exactly as before.
+        let arg = match caller.regs.get(call_args[0] as usize) {
+            Some(Value::Int(x)) => Value::Int(*x),
+            Some(Value::Float(x)) => Value::Float(*x),
+            Some(Value::Number(x)) => Value::Number(*x),
+            _ => return Ok(false),
+        };
         let num = if leaf.is_float {
             Value::Float(leaf.kfloat)
         } else {
             Value::Int(leaf.kint as i32)
         };
-        if leaf.const_left {
-            crate::vm::helpers::num_binop(leaf.op,num,original.clone()).ok()
-        } else {
-            crate::vm::helpers::num_binop(leaf.op,original.clone(),num).ok()
-        }
+        let (a, b) = if leaf.const_left { (&num, &arg) } else { (&arg, &num) };
+        // `leaf_binop` is `num_binop` restricted to the operand set proved
+        // above, and answers `None` for anything else — so a miss here falls
+        // back to the canonical call rather than inventing a result.
+        let v = match crate::vm::ops_calls::leaf_binop(leaf.op, a, b) {
+            Some(v) => v,
+            None => return Ok(false),
+        };
+        // One frame resolution for the register write and the PC advance.
+        // Same body (and same error text) as `set_reg_step`, which would
+        // re-resolve the top frame a second time.
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let slot = f.regs.get_mut(dst as usize)
+            .ok_or_else(|| format!("register r{dst} out of range"))?;
+        *slot = v;
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(true)
     }
 
     /// Fused scalar-int binary op with ONE frame resolution: reads both
@@ -4678,14 +4799,17 @@ impl Interpreter {
                     // vector for both operands (no per-operand vectors).
                     crate::vm::helpers::concat_units(&x, &y, |v| self.render_val(v))
                 } else if matches!(x, Value::String(_)) || matches!(y, Value::String(_)) {
-                    // ONE result allocation: the buffer is reserved at the
-                    // exact rendered length and both operands are pushed into
-                    // it. A string operand is copied straight out of its
-                    // storage; `render_val` is consulted only for the
-                    // heap-rendered operands (BigInt, error objects).
-                    Value::String(
-                        crate::vm::helpers::concat_text(&x, &y, |v| self.render_val(v)).into(),
-                    )
+                    // When BOTH operands are well-formed strings, build a lazy
+                    // rope (O(1), flatten-on-read) so a chained `s = s + a + b`
+                    // never re-copies the running prefix. Content is identical
+                    // to the eager copy. Any non-string operand (Int/Bool/
+                    // BigInt/error object) falls back to the one-allocation
+                    // eager render below.
+                    crate::vm::ops_strings::concat_string_values(&x, &y).unwrap_or_else(|| {
+                        Value::String(
+                            crate::vm::helpers::concat_text(&x, &y, |v| self.render_val(v)).into(),
+                        )
+                    })
                 } else if let Some(v)=self.vm_bigint_bin(crate::runtime::bigint::Binary::Add,&x,&y)?{
                     v
                 } else {
@@ -5075,8 +5199,10 @@ impl Interpreter {
             Instr::Call { dst, callee, args } => {
                 let (dst, callee) = (*dst, *callee);
                 let f = self.get_reg(callee)?;
-                let argv = self.collect_args(&args)?;
-                self.exec_call(module, pc, dst, f, Value::Undefined, argv)?;
+                if !self.try_prepare_register_call(module, &f, Value::Undefined, &args)? {
+                    let argv = self.collect_args(&args)?;
+                    self.exec_call(module, pc, dst, f, Value::Undefined, argv)?;
+                }
             }
             // `call_this` — the callee was already fetched (the for-of head
             // fetches `next` once at GetIterator time, per spec
@@ -5085,15 +5211,16 @@ impl Interpreter {
                 let (dst, callee, this) = (*dst, *callee, *this);
                 let f = self.get_reg(callee)?;
                 let t = self.get_reg(this)?;
-                let argv = self.collect_args(&args)?;
-                self.exec_call(module, pc, dst, f, t, argv)?;
+                if !self.try_prepare_register_call(module, &f, t.clone(), &args)? {
+                    let argv = self.collect_args(&args)?;
+                    self.exec_call(module, pc, dst, f, t, argv)?;
+                }
             }
             Instr::CallMethod { dst, obj, key, args } => {
                 let (dst, obj, key) = (*dst, *obj, *key);
                 let o = self.get_reg(obj)?;
                 let k = self.get_reg(key)?;
-                let argv = self.collect_args(&args)?;
-                self.exec_call_method(module, pc, dst, o, &k, argv)?;
+                self.exec_call_method(module, pc, dst, o, &k, &args)?;
             }
             // `call_method_const rd, ro, K, args[]` — the `CallMethod` twin of
             // `GetPropConst`: the method key is the constant-pool string at
@@ -5106,12 +5233,11 @@ impl Interpreter {
             Instr::CallMethodConst { dst, obj, method, args } => {
                 let (dst, obj, method) = (*dst, *obj, *method);
                 let o = self.get_reg(obj)?;
-                let argv = self.collect_args(&args)?;
                 let func_idx = self.frames.last().ok_or("empty frame stack")?.func;
                 // Memoized per (function, constant): a hit is one refcount
                 // bump, so the key costs no allocation on a hot path.
                 let k = self.const_method_key(module, func_idx, method)?;
-                self.exec_call_method(module, pc, dst, o, &k, argv)?;
+                self.exec_call_method(module, pc, dst, o, &k, &args)?;
             }
             Instr::New { dst, ctor, args } => {
                 let (dst, ctor) = (*dst, *ctor);
@@ -5898,7 +6024,100 @@ impl Interpreter {
             Instr::GetElem { dst, arr, idx } => {
                 let (dst, arr, idx) = (*dst, *arr, *idx);
                 let (a, i) = (self.get_reg(arr)?, self.get_reg(idx)?);
-                if self.vm_is_proxy(&a){
+                // ---- ONE receiver resolution for the whole element preamble ----
+                // The guards below ask seven independent questions about the
+                // receiver: Proxy?, indexed descriptors?, Array?, length
+                // override?, Arguments?, ordinary object?, own-slot miss?
+                // (plus the exotic receivers — TypedArray and the StringObj
+                // wrapper — classified here so they need no second probe).
+                // Each used to re-resolve the receiver, i.e. seven
+                // `Heap::object_at` two-level chases per element read, and
+                // `vm_get_elem` then added an eighth. The marginal cost of one
+                // element read is ~170 ns — essentially one chase — so every
+                // fact is now read from ONE header borrow plus ONE interned
+                // shape borrow and copied into plain `Copy`/owned locals. No
+                // borrow of `self.heap` survives this block, so every
+                // `&mut self` call below may allocate, move objects or collect.
+                let mut is_proxy = false;
+                let mut indexed = false;
+                let mut named_array = false;
+                let mut sparse = false;
+                let mut arguments = false;
+                let mut ordinary = false;
+                let mut hole = false;
+                // Present, non-hole own dense element of a plain Array. This is
+                // the exact value `vm_get_elem`'s packed path would return, so
+                // the arm can consume it without the second resolution.
+                let mut packed: Option<Value> = None;
+                if let Value::Object(o) = &a {
+                    let o = *o;
+                    // `heap_get` is the range-guarded read the canonical body
+                    // uses. An unresolvable reference leaves every fact false
+                    // and falls through to `vm_get_elem`, which reports it —
+                    // never a silent read of a stale slot.
+                    if let Ok(h) = crate::vm::helpers::heap_get(&self.heap, o) {
+                        let obj_flags = h.flags;
+                        let shape = self.heap.get_shape(h.shape_id);
+                        let shape_flags = shape.map(|s| s.flags).unwrap_or(0);
+                        let array = shape_flags & crate::vm::helpers::FLAG_ARRAY != 0;
+                        let typed = shape
+                            .is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
+                        let desc = crate::runtime::object::has_indexed_descriptors(h);
+                        let override_bit =
+                            obj_flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0;
+                        // One key→index computation feeds both the
+                        // indexed-descriptor probe and the own-slot probe. The
+                        // `Int >= 0` lane is exactly what `prop_key` would
+                        // canonicalise to (`PropKey::Index`), so it is the same
+                        // answer without the key-string round trip.
+                        let index: Option<usize> = match &i {
+                            Value::Int(n) if *n >= 0 => Some(*n as usize),
+                            _ => crate::vm::helpers::prop_key(&i).ok().and_then(|k|
+                                    crate::runtime::property_key::canonical_index(
+                                        &crate::vm::helpers::prop_key_name(&k))),
+                        };
+                        // Own dense slot, read under the same borrow. A hole
+                        // (`TdzSentinel`) or an out-of-range index is NOT a hit
+                        // — those keep the canonical miss behaviour (prototype
+                        // walk through `hole`).
+                        let slot = index.and_then(|ix| h.fields.get(ix)).and_then(|v| match v {
+                            Value::TdzSentinel => None,
+                            other => Some(other.clone()),
+                        });
+                        is_proxy = obj_flags & crate::runtime::object::PROXY_INSTANCE != 0;
+                        arguments = shape.is_some_and(|s| s.name == "Arguments");
+                        // TypedArray views and the StringObj wrapper carry
+                        // `FLAG_ARRAY == 0`; both are excluded from the
+                        // ordinary-object walk exactly as before (a TypedArray
+                        // declines here and is served by `vm_get_elem`, a
+                        // StringObj is an ordinary exotic receiver). An
+                        // unresolvable shape is NOT ordinary: the original
+                        // guard was `get_shape(..).is_some_and(..)`, so a
+                        // missing shape keeps the canonical reader.
+                        ordinary = shape.is_some() && !array && !typed;
+                        // A set override bit still consults the canonical
+                        // accessor, so a hypothetical stale bit can only route
+                        // this read down the ordered path (fail closed).
+                        sparse = override_bit && self.heap.array_length_override(o).is_some();
+                        indexed = desc
+                            && index.is_some_and(|ix| self.heap.indexed_accessor(o, ix).is_some());
+                        hole = array && index.is_some() && slot.is_none();
+                        named_array = array && !crate::vm::helpers::key_is_canonical_index(&i);
+                        // Packed lane: exactly the predicate set
+                        // `vm_get_elem` uses to return `fields[i]` directly
+                        // (no length override, no indexed descriptor), plus the
+                        // fact that no earlier guard diverts this read.
+                        if array
+                            && matches!(&i, Value::Int(n) if *n >= 0)
+                            && !override_bit
+                            && !desc
+                            && !arguments
+                        {
+                            packed = slot;
+                        }
+                    }
+                }
+                if is_proxy {
                     let strict=self.cur_strict();
                     let outcome=self.vm_proxy_opcode(module,"Reflect.get",vec![a,i],strict)?;
                     match outcome{
@@ -5911,23 +6130,12 @@ impl Interpreter {
                     return Ok(());
                 }
 
-                let indexed=match &a {
-                    Value::Object(o) if crate::runtime::object::has_indexed_descriptors(self.heap.get(*o))=>{
-                        crate::vm::helpers::prop_key(&i).ok().and_then(|k|
-                            crate::runtime::property_key::canonical_index(&crate::vm::helpers::prop_key_name(&k)))
-                            .is_some_and(|index|self.heap.indexed_accessor(*o,index).is_some())
-                    }
-                    _=>false,
-                };
-                let named_array=matches!(&a,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o)) &&
-                    !crate::vm::helpers::key_is_canonical_index(&i);
-                let sparse=matches!(&a,Value::Object(o) if self.heap.array_length_override(*o).is_some());
-                let arguments = matches!(&a,Value::Object(o) if self.heap.get_shape(self.heap.get(*o).shape_id).is_some_and(|s|s.name=="Arguments"));
-                let ordinary=matches!(&a,Value::Object(o) if
-                    self.heap.get_shape(self.heap.get(*o).shape_id).is_some_and(|sh|
-                        sh.flags&crate::vm::helpers::FLAG_ARRAY==0 && !crate::vm::helpers::is_typed_array_name(&sh.name)));
-                let hole=matches!(&a,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o) && self.vm_array_index_miss(*o,&i));
-                if indexed || named_array || sparse || arguments || ordinary || hole {
+                if let Some(v) = packed {
+                    // Plain Array, canonical index, own present element, no
+                    // override/descriptor: the identical value `vm_get_elem`
+                    // would return, without re-resolving the receiver.
+                    self.set_reg_step(dst, v, pc)?;
+                } else if indexed || named_array || sparse || arguments || ordinary || hole {
                     let outcome=match self.vm_get_until_proxy(a.clone(),&i,a.clone())?{
                         Ok(v)=>v,
                         Err(p)=>{
@@ -7043,7 +7251,9 @@ impl Interpreter {
     ///     what makes builtin receiver substitution (`builtin_method_uses_this_arg`)
     ///     observe the real object.
     /// `o` is the receiver, `key` the resolved key (borrowed — the caller
-    /// owns it), `argv` the already-collected argument values.
+    /// owns it), `sources` the caller's argument registers (borrowed; the
+    /// argument `Vec` is materialized only on the paths that genuinely need
+    /// one).
     fn exec_call_method(
         &mut self,
         module: &BytecodeModule,
@@ -7051,9 +7261,10 @@ impl Interpreter {
         dst: Reg,
         o: Value,
         key: &Value,
-        argv: Vec<Value>,
+        sources: &[Reg],
     ) -> Result<(), String> {
         if self.vm_is_proxy(&o){
+            let argv = self.collect_args(sources)?;
             let caller=self.frames.len().checked_sub(1).ok_or("missing proxy method caller")?;
             match self.vm_proxy_opcode(module,"Reflect.get",vec![o.clone(),key.clone()],false)?{
                 crate::vm::ops_async::BuiltinOutcome::Direct(f)=>self.exec_call(module,pc,dst,f,o,argv)?,
@@ -7069,6 +7280,7 @@ impl Interpreter {
         let outcome=match self.vm_get_until_proxy(o.clone(),key,o.clone())?{
             Ok(outcome)=>outcome,
             Err(p)=>{
+                let argv = self.collect_args(sources)?;
                 let caller=self.frames.len().checked_sub(1).ok_or("missing inherited proxy method caller")?;
                 match self.vm_proxy_opcode(module,"Reflect.get",vec![Value::Object(p),key.clone(),o.clone()],false)?{
                     crate::vm::ops_async::BuiltinOutcome::Direct(f)=>self.exec_call(module,pc,dst,f,o,argv)?,
@@ -7080,7 +7292,17 @@ impl Interpreter {
         };
         match outcome {
             crate::vm::ops_classes::PropOutcome::Value(f) => {
-                self.exec_call(module, pc, dst, f, o, argv)?;
+                // Register-source fast path: when the resolved method is a
+                // plain guest closure, fill its frame straight from the
+                // caller's argument registers (one clone per argument, no
+                // argument Vec). Everything else — builtins, bound
+                // functions, Proxies, ShadowRealm wrappers, the verified-SPP
+                // fill-pairs target — falls back to the generic dispatcher,
+                // which collects the argument Vec exactly as before.
+                if !self.try_prepare_register_call(module, &f, o.clone(), sources)? {
+                    let argv = self.collect_args(sources)?;
+                    self.exec_call(module, pc, dst, f, o, argv)?;
+                }
             }
             crate::vm::ops_classes::PropOutcome::Getter(f, recv) => {
                 // A getter may itself be a native ECMA-402 intrinsic,
@@ -7088,6 +7310,7 @@ impl Interpreter {
                 // direct results are then called with the original
                 // method receiver, while suspended guest getters park
                 // the existing method-call continuation.
+                let argv = self.collect_args(sources)?;
                 let caller=self.frames.len().checked_sub(1).ok_or("empty frame stack")?;
                 match self.call_function_value(module,f,recv,Vec::new())? {
                     crate::vm::ops_async::BuiltinOutcome::Direct(got) =>
@@ -7099,6 +7322,162 @@ impl Interpreter {
             }
         }
         Ok(())
+    }
+
+    /// `true` when `fid`'s body reads its argument list (`RestArgs` /
+    /// `MakeArguments`), i.e. the frame must retain the supplied argument
+    /// values. A pure function of the immutable bytecode; cached per (module
+    /// arena, fid) so the register-call fast path pays one indexed load on a
+    /// hit instead of rescanning the callee body on every call.
+    fn frame_retains_args(&mut self, module: &BytecodeModule, fid: usize) -> bool {
+        let mod_id = module as *const BytecodeModule as usize;
+        if self.arg_retention_mod != mod_id {
+            self.arg_retention.clear();
+            self.arg_retention_mod = mod_id;
+        }
+        if self.arg_retention.len() <= fid {
+            self.arg_retention.resize(fid + 1, 0);
+        }
+        match self.arg_retention[fid] {
+            1 => true,
+            2 => false,
+            _ => {
+                let needs = module
+                    .functions
+                    .get(fid)
+                    .map(Self::frame_needs_arguments)
+                    .unwrap_or(false);
+                self.arg_retention[fid] = if needs { 1 } else { 2 };
+                needs
+            }
+        }
+    }
+
+    /// Register-source fast path for the direct call opcodes (`Call`,
+    /// `CallThis`, and the resolved-callee `CallMethod`/`CallMethodConst`).
+    ///
+    /// When `callee` is a plain guest closure — a `Value::Closure`, or an
+    /// ordinary closure-shaped heap object that is not a Proxy instance —
+    /// fill the callee frame's parameter registers DIRECTLY from the
+    /// caller's argument registers. That is one `Value` clone per argument,
+    /// exactly as many as the old `collect_args` + `prepare_call` path paid
+    /// twice (register→Vec, then Vec→frame), and it allocates no per-call
+    /// argument `Vec` at all.
+    ///
+    /// Returns `Ok(true)` when it pushed the callee frame (the caller is
+    /// parked at this instruction, exactly like the generic `Pushed`
+    /// outcome). Returns `Ok(false)` when the caller must fall back to
+    /// `collect_args` + `exec_call`: builtins, bound functions, Proxies,
+    /// revokers, ShadowRealm wrappers, a corrupt closure slot, a callee the
+    /// generic dispatcher would reject, or the verified-SPP fill-pairs
+    /// target (whose native body inspects the argument `Vec` directly).
+    ///
+    /// Semantics are identical to the generic path: `prepare_register_call`
+    /// runs the SAME `prepare_guest_frame` (strict `this` binding, sloppy
+    /// primitive boxing, call-depth limit, generator park, argument
+    /// retention for `RestArgs`/`MakeArguments`) that `prepare_call` runs;
+    /// only the source of the argument values differs. The caller's
+    /// registers are read while the caller frame is still on top (no frame
+    /// has been pushed yet); `sources` is a borrow of the immutable bytecode
+    /// operand list, never a GC-managed reference, so it may be held across
+    /// the frame-fill allocations. The cloned argument values are written into
+    /// the callee frame's register file exactly as the generic path writes
+    /// them, so GC rooting is unchanged.
+    fn try_prepare_register_call(
+        &mut self,
+        module: &BytecodeModule,
+        callee: &Value,
+        this_val: Value,
+        sources: &[Reg],
+    ) -> Result<bool, String> {
+        // The verified-SPP fill-pairs target runs a native body over the
+        // collected argument slice; keep it on the generic dispatch so that
+        // acceleration is never bypassed. The binding only exists in the
+        // LLVM-enabled build (`try_verified_fill_pairs_call` is likewise
+        // `cfg(feature="llvm-backend")`-gated in `exec_call`).
+        #[cfg(feature="llvm-backend")]
+        if self.verified_spp_source.is_some() {
+            return Ok(false);
+        }
+        let (fid, env) = match callee {
+            // `Value::Closure` always carries `env = 0` in the VM; a captured
+            // environment is a `Value::Object` closure, handled below.
+            Value::Closure { func, .. } => (*func, None),
+            Value::Object(o) => {
+                let h = match crate::vm::helpers::heap_get(&self.heap, *o) {
+                    Ok(h) => h,
+                    Err(_) => return Ok(false),
+                };
+                // A plain guest closure carries the canonical `["fid", "env"]`
+                // shape prefix (both the 2-field base and the learned 4-field
+                // `[fid, env, name, length]` variant, and any later user
+                // properties, preserve fields 0 and 1). Every other callable
+                // brand is excluded by that prefix:
+                //   * BoundFunction      -> fields ["«target»","«this»","«args»"]
+                //   * Proxy instance     -> fields ["«proxyTarget»","«proxyHandler»"]
+                //   * ShadowRealm ctor / method / wrapped
+                //                        -> field 1 is "«env»" (guillemets),
+                //                           NOT "env", even though field 0 is
+                //                           an integer fid — so the FIELD NAME,
+                //                           not the field type, discriminates it.
+                // The `FLAG_CLOSURE` bit cannot be used: it aliases
+                // `PROXY_INSTANCE` (both 0x20).
+                let is_plain_closure = self
+                    .heap
+                    .get_shape(h.shape_id)
+                    .map(|s| {
+                        s.field_names.len() >= 2
+                            && s.field_names[0] == "fid"
+                            && s.field_names[1] == "env"
+                    })
+                    .unwrap_or(false);
+                if !is_plain_closure {
+                    return Ok(false);
+                }
+                let fid = match h.fields.first() {
+                    Some(Value::Int(i)) if *i >= 0 => *i as usize,
+                    Some(Value::Float(f))
+                        if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 =>
+                    {
+                        *f as usize
+                    }
+                    // A corrupt fid slot: let the generic path produce the
+                    // exact diagnostic it always produced.
+                    _ => return Ok(false),
+                };
+                if fid >= module.functions.len() {
+                    return Ok(false);
+                }
+                let env = match h.fields.get(1) {
+                    Some(Value::Object(e)) => Some(Value::Object(*e)),
+                    _ => None,
+                };
+                (fid, env)
+            }
+            _ => return Ok(false),
+        };
+        // Argument-list retention is a pure function of the callee body,
+        // cached per (module arena, fid): a hit is one indexed load rather
+        // than a per-call scan of the callee's instructions.
+        let keep = self.frame_retains_args(module, fid);
+        self.prepare_register_call(
+            module,
+            callee.clone(),
+            this_val,
+            fid,
+            env,
+            sources,
+            Some(keep),
+        )?;
+        // Mirror the shared dispatcher's advisory function-entry feedback so
+        // OSR / adaptive entry counting is byte-for-byte unchanged.
+        if self.feedback_on {
+            if let Some(fr) = self.frames.last() {
+                let fid_now = fr.func;
+                self.feedback_note_entry(module, fid_now);
+            }
+        }
+        Ok(true)
     }
 
     fn collect_args(&mut self, args: &[Reg]) -> Result<Vec<Value>, String> {
@@ -7402,6 +7781,65 @@ impl Interpreter {
         self.ic_own_load_core(fid, pc, site, obj_reg, key)
     }
 
+    /// Could `o` carry one of the two per-object side tables the own-load fast
+    /// path must not shortcut?
+    ///
+    /// The hit guard is `(heap owner, immutable shape id, exact key)`, and a
+    /// shape id says nothing about the two side tables keyed by *object id*:
+    /// `BufferTable` (typed-array / ArrayBuffer backing stores) and
+    /// `Heap::arguments_maps` (mapped arguments). Both are therefore still
+    /// probed — but only for a receiver whose shape is **not** provably an
+    /// ordinary object shape.
+    ///
+    /// ## Why an ordinary shape name proves both side tables absent
+    ///
+    /// * A `BufferTable` entry is installed only by `vm_alloc_buffer_max` /
+    ///   `make_shared_buffer_from_backing` / `alloc_buffer`, and each of them
+    ///   names the freshly allocated object's shape after the exotic it
+    ///   builds (`"ArrayBuffer"`, `"SharedArrayBuffer"`, a TypedArray
+    ///   constructor, `"DataView"`). A TypedArray *view* is never in the table
+    ///   at all — it carries `«buffer»`/«off»/`«len»` as its own fields. No
+    ///   ordinary-named shape is therefore ever registered, and a later
+    ///   property addition cannot make one: it *renames* the shape (see the
+    ///   next point), and it cannot retarget the id-keyed table.
+    /// * A mapped-arguments entry is installed only by `vm_make_arguments`,
+    ///   whose shape is named `"Arguments"`. Every shape transition preserves
+    ///   that brand: the add path keeps the name for `Arguments`/`Class`/… ,
+    ///   the delete path keeps it too, and the one unconditional rename
+    ///   (`materialize_index_object`, `"shape+<key>"`) runs only for `«idx:N»
+    ///   shapes. So an arguments object always has an `"Arguments"` shape.
+    ///
+    /// The eligible ordinary names are exactly `"Object"` and `"shape+*"` —
+    /// the same predicate [`Self::ic_learn_own_load`] applies before a site may
+    /// cache a slot, and the same one the correctness floor
+    /// (`ops_objects::try_fast_ordinary_own_load_name`) applies when it answers
+    /// an own load without consulting either side table. This probe therefore
+    /// cannot introduce an answer that lane would refuse: for an ordinary
+    /// shape it returns exactly the slot value that lane returns.
+    ///
+    /// Every exotic family begins with a different byte, so one byte test
+    /// rejects them before any name compare. Anything that does not prove
+    /// ordinary — including a shape id that cannot be resolved — still runs
+    /// both original probes (fail-closed).
+    #[inline]
+    fn own_load_has_sidecar(&self, shape_id: u32, o: ObjectRef) -> bool {
+        let ordinary = match self.heap.get_shape(shape_id) {
+            Some(shape) => {
+                let name = shape.name.as_bytes();
+                match name.first().copied() {
+                    Some(b'O') => name.len() == 6 && name == b"Object",
+                    Some(b's') => name.len() >= 6 && name.starts_with(b"shape+"),
+                    _ => false,
+                }
+            }
+            None => false,
+        };
+        if ordinary {
+            return false;
+        }
+        self.buffers.get(o.0).is_some() || self.heap.arguments_map(o).is_some()
+    }
+
     /// The shared own-DATA load probe. The caller has already built and
     /// fingerprint-validated `fid`'s sidecar, so this reads it directly.
     ///
@@ -7419,8 +7857,11 @@ impl Interpreter {
         // Phase A + B — ONE heap resolution serves the shape guard and the
         // direct-offset terminal. A cached entry is used only when its full
         // guard triple `(heap owner, immutable shape id, exact key)` matches
-        // AND the per-object predicates a shape cannot prove still hold.
-        // Every other outcome falls through to the unchanged generic lane.
+        // AND the per-object predicate a shape id alone cannot prove still
+        // holds: `own_load_has_sidecar`, which runs the two id-keyed side-table
+        // probes only for a receiver whose shape is *not* provably ordinary
+        // (the dominant case therefore pays neither probe). Every other
+        // outcome falls through to the unchanged generic lane.
         let hit: Option<Value> = match crate::vm::helpers::heap_get(&self.heap, o) {
             Ok(h) => {
                 let entry = self
@@ -7432,8 +7873,7 @@ impl Interpreter {
                 match entry {
                     Some(e)
                         if h.flags & crate::runtime::object::PROXY_INSTANCE == 0
-                            && self.buffers.get(o.0).is_none()
-                            && self.heap.arguments_map(o).is_none() =>
+                            && !self.own_load_has_sidecar(h.shape_id, o) =>
                     {
                         h.fields.get(e.slot as usize).cloned()
                     }
