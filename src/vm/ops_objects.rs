@@ -187,6 +187,48 @@ fn shape_field_slot_indexed(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Ordinary own-DATA load lane: shape-level admission cached with the slot
+// ---------------------------------------------------------------------------
+//
+// `try_fast_ordinary_own_load_name` used to re-derive, on EVERY read, four
+// facts that are pure functions of the immutable `(heap owner, shape, key)`
+// triple: the ordinary-object predicate (`Object` / `shape+*`), the
+// `shape.flags == 0` test, the environment-record / marker admission of the
+// first field, and the own-field slot itself. Together they cost a shape-name
+// byte test, an `env_is_record` call and a `field_names` scan (which walks a
+// separate heap allocation per candidate field) on every single load.
+//
+// The verdict below is stored in the SAME two-way direct-mapped TLS table the
+// own-slot cache already owns, so one probe answers "is this shape eligible?"
+// and "which slot?" together. No second cache is introduced, no entry grows
+// (the new byte lands in the struct's existing tail padding), and the write /
+// learn paths that populate the table through `cached_own_field_slot` keep
+// working unchanged: they store `LANE_UNKNOWN`, and the load lane fills the
+// verdict in place the first time it derives it.
+//
+// GC safety is unchanged and absolute: an entry holds only an owner id, an
+// immutable shape id, a slot offset and up to 23 key bytes — never a JS value,
+// an object handle or a native address — so a moving collection can never make
+// one refer to something else. The full `(owner, shape id, exact key)` triple
+// is re-checked on every probe, and shapes are interned and immutable for the
+// heap's lifetime.
+
+/// The entry was populated by a caller that only needed the slot.
+const LANE_UNKNOWN: u8 = 0;
+/// `slot` is the authoritative `fields[]` index for this `(shape, key)` on
+/// every object carrying the shape — or `OWN_SLOT_ABSENT` when the shape
+/// provably has no own field with this key (both answers are final).
+const LANE_FAST: u8 = 1;
+/// The lane can never serve this `(shape, key)`: the shape is not an ordinary
+/// data object (or its first field is an engine marker that is not a lexical
+/// environment record). Final for the whole heap lifetime.
+const LANE_REJECT: u8 = 2;
+/// The shape's first field is the global-environment `«this»` marker, so
+/// admission is per-OBJECT (only `self.global_env` qualifies). The lane must
+/// re-derive the predicate; the slot below is still authoritative.
+const LANE_MARKER: u8 = 3;
+
 #[derive(Clone, Copy)]
 struct OwnSlotEntry {
     heap_id: u64,
@@ -194,6 +236,9 @@ struct OwnSlotEntry {
     slot: u32,
     key_len: u32,
     key: [u8; OWN_KEY_INLINE],
+    /// One of the `LANE_*` verdicts above. Defaults to `LANE_UNKNOWN` for
+    /// entries written by callers that only resolved the slot.
+    lane: u8,
 }
 
 impl OwnSlotEntry {
@@ -221,36 +266,60 @@ impl OwnSlotEntry {
     }
 }
 
-/// Byte equality without a libc call. Fixed-width 8-byte loads fold into a
-/// single 64-bit compare each, so a short property name never reaches
-/// `memcmp`; the final partial word is covered by one overlapping load.
+/// Byte equality without a libc call.
+///
+/// The comparison is a fixed number of in-bounds word loads, never a
+/// `__memcmp_avx2_movbe` call and never a per-byte loop for the short keys
+/// that dominate property traffic (`id`, `name`, `kind`, `value`, `link`):
+///
+/// * `len >= 8` — 8-byte words, then ONE overlapping tail word (`a[len-8..]`),
+///   so any length costs `ceil(len/8) + 1` compares and never a byte loop.
+/// * `4 <= len < 8` — two overlapping 4-byte words.
+/// * `2 <= len < 4` — two overlapping 2-byte words.
+/// * `len == 1` — one byte.
+///
+/// Every load is inside its slice, so this is safe for any input; the answer is
+/// exactly `a == b` for byte slices.
 #[inline]
 pub(crate) fn inline_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    #[inline]
+    fn w8(s: &[u8], i: usize) -> u64 {
+        u64::from_ne_bytes(s[i..i + 8].try_into().unwrap())
+    }
+    #[inline]
+    fn w4(s: &[u8], i: usize) -> u32 {
+        u32::from_ne_bytes(s[i..i + 4].try_into().unwrap())
+    }
+    #[inline]
+    fn w2(s: &[u8], i: usize) -> u16 {
+        u16::from_ne_bytes(s[i..i + 2].try_into().unwrap())
+    }
     let n = a.len();
     if n != b.len() {
         return false;
     }
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let x = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
-        let y = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
-        if x != y {
-            return false;
-        }
-        i += 8;
-    }
-    if i < n {
-        if n >= 8 {
-            let x = u64::from_ne_bytes(a[n - 8..].try_into().unwrap());
-            let y = u64::from_ne_bytes(b[n - 8..].try_into().unwrap());
-            return x == y;
-        }
-        while i < n {
-            if a[i] != b[i] {
+    if n >= 8 {
+        let mut i = 0usize;
+        while i + 8 <= n {
+            if w8(a, i) != w8(b, i) {
                 return false;
             }
-            i += 1;
+            i += 8;
         }
+        if i < n {
+            // Overlapping tail: the last 8 bytes are already in bounds.
+            return w8(a, n - 8) == w8(b, n - 8);
+        }
+        return true;
+    }
+    if n >= 4 {
+        return w4(a, 0) == w4(b, 0) && w4(a, n - 4) == w4(b, n - 4);
+    }
+    if n >= 2 {
+        return w2(a, 0) == w2(b, 0) && w2(a, n - 2) == w2(b, n - 2);
+    }
+    if n == 1 {
+        return a[0] == b[0];
     }
     true
 }
@@ -508,6 +577,9 @@ pub(crate) fn cached_own_field_slot(
         slot: slot.map_or(OWN_SLOT_ABSENT, |s| s as u32),
         key_len: key.len() as u32,
         key: [0; OWN_KEY_INLINE],
+        // This caller resolved only the slot; the load lane fills its own
+        // verdict in place on its next derivation (see `own_load_lane_fill`).
+        lane: LANE_UNKNOWN,
     };
     entry.key[..key.len()].copy_from_slice(key);
     OWN_SLOTS.with(|entries| {
@@ -522,6 +594,91 @@ pub(crate) fn cached_own_field_slot(
 }
 pub(crate) fn property_ic_stats()->PropertyIcStats {
     OWN_SLOT_STATS.with(|c|c.get())
+}
+
+/// One probe of the shared own-slot table answering the whole ordinary
+/// own-DATA load admission: the `fields[]` slot AND the shape-level verdict.
+///
+/// Returns `None` when the table holds no entry for this
+/// `(heap owner, shape id, key)` triple or when the entry was written by a
+/// caller that only resolved the slot (`LANE_UNKNOWN`); both cases mean "the
+/// lane must derive the answer exactly as it always did", so a miss here can
+/// only cost the old path, never change an answer.
+#[inline]
+fn own_load_lane_probe(
+    heap: &crate::reference::interpreter::Heap,
+    shape: &crate::runtime::value::Shape,
+    n: &str,
+) -> Option<(Option<usize>, u8)> {
+    let key = n.as_bytes();
+    // A key that does not fit the inline buffer is never cached; the lane
+    // derives it from the immutable shape exactly as before.
+    if key.len() > OWN_KEY_INLINE {
+        return None;
+    }
+    let owner = heap.owner_id();
+    let bucket = own_slot_bucket(owner, shape.id, n) * 2;
+    OWN_SLOTS.with(|entries| {
+        let e = match entries[bucket].get() {
+            Some(e) if e.matches(owner, shape.id, key) => e,
+            _ => match entries[bucket + 1].get() {
+                Some(e) if e.matches(owner, shape.id, key) => e,
+                _ => return None,
+            },
+        };
+        if e.lane == LANE_UNKNOWN {
+            return None;
+        }
+        Some((e.slot_of(), e.lane))
+    })
+}
+
+/// Record the load lane's `(slot, verdict)` for `(heap owner, shape, key)`.
+///
+/// An entry that already describes this triple is updated IN PLACE, so the
+/// write / learn paths that populate the same table through
+/// `cached_own_field_slot` never have to know about the verdict and can never
+/// push a second entry for the same key. Otherwise a fresh entry is inserted
+/// exactly as `cached_own_field_slot` inserts one. A pure cache either way: a
+/// dropped or overwritten entry only forces a re-derivation.
+#[inline]
+fn own_load_lane_fill(
+    heap: &crate::reference::interpreter::Heap,
+    shape: &crate::runtime::value::Shape,
+    n: &str,
+    slot: Option<usize>,
+    lane: u8,
+) {
+    let key = n.as_bytes();
+    if key.len() > OWN_KEY_INLINE {
+        return;
+    }
+    let owner = heap.owner_id();
+    let bucket = own_slot_bucket(owner, shape.id, n) * 2;
+    let slot = slot.map_or(OWN_SLOT_ABSENT, |s| s as u32);
+    OWN_SLOTS.with(|entries| {
+        for way in 0..2 {
+            let Some(mut e) = entries[bucket + way].get() else { continue };
+            if e.matches(owner, shape.id, key) {
+                e.slot = slot;
+                e.lane = lane;
+                entries[bucket + way].set(Some(e));
+                return;
+            }
+        }
+        let mut entry = OwnSlotEntry {
+            heap_id: owner,
+            shape_id: shape.id,
+            slot,
+            key_len: key.len() as u32,
+            key: [0; OWN_KEY_INLINE],
+            lane,
+        };
+        entry.key[..key.len()].copy_from_slice(key);
+        let older = entries[bucket].take();
+        entries[bucket + 1].set(older);
+        entries[bucket].set(Some(entry));
+    });
 }
 /// Kill switch for the ordinary own-data lane's shape-level guard
 /// (`JX_VM_OWNPROP_FAST=0`). Diagnostic/control only: when off, the lane
@@ -1957,6 +2114,80 @@ impl Interpreter {
         self.vm_get_prop_ref(&obj, &key)
     }
 
+    /// Synchronous, Proxy-aware `[[Get]]` for internal callers that cannot
+    /// suspend (the `ArrayIterator` reading `length` and the current index —
+    /// `ops_iter::iterator_length` / `vm_array_iterator_next`). A plain
+    /// `vm_get_prop` treats a Proxy as an ordinary `«proxyTarget»/«proxyHandler»`
+    /// object and answers `undefined`, so an array Proxy iterated exactly zero
+    /// times (`for (x of new Proxy([1,2,3], {}))`).
+    ///
+    /// A Proxy whose handler provably carries no `get` trap forwards `[[Get]]`
+    /// to its target with the Proxy as receiver — the exact spec answer
+    /// (ES [[Get]] step: GetMethod(handler,"get") is undefined ⇒ forward), and
+    /// purely synchronous. Any case that would need to run guest code (a `get`
+    /// trap may be present, a nested Proxy target, a forwarded accessor, or a
+    /// revoked Proxy) DECLINES with a TypeError rather than inventing a value
+    /// the real trap would have produced: a synchronous reader must never
+    /// answer a wrong result. Non-Proxy values take the ordinary path,
+    /// unchanged.
+    pub(crate) fn vm_get_prop_proxy_aware(&mut self, obj: Value, key: Value) -> Result<Value, String> {
+        if let Value::Object(o) = &obj {
+            let is_proxy = heap_get(&self.heap, *o)
+                .map(|h| h.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+                .unwrap_or(false);
+            if is_proxy {
+                return self.proxy_sync_get(*o, &key);
+            }
+        }
+        self.vm_get_prop(obj, key)
+    }
+
+    /// The trap-free `[[Get]]` forward for a Proxy (see
+    /// [`Self::vm_get_prop_proxy_aware`]).
+    fn proxy_sync_get(&mut self, o: ObjectRef, key: &Value) -> Result<Value, String> {
+        self.proxy_sync_get_recv(o, key, Value::Object(o))
+    }
+
+    /// `proxy_sync_get` carrying the [[Get]] *receiver*: when a trap-free Proxy
+    /// forwards to another trap-free Proxy, the original receiver survives the
+    /// whole chain (ES [[Get]] threads `Receiver` through every forward).
+    fn proxy_sync_get_recv(&mut self, o: ObjectRef, key: &Value, recv: Value) -> Result<Value, String> {
+        let h = heap_get(&self.heap, o)?;
+        let target = h.fields.first().cloned().unwrap_or(Value::Undefined);
+        let handler = h.fields.get(1).cloned().unwrap_or(Value::Undefined);
+        if !self.reflect_object(&handler) {
+            return Err("TypeError: Cannot perform 'get' on a proxy that has been revoked".into());
+        }
+        let Value::Object(t) = &target else {
+            return Err("TypeError: Proxy get requires a suspended VM continuation".into());
+        };
+        if self.handler_chain_may_have_trap(&handler, "get") {
+            // GetMethod(handler,"get") may be a guest callable; honoring it
+            // needs a suspended continuation this reader does not have.
+            return Err("TypeError: Proxy get trap requires a suspended VM continuation".into());
+        }
+        // A nested Proxy target needs ITS own `get` trap; recurse only while
+        // that Proxy is also provably trap-free (same receiver throughout).
+        let target_is_proxy = heap_get(&self.heap, *t)
+            .map(|th| th.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+            .unwrap_or(true);
+        if target_is_proxy {
+            return self.proxy_sync_get_recv(*t, key, recv);
+        }
+        // Walk the target's chain with the receiver threaded through. If the
+        // chain itself meets another Proxy, its `get` trap must run — which
+        // this synchronous reader cannot do — so decline rather than skip it.
+        match self.vm_get_until_proxy(target, key, recv)? {
+            Ok(crate::vm::ops_classes::PropOutcome::Value(v)) => Ok(v),
+            Ok(crate::vm::ops_classes::PropOutcome::Getter(..)) => {
+                Err("TypeError: Proxy forwarded getter requires a suspended VM continuation".into())
+            }
+            Err(_proxy) => {
+                Err("TypeError: Proxy get requires a suspended VM continuation".into())
+            }
+        }
+    }
+
     /// Borrowed-receiver/key `GetProp`. Identical semantics to
     /// [`Self::vm_get_prop`]; see the comment there for the guard order.
     pub(crate) fn vm_get_prop_ref(&mut self, obj: &Value, key: &Value) -> Result<Value, String> {
@@ -2619,8 +2850,54 @@ impl Interpreter {
         // check and the resolved reference are identical.
         if o.0 >= self.heap.object_count() { return None; }
         let h=self.heap.get(o);
+        // A Proxy instance must never be served from a shape-level fact: the
+        // flag is per object, so it is checked before the shared probe.
         if h.flags & crate::runtime::object::PROXY_INSTANCE!=0{return None;}
         let shape=self.heap.get_shape(h.shape_id)?;
+        let fast = ownprop_fast_on();
+        // ONE probe of the shared own-slot table answers the whole admission
+        // for this `(shape, key)` — the ordinary-object predicate, the
+        // `shape.flags` test, the environment-record / marker decision and the
+        // own `fields[]` slot — instead of re-deriving all four per read. Every
+        // verdict stored there is a pure function of the immutable
+        // `(heap owner, shape id, key)` triple, exactly the facts the
+        // derivation below recomputes, so a hit can never disagree with it.
+        if fast {
+            if let Some((slot, lane)) = own_load_lane_probe(&self.heap, shape, n) {
+                match lane {
+                    LANE_FAST => {
+                        // `slot` is authoritative: an ordinary own DATA field
+                        // (or a proven own absence, or a dense index object's
+                        // canonical index) that wins before any prototype hop.
+                        let val=clone_value(h.fields.get(slot?)?);
+                        property_ic_direct_load();
+                        return Some(val);
+                    }
+                    LANE_REJECT => return None,
+                    LANE_MARKER => {
+                        // `LANE_MARKER` is only ever recorded for a shape that
+                        // already passed the ordinary predicate and whose
+                        // first field is the global-environment `«this»`
+                        // marker, so the ONLY thing left to prove per object
+                        // is that this receiver IS the global environment
+                        // record — exactly the predicate `env_is_record`
+                        // applies. `slot` is the same own-field slot the full
+                        // derivation would resolve through
+                        // `cached_own_field_slot`.
+                        if !self.env_is_record(o, shape) {
+                            return None;
+                        }
+                        let val=clone_value(h.fields.get(slot?)?);
+                        property_ic_direct_load();
+                        return Some(val);
+                    }
+                    // `LANE_UNKNOWN` (the entry was written by a caller that
+                    // only resolved the slot) re-derives below; the slot
+                    // lookup it reaches is itself cached.
+                    _ => {}
+                }
+            }
+        }
         // A dense index object's shape name is `«idx:N»` — the only
         // ordinary-eligible name family that begins with 0xc2. Every other
         // shape name starts with a different byte, so one byte test keeps
@@ -2629,9 +2906,13 @@ impl Interpreter {
             // A dense index object's own properties are exactly the canonical
             // indices 0..k, and `fields[i]` is the value of own property `i`.
             if let Some(k)=index_shape_count(shape){
-                return crate::runtime::property_key::canonical_index(n)
-                    .filter(|&i|i<k)
-                    .map(|i|clone_value(&h.fields[i]));
+                let slot = crate::runtime::property_key::canonical_index(n)
+                    .filter(|&i|i<k);
+                if fast {
+                    own_load_lane_fill(&self.heap, shape, n, slot,
+                        if slot.is_some(){LANE_FAST}else{LANE_REJECT});
+                }
+                return slot.map(|i|clone_value(&h.fields[i]));
             }
         }
         // ONE byte test on the shape name answers the whole ordinary-object
@@ -2643,7 +2924,7 @@ impl Interpreter {
         // before any full-name compare runs, and the one compare that does
         // run is an inlined fixed-width load rather than a `memcmp` call.
         let name_bytes = shape.name.as_bytes();
-        let ordinary = if ownprop_fast_on() {
+        let ordinary = if fast {
             match name_bytes.first().copied() {
                 Some(b'O') => name_bytes.len() == 6 && name_bytes == b"Object",
                 Some(b's') => name_bytes.len() >= 6 && name_bytes.starts_with(b"shape+"),
@@ -2653,6 +2934,7 @@ impl Interpreter {
             shape.name == "Object" || shape.name.starts_with("shape+")
         };
         if !ordinary || shape.flags!=0 {
+            if fast { own_load_lane_fill(&self.heap, shape, n, None, LANE_REJECT); }
             return None;
         }
         // Environment records (`«outer»`-first lexical envs, `«this»`-first
@@ -2664,13 +2946,31 @@ impl Interpreter {
         // neither environment marker can match a field that does not begin
         // with the private `«` prefix, so a non-marker first field already
         // proves `env_is_record` would answer false.
+        //
+        // The two marker names are resolved as inline byte compares rather
+        // than `String == &str` (`__memcmp`), and the shape-level part of the
+        // admission is split off so the cache above can record it:
+        // `«outer»`-first is a record for EVERY object carrying the shape,
+        // while `«this»`-first is a record only for `self.global_env` — a
+        // per-OBJECT fact that is never cached as final.
         let first_field = shape.field_names.first();
-        let env_record = match first_field {
-            Some(f) if f.starts_with('«') => self.env_is_record(o,shape),
-            _ => false,
-        };
-        if !env_record && first_field.is_some_and(|f|f.starts_with('«')) {
-            return None;
+        let mut marker = false;
+        if let Some(f) = first_field {
+            if f.starts_with('«') {
+                let fb = f.as_bytes();
+                if inline_bytes_eq(fb, b"\xc2\xabouter\xc2\xbb") {
+                    // Shape-level record: eligible, slot cached as final.
+                } else if inline_bytes_eq(fb, b"\xc2\xabthis\xc2\xbb") {
+                    marker = true;
+                    if !self.env_is_record(o, shape) {
+                        if fast { own_load_lane_fill(&self.heap, shape, n, None, LANE_MARKER); }
+                        return None;
+                    }
+                } else {
+                    if fast { own_load_lane_fill(&self.heap, shape, n, None, LANE_REJECT); }
+                    return None;
+                }
+            }
         }
         // Read the immutable shape slot.
         //
@@ -2686,11 +2986,29 @@ impl Interpreter {
         // (`vm_make_arguments`). Neither name passes the `ordinary` test
         // above, so an ordinary-shaped object can never carry either
         // sidecar, and the two hash probes could only ever answer "absent".
-        let slot=cached_own_field_slot(&self.heap,shape,n)?;
-        if !ownprop_fast_on()
+        let slot=match cached_own_field_slot(&self.heap,shape,n) {
+            Some(s) => s,
+            None => {
+                // A proven own-field absence is final for this immutable
+                // (shape, key) pair, so record it: the next read of the same
+                // missing field is answered by the probe instead of walking
+                // the shape's names again. A marker shape keeps its per-object
+                // verdict.
+                if fast {
+                    own_load_lane_fill(&self.heap, shape, n, None,
+                        if marker {LANE_MARKER} else {LANE_REJECT});
+                }
+                return None;
+            }
+        };
+        if !fast
             && (self.buffers.get(o.0).is_some() || self.heap.arguments_map(o).is_some())
         {
             return None;
+        }
+        if fast {
+            own_load_lane_fill(&self.heap, shape, n, Some(slot),
+                if marker {LANE_MARKER} else {LANE_FAST});
         }
         let val=clone_value(h.fields.get(slot)?);
         property_ic_direct_load();
@@ -4648,14 +4966,19 @@ impl Interpreter {
                             // object-literal accessor records nothing and is
                             // enumerable, and `Object.defineProperty` records
                             // its descriptor's flags.
+                            // Borrowed key: the descriptor side table answers
+                            // the same `(object, key)` pair without building a
+                            // temporary `String` on every accessor descriptor
+                            // read, and a proven absence is answered from its
+                            // negative memo.
                             let enumerable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.1)
                                 .unwrap_or(true);
                             let configurable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.2)
                                 .unwrap_or(true);
                             let h = heap_get_mut(&mut self.heap, desc_obj)?;
@@ -4686,7 +5009,7 @@ impl Interpreter {
                         );
                         let attrs = self
                             .property_attrs
-                            .get(&(o.0, n.clone()))
+                            .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                             .copied()
                             .unwrap_or(if is_standard_global_builtin {
                                 (true, false, true)
@@ -5374,7 +5697,7 @@ impl Interpreter {
             }
             let enumerable = self
                 .property_attrs
-                .get(&(o.0, name.clone()))
+                .get(&crate::vm::fast_hash::attr_key(o.0, &name))
                 .map(|a| a.1)
                 .unwrap_or(true);
             if enumerable || !enumerable_only {
