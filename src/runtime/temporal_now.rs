@@ -194,7 +194,7 @@ mod tests {
                 .starts_with("TypeError"));
         }
         assert!(
-            evaluate_value("plainDateISO", Some(&Value::Utf16String(vec![0xd800].into())))
+            evaluate_value("plainDateISO", Some(&Value::Utf16String(vec![0xd800])))
                 .err()
                 .unwrap()
                 .starts_with("RangeError")
