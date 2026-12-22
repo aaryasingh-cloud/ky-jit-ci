@@ -4255,10 +4255,8 @@ fn a_const_tag_the_pool_does_not_define_proves_no_length() {
     assert!(mem.applied.is_empty(), "no transform may be installed");
     assert_eq!(mem.helper_calls.len(), 3, "every typed-array site fell back");
     assert!(
-        mem.rejected.iter().any(|r| matches!(
-            &r.reason,
-            jx_ir::opt::t1_mem::T1MemRejectReason::NonConstantLength { buffer } if *buffer == S_SRC
-        )),
+        mem.rejected.iter().any(|r| r.reason
+            == jx_ir::opt::t1_mem::T1MemRejectReason::NonConstantLength { buffer: S_SRC }),
         "the un-nameable length must be named: {:?}",
         mem.rejected
     );
