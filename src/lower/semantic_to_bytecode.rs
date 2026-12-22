@@ -5215,6 +5215,27 @@ struct LoopCtx {
     continue_sites: Vec<BlockId>,
 }
 
+/// The block span of one lowered loop, recorded by `lower_while` /
+/// `lower_do_while` / `lower_for` for the loop-invariant `Str`/`Const` hoist in
+/// `finish` (`hoist_loop_invariant_consts`).
+///
+/// * `start..end` are the blocks that execute on every iteration (the loop
+///   head — the condition test for `while`/`for`, the body for `do…while` —
+///   plus every body / update / copy block, up to but not including the exit).
+/// * `preheader` is the block immediately before `start`; the loop lowerer
+///   seals it with `Jmp start`, so it runs exactly ONCE before the loop and
+///   dominates every iteration.
+///
+/// Regions are pushed as each loop finishes, so an INNER loop's region is
+/// recorded before its enclosing loop's (the inner loop's body completes
+/// first). The hoist walks them in reverse (outermost first) so a constant is
+/// lifted as far out as a single `Str`/`Const` allows.
+struct LoopRegion {
+    preheader: BlockId,
+    start: BlockId,
+    end: BlockId,
+}
+
 /// One active lexical environment that is NOT the frame's pushed env: a
 /// for-of/for-in per-iteration environment or a loop-head TDZ environment.
 /// The env object lives in a register, so there is no runtime push/pop —
@@ -5322,6 +5343,10 @@ struct FnBuilder<'a> {
     /// every `switch` (a `switch` is a `break` target but never a `continue`
     /// target, so it pushes here only).
     breakables: Vec<LoopCtx>,
+    /// Every lowered loop's block span (inner before outer), for the
+    /// loop-invariant `Str`/`Const` hoist in `finish`. Empty for functions
+    /// with no loops, so the pass is a no-op there.
+    loop_regions: Vec<LoopRegion>,
     /// True for `<main>`: top-level code. In `<main>` an unknown variable is
     /// a clean lower-time Err (closed world, pinned by tests); in function
     /// bodies unknown names lower to a runtime ReferenceError instead.
@@ -6534,6 +6559,7 @@ impl<'a> FnBuilder<'a> {
             comp: None,
             loops: Vec::new(),
             breakables: Vec::new(),
+            loop_regions: Vec::new(),
             is_main: false,
             global_env: None,
             with_closure: false,
@@ -6819,6 +6845,311 @@ impl<'a> FnBuilder<'a> {
     /// control-flow head block).
     fn seal_jmp(&mut self, target: BlockId) -> BlockId {
         self.seal(Instr::Jmp { target })
+    }
+
+    /// Hoist loop-invariant `Str`/`Const` out of loops: one emission at the
+    /// preheader instead of one per iteration.
+    ///
+    /// `Str`/`Const` are pure definitions of a compile-time constant — no
+    /// operands, no effects, never throwing, and re-executing always writes the
+    /// same value (string constants compare by value; numbers / booleans /
+    /// null / undefined are identical). Re-emitting such an instruction on
+    /// every iteration is pure dispatch overhead, so it is moved to the loop's
+    /// preheader — the block the loop lowerer seals with `Jmp head`, which runs
+    /// exactly once before the loop and dominates every iteration.
+    ///
+    /// Soundness (the computed result never changes):
+    ///   * **Single definition inside the loop.** The destination register is
+    ///     written by NO other instruction in `[start, end)`, so a hoisted
+    ///     value can never be clobbered mid-loop; every read still sees the
+    ///     constant.
+    ///   * **Every read is in the defining block, after the definition.** A
+    ///     candidate is hoisted only when *all* its uses in the whole function
+    ///     lie in the SAME basic block at a later offset. The preheader
+    ///     dominates that block, and a basic block is single-entry, so no read
+    ///     can run on a path that skipped the (now hoisted) definition.
+    ///   * **Pure and non-throwing.** `Str`/`Const` have no effects and never
+    ///     throw, so moving them changes no exception edge, no TDZ check and no
+    ///     order of observable work. The `Str` allocation marker (which the
+    ///     verifier requires exactly at the op's PC) moves with the instruction;
+    ///     `Frame::gc_roots` traces every register, so the earlier allocation
+    ///     stays reachable at any safepoint.
+    ///   * **Handler boundaries untouched.** An instruction sitting on a
+    ///     handler `start` / `end` / `handler` PC is left in place, so no
+    ///     protected range grows or shrinks.
+    ///
+    /// A candidate that fails any condition stays where it is — the fallback is
+    /// always the un-hoisted (correct) code. Only instructions are relocated;
+    /// the block graph is unchanged, so every branch target stays valid.
+    fn hoist_loop_invariant_consts(&mut self) {
+        let n = self.blocks.len();
+        if n == 0 || self.loop_regions.is_empty() {
+            return;
+        }
+        let nreg = self.register_count as usize;
+        if nreg == 0 {
+            return;
+        }
+        // Compile-time guard (same shape as `eliminate_dead_copies`): skip a
+        // pathological function rather than pay a large per-loop scan.
+        let total_instrs: usize = self.blocks.iter().map(|b| b.instrs.len()).sum();
+        if total_instrs.saturating_mul(nreg) > 8_000_000 {
+            return;
+        }
+        // Per-instruction def/use sets, computed once.
+        let defs: Vec<Vec<Vec<Reg>>> = self
+            .blocks
+            .iter()
+            .map(|b| b.instrs.iter().map(|i| i.defs()).collect())
+            .collect();
+        let uses: Vec<Vec<Vec<Reg>>> = self
+            .blocks
+            .iter()
+            .map(|b| b.instrs.iter().map(|i| i.uses()).collect())
+            .collect();
+        // Global use positions per register (whole function), so a candidate is
+        // hoisted only when EVERY read is in its defining block.
+        let mut global_uses: HashMap<Reg, Vec<(usize, usize)>> = HashMap::new();
+        for b in 0..n {
+            for (off, us) in uses[b].iter().enumerate() {
+                for &u in us {
+                    global_uses.entry(u).or_default().push((b, off));
+                }
+            }
+        }
+        // Instructions inside a handler-protected range `[start, end)` are
+        // never relocated: moving one out would shrink the protected range
+        // (and could even empty it, which the verifier rejects). Constant
+        // instructions never throw, so leaving them put costs nothing.
+        let mut protected: Vec<Vec<bool>> = self
+            .blocks
+            .iter()
+            .map(|b| vec![false; b.instrs.len()])
+            .collect();
+        for h in &self.handlers {
+            let (sb, so) = (h.start.block as usize, h.start.offset as usize);
+            let (eb, eo) = (h.end.block as usize, h.end.offset as usize);
+            if sb >= n || eb >= n || sb > eb {
+                continue;
+            }
+            for b in sb..=eb {
+                let len = self.blocks[b].instrs.len();
+                let lo = (if b == sb { so } else { 0 }).min(len);
+                let hi = if b == eb { eo.min(len) } else { len };
+                for off in lo..hi {
+                    protected[b][off] = true;
+                }
+            }
+        }
+        let mut deleted: Vec<Vec<bool>> = self
+            .blocks
+            .iter()
+            .map(|b| vec![false; b.instrs.len()])
+            .collect();
+        let mut moved: Vec<Vec<bool>> = deleted.clone();
+        // Instructions to insert into each preheader, with the source line to
+        // keep the debug line table pointing at the original literal.
+        let mut insertions: Vec<Vec<(Instr, u32)>> = vec![Vec::new(); n];
+        // Flat base offset of each block in the parallel `instr_lines` table.
+        let mut line_base: Vec<usize> = Vec::with_capacity(n);
+        {
+            let mut acc = 0usize;
+            for b in 0..n {
+                line_base.push(acc);
+                acc += self.blocks[b].instrs.len();
+            }
+        }
+        let mut any = false;
+        // Outer loops are recorded last, so walk the regions in reverse to lift
+        // a constant as far out as a single move allows.
+        for region in self.loop_regions.iter().rev() {
+            let (p, s, e) = (
+                region.preheader as usize,
+                region.start as usize,
+                region.end as usize,
+            );
+            // The preheader must be the real single-entry block right before
+            // the head, sealed with `Jmp head`. Anything else: skip (sound).
+            if p >= n || p + 1 != s || s >= e || e > n {
+                continue;
+            }
+            let pre_term_ok = self.blocks[p]
+                .instrs
+                .last()
+                .map(|i| matches!(i, Instr::Jmp { target } if *target as usize == s))
+                .unwrap_or(false);
+            if !pre_term_ok {
+                continue;
+            }
+            // Count definitions of each register within `[s, e)`.
+            let mut def_count: HashMap<Reg, usize> = HashMap::new();
+            for b in s..e {
+                for ds in &defs[b] {
+                    for &d in ds {
+                        *def_count.entry(d).or_insert(0) += 1;
+                    }
+                }
+            }
+            for b in s..e {
+                let len = self.blocks[b].instrs.len();
+                for off in 0..len {
+                    if moved[b][off] || protected[b][off] {
+                        continue;
+                    }
+                    let dst = match &self.blocks[b].instrs[off] {
+                        Instr::Str { dst, .. } | Instr::Const { dst, .. } => *dst,
+                        _ => continue,
+                    };
+                    // Single definition of `dst` in the loop.
+                    if def_count.get(&dst).copied().unwrap_or(0) != 1 {
+                        continue;
+                    }
+                    // Every read anywhere is in this same block, later.
+                    let ok = match global_uses.get(&dst) {
+                        None => true,
+                        Some(poss) => poss.iter().all(|&(ub, uoff)| ub == b && uoff > off),
+                    };
+                    if !ok {
+                        continue;
+                    }
+                    // Move it: drop from the loop block, queue for the
+                    // preheader (spliced in before the preheader's terminator).
+                    let instr = self.blocks[b].instrs[off].clone();
+                    let line = self
+                        .instr_lines
+                        .get(line_base[b] + off)
+                        .copied()
+                        .unwrap_or(0);
+                    deleted[b][off] = true;
+                    moved[b][off] = true;
+                    insertions[p].push((instr, line));
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        // Insertion point per block (before the terminator, from the ORIGINAL
+        // instruction shape), reused by the offset map, rebuild and line table.
+        let mut ins_at: Vec<usize> = Vec::with_capacity(n);
+        for b in 0..n {
+            let len = self.blocks[b].instrs.len();
+            let term = self.blocks[b]
+                .instrs
+                .last()
+                .map(|i| i.opcode().is_terminator())
+                .unwrap_or(false);
+            ins_at.push(if term && len > 0 { len - 1 } else { len });
+        }
+        // Old offset (0..=len, one-past-end included) → new offset per block.
+        let mut omap: Vec<Vec<u32>> = Vec::with_capacity(n);
+        for b in 0..n {
+            let old_len = self.blocks[b].instrs.len();
+            let ins = insertions[b].len() as u32;
+            let at = ins_at[b];
+            let mut m = vec![0u32; old_len + 1];
+            let mut kept = 0u32;
+            for o in 0..old_len {
+                m[o] = kept + if o >= at { ins } else { 0 };
+                if !deleted[b][o] {
+                    kept += 1;
+                }
+            }
+            m[old_len] = kept + ins;
+            omap.push(m);
+        }
+        // Build the new instruction vectors.
+        let mut new_blocks: Vec<Block> = Vec::with_capacity(n);
+        for b in 0..n {
+            let old_len = self.blocks[b].instrs.len();
+            let at = ins_at[b];
+            let old = std::mem::take(&mut self.blocks[b].instrs);
+            let mut keep: Vec<Instr> = Vec::with_capacity(old_len + insertions[b].len());
+            for (o, ins) in old.into_iter().enumerate() {
+                if o == at {
+                    for (mi, _) in &insertions[b] {
+                        keep.push(mi.clone());
+                    }
+                }
+                if !deleted[b][o] {
+                    keep.push(ins);
+                }
+            }
+            if at == old_len {
+                for (mi, _) in &insertions[b] {
+                    keep.push(mi.clone());
+                }
+            }
+            new_blocks.push(Block { instrs: keep });
+        }
+        // Remap markers: drop those attached to a deleted instruction (its
+        // instruction moved), remap the rest, then add the `Alloc` markers the
+        // moved `Str`s require at their new PCs.
+        let old_markers = std::mem::take(&mut self.markers);
+        let mut new_markers: Vec<Marker> = Vec::with_capacity(old_markers.len() + 4);
+        for m in old_markers {
+            let (b, o) = (m.pc.block as usize, m.pc.offset as usize);
+            if b < n && o < deleted[b].len() && deleted[b][o] {
+                continue;
+            }
+            if let Some(block) = omap.get(b) {
+                if let Some(&no) = block.get(o) {
+                    new_markers.push(Marker { pc: Pc::new(m.pc.block, no), kind: m.kind });
+                }
+            }
+        }
+        for b in 0..n {
+            let ins = insertions[b].len();
+            if ins == 0 {
+                continue;
+            }
+            let base = omap[b][ins_at[b]] as usize - ins;
+            for (j, (mi, _)) in insertions[b].iter().enumerate() {
+                if mi.opcode().may_allocate() {
+                    new_markers.push(Marker {
+                        pc: Pc::new(b as BlockId, (base + j) as u32),
+                        kind: crate::vm::bytecode::MarkerKind::Alloc,
+                    });
+                }
+            }
+        }
+        self.markers = new_markers;
+        // Remap handler PCs onto the surviving instructions.
+        for h in &mut self.handlers {
+            for pc in [&mut h.start, &mut h.end, &mut h.handler] {
+                if let Some(block) = omap.get(pc.block as usize) {
+                    if let Some(&no) = block.get(pc.offset as usize) {
+                        pc.offset = no;
+                    }
+                }
+            }
+        }
+        // Rebuild the parallel line table to match the new instruction stream.
+        let old_lines = std::mem::take(&mut self.instr_lines);
+        let mut new_lines: Vec<u32> = Vec::with_capacity(old_lines.len() + 8);
+        for b in 0..n {
+            let old_len = omap[b].len() - 1;
+            let base = line_base[b];
+            let at = ins_at[b];
+            for o in 0..old_len {
+                if o == at {
+                    for (_, line) in &insertions[b] {
+                        new_lines.push(*line);
+                    }
+                }
+                if !deleted[b][o] {
+                    new_lines.push(old_lines.get(base + o).copied().unwrap_or(0));
+                }
+            }
+            if at == old_len {
+                for (_, line) in &insertions[b] {
+                    new_lines.push(*line);
+                }
+            }
+        }
+        self.instr_lines = new_lines;
+        self.blocks = new_blocks;
     }
 
     /// Copy coalescing at lowering: fold `X dst=v` + `Mov r, v` into
@@ -7142,6 +7473,9 @@ impl<'a> FnBuilder<'a> {
 
     fn finish(mut self) -> BytecodeFunction {
         debug_assert!(self.cur.is_empty(), "unfinished block at end of function");
+        // Lift loop-invariant `Str`/`Const` out of loop bodies first, so the
+        // dead-copy pass below sees (and can coalesce) the final stream.
+        self.hoist_loop_invariant_consts();
         self.eliminate_dead_copies();
         // Order the handler table innermost-LAST: the interpreter's `unwind`
         // selects the LAST covering entry in table order, so the smallest
@@ -10096,6 +10430,7 @@ impl<'a> FnBuilder<'a> {
         r?;
         self.seal(Instr::LoopPoll { target: cond_b });
         let exit_b = self.blocks.len() as BlockId;
+        self.loop_regions.push(LoopRegion { preheader: cond_b - 1, start: cond_b, end: exit_b });
         self.patch_jmp(cond_blk, exit_b);
         self.patch_loop(&ctx, exit_b, cond_b);
         self.patch_loop(&bctx, exit_b, cond_b);
@@ -10138,6 +10473,7 @@ impl<'a> FnBuilder<'a> {
         // Back-edge safepoint: poll → body.
         self.seal(Instr::LoopPoll { target: body_b });
         let exit_b = self.blocks.len() as BlockId;
+        self.loop_regions.push(LoopRegion { preheader: body_b - 1, start: body_b, end: exit_b });
         self.patch_jmp(cond_blk, exit_b);
         self.patch_loop(&ctx, exit_b, cond_b);
         self.patch_loop(&bctx, exit_b, cond_b);
@@ -10367,6 +10703,7 @@ impl<'a> FnBuilder<'a> {
         // twice.
         let dispose_entry = self.leave_using_scope()?;
         let exit_b = self.blocks.len() as BlockId;
+        self.loop_regions.push(LoopRegion { preheader: cond_b - 1, start: cond_b, end: exit_b });
         if let Some(cond_blk) = cond_patch {
             self.patch_jmp(cond_blk, dispose_entry.unwrap_or(exit_b));
         }
