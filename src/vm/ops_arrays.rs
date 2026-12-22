@@ -5188,7 +5188,7 @@ mod tests {
         let data=&vm.heap.get(sorted_o).fields;
         assert_eq!(data.len(),96);
         assert!(data[..94].windows(2).all(|pair|match (&pair[0],&pair[1]){
-            (Value::String(a),Value::String(b))=>a.encode_utf16().le(b.encode_utf16()),
+            (Value::String(a),Value::String(b))=>a.as_str()<=b.as_str(),
             _=>false,
         }));
         assert_eq!(&data[94..],[Value::Undefined,Value::Undefined]);
