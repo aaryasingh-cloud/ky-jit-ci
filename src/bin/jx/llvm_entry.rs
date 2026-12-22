@@ -760,7 +760,8 @@ fn op_range(
         Op::I32SarImm { value, shift } => shift_range(1, *shift, g(*value)),
         Op::I32ShrUImm { .. } => Iv::Rng(Rng::TOP),
         Op::I32ToF64 { .. } => Iv::Float,
-        Op::F64Add { .. } | Op::F64Sub { .. } | Op::F64Mul { .. } | Op::F64Div { .. } => Iv::Float,
+        Op::F64Add { .. } | Op::F64Sub { .. } | Op::F64Mul { .. } | Op::F64Div { .. }
+        | Op::F64Mod { .. } => Iv::Float,
         Op::I32Eq { .. } | Op::I32Ne { .. } | Op::I32Lt { .. } | Op::I32Le { .. } | Op::I32Gt { .. }
         | Op::I32Ge { .. } | Op::F64Eq { .. } | Op::F64Lt { .. } | Op::F64Le { .. } => {
             Iv::Rng(Rng { lo: 0, hi: 1 })
