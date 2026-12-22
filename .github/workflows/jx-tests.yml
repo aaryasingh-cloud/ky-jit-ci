@@ -1,0 +1,56 @@
+name: JX VM tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --locked --no-default-features --lib
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      SHARD: ${{ matrix.shard }}
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run integration test shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --no-deps --format-version 1 > /tmp/jx-metadata.json
+          python3 - <<'PY2' > /tmp/jx-tests.txt
+          import json, os
+          data = json.load(open('/tmp/jx-metadata.json'))
+          names = sorted(t['name'] for p in data['workspace_members']
+                         for t in next(x for x in data['packages'] if x['id'] == p)['targets']
+                         if 'test' in t['kind'])
+          for i, name in enumerate(names):
+              if i % 8 == int(os.environ['SHARD']):
+                  print(name)
+          PY2
+          failed=0
+          while IFS= read -r name; do
+            echo "Testing $name"
+            if ! cargo test --locked --no-default-features --test "$name"; then
+              echo "FAILED: $name"
+              failed=1
+            fi
+          done < /tmp/jx-tests.txt
+          exit "$failed"
