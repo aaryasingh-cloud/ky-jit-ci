@@ -186,13 +186,18 @@ impl Interpreter {
                             }
                         }
                     }
-                    let mut output=String::with_capacity(bytes);
-                    output.push_str(base);
+                    // Build the result lazily: `SharedString::concat` returns a
+                    // rope node (O(1), sharing the operands) past the small-string
+                    // threshold and an eager copy below it, so building a long
+                    // chain no longer re-copies the running prefix on every call.
+                    // The rope is byte-identical to the eager copy for every
+                    // code-unit sequence (it flattens to the same text).
+                    let mut acc = base.clone();
                     for arg in argv {
                         let Value::String(part)=arg else{unreachable!()};
-                        output.push_str(part);
+                        acc = acc.concat(part);
                     }
-                    return Ok(Value::String(output.into()));
+                    return Ok(Value::String(acc));
                 }
             }
         }
