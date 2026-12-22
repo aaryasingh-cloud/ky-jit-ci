@@ -334,15 +334,26 @@ fn join_param_ty(a: &Type, b: &Type) -> Type {
 /// is left untouched; only the genuine mix errors, loudly, rather than
 /// silently miscompiling either side.
 ///
+/// The *settled* proof is checked as well as the arrivals, because the two can
+/// disagree: `param_types`/`ret_types` are joins, and `F64 ⊔ JxValue` (and
+/// `F64 ⊔ ShapeObject`) is `JxValue` — integer-by-default — even though a call
+/// site demonstrably passes a double. A boundary that carries a genuine double
+/// while its settled type is not a double reads the double's raw IEEE-754 bits
+/// as an integer, so it declines (see the two checks below).
+///
 /// `calls`/`returns` are the converged per-probe records (the caller invokes
 /// this only once the fixed point has settled), so the classification is
-/// stable. Iteration is over `BTreeMap`s to keep the reported function
+/// stable; `param_tys`/`ret_tys` are the settled joins the final probe lowered
+/// with.
+/// Iteration is over `BTreeMap`s to keep the reported function
 /// deterministic.
 fn boundary_mix_error(
     prog: &LoweredProgram,
     calls: &[(FId, Vec<Type>)],
     floats: &[(FId, Vec<bool>)],
     returns: &[(FId, Type)],
+    param_tys: &HashMap<FId, Vec<Type>>,
+    ret_tys: &HashMap<FId, Type>,
 ) -> Result<(), String> {
     let name_of = |fid: FId| -> String {
         prog.functions
@@ -526,6 +537,30 @@ fn boundary_mix_error(
             ));
         }
     }
+    // Symmetrically, a function that hands back a genuine double must be typed
+    // as returning one. `ret_types` joins the returned expressions' types, and
+    // `F64 ⊔ JxValue` — and `F64 ⊔ ShapeObject` — is `JxValue`, which the
+    // caller reads as an integer, so the double's bits become the answer:
+    //
+    //     function f(x){ if (x) return -2.5; return {a: 1}; }
+    //     print(f(1));            // native: -4610560118520545280, vm: -2.5
+    //
+    // `F64 ⊔ Undefined` is `JxValue` for the same reason, and that one is not a
+    // mix this architecture can resolve either: the caller has one write, and
+    // it is the double write only when the sentinel can never arrive. So a
+    // float return whose settled return type is not a float declines.
+    for (fid, ty) in returns {
+        if !is_f64_type(ty) {
+            continue;
+        }
+        if ret_tys.get(fid).is_some_and(is_f64_type) {
+            continue;
+        }
+        return Err(format!(
+            "fallback: function `{}` returns a float but is typed to return a non-float; not supported",
+            name_of(*fid)
+        ));
+    }
     // A function whose returns mix a string and a scalar: the return is typed
     // `JxValue`, which is integer-by-default, so the string side's pointer is
     // printed as a large number and the scalar side's bits are dereferenced as
@@ -541,6 +576,56 @@ fn boundary_mix_error(
             return Err(format!(
                 "fallback: function `{}` returns both a string and a non-string value; not supported",
                 name_of(FId(*fid))
+            ));
+        }
+    }
+    // A parameter reached with a genuine double must be *typed* as a double.
+    //
+    // The parameter type is the join of every call site's argument type, and
+    // that join does not always land on the double: `F64 ⊔ JxValue` is
+    // `JxValue` — the integer-by-default top of the object sub-lattice — and so
+    // is `F64 ⊔ ShapeObject`. `JxValue` reads its register as a raw integer, so
+    // a callee whose parameter settled at `JxValue` while a call site passes a
+    // double uses the double's raw IEEE-754 bits as an integer, and a caller
+    // that reads the result back through the same `JxValue` prints those bits
+    // as the answer:
+    //
+    //     function f(x, n){ if (n <= 0) return x; return f(x, n-1); }
+    //     print(f(-2.5, 2));      // native: -4610560118520545280, vm: -2.5
+    //
+    // The recursive call is what does it: it passes the parameter itself, which
+    // is still `JxValue` on the pass that first types it, so the join never
+    // sees the double the outer call site proves and the fixed point stays at
+    // the integer-by-default top instead of climbing to `F64`. A double on
+    // *both* sides of the boundary is the only sound pairing — the callee has
+    // one representation and no tag to tell them apart — so a genuine double at
+    // any call site whose settled parameter type is not a double declines, and
+    // the bytecode VM (the correctness floor) answers the program exactly.
+    //
+    // Only doubles are rejected here. A string or an object pointer that
+    // arrives at an integer-word parameter is a different, pre-existing
+    // question: the word is copied correctly, and the shape that relies on it —
+    // a list node built with `new Node(null, …)` and `new Node(prev, …)`, where
+    // `Null ⊔ ShapeObject` is also `JxValue` — is how the object benchmarks
+    // build their structures. Rejecting it would decline every one of them, so
+    // it is left alone; only the double, whose bits are never a usable integer,
+    // is a miscompile.
+    for (fid, flags) in floats {
+        for (i, &is_float) in flags.iter().enumerate() {
+            if !is_float {
+                continue;
+            }
+            if param_tys
+                .get(fid)
+                .and_then(|p| p.get(i))
+                .is_some_and(is_f64_type)
+            {
+                continue;
+            }
+            return Err(format!(
+                "fallback: function `{}` is called with a float argument (parameter {}) but is typed to read it as a non-float; not supported",
+                name_of(FId(*fid)),
+                i
             ));
         }
     }
@@ -3787,7 +3872,14 @@ impl<'a> AstLowerer<'a> {
                 // scalar is also one whose truthiness cannot be decided, and
                 // the truthiness message is the one that says what to fix.
                 self.check_types_resolved()?;
-                boundary_mix_error(&probe, &self.call_arg_types, &self.call_arg_floats, &self.return_tys)?;
+                boundary_mix_error(
+                    &probe,
+                    &self.call_arg_types,
+                    &self.call_arg_floats,
+                    &self.return_tys,
+                    &self.param_types,
+                    &self.ret_types,
+                )?;
                 return Ok(probe);
             }
             self.param_types = next_params;
@@ -3809,7 +3901,14 @@ impl<'a> AstLowerer<'a> {
         }
         let probe = self.run(prog)?;
         self.check_types_resolved()?;
-        boundary_mix_error(&probe, &self.call_arg_types, &self.call_arg_floats, &self.return_tys)?;
+        boundary_mix_error(
+            &probe,
+            &self.call_arg_types,
+            &self.call_arg_floats,
+            &self.return_tys,
+            &self.param_types,
+            &self.ret_types,
+        )?;
         Ok(probe)
     }
 
@@ -4225,6 +4324,24 @@ impl<'a> AstLowerer<'a> {
                 // return to `JxValue` — the very erasure being collected here.
                 // A function that genuinely falls off the end is seeded
                 // `Undefined` by `return_types` instead.
+                //
+                // The one case that must be recorded is a function that also
+                // returns a *double*: `function h(x){ if (x) return -2.5; }`
+                // records only the double, so the return type is `F64` while
+                // the path that falls off the end hands back the `undefined`
+                // sentinel — an integer — and `print(h(0))` printed `5e-324`,
+                // the sentinel's bits read as a double. Joining the sentinel
+                // in makes the return type `JxValue`, which is not a double, so
+                // `boundary_mix_error` declines the unit and the VM answers it.
+                // Only a float return is widened: every other function's return
+                // type stays exactly what it was.
+                let falls_back_as_float = self
+                    .return_tys
+                    .iter()
+                    .any(|(fid, ty)| *fid == self.cur_fid && is_f64_type(ty));
+                if falls_back_as_float {
+                    self.return_tys.push((self.cur_fid, Type::Undefined));
+                }
                 self.terminated = true;
             }
             self.scopes.pop();
@@ -14335,7 +14452,25 @@ impl<'a> AstLowerer<'a> {
         };
         let out = self.math_builtin(name, &held, args);
         self.pop_scope();
-        out
+        let (v, ty) = out?;
+        // The consumers of a `Math.<fn>` call read the type `math_call_ty`
+        // predicts (that is how `print` chooses between its integer and float
+        // writes), while the value in the register was produced by
+        // `math_builtin` from the *lowered* argument types. When the two
+        // disagree — a parameter whose call-site type is still an integer
+        // refinement but whose register holds a double is the case that was
+        // printing `4617315517961601024` — the register would be read through
+        // the wrong representation. Decline instead: the bytecode VM computes
+        // the exact JS answer.
+        if let Some(pred) = self.math_result_ty(name, args) {
+            if !Self::same_math_repr(&pred, &ty) {
+                return Err(format!(
+                    "fallback: `Math.{}` lowering produced {ty:?} where the call site reads {pred:?}",
+                    name
+                ));
+            }
+        }
+        Ok((v, ty))
     }
 
     /// Lower one builtin argument.
@@ -14389,27 +14524,39 @@ impl<'a> AstLowerer<'a> {
         let Expr::Lit(Literal::Str(name)) = prop.as_ref() else {
             return None;
         };
+        self.math_result_ty(name, args)
+    }
+
+    /// The result type `Math.<name>(args)` is predicted to carry, from the
+    /// static argument types — the single definition `math_call_ty` publishes
+    /// to consumers and `lower_math_call` cross-checks its own answer against.
+    ///
+    /// Keeping one function for both is what makes a stale argument type
+    /// *decline* instead of lying: a consumer that read `I32` here while the
+    /// lowering produced an `F64` register would print the double's bits as an
+    /// integer, so the two answers must agree or the call must not be lowered.
+    fn math_result_ty(&self, name: &str, args: &[Expr]) -> Option<Type> {
         let tys: Vec<Type> = args.iter().map(|a| self.math_arg_ty(a)).collect();
         // `min`/`max` take any number of arguments, including none — the two
         // infinities — and a pair with a double in it is selected as doubles
         // (see `math_minmax`).
-        if matches!(name.as_str(), "min" | "max") {
+        if matches!(name, "min" | "max") {
             return Some(if tys.is_empty() || tys.iter().any(is_f64_type) {
                 Type::F64
             } else {
                 Type::I32 { range: None }
             });
         }
-        if name.as_str() == "pow" {
+        if name == "pow" {
             return Some(Type::F64);
         }
-        if name.as_str() == "imul" {
+        if name == "imul" {
             return Some(Type::I32 { range: None });
         }
         // The rest take exactly one argument; an arity mismatch is the
         // lowering's clean error, so there is no type to answer here.
         let one = tys.first()?;
-        Some(match name.as_str() {
+        Some(match name {
             // An integer operand answers an integer, a double a double.
             "abs" | "sign" => {
                 if is_f64_type(one) {
@@ -14469,8 +14616,27 @@ impl<'a> AstLowerer<'a> {
     }
 
     /// True when a value of type `ty` is one the `Math` builtins can read as a
-    /// number. Anything else — a string, an object, `null` — has no numeric
-    /// reading here, so it is rejected rather than coerced into garbage.
+    /// number *whose register representation is known here*.
+    ///
+    /// The `Math` lowering is expansion, not a runtime call: every builtin
+    /// below picks an integer arm or a double arm from this type and then
+    /// emits raw integer or `F64` ops on the register. That is exact for an
+    /// integer refinement (the register holds an integer) and for an `F64`
+    /// refinement (it holds IEEE-754 bits), and it is why `Bool` is admitted —
+    /// this subset represents a boolean as the integer 0/1, so the integer arm
+    /// is the JS answer for it too.
+    ///
+    /// `JxValue`/`Bot` are *not* admitted. Those mean the register's
+    /// representation is unknown, and a value of either type can hold a double
+    /// at run time (a parameter reached through a recursive call is the common
+    /// case: the argument join of `F64` with the recursive `JxValue` settles on
+    /// `JxValue`). The integer arm would then read the double's IEEE-754 bits
+    /// as an integer — `Math.abs(x)` on `-5` answered
+    /// `4617315517961601024` (the bits of `5.0`) instead of `5`, because the
+    /// negation arm negated *as a double* while the result was typed and
+    /// printed as an integer. Declining here hands the call to the bytecode
+    /// VM, which computes the exact JS answer; a clean decline is always
+    /// better than a wrong answer.
     fn math_numeric(&self, ty: &Type) -> bool {
         matches!(
             ty,
@@ -14481,9 +14647,22 @@ impl<'a> AstLowerer<'a> {
                 | Type::OrderedF64
                 | Type::NonNaNNonNegZeroF64
                 | Type::Bool
-                | Type::JxValue
-                | Type::Bot
         )
+    }
+
+    /// True when two `Type`s are read the same way by a consumer (`print`, an
+    /// arithmetic operand, a call argument). Ranges and the f64 refinements are
+    /// ignored — `I32 { range: Some(..) }` and `I32 { range: None }` are both
+    /// integers, and `OrderedF64` and `F64` are both doubles — because only the
+    /// *representation* decides which op a consumer emits.
+    fn same_math_repr(a: &Type, b: &Type) -> bool {
+        if is_f64_type(a) && is_f64_type(b) {
+            return true;
+        }
+        if is_int_like(a) && is_int_like(b) {
+            return true;
+        }
+        a == b
     }
 
     /// Lower a synthesised expression, keeping its nodes alive for the rest of
@@ -14592,9 +14771,22 @@ impl<'a> AstLowerer<'a> {
                 m_bin(BinOp::Add, vx, m_float(0.0)),
             )
         } else {
+            // The integer arm is `x < 0 ? (0 - x) : x`, written as an explicit
+            // integer subtraction — *not* `Expr::Unary{Neg}`. Unary negation
+            // cannot keep an integer representation for a value that might be
+            // zero: an i32 cannot carry `-0`, so `-x` is lowered as a double
+            // (`F64Sub(-0.0, x)`) whenever the range does not prove `x != 0`.
+            // That made the negated arm an `F64` while the other arm stayed an
+            // integer, so the selection's result carried raw IEEE-754 bits and
+            // `print` — told by `math_call_ty` to use its integer write — wrote
+            // them out as the answer: `Math.abs(x)` on the parameter `x = -5`
+            // answered `4617315517961601024`. The subtraction here is exact for
+            // every integer (a `-INT_MIN` overflow is a checked trap, which the
+            // VM answers), and the arm that carries `-0` is never taken for
+            // zero, so no sign bit is lost.
             m_tern(
                 m_bin(BinOp::Lt, vx.clone(), m_int(0)),
-                Expr::Unary { op: UnOp::Neg, arg: Box::new(vx.clone()) },
+                m_bin(BinOp::Sub, m_int(0), vx.clone()),
                 vx,
             )
         };
