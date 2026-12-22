@@ -41,8 +41,8 @@ rand = "0.8"
 # The artifact-only rule constrains SPP (it must not import `m0::decide`);
 # it does not constrain this crate, which is the producer on this side of
 # the boundary. Neither crate is modified.
-m0 = { path = "/home/ubuntu/projects/kyjit-deps/m0" }
-spp = { path = "/home/ubuntu/projects/kyjit-deps/spp" }
+m0 = { path = "vendor/m0" }
+spp = { path = "vendor/spp" }
 
 # Phase 1.1 (AGENTS.md §9 Agent 2): Oxc parser adapter alongside the existing
 # frontend. Oxc supplies syntax parsing + AST allocation only; its AST is
