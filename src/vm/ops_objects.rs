@@ -5830,7 +5830,7 @@ mod tests {
             Value::Float(1.5),
             Value::Number(2.5),
             Value::String("hello".into()),
-            Value::Utf16String(vec![0xd83d, 0xde00].into()),
+            Value::Utf16String(vec![0xd83d, 0xde00]),
             Value::Object(crate::reference::interpreter::ObjectRef(3)),
             Value::Symbol(99),
             Value::Closure { func: 1, env: 2 },
