@@ -3100,7 +3100,10 @@ impl Interpreter {
             let stepped = if self.predecode_on {
                 self.decoded_epoch(dispatch_module.as_deref().unwrap())
             } else {
+                // The single-step path has no pure batch to keep alive, so the
+                // "was this a fused leaf" answer is dropped here.
                 self.step_instr_cached(dispatch_module.as_deref().unwrap(), true)
+                    .map(|_| ())
             };
             match stepped {
                 Ok(()) => {}
@@ -3151,7 +3154,7 @@ impl Interpreter {
         // Nested generator continuation uses this conservative single-step
         // entry; the main loop goes through step_instr_cached instead.
         let module = self.module.clone().ok_or("interpreter: no module installed")?;
-        self.step_instr_cached(&module, true)
+        self.step_instr_cached(&module, true).map(|_| ())
     }
 
     /// True when [`Self::step_instr_cached`] executes `op` in its OWN inline
@@ -3211,8 +3214,15 @@ impl Interpreter {
     /// every instruction it dispatches itself (inline or delegated), so it
     /// passes `false` here; every other caller passes `true`. Either way the
     /// census sees exactly one increment per executed instruction.
+    ///
+    /// Returns `true` only when the instruction was a FUSED NUMERIC LEAF call,
+    /// which writes one register, advances the PC and provably touches nothing
+    /// else (no frame push/pop, no VM-heap allocation, no module/realm change,
+    /// no generator start, no deferred-eval or module boundary), so the
+    /// predecoded epoch may continue its pure batch. Every other path returns
+    /// `false` and the epoch re-runs its re-resolution checks.
     #[inline(always)]
-    fn step_instr_cached(&mut self, module: &BytecodeModule, count: bool) -> Result<(), String> {
+    fn step_instr_cached(&mut self, module: &BytecodeModule, count: bool) -> Result<bool, String> {
         {
             let (func_idx, pc) = {
                 let f = self.frames.last().ok_or("interpreter: empty frame stack")?;
@@ -3251,7 +3261,7 @@ impl Interpreter {
                             *slot = Value::String(s.clone().into());
                         }
                         f.pc = Pc::new(pc.block, pc.offset + 1);
-                        return Ok(());
+                        return Ok(false);
                     }
                     self.set_reg_step(dst, c.to_value(), pc)?;
                 }
@@ -3475,31 +3485,58 @@ impl Interpreter {
                     self.set_reg_step(*dst, Value::Closure { func: *fid as usize, env: 0 }, pc)?;
                 }
                 Instr::Call { dst, callee, args } => {
-                    let f=self.get_reg(*callee)?;
                     // A verified leaf containing ONLY non-allocating scalar
                     // bytecode may execute as one fused VM Call. It never
                     // installs an AST interpreter, guest callback or native
                     // engine; all other calls use the exact existing path.
-                    let inline_fid=match &f {
-                        Value::Closure{func,..}=>Some(*func),
-                        Value::Object(o) if crate::vm::helpers::is_closure(&self.heap,*o)=>{
-                            crate::vm::helpers::heap_get(&self.heap,*o).ok().and_then(|h|{
-                                match h.fields.first() {
-                                    Some(Value::Int(n)) if *n>=0=>Some(*n as usize),
-                                    Some(Value::Float(n)) if n.is_finite() && *n>=0.0
-                                        && n.fract()==0.0=>Some(*n as usize),
-                                    _=>None,
-                                }
-                            })
+                    //
+                    // The callee is read through ONE frame resolution, and the
+                    // owned copy `exec_call` needs is taken only when the callee
+                    // cannot possibly be a fused leaf — so a non-leaf call pays
+                    // exactly what it paid before, while a fused call skips the
+                    // `Value` clone (and its `Drop`) entirely.
+                    let mut callee_owned: Option<Value> = None;
+                    let inline_fid = {
+                        let f = self.frames.last().ok_or("empty frame stack")?;
+                        let v = f.regs.get(*callee as usize)
+                            .ok_or_else(|| format!("register r{callee} out of range"))?;
+                        let fid = match v {
+                            Value::Closure{func,..}=>Some(*func),
+                            Value::Object(o) if crate::vm::helpers::is_closure(&self.heap,*o)=>{
+                                crate::vm::helpers::heap_get(&self.heap,*o).ok().and_then(|h|{
+                                    match h.fields.first() {
+                                        Some(Value::Int(n)) if *n>=0=>Some(*n as usize),
+                                        Some(Value::Float(n)) if n.is_finite() && *n>=0.0
+                                            && n.fract()==0.0=>Some(*n as usize),
+                                        _=>None,
+                                    }
+                                })
+                            }
+                            _=>None,
+                        };
+                        if fid.is_none() {
+                            callee_owned = Some(v.clone());
                         }
-                        _=>None,
+                        fid
                     };
                     if let Some(fid)=inline_fid {
-                        if let Some(v)=self.try_inline_numeric_leaf(module,fid,args) {
-                            self.set_reg_step(*dst,v, pc)?;
-                            return Ok(());
+                        // `true` = the call was fused into this instruction and
+                        // left the world exactly as it found it (register write
+                        // + PC advance only), so a predecoded epoch may keep
+                        // dispatching without re-running its re-resolution
+                        // checks. Every other path reports `false`.
+                        if self.try_inline_numeric_leaf_step(module,fid,args,*dst,pc)? {
+                            return Ok(true);
                         }
                     }
+                    // A leaf-shaped callee that could not be fused (non-numeric
+                    // operand, GC due, parked continuation, depth, second
+                    // realm) takes the canonical call, which needs the owned
+                    // value: re-read it, exactly as `get_reg` would.
+                    let f = match callee_owned {
+                        Some(v) => v,
+                        None => self.get_reg(*callee)?,
+                    };
                     let argv=self.collect_args(args)?;
                     self.exec_call(module,pc,*dst,f,Value::Undefined,argv)?;
                 }
@@ -3509,7 +3546,7 @@ impl Interpreter {
                 }
                 _ => self.exec_rest(&module, instr)?,
             }
-            Ok(())
+            Ok(false)
         }
     }
 
@@ -4494,7 +4531,17 @@ impl Interpreter {
                         // not pay a fetch here only for `step_instr_cached` to
                         // repeat it.
                         if Self::step_inline_lane(op) {
-                            self.step_instr_cached(module, false)?;
+                            // A fused numeric-leaf `Call` is the ONE lane
+                            // opcode that provably leaves every re-resolution
+                            // invariant untouched (one register write and a PC
+                            // advance; no frame, heap, realm, module or
+                            // generator change), and `step_instr_cached` says
+                            // so by answering `true`. Staying in the pure batch
+                            // saves the fused call a second full dispatch plus
+                            // this loop's re-resolution checks. Every other lane
+                            // opcode answers `false`, so behaviour is exactly
+                            // what it was before the return value existed.
+                            pure = self.step_instr_cached(module, false)?;
                         } else {
                             match module
                                 .functions
@@ -4505,10 +4552,12 @@ impl Interpreter {
                                 // Unreachable in practice (`decoded_locate`
                                 // already resolved this PC); the canonical
                                 // dispatcher owns the error text.
-                                None => self.step_instr_cached(module, false)?,
+                                None => {
+                                    self.step_instr_cached(module, false)?;
+                                }
                             }
+                            pure = false;
                         }
-                        pure = false;
                     }
                 }
                 // A pure opcode leaves the world exactly as it found it, so
@@ -4528,12 +4577,31 @@ impl Interpreter {
     /// hidden user-code execution. A compiler-generated unreachable second
     /// block is accepted but never executed. All guards run before changes
     /// to guest registers/PC; a miss executes the canonical VM call.
+    ///
+    /// Returns `true` when the call was fused (the destination register holds
+    /// the result and the PC has advanced by one instruction), `false` when
+    /// nothing was touched and the caller must run the canonical VM call.
+    ///
+    /// The guards are ordered by cost, so the monomorphic fast case touches
+    /// the fewest objects:
+    ///
+    /// 1. the argument count — two register-only loads, no memory;
+    /// 2. the cached body shape — a non-leaf body bails here, before the heap
+    ///    budget, the realm stack or the caller frame's four parked-continuation
+    ///    slots are read at all;
+    /// 3. the dynamic preconditions that only a fused call needs;
+    /// 4. the operand's numeric test, which is also the register read.
+    ///
+    /// The result is written straight into the destination register and the
+    /// PC advanced in the SAME frame resolution, so a fused call costs no
+    /// `Option<Value>` round trip, no second `frames.last_mut()` and no frame
+    /// push.
     #[inline]
-    fn try_inline_numeric_leaf(
-        &mut self, _module:&BytecodeModule, fid:usize, call_args:&[Reg]
-    )->Option<Value>{
-        if self.heap.collection_due() || self.frames.len()>=8000
-            || self.realms.len()>1 || call_args.len()!=1 {return None;}
+    fn try_inline_numeric_leaf_step(
+        &mut self, _module:&BytecodeModule, fid:usize, call_args:&[Reg],
+        dst:Reg, pc:Pc,
+    )->Result<bool,String>{
+        if call_args.len()!=1 {return Ok(false);}
         // The body shape is a pure function of the (module arena, fid) pair
         // and `call_flags_for` decodes it once, so a call that is NOT a leaf
         // pays one cache read instead of re-matching the whole body — the
@@ -4541,26 +4609,55 @@ impl Interpreter {
         // Every static guard the fused path needs (register count, parameter
         // count, handler table, block layout, marker, constant kind, operand
         // order, generator/async) is re-checked nowhere: `numeric_leaf_of`
-        // applies the identical tests and `flags.leaf` is `None` otherwise.
-        let leaf = self.call_flags_for(fid).leaf?;
-        let caller=self.frames.last()?;
+        // applies the identical tests and `leaf` is `None` otherwise.
+        let leaf = match self.leaf_of(fid) { Some(l)=>l, None=>return Ok(false) };
+        // Dynamic preconditions: a collection must not be due (a fused call
+        // allocates nothing, so it may not defer one), the frame stack must
+        // have room for the call this replaces, and a second realm would make
+        // the operand's realm observable.
+        if self.heap.collection_due() || self.frames.len()>=8000
+            || self.realms.len()>1 {return Ok(false);}
+        // A parked continuation on the caller means the value this call
+        // returns is consumed by that continuation (collection callback,
+        // reflect, chained method call, iterator protocol, ShadowRealm), not
+        // written to `dst` — the fused store would be unobservable garbage.
+        let caller=self.frames.last().ok_or("empty frame stack")?;
         if !caller.pending_collection.is_empty() || !caller.pending_reflect.is_empty()
             || caller.pending_mcall.is_some() || caller.pending_iter_proto.is_some()
-            || self.sr_has_pending(){return None;}
-        let original=caller.regs.get(call_args[0] as usize)?;
-        if !matches!(original,Value::Int(_)|Value::Float(_)|Value::Number(_)){
-            return None;
-        }
+            || self.sr_has_pending(){return Ok(false);}
+        // The one argument must already be a numeric primitive: a string,
+        // BigInt, object, boolean, undefined, null or symbol operand keeps the
+        // canonical call (which owns ToPrimitive, `Symbol.toPrimitive`,
+        // BigInt mixing errors and the throwing conversions). `_` also covers
+        // an out-of-range argument register, exactly as before.
+        let arg = match caller.regs.get(call_args[0] as usize) {
+            Some(Value::Int(x)) => Value::Int(*x),
+            Some(Value::Float(x)) => Value::Float(*x),
+            Some(Value::Number(x)) => Value::Number(*x),
+            _ => return Ok(false),
+        };
         let num = if leaf.is_float {
             Value::Float(leaf.kfloat)
         } else {
             Value::Int(leaf.kint as i32)
         };
-        if leaf.const_left {
-            crate::vm::helpers::num_binop(leaf.op,num,original.clone()).ok()
-        } else {
-            crate::vm::helpers::num_binop(leaf.op,original.clone(),num).ok()
-        }
+        let (a, b) = if leaf.const_left { (&num, &arg) } else { (&arg, &num) };
+        // `leaf_binop` is `num_binop` restricted to the operand set proved
+        // above, and answers `None` for anything else — so a miss here falls
+        // back to the canonical call rather than inventing a result.
+        let v = match crate::vm::ops_calls::leaf_binop(leaf.op, a, b) {
+            Some(v) => v,
+            None => return Ok(false),
+        };
+        // One frame resolution for the register write and the PC advance.
+        // Same body (and same error text) as `set_reg_step`, which would
+        // re-resolve the top frame a second time.
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let slot = f.regs.get_mut(dst as usize)
+            .ok_or_else(|| format!("register r{dst} out of range"))?;
+        *slot = v;
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(true)
     }
 
     /// Fused scalar-int binary op with ONE frame resolution: reads both
@@ -4678,14 +4775,17 @@ impl Interpreter {
                     // vector for both operands (no per-operand vectors).
                     crate::vm::helpers::concat_units(&x, &y, |v| self.render_val(v))
                 } else if matches!(x, Value::String(_)) || matches!(y, Value::String(_)) {
-                    // ONE result allocation: the buffer is reserved at the
-                    // exact rendered length and both operands are pushed into
-                    // it. A string operand is copied straight out of its
-                    // storage; `render_val` is consulted only for the
-                    // heap-rendered operands (BigInt, error objects).
-                    Value::String(
-                        crate::vm::helpers::concat_text(&x, &y, |v| self.render_val(v)).into(),
-                    )
+                    // When BOTH operands are well-formed strings, build a lazy
+                    // rope (O(1), flatten-on-read) so a chained `s = s + a + b`
+                    // never re-copies the running prefix. Content is identical
+                    // to the eager copy. Any non-string operand (Int/Bool/
+                    // BigInt/error object) falls back to the one-allocation
+                    // eager render below.
+                    crate::vm::ops_strings::concat_string_values(&x, &y).unwrap_or_else(|| {
+                        Value::String(
+                            crate::vm::helpers::concat_text(&x, &y, |v| self.render_val(v)).into(),
+                        )
+                    })
                 } else if let Some(v)=self.vm_bigint_bin(crate::runtime::bigint::Binary::Add,&x,&y)?{
                     v
                 } else {
