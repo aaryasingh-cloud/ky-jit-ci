@@ -257,7 +257,7 @@ impl Interpreter {
         // case falls through to the generic path below.
         if let Some(f) = &resolved {
             if self.pristine_array_iterator_method(f) && self.elidable_array_receiver(&obj) {
-                let iter=self.make_fast_array_iterator(obj.clone());
+                let iter=self.make_fast_array_iterator(obj.clone())?;
                 self.set_reg(dst, iter)?;
                 return Ok(false);
             }
@@ -287,7 +287,7 @@ impl Interpreter {
                 }
             }
             Value::String(_) | Value::Utf16String(_) => {
-                let it=self.make_fast_string_iterator(obj.clone());
+                let it=self.make_fast_string_iterator(obj.clone())?;
                 self.set_reg(dst,it)?;
                 Ok(false)
             }
@@ -555,8 +555,9 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     ///    in `vm_array_iterator_next` (dense element read, recycled result
     ///    object). A guest-held iterator is never marked, so `it.next()` twice
     ///    still returns two distinct result objects, as the spec requires.
-    ///  * `«result»` holds that one recyclable result object.
-    pub(crate) fn make_fast_array_iterator(&mut self, target: Value) -> Value {
+    ///  * `«result»` holds that one recyclable result object, created HERE so
+    ///    the first step already takes the cached lane.
+    pub(crate) fn make_fast_array_iterator(&mut self, target: Value) -> Result<Value, String> {
         debug_assert!(matches!(target, Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. }));
         let shape = self.heap.create_shape(
             "ArrayIterator".into(),
@@ -571,6 +572,9 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
             0,
             crate::vm::helpers::object_elem_kind(),
         );
+        // Created once per loop, not once per step: `finish_iter_step_result`
+        // then never has to test for a not-yet-created slot.
+        let result = self.make_iter_result(Value::Undefined, true)?;
         let obj = self.heap.allocate(shape, 5);
         let proto = self.builtin_proto_for("ArrayIterator");
         {
@@ -580,9 +584,9 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
             h.fields[1] = Value::Number(0.0);
             h.fields[2] = Value::String("values".into());
             h.fields[3] = Value::Bool(true);
-            h.fields[4] = Value::Undefined; // «result», created on first use
+            h.fields[4] = result;
         }
-        Value::Object(obj)
+        Ok(Value::Object(obj))
     }
 
     /// One array-iterator step's result object.
@@ -646,12 +650,14 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
         let result = match cached {
             Some(r) => r,
             None => {
-                let existing = {
-                    let h = heap_get(&self.heap, iter)?;
-                    match h.fields.get(result_slot) {
-                        Some(Value::Object(r)) => Some(*r),
-                        _ => None,
-                    }
+                // Inlined bounds check: `heap_get`'s `Result<_, String>` error
+                // path would put drop glue and a landing pad on every step.
+                if iter.0 >= self.heap.object_count() {
+                    return Err("internal: iterator out of range".into());
+                }
+                let existing = match self.heap.get(iter).fields.get(result_slot) {
+                    Some(Value::Object(r)) => Some(*r),
+                    _ => None,
                 };
                 match existing {
                     Some(r) => r,
@@ -671,8 +677,17 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
                 }
             }
         };
+        // Both fields through ONE borrow, and through `get_mut` rather than
+        // indexing so a truncated record can never panic — a record that
+        // cannot hold `{value, done}` is a hard error, never a stale answer.
+        if result.0 >= self.heap.object_count() {
+            return Err("internal: iterator result out of range".into());
+        }
         {
-            let h = heap_get_mut(&mut self.heap, result)?;
+            let h = self.heap.get_mut(result);
+            if h.fields.len() < 2 {
+                return Err("internal: iterator result record is truncated".into());
+            }
             h.fields[0] = value;
             h.fields[1] = Value::Bool(done);
         }
@@ -700,7 +715,13 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     /// therefore answers exactly as before, without the per-step sidecar hash
     /// probe on the (overwhelmingly common) accessor-free array.
     pub(crate) fn fast_array_step(&self, t: ObjectRef, pos: usize) -> Result<Option<(usize, Option<Value>)>, String> {
-        let Some(h) = heap_get(&self.heap, t).ok() else { return Ok(None) };
+        // Inlined bounds check: `heap_get` builds a formatted String on its
+        // error path, which would put drop glue and a landing pad on a lane
+        // that never takes it (the target is a live array iterator field).
+        if t.0 >= self.heap.object_count() {
+            return Ok(None);
+        }
+        let h = self.heap.get(t);
         // The array brand is a shape flag, so one shape resolution answers it.
         if self.heap.get_shape(h.shape_id).map(|s| s.flags & FLAG_ARRAY != 0) != Some(true) {
             return Ok(None);
@@ -764,7 +785,7 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     /// array lane uses («fast» marker, reusable result object). `next`, the
     /// `%StringIteratorPrototype%` brand and `IteratorClose` resolve
     /// identically.
-    pub(crate) fn make_fast_string_iterator(&mut self, source: Value) -> Value {
+    pub(crate) fn make_fast_string_iterator(&mut self, source: Value) -> Result<Value, String> {
         debug_assert!(matches!(source,Value::String(_)|Value::Utf16String(_)));
         let units = string_units_view(&source);
         let shape = self.heap.create_shape(
@@ -783,6 +804,8 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
             0,
             crate::vm::helpers::object_elem_kind(),
         );
+        // One recyclable result object per loop (see the array lane).
+        let result = self.make_iter_result(Value::Undefined, true)?;
         let obj = self.heap.allocate(shape, 5);
         let proto=self.builtin_proto_for("StringIterator");
         {
@@ -792,9 +815,9 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
             h.fields[1] = Value::Number(0.0);
             h.fields[2] = units;
             h.fields[3] = Value::Bool(true);
-            h.fields[4] = Value::Undefined; // «result», created on first use
+            h.fields[4] = result;
         }
-        Value::Object(obj)
+        Ok(Value::Object(obj))
     }
 
     /// IteratorNext rereads the target's live length each time, then only
@@ -810,28 +833,51 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     pub(crate) fn vm_array_iterator_next(&mut self, o: ObjectRef) -> Result<Value, String> {
         // ONE borrow reads the whole iterator record: the target, the cursor,
         // the kind, the loop-private marker AND the recyclable result object.
+        //
+        // The bounds check is inlined instead of going through `heap_get`,
+        // whose `Result<_, String>` error path forces drop glue and a landing
+        // pad into this hot function for an error it never returns.
         let (target,pos,kind,internal,cached)={
-            let h=heap_get(&self.heap,o)?;
+            if o.0 >= self.heap.object_count() {
+                return Err("ArrayIterator.next: iterator out of range".into());
+            }
+            let h=self.heap.get(o);
             let pos=match h.fields.get(1){
                 Some(Value::Number(p)) if *p>=0.0=>*p as usize,
                 Some(Value::Int(i)) if *i>=0=>*i as usize,
                 _=>0,
             };
-            let kind=match h.fields.get(2){
-                Some(Value::String(k))=>match k.as_str(){
-                    "keys"=>1usize,
-                    "entries"=>2usize,
+            // The loop-private marker: a 5-slot record whose «fast» slot is
+            // `true`. The slot count is part of the test because a
+            // %TypedArray% iterator is a 4-slot record whose «done» slot
+            // latches to `true` once exhausted, and it must never be mistaken
+            // for the loop-private shape (it also keeps the «kind» read below
+            // mandatory for every other record).
+            let internal=h.fields.len()==5
+                && matches!(h.fields.get(ARRAY_ITER_FAST),Some(Value::Bool(true)));
+            // `make_fast_array_iterator` is the ONLY producer of the 5-slot
+            // loop-private shape and it hardcodes kind 'values', and no guest
+            // code can reach that record — so the «kind» read and its String
+            // compare are skipped on the internal lane. A guest-held iterator
+            // (3-slot shape, `internal == false`) always takes the read.
+            let kind=if internal{
+                debug_assert!(matches!(h.fields.get(2),Some(Value::String(k)) if k.as_str()=="values"));
+                0
+            }else{
+                match h.fields.get(2){
+                    Some(Value::String(k))=>match k.as_str(){
+                        "keys"=>1usize,
+                        "entries"=>2usize,
+                        _=>0,
+                    },
                     _=>0,
-                },
-                _=>0,
+                }
             };
-            let internal=h.fields.get(ARRAY_ITER_FAST)
-                .is_some_and(|v|matches!(v,Value::Bool(true)));
             let cached=match h.fields.get(ARRAY_ITER_RESULT){
                 Some(Value::Object(r))=>Some(*r),
                 _=>None,
             };
-            (h.fields.first().cloned().unwrap_or(Value::Undefined),pos,kind,internal,cached)
+            (match h.fields.first(){Some(t)=>t.clone(),None=>Value::Undefined},pos,kind,internal,cached)
         };
         // A completed ArrayIterator permanently clears [[IteratedObject]].
         // It must NOT see elements appended after a prior done:true result.
@@ -856,7 +902,14 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
         };
         let cached=if pure {cached}else{None};
         if pos>=length {
-            { let h=heap_get_mut(&mut self.heap,o)?; h.fields[0]=Value::Undefined; } // latch IteratorComplete
+            // Latch IteratorComplete. `heap_get_mut` is exactly a range check
+            // plus `get_mut`, so the check is inlined to keep the formatted
+            // error String off this lane; `get_mut` (not indexing) so a
+            // truncated record can never panic.
+            if o.0 >= self.heap.object_count() {
+                return Err("ArrayIterator.next: iterator out of range".into());
+            }
+            if let Some(slot)=self.heap.get_mut(o).fields.get_mut(0){*slot=Value::Undefined;}
             return self.finish_array_iter_result(o,cached,Value::Undefined,true,internal);
         }
         let value=match kind{
@@ -868,7 +921,7 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
                     Some(v)=>v,
                     None=>{
                         pure=false;
-                        self.vm_get_prop(target.clone(),Value::String(pos.to_string().into()))?
+                        self.vm_get_prop_proxy_aware(target.clone(),Value::String(pos.to_string().into()))?
                     }
                 };
                 self.vm_array_from_values(vec![Value::Number(pos as f64),element])?
@@ -877,12 +930,29 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
                 Some(v)=>v,
                 None=>{
                     pure=false;
-                    self.vm_get_prop(target.clone(),Value::String(pos.to_string().into()))?
+                    self.vm_get_prop_proxy_aware(target.clone(),Value::String(pos.to_string().into()))?
                 }
             },
         };
-        { let h=heap_get_mut(&mut self.heap,o)?; h.fields[1]=Value::Number((pos+1) as f64); }
+        if o.0 >= self.heap.object_count() {
+            return Err("ArrayIterator.next: iterator out of range".into());
+        }
+        if let Some(slot)=self.heap.get_mut(o).fields.get_mut(1){*slot=Value::Number((pos+1) as f64);}
         let cached=if pure {cached}else{None};
+        // Inline the loop-private recycle: the cached result handle is
+        // already resolved, so the common step needs one borrow and no call.
+        if internal {
+            if let Some(r)=cached {
+                if r.0 < self.heap.object_count() {
+                    let h=self.heap.get_mut(r);
+                    if h.fields.len()>=2 {
+                        h.fields[0]=value;
+                        h.fields[1]=Value::Bool(false);
+                        return Ok(Value::Object(r));
+                    }
+                }
+            }
+        }
         self.finish_array_iter_result(o,cached,value,false,internal)
     }
 
@@ -891,7 +961,12 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     /// answers it (an array's `length` is `array_length`, every other
     /// receiver's is an ordinary [[Get]]).
     fn iterator_length(&mut self,target:&Value)->Result<usize,String>{
-        let l=self.vm_get_prop(target.clone(),Value::String("length".into()))?;
+        // Proxy-aware: a Proxy-wrapped array's `length` is a forwarded [[Get]]
+        // (the trap-free case is answered synchronously; a `get` trap or a
+        // nested Proxy declines rather than reading the Proxy's own slots and
+        // answering 0, which made `for (x of new Proxy([1,2,3],{}))` iterate
+        // zero times).
+        let l=self.vm_get_prop_proxy_aware(target.clone(),Value::String("length".into()))?;
         let n=crate::runtime::coercion::primitive_to_number(&l)
             .ok_or("VM continuation required for ArrayIterator length")??;
         if n.is_nan() || n<=0.0{Ok(0)}
@@ -901,36 +976,46 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     /// `StringIterator.next` — one step over the string's chars.
     ///
     /// The source, its cached unit view, the cursor, the loop-private marker
-    /// and the recyclable result object are all read inside ONE borrow, so a
-    /// step never clones the string: an ASCII source indexes its own bytes
-    /// (one byte IS one code unit) and every other kind uses the view built
-    /// once by `make_string_iterator_value`. The lane runs no guest code and
-    /// allocates nothing in the JS heap, so the cached result handle is always
-    /// safe to reuse.
+    /// and the recyclable result object are all resolved inside ONE mutable
+    /// borrow, which also advances the cursor in place, so a step never
+    /// clones the string and never re-resolves the iterator handle: an ASCII
+    /// source indexes its own bytes (one byte IS one code unit) and every
+    /// other kind uses the view built once by `make_string_iterator_value`.
+    /// The lane runs no guest code and allocates nothing in the JS heap, so
+    /// the cached result handle is always safe to reuse.
     pub(crate) fn vm_string_iterator_next(&mut self, o: ObjectRef) -> Result<Value, String> {
         // ECMAScript strings use UTF-16 code units, including unpaired
         // surrogate values. Advance by a full pair if present.
-        let (value,done,next_pos,internal,cached)={
-            let h=heap_get(&self.heap,o)?;
+        let (value,done,internal,cached)={
+            // Inlined bounds check (see the array lane): `heap_get`'s error
+            // path is a formatted String this lane never produces.
+            if o.0 >= self.heap.object_count() {
+                return Err("StringIterator.next: iterator out of range".into());
+            }
+            let h=self.heap.get_mut(o);
             let pos=match h.fields.get(1){
                 Some(Value::Number(p))=>*p as usize,
                 Some(Value::Int(i)) if *i>=0=>*i as usize,
                 _=>0,
             };
-            let internal=h.fields.get(STRING_ITER_FAST)
-                .is_some_and(|v|matches!(v,Value::Bool(true)));
+            // Loop-private marker (see the array lane): 5-slot record with
+            // «fast» == true. A guest StringIterator is a 3-slot record.
+            let internal=h.fields.len()==5
+                && matches!(h.fields.get(STRING_ITER_FAST),Some(Value::Bool(true)));
             let cached=match h.fields.get(STRING_ITER_RESULT){
                 Some(Value::Object(r))=>Some(*r),
                 _=>None,
             };
-            let (value,done,advance)=match &h.fields.first(){
-                Some(Value::String(s)) if matches!(h.fields.get(STRING_ITER_UNITS),Some(Value::Bool(false)))=>{
-                    match s.as_bytes().get(pos){
-                        Some(&b)=>(Value::String(ascii_unit_string(b).into()),false,1),
-                        None=>(Value::Undefined,true,0),
-                    }
-                }
-                Some(Value::String(s))=>match h.fields.get(STRING_ITER_UNITS){
+            // One read of the «units» slot answers both the ASCII test and
+            // the non-ASCII arm.
+            let units_slot=h.fields.get(STRING_ITER_UNITS);
+            let ascii=matches!(units_slot,Some(Value::Bool(false)));
+            let (value,done,advance)=match h.fields.first(){
+                Some(Value::String(s)) if ascii=>match s.as_bytes().get(pos){
+                    Some(&b)=>(Value::String(ascii_unit_string(b).into()),false,1usize),
+                    None=>(Value::Undefined,true,0),
+                },
+                Some(Value::String(s))=>match units_slot{
                     Some(Value::Utf16String(u))=>string_iter_step(u.as_slice(),pos),
                     _=>{
                         let units:Vec<u16>=s.encode_utf16().collect();
@@ -940,11 +1025,26 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
                 Some(Value::Utf16String(u))=>string_iter_step(u,pos),
                 _=>return Err("TypeError: StringIterator malformed string data".into()),
             };
-            (value,done,if advance>0{Some((pos+advance) as f64)}else{None},internal,cached)
+            // The cursor advance rides the same borrow that read it.
+            if advance>0{
+                if let Some(slot)=h.fields.get_mut(1){*slot=Value::Number((pos+advance) as f64);}
+            }
+            (value,done,internal,cached)
         };
-        if let Some(np)=next_pos{
-            let h=heap_get_mut(&mut self.heap,o)?;
-            h.fields[1]=Value::Number(np);
+        // Inline the loop-private recycle (one borrow, no call) exactly as the
+        // array lane does; `finish_string_iter_result` keeps the guest-held
+        // (fresh result object per `next()`) semantics.
+        if internal {
+            if let Some(r)=cached {
+                if r.0 < self.heap.object_count() {
+                    let h=self.heap.get_mut(r);
+                    if h.fields.len()>=2 {
+                        h.fields[0]=value;
+                        h.fields[1]=Value::Bool(done);
+                        return Ok(Value::Object(r));
+                    }
+                }
+            }
         }
         self.finish_string_iter_result(o,cached,value,done,internal)
     }
