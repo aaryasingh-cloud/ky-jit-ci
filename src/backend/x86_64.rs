@@ -2784,6 +2784,13 @@ impl CompiledCode {
     /// `fn() -> i64`. The `CompiledCode` must still be alive (it owns the
     /// executable mapping, which is never unmapped).
     pub unsafe fn call_i64(&self) -> i64 {
+        // A fresh top-level entry: clear any trap a previous run left recorded
+        // so this call starts from a known-clean `JX_TRAP` (the callee's
+        // post-call trap check reads it, and a stale id would make a clean
+        // call falsely propagate). The driver's own entry resets for the same
+        // reason; this makes the invariant hold for every caller of this
+        // helper too.
+        reset_trap();
         let f: extern "sysv64" fn() -> i64 = std::mem::transmute(self.entry_ptr());
         f()
     }
@@ -2794,6 +2801,9 @@ impl CompiledCode {
     /// SAFETY: only valid for code compiled by `X86Codegen` whose signature is
     /// `fn(i64) -> i64`.
     pub unsafe fn call_i64_arg(&self, arg: i64) -> i64 {
+        // Fresh top-level entry: see `call_i64`. The trap check after every
+        // compiled call reads `JX_TRAP`, so it must be clean at entry.
+        reset_trap();
         let f: extern "sysv64" fn(i64) -> i64 = std::mem::transmute(self.entry_ptr());
         f(arg)
     }
@@ -13914,6 +13924,60 @@ impl<'a> X86Codegen<'a> {
         if let Some(d) = dst_g {
             self.store_from(d, X86Reg::Rax);
         }
+        self.emit_trap_propagation_check();
+    }
+
+    /// After a compiled call returns, abandon this frame with the `undefined`
+    /// sentinel when a trap was recorded during the call.
+    ///
+    /// A trap stub records its id in `JX_TRAP` and returns the `undefined`
+    /// sentinel (`1`) to its caller (`emit_trap_stubs`). When the trapping
+    /// frame is a *callee*, the caller would otherwise keep running with that
+    /// sentinel in the result register — `grow(3000).length`, for instance,
+    /// then dereferences address `1` and SIGSEGVs before the driver can
+    /// observe the trap. Re-checking the recorded trap here turns "a callee
+    /// declined" into "this frame declines too", so the trap climbs the native
+    /// stack to the driver, which replays the program on the JX-VM (a
+    /// generic-fallback trap that emitted nothing) or reports it. Never a
+    /// signal, and never a second execution with effects: the check only fires
+    /// when a trap is already recorded, so the run is already lost.
+    ///
+    /// The scratch register is `R11`, which the allocator keeps out of its pool
+    /// (`X86Reg::allocatable`) and which a call has already clobbered, so it
+    /// never holds a live value here. The fast path is `rax == 1`: every abort
+    /// trap stub returns exactly the `undefined` sentinel (`1`), so a call that
+    /// did not trap skips the load entirely. A result of `1` then consults
+    /// `JX_TRAP` — a legitimate `undefined`/`1` return with no trap recorded
+    /// continues, while a recorded trap propagates. `JX_TRAP` is a `u32`; the
+    /// load is sign-extended and compared 32-bit-wide against the
+    /// sign-extended `NO_TRAP`, so a recorded id of any width reads as
+    /// "not `NO_TRAP`".
+    fn emit_trap_propagation_check(&mut self) {
+        // A standalone `-o` image serializes this code into a separate binary
+        // whose `jx_trap_report` reports and exits at the first trap, so the
+        // post-call check would never run there — and the in-process `JX_TRAP`
+        // static it names cannot be relocated into that image (it is not in
+        // `backend::elf`'s rewrite table). Emitting it would bake a stale host
+        // address into the artifact. Skip it for the standalone path; the
+        // artifact keeps its existing report-and-exit behaviour, and the
+        // in-memory run (which this check exists for) is unaffected.
+        if standalone_elf_mode() {
+            return;
+        }
+        let cont = self.fresh_label();
+        // A trapping callee returns the undefined sentinel; anything else means
+        // no abort trap fired during the call.
+        self.encoder.cmp_ri(X86Reg::Rax, 1);
+        self.encoder.jcc(CondCode::NE, cont);
+        self.encoder.mov_ri(X86Reg::R11, &JX_TRAP as *const _ as i64);
+        self.encoder.movsxd_rm32(X86Reg::R11, X86Reg::R11, 0);
+        self.encoder.cmp_ri32(X86Reg::R11, NO_TRAP as i64);
+        self.encoder.jcc(CondCode::E, cont);
+        // A trap is recorded: return the `undefined` sentinel from this frame,
+        // exactly as a trap stub does, so it propagates to the driver.
+        self.encoder.mov_ri(X86Reg::Rax, 1);
+        self.encoder.exit_function(self.frame_size, &self.callee_saved_used);
+        self.place_label(cont);
     }
 
     /// A call to a runtime helper. `dst_g` is the (optional) result; for ops
@@ -17402,14 +17466,13 @@ fn kernel_interference_graphs_are_chordal() {
 #[cfg(test)]
 mod simd {
     use super::*;
-    use crate::frontend;
     use crate::lower::AstLowerer;
     use crate::region::Region;
 
     /// The recognized shape of the one certified-Doall loop in `src`, or a
     /// panic naming what the bridge saw.
     fn one_shape(src: &str) -> VectorShape {
-        let program = frontend::parse(src).expect("parse");
+        let program = crate::e2e::parse_program(src).expect("parse");
         let mut region = Region::new();
         let lowered = AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -17444,7 +17507,7 @@ mod simd {
     }
 
     fn vectorizes(src: &str) -> bool {
-        let program = frontend::parse(src).expect("parse");
+        let program = crate::e2e::parse_program(src).expect("parse");
         let mut region = Region::new();
         let lowered = AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -18845,7 +18908,7 @@ mod simd {
         let mut seen: Vec<i64> = Vec::new();
         for lanes in [4i64, 8] {
             std::env::set_var("JX_VEC_LANES", lanes.to_string());
-            let program = frontend::parse(src).expect("parse");
+            let program = crate::e2e::parse_program(src).expect("parse");
             let mut region = Region::new();
             let lowered = AstLowerer::new(&mut region)
                 .lower_program(&program)
