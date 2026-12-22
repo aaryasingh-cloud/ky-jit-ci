@@ -14335,7 +14335,25 @@ impl<'a> AstLowerer<'a> {
         };
         let out = self.math_builtin(name, &held, args);
         self.pop_scope();
-        out
+        let (v, ty) = out?;
+        // The consumers of a `Math.<fn>` call read the type `math_call_ty`
+        // predicts (that is how `print` chooses between its integer and float
+        // writes), while the value in the register was produced by
+        // `math_builtin` from the *lowered* argument types. When the two
+        // disagree — a parameter whose call-site type is still an integer
+        // refinement but whose register holds a double is the case that was
+        // printing `4617315517961601024` — the register would be read through
+        // the wrong representation. Decline instead: the bytecode VM computes
+        // the exact JS answer.
+        if let Some(pred) = self.math_result_ty(name, args) {
+            if !Self::same_math_repr(&pred, &ty) {
+                return Err(format!(
+                    "fallback: `Math.{}` lowering produced {ty:?} where the call site reads {pred:?}",
+                    name
+                ));
+            }
+        }
+        Ok((v, ty))
     }
 
     /// Lower one builtin argument.
@@ -14389,27 +14407,39 @@ impl<'a> AstLowerer<'a> {
         let Expr::Lit(Literal::Str(name)) = prop.as_ref() else {
             return None;
         };
+        self.math_result_ty(name, args)
+    }
+
+    /// The result type `Math.<name>(args)` is predicted to carry, from the
+    /// static argument types — the single definition `math_call_ty` publishes
+    /// to consumers and `lower_math_call` cross-checks its own answer against.
+    ///
+    /// Keeping one function for both is what makes a stale argument type
+    /// *decline* instead of lying: a consumer that read `I32` here while the
+    /// lowering produced an `F64` register would print the double's bits as an
+    /// integer, so the two answers must agree or the call must not be lowered.
+    fn math_result_ty(&self, name: &str, args: &[Expr]) -> Option<Type> {
         let tys: Vec<Type> = args.iter().map(|a| self.math_arg_ty(a)).collect();
         // `min`/`max` take any number of arguments, including none — the two
         // infinities — and a pair with a double in it is selected as doubles
         // (see `math_minmax`).
-        if matches!(name.as_str(), "min" | "max") {
+        if matches!(name, "min" | "max") {
             return Some(if tys.is_empty() || tys.iter().any(is_f64_type) {
                 Type::F64
             } else {
                 Type::I32 { range: None }
             });
         }
-        if name.as_str() == "pow" {
+        if name == "pow" {
             return Some(Type::F64);
         }
-        if name.as_str() == "imul" {
+        if name == "imul" {
             return Some(Type::I32 { range: None });
         }
         // The rest take exactly one argument; an arity mismatch is the
         // lowering's clean error, so there is no type to answer here.
         let one = tys.first()?;
-        Some(match name.as_str() {
+        Some(match name {
             // An integer operand answers an integer, a double a double.
             "abs" | "sign" => {
                 if is_f64_type(one) {
@@ -14469,8 +14499,27 @@ impl<'a> AstLowerer<'a> {
     }
 
     /// True when a value of type `ty` is one the `Math` builtins can read as a
-    /// number. Anything else — a string, an object, `null` — has no numeric
-    /// reading here, so it is rejected rather than coerced into garbage.
+    /// number *whose register representation is known here*.
+    ///
+    /// The `Math` lowering is expansion, not a runtime call: every builtin
+    /// below picks an integer arm or a double arm from this type and then
+    /// emits raw integer or `F64` ops on the register. That is exact for an
+    /// integer refinement (the register holds an integer) and for an `F64`
+    /// refinement (it holds IEEE-754 bits), and it is why `Bool` is admitted —
+    /// this subset represents a boolean as the integer 0/1, so the integer arm
+    /// is the JS answer for it too.
+    ///
+    /// `JxValue`/`Bot` are *not* admitted. Those mean the register's
+    /// representation is unknown, and a value of either type can hold a double
+    /// at run time (a parameter reached through a recursive call is the common
+    /// case: the argument join of `F64` with the recursive `JxValue` settles on
+    /// `JxValue`). The integer arm would then read the double's IEEE-754 bits
+    /// as an integer — `Math.abs(x)` on `-5` answered
+    /// `4617315517961601024` (the bits of `5.0`) instead of `5`, because the
+    /// negation arm negated *as a double* while the result was typed and
+    /// printed as an integer. Declining here hands the call to the bytecode
+    /// VM, which computes the exact JS answer; a clean decline is always
+    /// better than a wrong answer.
     fn math_numeric(&self, ty: &Type) -> bool {
         matches!(
             ty,
@@ -14481,9 +14530,22 @@ impl<'a> AstLowerer<'a> {
                 | Type::OrderedF64
                 | Type::NonNaNNonNegZeroF64
                 | Type::Bool
-                | Type::JxValue
-                | Type::Bot
         )
+    }
+
+    /// True when two `Type`s are read the same way by a consumer (`print`, an
+    /// arithmetic operand, a call argument). Ranges and the f64 refinements are
+    /// ignored — `I32 { range: Some(..) }` and `I32 { range: None }` are both
+    /// integers, and `OrderedF64` and `F64` are both doubles — because only the
+    /// *representation* decides which op a consumer emits.
+    fn same_math_repr(a: &Type, b: &Type) -> bool {
+        if is_f64_type(a) && is_f64_type(b) {
+            return true;
+        }
+        if is_int_like(a) && is_int_like(b) {
+            return true;
+        }
+        a == b
     }
 
     /// Lower a synthesised expression, keeping its nodes alive for the rest of
@@ -14592,9 +14654,22 @@ impl<'a> AstLowerer<'a> {
                 m_bin(BinOp::Add, vx, m_float(0.0)),
             )
         } else {
+            // The integer arm is `x < 0 ? (0 - x) : x`, written as an explicit
+            // integer subtraction — *not* `Expr::Unary{Neg}`. Unary negation
+            // cannot keep an integer representation for a value that might be
+            // zero: an i32 cannot carry `-0`, so `-x` is lowered as a double
+            // (`F64Sub(-0.0, x)`) whenever the range does not prove `x != 0`.
+            // That made the negated arm an `F64` while the other arm stayed an
+            // integer, so the selection's result carried raw IEEE-754 bits and
+            // `print` — told by `math_call_ty` to use its integer write — wrote
+            // them out as the answer: `Math.abs(x)` on the parameter `x = -5`
+            // answered `4617315517961601024`. The subtraction here is exact for
+            // every integer (a `-INT_MIN` overflow is a checked trap, which the
+            // VM answers), and the arm that carries `-0` is never taken for
+            // zero, so no sign bit is lost.
             m_tern(
                 m_bin(BinOp::Lt, vx.clone(), m_int(0)),
-                Expr::Unary { op: UnOp::Neg, arg: Box::new(vx.clone()) },
+                m_bin(BinOp::Sub, m_int(0), vx.clone()),
                 vx,
             )
         };
