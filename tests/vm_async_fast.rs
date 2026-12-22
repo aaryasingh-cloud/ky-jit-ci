@@ -34,7 +34,7 @@ fn settled(src: &str) -> Value {
 /// Render a settled value to its comparable string form.
 fn s(src: &str) -> String {
     match settled(src) {
-        Value::String(s) => s,
+        Value::String(s) => s.to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Int(i) => i.to_string(),
         Value::Number(n) => jx_ir::vm::helpers::render(&Value::Number(n)),
