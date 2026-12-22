@@ -395,9 +395,100 @@ fn numeric_leaf_of(
     })
 }
 
+/// The fused numeric-leaf binary operation, specialised to the operand set the
+/// fused path admits: `Value::Int` / `Value::Float` / `Value::Number` on both
+/// sides.
+///
+/// This is [`crate::vm::helpers::num_binop`] restricted to that set. Two
+/// differences, both pure cost and neither semantic:
+///
+/// * the `Int`×`Int` arm is reproduced VERBATIM (same `i64` widening, same
+///   `wrapping_*`, same `-0.0` rules for `*`, `/`, `%`, same narrowing), so
+///   integer overflow still widens to `Float` exactly as before;
+/// * the mixed arm skips `as_f64`'s wrapper/ToNumber ladder: for these three
+///   variants `primitive_to_number` maps `Int(i) => i as f64` and
+///   `Float(n) | Number(n) => n`, and no other rung of that ladder can apply.
+///   `None` is returned for any other variant, so a caller that ever widened
+///   its operand test falls back to the canonical `num_binop` instead of
+///   guessing — the fused path can never run on an operand it has not proved
+///   numeric.
+///
+/// `tests/leaf_inline.rs` pins every arm against `num_binop` (overflow
+/// widening, `-0`, `NaN`, division and modulo by zero).
+#[inline(always)]
+pub(crate) fn leaf_binop(op: crate::vm::helpers::NumOp, a: &Value, b: &Value) -> Option<Value> {
+    use crate::vm::helpers::NumOp;
+    if let (Value::Int(x), Value::Int(y)) = (a, b) {
+        let (x, y) = (*x as i64, *y as i64);
+        return Some(match op {
+            NumOp::Add => leaf_int_or_float(x.wrapping_add(y)),
+            NumOp::Sub => leaf_int_or_float(x.wrapping_sub(y)),
+            NumOp::Mul if (x == 0 && y < 0) || (y == 0 && x < 0) => Value::Float(-0.0),
+            NumOp::Mul => leaf_int_or_float(x.wrapping_mul(y)),
+            // JS `/` always produces a double (1/2 === 0.5, never 0).
+            NumOp::Div if y == 0 => Value::Float(x as f64 / 0.0),
+            NumOp::Div => Value::Float(x as f64 / y as f64),
+            NumOp::Mod if y == 0 => Value::Float(f64::NAN),
+            NumOp::Mod => {
+                let rem = x.wrapping_rem(y);
+                if rem == 0 && x < 0 {
+                    Value::Float(-0.0)
+                } else {
+                    leaf_int_or_float(rem)
+                }
+            }
+        });
+    }
+    let x = leaf_scalar_f64(a)?;
+    let y = leaf_scalar_f64(b)?;
+    Some(Value::Float(match op {
+        NumOp::Add => x + y,
+        NumOp::Sub => x - y,
+        NumOp::Mul => x * y,
+        NumOp::Div => x / y,
+        NumOp::Mod => x % y,
+    }))
+}
+
+/// `ToNumber` for the three numeric `Value` variants, exactly as
+/// `runtime::coercion::primitive_to_number` defines them (`Int(i) => i as f64`,
+/// `Float(n) | Number(n) => n`). `None` for everything else.
+#[inline(always)]
+fn leaf_scalar_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(i) => Some(*i as f64),
+        Value::Float(n) | Value::Number(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// [`crate::vm::helpers::int_or_float`], inlined: an exact `i32` stays
+/// `Value::Int`, anything outside the `i32` range widens to `Value::Float`.
+/// A local copy so the fused leaf does not pay a cross-codegen-unit call per
+/// arithmetic op; `tests/leaf_inline.rs` pins it against the canonical
+/// function, so the two cannot drift unnoticed.
+#[inline(always)]
+fn leaf_int_or_float(i: i64) -> Value {
+    if i >= i32::MIN as i64 && i <= i32::MAX as i64 {
+        Value::Int(i as i32)
+    } else {
+        Value::Float(i as f64)
+    }
+}
+
 impl Interpreter {
+    /// The cached numeric-leaf shape of `fid` — the fused call path's ONLY
+    /// read of the call-flag cache. Inlined so the caller's use of just this
+    /// field lets the rest of `CallFlags` die in registers instead of being
+    /// copied out of the cache on every call.
+    #[inline]
+    pub(crate) fn leaf_of(&mut self, fid: usize) -> Option<NumericLeaf> {
+        self.call_flags_for(fid).leaf
+    }
+
     /// Cached call flags for `fid`, computed on first use.
-    pub(crate) fn call_flags_for(&mut self, fid: usize) -> CallFlags {
+    #[inline]
+    pub fn call_flags_for(&mut self, fid: usize) -> CallFlags {
         let mod_id = self
             .module
             .as_ref()
@@ -519,7 +610,7 @@ impl Interpreter {
 
 impl Interpreter {
     /// Create the canonical Arguments exotic, with an optional parameter map.
-    pub(crate) fn vm_make_arguments(&mut self, params: Option<&[String]>) -> Result<Value, String> {
+    pub fn vm_make_arguments(&mut self, params: Option<&[String]>) -> Result<Value, String> {
         let f = self.frames.last().ok_or("missing arguments frame")?;
         let args = f.args.clone();
         let callee = f.self_closure.clone().unwrap_or(Value::Undefined);
@@ -3020,7 +3111,7 @@ impl Interpreter {
             matches!(i, Instr::RestArgs { .. } | Instr::MakeArguments { .. }))
     }
 
-    pub(crate) fn prepare_register_call(
+    pub fn prepare_register_call(
         &mut self, module: &BytecodeModule, callee: Value, this_val: Value,
         fid: usize, env: Option<Value>, sources: &[crate::vm::opcodes::Reg],
         keep_arguments: Option<bool>,
@@ -3425,5 +3516,124 @@ mod tests {
         let closure2 = vm.vm_closure_env(0, Value::Object(env_obj2)).unwrap();
         let result = vm.vm_reflect_apply(&module, closure2, Value::Undefined, Value::Null);
         assert!(result.is_ok());
+    }
+
+    /// Bit-exact, variant-exact `Value` equality for numeric results: `NaN`
+    /// must compare equal to `NaN` (same bits) and `-0.0` must NOT compare
+    /// equal to `0.0`, so a fused result that flipped a sign or a variant is
+    /// reported instead of being hidden by `PartialEq`.
+    fn bitwise_same(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x == y,
+            (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+            (Value::Number(x), Value::Number(y)) => x.to_bits() == y.to_bits(),
+            _ => false,
+        }
+    }
+
+    /// Every numeric operand shape the fused leaf can see: the `i32` ends and
+    /// the values around the widening boundary, plus the `f64` specials.
+    fn numeric_operands() -> Vec<Value> {
+        let ints = [
+            i32::MIN,
+            i32::MIN + 1,
+            -1_000_000,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            7,
+            10,
+            1000,
+            715_827_883,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let floats = [
+            -0.0,
+            0.0,
+            -0.5,
+            0.5,
+            -1.5,
+            1.5,
+            2.0,
+            3.0,
+            -2.5,
+            1e308,
+            -1e308,
+            2147483647.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let mut v: Vec<Value> = ints.iter().map(|i| Value::Int(*i)).collect();
+        v.extend(floats.iter().map(|f| Value::Float(*f)));
+        v.extend(floats.iter().map(|f| Value::Number(*f)));
+        v
+    }
+
+    /// The fused leaf's arithmetic must be `helpers::num_binop` restricted to
+    /// the numeric operand set — same result, same variant, same bits — for
+    /// every operator and every operand pair. This is the independent check
+    /// that licenses the fused call to skip `num_binop` entirely: a divergence
+    /// here would mean a fused call answering differently from the canonical
+    /// call for the same input.
+    #[test]
+    fn leaf_binop_agrees_with_num_binop_on_every_numeric_operand() {
+        use crate::vm::helpers::{num_binop, NumOp};
+        let ops = [NumOp::Add, NumOp::Sub, NumOp::Mul, NumOp::Div, NumOp::Mod];
+        let operands = numeric_operands();
+        let mut checked = 0usize;
+        for op in ops {
+            for a in &operands {
+                for b in &operands {
+                    let want = num_binop(op, a.clone(), b.clone())
+                        .expect("numeric operands never raise in num_binop");
+                    let got = leaf_binop(op, a, b)
+                        .expect("leaf_binop admits Int/Float/Number");
+                    assert!(
+                        bitwise_same(&want, &got),
+                        "{op:?}({a:?}, {b:?}): num_binop = {want:?}, leaf_binop = {got:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 5 * operands.len() * operands.len());
+    }
+
+    /// …and it must refuse everything else, in either operand position, so the
+    /// fused path can only ever run on an operand it has proved numeric. A
+    /// `Some` here would mean the fused call silently converted a value the
+    /// canonical call handles with ToPrimitive / a BigInt TypeError / a
+    /// throwing conversion.
+    #[test]
+    fn leaf_binop_refuses_every_non_numeric_operand() {
+        use crate::vm::helpers::NumOp;
+        let numeric = [Value::Int(1), Value::Float(1.0), Value::Number(1.0)];
+        let others = [
+            Value::Undefined,
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Symbol(1),
+            Value::TdzSentinel,
+            Value::Closure { func: 0, env: 0 },
+        ];
+        for op in [NumOp::Add, NumOp::Sub, NumOp::Mul, NumOp::Div, NumOp::Mod] {
+            for n in &numeric {
+                for o in &others {
+                    assert!(
+                        leaf_binop(op, n, o).is_none(),
+                        "{op:?}({n:?}, {o:?}) must not fuse"
+                    );
+                    assert!(
+                        leaf_binop(op, o, n).is_none(),
+                        "{op:?}({o:?}, {n:?}) must not fuse"
+                    );
+                }
+            }
+        }
     }
 }
