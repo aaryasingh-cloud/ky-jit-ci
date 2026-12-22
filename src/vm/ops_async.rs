@@ -100,9 +100,24 @@ pub(crate) fn top_frame_is_async_generator(
 }
 
 /// Shape name of a heap object ("Generator", "Promise", …), if any.
-fn shape_name(vm: &Interpreter, o: crate::reference::interpreter::ObjectRef) -> Option<String> {
+///
+/// Borrowed, allocation-free: every caller only compares the name, so the
+/// old `Option<String>` (one `String` clone per call — twice per
+/// `ArrayIterator.next`) is now the `shape_name` owned fallback below.
+fn shape_name_ref(
+    vm: &Interpreter,
+    o: crate::reference::interpreter::ObjectRef,
+) -> Option<&str> {
     let h = heap_get(&vm.heap, o).ok()?;
-    vm.heap.get_shape(h.shape_id).map(|s| s.name.clone())
+    vm.heap.get_shape(h.shape_id).map(|s| s.name.as_str())
+}
+
+/// Owned fallback for a caller that has to keep the name past the borrow.
+fn shape_name(
+    vm: &Interpreter,
+    o: crate::reference::interpreter::ObjectRef,
+) -> Option<String> {
+    shape_name_ref(vm, o).map(str::to_owned)
 }
 
 /// Allocation-free shape-name test: compares the shape's name directly
@@ -1194,7 +1209,7 @@ impl Interpreter {
         let Value::Object(o)=bridge else{
             return Err("TypeError: invalid Promise combinator bridge".into());
         };
-        if shape_name(self,o).as_deref()!=Some("PromiseCapabilityBridge"){
+        if shape_name_ref(self,o)!=Some("PromiseCapabilityBridge"){
             return Err("TypeError: malformed Promise combinator bridge".into());
         }
         let h=heap_get_mut(&mut self.heap,o)?;
@@ -1820,7 +1835,7 @@ impl Interpreter {
         &mut self,
         o: crate::reference::interpreter::ObjectRef,
     ) -> Result<(Value, bool), String> {
-        let is_sync = shape_name(self, o).as_deref() == Some("Generator");
+        let is_sync = shape_name_ref(self, o) == Some("Generator");
         let (q, ret, pos) = {
             let h = heap_get(&self.heap, o)?;
             let q = match h.fields.first() { Some(Value::Object(q)) => *q, _ => return Err("invalid generator queue".into()) };
@@ -3048,7 +3063,7 @@ impl Interpreter {
         let mut settings = DifferenceSettings::default();
         let Some(value) = option else {return Ok(settings)};
         if matches!(value,Value::Undefined) {return Ok(settings)}
-        if !matches!(value,Value::Object(_)) || matches!(value,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")) {
+        if !matches!(value,Value::Object(_)) || matches!(value,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")) {
             return Err("TypeError: Temporal options must be an object".into());
         }
         for (key,is_largest) in [("largestUnit",true),("smallestUnit",false)] {
@@ -3081,7 +3096,7 @@ impl Interpreter {
         let first = || args.first().cloned().ok_or("TypeError: missing Temporal argument".to_string());
         // Validate ECMAScript options BEFORE calling the native library.
         // Native temporal_rs intentionally expects already-validated arguments.
-        if matches!(op,"until" | "since") && args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+        if matches!(op,"until" | "since") && args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")))) {
             return Err("TypeError: Temporal difference options must be an object".into());
         }
         if name=="ZonedDateTime" && matches!(op,"add" | "subtract") &&
@@ -3089,7 +3104,7 @@ impl Interpreter {
             return Err("TypeError: ZonedDateTime arithmetic options must be an object".into());
         }
         if name=="PlainYearMonth" && matches!(op,"add" | "subtract") {
-            if args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+            if args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")))) {
                 return Err("TypeError: arithmetic options must be an object".into());
             }
             if let Some(Value::Object(_)) = args.first() {
@@ -3168,7 +3183,7 @@ impl Interpreter {
                             if !matches!(value,Value::Undefined) {
                                 let target=match &value {
                                     Value::String(s)=>if s.contains('[') {"ZonedDateTime"}else{"PlainDate"},
-                                    Value::Object(o)=>if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
+                                    Value::Object(o)=>if shape_name_ref(self,*o)==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
                                     _=>return Err("TypeError: invalid relativeTo".into()),
                                 };
                                 relative=Some(match self.temporal_ext_value(target,value,true)? {
@@ -3210,7 +3225,7 @@ impl Interpreter {
                 return Err("TypeError: Duration receiver required".into());
             };
             let options=first()?;
-            if matches!(&options,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")) {
+            if matches!(&options,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")) {
                 return Err("TypeError: Duration options cannot be BigInt".into());
             }
             let mut rounding=RoundingOptions::default();
@@ -3269,15 +3284,15 @@ impl Interpreter {
             }else{
                 let name=match &relative_value {
                     Value::String(s)=>if s.contains('[') {"ZonedDateTime"} else {"PlainDate"},
-                    Value::Object(o)=>if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
+                    Value::Object(o)=>if shape_name_ref(self,*o)==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
                     _=>return Err("TypeError: invalid relativeTo".into()),
                 };
                 // Calendar in a relativeTo property bag is an identifier,
                 // not an arbitrary JS primitive or object. Validate before
                 // passing the bag to the native Temporal date bridge.
                 if let Value::Object(o)=&relative_value {
-                    let shape_name=shape_name(self,*o);
-                    if !matches!(shape_name.as_deref(),Some("Temporal.PlainDate" | "Temporal.ZonedDateTime")) {
+                    let shape_name=shape_name_ref(self,*o);
+                    if !matches!(shape_name,Some("Temporal.PlainDate" | "Temporal.ZonedDateTime")) {
                         let calendar=self.vm_get_prop(relative_value.clone(),Value::String("calendar".into()))?;
                         if !matches!(calendar,Value::Undefined | Value::String(_)) {
                             return Err("TypeError: relativeTo calendar must be a string".into());
@@ -3768,8 +3783,8 @@ impl Interpreter {
             if !matches!(bag,Value::Object(_)) || self.temporal_ext_invalid_option(&bag) {
                 return Err("TypeError: ZonedDateTime.with requires object fields".into());
             }
-            if matches!(&bag,Value::Object(o) if shape_name(self,*o)
-                .as_deref().is_some_and(|s|s.starts_with("Temporal."))) {
+            if matches!(&bag,Value::Object(o) if shape_name_ref(self,*o)
+                .is_some_and(|s|s.starts_with("Temporal."))) {
                 return Err("TypeError: ZonedDateTime.with rejects Temporal objects".into());
             }
             for forbidden in ["calendar","timeZone"] {
@@ -4019,7 +4034,7 @@ impl Interpreter {
                     let s=String::from_utf16(&units).map_err(|_|"RangeError: invalid time zone string")?;
                     temporal_time_zone_identifier(&s)?
                 },
-                value @ Value::Object(o) if shape_name(self,o).as_deref()==Some("Temporal.ZonedDateTime")=>{
+                value @ Value::Object(o) if shape_name_ref(self,o)==Some("Temporal.ZonedDateTime")=>{
                     let NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",value,false)? else{
                         return Err("TypeError: timeZone requires a ZonedDateTime or string".into());
                     };
@@ -4960,7 +4975,7 @@ impl Interpreter {
                 let Value::Object(o)=receiver else{
                     return Err("TypeError: invalid Promise capability executor".into());
                 };
-                if shape_name(self,o).as_deref()!=Some("PromiseCapability"){
+                if shape_name_ref(self,o)!=Some("PromiseCapability"){
                     return Err("TypeError: invalid Promise capability executor".into());
                 }
                 let h=heap_get_mut(&mut self.heap,o)?;
@@ -5215,11 +5230,11 @@ impl Interpreter {
                 // instead of on a TypedArray-specific prototype. The
                 // detached/resize-aware TAIterator stepping keeps driving it.
                 let o = match &receiver {
-                    Value::Object(o) if matches!(shape_name(self,*o).as_deref(),
+                    Value::Object(o) if matches!(shape_name_ref(self,*o),
                         Some("ArrayIterator")|Some("TAIterator")) => *o,
                     _=>return Err("TypeError: ArrayIterator.next requires Array Iterator internal slots".into()),
                 };
-                if shape_name(self,o).as_deref()==Some("TAIterator"){
+                if shape_name_ref(self,o)==Some("TAIterator"){
                     return Ok(BuiltinOutcome::Direct(self.vm_ta_iterator_next(o)?));
                 }
                 Ok(BuiltinOutcome::Direct(self.vm_array_iterator_next(o)?))
@@ -5227,8 +5242,14 @@ impl Interpreter {
             "MapIterator.next" | "SetIterator.next" => {
                 let brand=method.strip_suffix(".next").expect("iterator method");
                 match receiver{
-                    Value::Object(o) if self.collection_iterator_brand(o)==Some(brand)=>
-                        Ok(BuiltinOutcome::Direct(self.vm_map_iterator_next(o)?)),
+                    // ONE pass over the iterator record answers the brand test
+                    // and performs the step (see `vm_collection_iterator_next`):
+                    // no per-step `field_names` scan, no «kind» String clone,
+                    // and a loop-private record recycles its result object.
+                    Value::Object(o) => match self.vm_collection_iterator_next(o,brand) {
+                        Some(step)=>Ok(BuiltinOutcome::Direct(step?)),
+                        None=>Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError","incompatible collection iterator receiver")?)),
+                    },
                     _=>Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError","incompatible collection iterator receiver")?)),
                 }
             }
@@ -6075,7 +6096,7 @@ impl Interpreter {
             }
             "StringIterator.next" => {
                 let o = match &receiver {
-                    Value::Object(o) if shape_name(self,*o).as_deref()==Some("StringIterator") => *o,
+                    Value::Object(o) if shape_name_ref(self,*o)==Some("StringIterator") => *o,
                     _=>return Err("TypeError: StringIterator.next requires String Iterator internal slots".into()),
                 };
                 Ok(BuiltinOutcome::Direct(self.vm_string_iterator_next(o)?))
@@ -6116,7 +6137,7 @@ impl Interpreter {
                 Ok(BuiltinOutcome::Direct(Value::Undefined))
             }
             "AsyncGenerator.next" | "AsyncGenerator.throw" | "AsyncGenerator.return" => {
-                if !matches!(&receiver,Value::Object(o) if shape_name(self,*o).as_deref()==Some("AsyncGenerator")) {
+                if !matches!(&receiver,Value::Object(o) if shape_name_ref(self,*o)==Some("AsyncGenerator")) {
                     let error=self.vm_make_error("TypeError","incompatible async generator receiver")?;
                     return Ok(BuiltinOutcome::Direct(self.make_rejected_promise(error)?));
                 }
@@ -6141,7 +6162,7 @@ impl Interpreter {
             "Generator.throw" => {
                 let e = argv.first().cloned().unwrap_or(Value::Undefined);
                 if let Value::Object(o) = &receiver {
-                    if shape_name(self, *o).as_deref() == Some("AsyncGenerator") {
+                    if shape_name_ref(self, *o) == Some("AsyncGenerator") {
                         return Ok(BuiltinOutcome::Direct(self.async_gen_request(receiver,"throw",e)?));
                     }
                 }
@@ -6153,7 +6174,7 @@ impl Interpreter {
                 let id = crate::vm::ops_async::generator_object_id(&receiver).ok();
                 if let Some(id) = id {
                     if self.generator_is_running(id) { return Err("TypeError: Generator is already running".into()); }
-                    if shape_name(self, crate::reference::interpreter::ObjectRef(id)).as_deref() != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
+                    if shape_name_ref(self, crate::reference::interpreter::ObjectRef(id)) != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
                 } else { return Err("TypeError: incompatible generator receiver".into()); }
                 let suspended = id
                     .map(|i| self.suspended_gens.contains_key(&i))
@@ -6179,7 +6200,7 @@ impl Interpreter {
             "Generator.return" => {
                 let v = argv.first().cloned().unwrap_or(Value::Undefined);
                 let is_async_gen = match &receiver {
-                    Value::Object(o) => shape_name(self, *o).as_deref() == Some("AsyncGenerator"),
+                    Value::Object(o) => shape_name_ref(self, *o) == Some("AsyncGenerator"),
                     _ => false,
                 };
                 if is_async_gen {
@@ -6188,7 +6209,7 @@ impl Interpreter {
                 let id = crate::vm::ops_async::generator_object_id(&receiver).ok();
                 if let Some(id) = id {
                     if self.generator_is_running(id) { return Err("TypeError: Generator is already running".into()); }
-                    if shape_name(self, crate::reference::interpreter::ObjectRef(id)).as_deref() != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
+                    if shape_name_ref(self, crate::reference::interpreter::ObjectRef(id)) != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
                 } else { return Err("TypeError: incompatible generator receiver".into()); }
                 let suspended = id
                     .map(|i| self.suspended_gens.contains_key(&i))
@@ -7168,7 +7189,7 @@ impl Interpreter {
                             .ok_or_else(||"RangeError: invalid BigInt number conversion".to_string())?.to_string()
                     },
                     Value::Bool(b) => if b {"1"}else{"0"}.to_string(),
-                    Value::Object(o) if shape_name(self,o).as_deref()==Some("BigInt") => {
+                    Value::Object(o) if shape_name_ref(self,o)==Some("BigInt") => {
                         match heap_get(&self.heap,o)?.fields.first() {
                             Some(Value::String(s)) => s.clone(),
                             _=>return Err("TypeError: invalid BigInt object".into())
@@ -12553,7 +12574,7 @@ impl Interpreter {
                 let tz=match &v{
                     Value::String(s)=>temporal_rs::TimeZone::try_from_str(s).map_err(|e|format!("RangeError: {e}"))?,
                     Value::Utf16String(u)=>{let s=String::from_utf16(u).map_err(|_|"RangeError: invalid time zone string")?;temporal_rs::TimeZone::try_from_str(&s).map_err(|e|format!("RangeError: {e}"))?},
-                    Value::Object(o) if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime")=>{
+                    Value::Object(o) if shape_name_ref(self,*o)==Some("Temporal.ZonedDateTime")=>{
                         let crate::runtime::temporal::NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",v,false)? else{return Err("TypeError: invalid ZonedDateTime".into());};z.time_zone().clone()
                     },
                     _=>return Err("TypeError: timeZone must be a string or ZonedDateTime".into()),
