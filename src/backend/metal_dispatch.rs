@@ -6799,7 +6799,7 @@ mod tests {
                 Value::String("fixture_double: expected exactly 1 argument".into()),
             ),
             (
-                Value::Utf16String(vec![0x61, 0x42, 0x00].into()),
+                Value::Utf16String(vec![0x61, 0x42, 0x00]),
                 Value::String("aB\0".into()),
             ),
         ] {
@@ -6813,7 +6813,7 @@ mod tests {
         // of the loss — it comes back as a `String` produced by
         // `from_utf16_lossy`, never as a `Utf16String` claiming to still hold
         // the original units — not a hand-copied replacement character.
-        let ill = Value::Utf16String(vec![0x61, 0xd8, 0x00].into());
+        let ill = Value::Utf16String(vec![0x61, 0xd8, 0x00]);
         let (word, tag) = encode_wire(&ill).expect("representable");
         let promoted = String::from_utf16_lossy(&[0x61, 0xd8, 0x00]);
         match decode_wire(word, tag) {
