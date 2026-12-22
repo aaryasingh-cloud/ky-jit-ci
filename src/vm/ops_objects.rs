@@ -1957,6 +1957,74 @@ impl Interpreter {
         self.vm_get_prop_ref(&obj, &key)
     }
 
+    /// Synchronous, Proxy-aware `[[Get]]` for internal callers that cannot
+    /// suspend (the `ArrayIterator` reading `length` and the current index —
+    /// `ops_iter::iterator_length` / `vm_array_iterator_next`). A plain
+    /// `vm_get_prop` treats a Proxy as an ordinary `«proxyTarget»/«proxyHandler»`
+    /// object and answers `undefined`, so an array Proxy iterated exactly zero
+    /// times (`for (x of new Proxy([1,2,3], {}))`).
+    ///
+    /// A Proxy whose handler provably carries no `get` trap forwards `[[Get]]`
+    /// to its target with the Proxy as receiver — the exact spec answer
+    /// (ES [[Get]] step: GetMethod(handler,"get") is undefined ⇒ forward), and
+    /// purely synchronous. Any case that would need to run guest code (a `get`
+    /// trap may be present, a nested Proxy target, a forwarded accessor, or a
+    /// revoked Proxy) DECLINES with a TypeError rather than inventing a value
+    /// the real trap would have produced: a synchronous reader must never
+    /// answer a wrong result. Non-Proxy values take the ordinary path,
+    /// unchanged.
+    pub(crate) fn vm_get_prop_proxy_aware(&mut self, obj: Value, key: Value) -> Result<Value, String> {
+        if let Value::Object(o) = &obj {
+            let is_proxy = heap_get(&self.heap, *o)
+                .map(|h| h.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+                .unwrap_or(false);
+            if is_proxy {
+                return self.proxy_sync_get(*o, &key);
+            }
+        }
+        self.vm_get_prop(obj, key)
+    }
+
+    /// The trap-free `[[Get]]` forward for a Proxy (see
+    /// [`Self::vm_get_prop_proxy_aware`]).
+    fn proxy_sync_get(&mut self, o: ObjectRef, key: &Value) -> Result<Value, String> {
+        self.proxy_sync_get_recv(o, key, Value::Object(o))
+    }
+
+    /// `proxy_sync_get` carrying the [[Get]] *receiver*: when a trap-free Proxy
+    /// forwards to another trap-free Proxy, the original receiver survives the
+    /// whole chain (ES [[Get]] threads `Receiver` through every forward).
+    fn proxy_sync_get_recv(&mut self, o: ObjectRef, key: &Value, recv: Value) -> Result<Value, String> {
+        let h = heap_get(&self.heap, o)?;
+        let target = h.fields.first().cloned().unwrap_or(Value::Undefined);
+        let handler = h.fields.get(1).cloned().unwrap_or(Value::Undefined);
+        if !self.reflect_object(&handler) {
+            return Err("TypeError: Cannot perform 'get' on a proxy that has been revoked".into());
+        }
+        let Value::Object(t) = &target else {
+            return Err("TypeError: Proxy get requires a suspended VM continuation".into());
+        };
+        if self.handler_chain_may_have_trap(&handler, "get") {
+            // GetMethod(handler,"get") may be a guest callable; honoring it
+            // needs a suspended continuation this reader does not have.
+            return Err("TypeError: Proxy get trap requires a suspended VM continuation".into());
+        }
+        // A nested Proxy target needs ITS own `get` trap; recurse only while
+        // that Proxy is also provably trap-free (same receiver throughout).
+        let target_is_proxy = heap_get(&self.heap, *t)
+            .map(|th| th.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+            .unwrap_or(true);
+        if target_is_proxy {
+            return self.proxy_sync_get_recv(*t, key, recv);
+        }
+        match self.vm_get_with_receiver(target, key.clone(), recv)? {
+            crate::vm::ops_classes::PropOutcome::Value(v) => Ok(v),
+            crate::vm::ops_classes::PropOutcome::Getter(..) => {
+                Err("TypeError: Proxy forwarded getter requires a suspended VM continuation".into())
+            }
+        }
+    }
+
     /// Borrowed-receiver/key `GetProp`. Identical semantics to
     /// [`Self::vm_get_prop`]; see the comment there for the guard order.
     pub(crate) fn vm_get_prop_ref(&mut self, obj: &Value, key: &Value) -> Result<Value, String> {
@@ -4648,14 +4716,19 @@ impl Interpreter {
                             // object-literal accessor records nothing and is
                             // enumerable, and `Object.defineProperty` records
                             // its descriptor's flags.
+                            // Borrowed key: the descriptor side table answers
+                            // the same `(object, key)` pair without building a
+                            // temporary `String` on every accessor descriptor
+                            // read, and a proven absence is answered from its
+                            // negative memo.
                             let enumerable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.1)
                                 .unwrap_or(true);
                             let configurable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.2)
                                 .unwrap_or(true);
                             let h = heap_get_mut(&mut self.heap, desc_obj)?;
@@ -4686,7 +4759,7 @@ impl Interpreter {
                         );
                         let attrs = self
                             .property_attrs
-                            .get(&(o.0, n.clone()))
+                            .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                             .copied()
                             .unwrap_or(if is_standard_global_builtin {
                                 (true, false, true)
@@ -5374,7 +5447,7 @@ impl Interpreter {
             }
             let enumerable = self
                 .property_attrs
-                .get(&(o.0, name.clone()))
+                .get(&crate::vm::fast_hash::attr_key(o.0, &name))
                 .map(|a| a.1)
                 .unwrap_or(true);
             if enumerable || !enumerable_only {
