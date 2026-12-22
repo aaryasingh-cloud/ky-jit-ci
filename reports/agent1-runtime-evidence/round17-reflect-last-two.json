@@ -1,0 +1,122 @@
+[
+  {
+    "file": "test/built-ins/Reflect/set/receiver-is-not-object.js",
+    "scenario": "default",
+    "source_sha256": "1567aa1f689d028b31de6bae8b3d0f99c629eb31a7736f6e7af89a149bfac778",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "3c18dbb4f348413213e2af8454b7ca93ec45fe60b22bdeb16c0eb68354a155af",
+    "original_offset": 6140,
+    "original_length": 1348,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 32.47,
+      "tier_evidence": {
+        "enter": [
+          "vm"
+        ],
+        "done": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "c27e0afb973a1de0f7c91f3d22db056096232f023bfc227f5407be9d0cec6e0f",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "8e45dacd6bf4c4dbb4d8c2069410e7a59050113a988f57e51c27056519bb0431",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 64.42,
+      "tier_evidence": {
+        "enter": [
+          "vm"
+        ],
+        "done": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "8e45dacd6bf4c4dbb4d8c2069410e7a59050113a988f57e51c27056519bb0431",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_99910eeac2b357a9425a27b5\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "original_and_completion_witness_agree"
+  },
+  {
+    "file": "test/built-ins/Reflect/set/receiver-is-not-object.js",
+    "scenario": "strict mode",
+    "source_sha256": "1567aa1f689d028b31de6bae8b3d0f99c629eb31a7736f6e7af89a149bfac778",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "3f4f138cb240db6904c9fbbb8103a50ed43332e8de7d75630b66d7052111337b",
+    "original_offset": 6154,
+    "original_length": 1348,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 32.35,
+      "tier_evidence": {
+        "enter": [
+          "vm"
+        ],
+        "done": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "e64ca407b7aa7c76493daba2e15a8985ae86a7c63572b243ef1b3efedf2af079",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "7a2f74223f8736531d5c809c17eddd81b147ed3285042de903ef08122e2e6ea4",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 32.37,
+      "tier_evidence": {
+        "enter": [
+          "vm"
+        ],
+        "done": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "7a2f74223f8736531d5c809c17eddd81b147ed3285042de903ef08122e2e6ea4",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_43fd7a60b6184f4f47ce5ab3\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "original_and_completion_witness_agree"
+  }
+]

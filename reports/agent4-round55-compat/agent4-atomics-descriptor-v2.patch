@@ -1,0 +1,85 @@
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -691,7 +691,7 @@
+                     if self.temporal_builtin_deleted.contains(&(method.clone(),n.clone())) {
+                         // A deleted own function name/length exposes the
+                         // inherited Function.prototype defaults.
+-                        if method.starts_with("Reflect.")||object_function_metadata(method){
++                        if method.starts_with("Reflect.")||method.starts_with("Atomics.")||object_function_metadata(method){
+                             if n=="name"{return Ok(Value::String(String::new()));}
+                             if n=="length"{return Ok(Value::Int(0));}
+                         }
+@@ -1249,7 +1249,7 @@
+                 if self.cur_strict(){return Err("TypeError: read-only intrinsic property".into());}
+                 return Ok(false);
+             }
+-            if ((method.starts_with("Reflect.") && builtin_fn_length(method).is_some())||object_function_metadata(method)) &&
++            if (((method.starts_with("Reflect.") || method.starts_with("Atomics.")) && builtin_fn_length(method).is_some())||object_function_metadata(method)) &&
+                 matches!(n.as_str(),"name"|"length") &&
+                 !self.temporal_builtin_deleted.contains(&(method.clone(),n)){
+                 if self.cur_strict(){return Err("TypeError: read-only intrinsic property".into());}
+@@ -1764,6 +1764,7 @@
+             if method=="Date"&&matches!(&key,PropKey::Name(n) if n=="prototype"){return Ok(false);}
+             if crate::vm::helpers::is_typed_array_name(method)&&matches!(&key,PropKey::Name(n) if n=="BYTES_PER_ELEMENT"){return Ok(false);}
+             if crate::runtime::temporal::function_metadata(method).is_some() || collection_function_metadata(method).is_some() ||
++                (method.starts_with("Atomics.") && builtin_fn_length(method).is_some()) ||
+                 (method.starts_with("Reflect.") && builtin_fn_length(method).is_some()) ||object_function_metadata(method) {
+                 if let PropKey::Name(n)=&key {
+                     if matches!(n.as_str(),"name"|"length") {
+@@ -2147,7 +2148,7 @@
+                         crate::runtime::temporal::function_metadata(method)
+                         .or_else(||collection_function_metadata(method))
+                         .or_else(|| {
+-                            if !method.starts_with("Object.") && !method.starts_with("Reflect.") && method!="Object" && !matches!(method.as_str(),"Proxy"|"Proxy.revocable") {return None;}
++                            if !method.starts_with("Object.") && !method.starts_with("Reflect.") && !method.starts_with("Atomics.") && method!="Object" && !matches!(method.as_str(),"Proxy"|"Proxy.revocable") {return None;}
+                             Some((builtin_fn_name(method)?,builtin_fn_length(method)? as u32))
+                         })
+                     {
+@@ -2909,7 +2910,9 @@
+             keys.extend(["apply","construct","defineProperty","deleteProperty","get","getOwnPropertyDescriptor","getPrototypeOf","has","isExtensible","ownKeys","preventExtensions","set","setPrototypeOf"].into_iter().map(|s|Value::String(s.into())));
+             keys.push(Value::Symbol(crate::runtime::symbol::well_known_symbol("toStringTag").unwrap()));
+         }else if let Value::BuiltinMethod{method,..}=&target{
+-            if !method.starts_with("Reflect."){return Err("TypeError: Reflect.ownKeys exotic target requires dispatch".into());}
++            if !method.starts_with("Reflect.") && !method.starts_with("Atomics.") {
++                return Err("TypeError: Reflect.ownKeys exotic target requires dispatch".into());
++            }
+             keys.extend(["length","name"].into_iter().filter(|k|!self.temporal_builtin_deleted.contains(&(method.clone(),(*k).into()))).map(|k|Value::String(k.into())));
+         }else{return Err("TypeError: Reflect.ownKeys exotic target requires dispatch".into());}
+         self.vm_array_from_values(keys)
+@@ -2939,6 +2942,14 @@
+             Value::Null | Value::Undefined => {
+                 return Err(format!("TypeError: Object.getOwnPropertyNames of {obj:?}"))
+             }
++            Value::BuiltinMethod{method,..} if method.starts_with("Atomics.")
++                && builtin_fn_length(method).is_some()=>{
++                // Built-in functions expose nonenumerable own length and name.
++                // Deletion is reflected by the canonical native-function tombstones.
++                names.extend(["length","name"].iter()
++                    .filter(|k|!self.temporal_builtin_deleted.contains(&(method.clone(),(**k).into())))
++                    .map(|k|(*k).to_string()));
++            }
+             _ => {} // primitives: empty list
+         }
+         if let Value::Object(o) = &obj {
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4512,6 +4512,8 @@
+                     !matches!(&obj,Value::BuiltinMethod{method,..} if
+                         crate::runtime::temporal::function_metadata(method).is_some() ||
+                         crate::vm::ops_objects::collection_function_metadata(method).is_some() ||
++                        (method.starts_with("Atomics.") &&
++                         crate::vm::ops_objects::builtin_fn_length(method).is_some()) ||
+                         matches!(method.as_str(),"Reflect"|"Proxy"|"Proxy.revocable"|"Array"|"Date") ||
+                         crate::vm::helpers::is_typed_array_name(method) || method=="TypedArray" ||
+                         ((method.starts_with("Object.") || method=="Object" || method.starts_with("Reflect.")) &&
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -5468,6 +5468,8 @@
+         self.shape_transition_add(ao,&tag,Value::String("Atomics".into()))?;
+         self.property_attrs.insert((ao.0,tag),(false,false,true));
+         set_value(self,"Atomics",atomics)?;
++        // The global is writable and configurable but never enumerable.
++        self.property_attrs.insert((genv.0,"Atomics".into()),(true,false,true));
+         // Math and JSON use the same ordinary namespace representation as
+         // Reflect. Keep existing native implementations and descriptors.
+         for (name,methods,constants) in [

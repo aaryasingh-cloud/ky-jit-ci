@@ -1,0 +1,74 @@
+--- a/src/vm/ops_classes.rs
++++ b/src/vm/ops_classes.rs
+@@ -424,8 +424,13 @@
+         }
+         if matches!(method,"Number"|"Boolean"|"String"){
+             let primitive=match method{"Number"=>Value::Int(0),"Boolean"=>Value::Bool(false),_=>Value::String(String::new())};
+-            let mut keys=vec!["«prim»".into(),"valueOf".into(),"toString".into()];
++            // Every native primitive wrapper prototype has an own
++            // non-enumerable, writable/configurable `constructor` value.
++            // Keep `«prim»` first: the internal Number/String/Boolean brand
++            // conversion reads that slot by index.
++            let mut keys=vec!["«prim»".into(),"constructor".into(),"valueOf".into(),"toString".into()];
+             let mut vals=vec![primitive,
++                Value::BuiltinMethod{receiver:Box::new(Value::Null),method:method.into()},
+                 Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{method}.valueOf")},
+                 Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{method}.toString")}];
+             if method=="String"{
+@@ -494,30 +499,34 @@
+             self.builtin_protos.insert(method.into(),p);
+             return p;
+         }
+-        // Spec §20.5.3/§20.5.4: every native error prototype carries its own
+-        // `name` (the constructor name) and `message` (""), both writable,
+-        // NON-enumerable and configurable. Instances without a message
+-        // argument read `""` from here, and `e.name` resolves per-level
+-        // (`TypeError.prototype.name === "TypeError"`).
++        // Error.prototype owns `constructor`, `name`, `message`, `toString`;
++        // subclasses own constructor/name/message and inherit toString from
++        // Error.prototype. Use the SAME canonical object allocation and
++        // ordinary property descriptors as all other prototypes. The old
++        // temporary prototype `obj` did not link the returned `named` object,
++        // breaking the real prototype chain for native error subclasses.
+         if is_err {
+-            let shape = self.heap.create_shape(
+-                format!("{method}Prototype"),
+-                vec!["name".into(), "message".into()],
+-                vec![crate::vm::helpers::dynamic_field_type(); 2],
+-                0,
+-                crate::vm::helpers::object_elem_kind(),
+-            );
+-            let named = self.heap.allocate(shape, 2);
+-            {
+-                let h = self.heap.get_mut(named);
+-                h.fields[0] = Value::String(method.to_string());
+-                h.fields[1] = Value::String(String::new());
++            let mut keys=vec!["constructor".to_string(),"name".into(),"message".into()];
++            let mut values=vec![
++                Value::BuiltinMethod{receiver:Box::new(Value::Null),method:method.into()},
++                Value::String(method.into()),Value::String(String::new()),
++            ];
++            if method=="Error" {
++                keys.push("toString".into());
++                values.push(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Error.toString".into()});
++            }
++            let shape=self.heap.create_shape(format!("{method}Prototype"),keys.clone(),
++                vec![crate::vm::helpers::dynamic_field_type();values.len()],0,
++                crate::vm::helpers::object_elem_kind());
++            let named=self.heap.allocate(shape,values.len());
++            let parent=if method=="Error"{self.object_prototype()}else{self.builtin_proto_for("Error")};
++            let h=self.heap.get_mut(named);
++            h.fields=values;
++            set_proto_link(h,Some(parent));
++            self.builtin_protos.insert(method.into(),named);
++            for key in keys {
++                self.property_attrs.insert((named.0,key),(true,false,true));
+             }
+-            self.builtin_protos.insert(method.to_string(), named);
+-            self.property_attrs
+-                .insert((named.0, "name".to_string()), (true, false, true));
+-            self.property_attrs
+-                .insert((named.0, "message".to_string()), (true, false, true));
+             return named;
+         }
+         obj

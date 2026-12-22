@@ -1,0 +1,71 @@
+--- a/src/runtime/regexp_protocol.rs
++++ b/src/runtime/regexp_protocol.rs
+@@ -132,3 +132,45 @@
+    assert_eq!(escape_regexp_source(r"\/"),r"\/");
+  }
+ }
++
++use crate::runtime::regexp::{Match,Regex};
++pub struct ExecPlan {
++    pub matched: Option<Match>,
++    pub last_index_write: Option<usize>,
++}
++#[derive(Default)]
++pub struct ExecScratch {
++    units: Vec<u32>,
++    captures: Vec<Option<(usize, usize)>>,
++}
++
++pub fn plan_utf16_exec(
++    rx: &Regex,
++    subject: &[u16],
++    last_index: u64,
++    advance: bool,
++    scratch: &mut ExecScratch,
++) -> Result<ExecPlan, String> {
++    let writes = rx.flags.global || rx.flags.sticky;
++    let start = if advance && writes { last_index } else { 0 };
++    let matched = if start > subject.len() as u64 {
++        None
++    } else {
++        rx.find_utf16_into(
++            subject,
++            start as usize,
++            rx.flags.sticky,
++            &mut scratch.units,
++            &mut scratch.captures,
++        )?
++    };
++    let last_index_write = if writes {
++        Some(matched.as_ref().map_or(0, |m| m.end))
++    } else {
++        None
++    };
++    Ok(ExecPlan {
++        matched,
++        last_index_write,
++    })
++}
+--- a/src/reference/interpreter.rs
++++ b/src/reference/interpreter.rs
+@@ -5290,16 +5290,10 @@
+     fn regexp_exec_units(&mut self,re:&Value,u:&[u16],advance:bool,materialize:bool)->Result<Option<Value>,String>{
+         let (pat,fl,li)=self.regex_parts(re)?;
+         let rx=self.compiled_regexp(&pat,&fl)?;
+-        let sticky=fl.contains('y');let global=fl.contains('g');
+-        let start=if advance&&(global||sticky){li}else{0};
+-        let mut units_buf=Vec::<u32>::new();
+-        let mut caps_buf=Vec::<Option<(usize,usize)>>::new();
+-        let matched=rx.find_utf16_into(u,start,sticky,&mut units_buf,&mut caps_buf)?;
+-        let Some(m)=matched else{
+-            if global||sticky{self.regexp_set_last_index_fast(re,0.0)?;}
+-            return Ok(None);
+-        };
+-        if global||sticky{self.regexp_set_last_index_fast(re,m.end as f64)?;}
++        let mut scratch=crate::runtime::regexp_protocol::ExecScratch::default();
++        let plan=crate::runtime::regexp_protocol::plan_utf16_exec(&rx,u,li as u64,advance,&mut scratch)?;
++        if let Some(i)=plan.last_index_write{self.regexp_set_last_index_fast(re,i as f64)?;}
++        let Some(m)=plan.matched else{return Ok(None);};
+         self.legacy_regexp_record_units(re,u,&m);
+         if !materialize{return Ok(Some(Value::Bool(true)));}
+         let elems=m.groups.iter().map(|g|g.map(|(a,b)|Value::from_utf16_units(u[a..b].to_vec())).unwrap_or(Value::Undefined)).collect();

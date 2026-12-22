@@ -1,0 +1,209 @@
+// Compile the CURRENT in-tree GcHeap, canonical runtime, layout and allocator.
+// IR type stubs are the only substitute for building the 2000+ unit full crate.
+// No copies or reimplementations of GC/allocator/layout algorithms.
+#![allow(dead_code, unused_imports)]
+mod ir {
+    pub mod types {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        pub enum Type { JxValue, Bool, I32 }
+        impl Type {
+            pub fn is_object(&self)->bool { matches!(self, Self::JxValue) }
+        }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u16)]
+        pub enum ElemKind { PackedSmi = 0, PackedFloat64 = 1, PackedDouble = 2, PackedObject = 3,
+          HoleySmi = 4, HoleyFloat64 = 5, HoleyDouble = 6, HoleyObject = 7, Dictionary = 8 }
+    }
+    pub use types::ElemKind;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct ShapeId(pub u16);
+    #[derive(Debug, Clone, Copy)]
+    pub struct VReg(pub u32);
+    #[derive(Debug, Clone, Default)]
+    pub struct GcMap { pub roots: Vec<VReg> }
+    pub struct Shape { pub id: ShapeId, pub field_types: Vec<types::Type> }
+    pub struct Module { pub shapes: Vec<Shape> }
+    pub mod shapes {
+        use super::{ElemKind, ShapeId, types::Type};
+        pub const FIELD_SLOT_SIZE:usize=8;
+        pub fn align_up8(n:usize)->usize{(n+7)&!7}
+        pub fn is_array_shape_id(id:ShapeId)->bool{id.0==0}
+        pub fn is_reference(t:&Type)->bool{t.is_object()}
+        pub fn elem_kind_from_flags(flags:u16)->ElemKind{
+            match flags & 0xff{
+                1=>ElemKind::PackedFloat64,2=>ElemKind::PackedDouble,
+                3=>ElemKind::PackedObject,4=>ElemKind::HoleySmi,
+                5=>ElemKind::HoleyFloat64,6=>ElemKind::HoleyDouble,
+                7=>ElemKind::HoleyObject,8=>ElemKind::Dictionary,
+                _=>ElemKind::PackedSmi
+            }
+        }
+        pub fn elem_kind_holds_references(kind:ElemKind)->bool{
+            matches!(kind,ElemKind::PackedObject|ElemKind::HoleyObject|ElemKind::Dictionary)
+        }
+    }
+}
+mod ssa {
+    pub mod braun {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct ShapeId(pub u16);
+    }
+}
+mod gc {
+    #[path="/root/extraction/dataset/data/ky-jit/ir/src/gc/generational.rs"]
+    pub mod generational;
+}
+mod runtime {
+    #[path="/root/extraction/dataset/data/ky-jit/ir/src/runtime/layout.rs"]
+    pub mod layout;
+    #[path="/root/extraction/dataset/data/ky-jit/ir/src/runtime/measurements.rs"]
+    pub mod measurements;
+    #[path="/root/extraction/dataset/data/ky-jit/ir/src/runtime/value.rs"]
+    pub mod value;
+    #[path="/root/extraction/dataset/data/ky-jit/ir/src/runtime/object.rs"]
+    pub mod object;
+    #[path="/root/extraction/dataset/data/ky-jit/ir/src/runtime/property_key.rs"]
+    pub mod property_key;
+    #[path="/root/extraction/dataset/data/ky-jit/ir/src/runtime/coercion.rs"]
+    pub mod coercion;
+    #[path="/root/extraction/dataset/data/ky-jit/ir/src/runtime/number.rs"]
+    pub mod number;
+    pub mod regexp {
+        pub(crate) fn is_js_whitespace(c:char)->bool{c.is_whitespace()}
+    }
+    #[path="/root/extraction/dataset/data/ky-jit/ir/src/runtime/heap.rs"]
+    pub mod heap;
+}
+mod reference {
+    pub mod interpreter { pub use crate::runtime::value::Value; }
+}
+use runtime::heap::{Heap, ArrayKind};
+use runtime::layout::OBJECT_HEADER_SIZE;
+use gc::generational::{SlotLayout,FREE_SHAPE_ID};
+fn main(){
+    let mut heap=Heap::new();
+    let shape=heap.define_shape("Pair",&[("a",true),("b",false)]);
+    let o=heap.allocate_object(shape,&[]);
+    assert_eq!(heap.gc().object_size(o.as_ptr()),OBJECT_HEADER_SIZE+16);
+    assert_eq!(unsafe{(*o.as_ptr()).aux},2);
+    assert!(matches!(heap.gc().slot_layout(o.as_ptr()),SlotLayout::Fields{count:2}));
+    let a=heap.allocate_array(ArrayKind::PackedSmi,5);
+    assert_eq!(heap.gc().object_size(a.as_ptr()),OBJECT_HEADER_SIZE+40);
+    assert!(matches!(heap.gc().slot_layout(a.as_ptr()),SlotLayout::Elements{len:5,..}));
+    let obj_arr=heap.allocate_array(ArrayKind::PackedObject,3);
+    assert_eq!(heap.gc().object_size(obj_arr.as_ptr()),OBJECT_HEADER_SIZE+24);
+    let latin=heap.allocate_string(13,true);
+    assert_eq!(heap.gc().object_size(latin.as_ptr()),OBJECT_HEADER_SIZE+16);
+    let utf16=heap.allocate_string(13,false);
+    assert_eq!(heap.gc().object_size(utf16.as_ptr()),OBJECT_HEADER_SIZE+32);
+    // Exercise the actual copying collector through the patched allocator.
+    // A moving root and its child must both be forwarded, without tracing
+    // padded bytes beyond the logical payload.
+    {
+        let mut moving=Heap::with_config(gc::generational::GcConfig {
+            nursery_size: 1<<16, old_gen_size: 1<<20,
+            allocation_threshold: 0, major_threshold: 0, ..Default::default()
+        });
+        let node=moving.define_shape("Node", &[("next",true)]);
+        let parent=moving.allocate_object(node,&[]);
+        let child=moving.allocate_object(node,&[]);
+        moving.gc_mut().store_field(parent.as_ptr(),0,child.as_ptr());
+        moving.gc_mut().add_root(parent.as_ptr());
+        moving.gc_mut().collect_nursery();
+        let new_parent=moving.gc().roots()[0];
+        let new_child=moving.gc().load_field(new_parent,0);
+        assert!(!new_parent.is_null()&&!new_child.is_null());
+        assert!(moving.gc().is_heap_object(new_parent));
+        assert!(moving.gc().is_heap_object(new_child));
+        assert_eq!(moving.gc().object_size(new_parent),OBJECT_HEADER_SIZE+8);
+        assert_eq!(moving.gc().object_size(new_child),OBJECT_HEADER_SIZE+8);
+        assert_eq!(moving.gc().pause_stats().samples,1);
+        println!("NATIVE_MOVING_GC_ROOT_AND_CHILD_PASS");
+    }
+    // An old object storing a nursery pointer needs the old-to-young
+    // remembered-set barrier. Verify it through a real nursery collection.
+    {
+        let mut generational=gc::generational::GcHeap::new(gc::generational::GcConfig {
+            nursery_size:1<<16,old_gen_size:1<<20,
+            allocation_threshold:0,major_threshold:0,..Default::default()
+        });
+        let parent=generational.allocate_old(8,7,0);
+        let child=generational.allocate(0,7,0);
+        assert!(!parent.is_null()&&!child.is_null());
+        generational.add_root(parent);
+        generational.store_field(parent,0,child);
+        assert!(!generational.remembered_set.is_empty());
+        generational.collect_nursery();
+        let after=generational.load_field(parent,0);
+        assert!(!after.is_null());
+        assert!(generational.is_heap_object(after));
+        assert_eq!(generational.object_size(after),OBJECT_HEADER_SIZE);
+        println!("NATIVE_REMEMBERED_SET_PASS");
+    }
+    // Latin-1 and UTF-16 strings use a non-pointer element kind. Verify
+    // actual minor copying preserves every byte/unit and exact padded size.
+    {
+        let mut moving=Heap::with_config(gc::generational::GcConfig {
+            nursery_size:1<<16,old_gen_size:1<<20,
+            allocation_threshold:0,major_threshold:0,..Default::default()
+        });
+        let latin=moving.allocate_string(13,true);
+        let utf=moving.allocate_string(13,false);
+        let bytes:Vec<u8>=(0..13).map(|i|0x60+i as u8).collect();
+        let units:Vec<u16>=(0..13).map(|i|0x4E00+i as u16).collect();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),(latin.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE),bytes.len()
+            );
+            std::ptr::copy_nonoverlapping(
+                units.as_ptr() as *const u8,
+                (utf.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE),
+                units.len()*2
+            );
+        }
+        moving.gc_mut().add_root(latin.as_ptr());
+        moving.gc_mut().add_root(utf.as_ptr());
+        moving.collect_nursery();
+        let latin_now=moving.gc().roots()[0];
+        let utf_now=moving.gc().roots()[1];
+        assert_eq!(moving.gc().object_size(latin_now),OBJECT_HEADER_SIZE+16);
+        assert_eq!(moving.gc().object_size(utf_now),OBJECT_HEADER_SIZE+32);
+        unsafe {
+            let actual=std::slice::from_raw_parts(
+                (latin_now as *const u8).add(OBJECT_HEADER_SIZE),bytes.len());
+            assert_eq!(actual,bytes.as_slice());
+            let actual=std::slice::from_raw_parts(
+                (utf_now as *const u8).add(OBJECT_HEADER_SIZE),units.len()*2);
+            assert_eq!(actual,
+                std::slice::from_raw_parts(units.as_ptr() as *const u8,units.len()*2));
+        }
+        println!("LATIN1_UTF16_MOVING_GC_BYTES_PRESERVED");
+    }
+    let mut module=ir::Module{shapes:vec![ir::Shape{
+        id:ir::ShapeId(2), field_types:vec![ir::types::Type::I32]
+    }]};
+    heap.set_module(&module as *const ir::Module);
+    let another=heap.define_shape("Scalar",&[("a",false)]);
+    assert_eq!(another.0,2);
+    let with_module=heap.allocate_object(another,&[]);
+    assert_eq!(heap.gc().object_size(with_module.as_ptr()),OBJECT_HEADER_SIZE+8);
+    // The module's field reference contract must not silently disagree with the runtime.
+    let old_hook=std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let fail=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let wrong=heap.define_shape("Other",&[("a",true)]);
+        // Registered shape #2 is already checked; this object uses #3 and is unregistered.
+        // The mismatch test below invokes ID #2 with a mismatched field descriptor
+        // after keeping #2's module metadata unchanged.
+        let _=wrong;
+        let mut mismatch=Heap::new();
+        mismatch.set_module(&module as *const ir::Module);
+        mismatch.define_shape("X",&[("a",false)]);
+        mismatch.define_shape("Y",&[("a",true)]);
+        mismatch.allocate_object(runtime::layout::LayoutShapeId(2),&[]);
+    }));
+    std::panic::set_hook(old_hook);
+    assert!(fail.is_err());
+    assert_ne!(FREE_SHAPE_ID,0);
+    println!("NATIVE_GC_PAYLOAD_BRIDGE_PASS");
+}

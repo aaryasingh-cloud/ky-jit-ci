@@ -1,0 +1,195 @@
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -296,6 +296,8 @@
+     pub property_attrs: std::collections::HashMap<(usize, String), (bool, bool, bool)>,
+     /// Temporal built-in function deletion tracked by stable method/key identity.
+     pub temporal_builtin_deleted: std::collections::HashSet<(String,String)>,
++    /// Canonical heap-backed own properties for migrated native statics.
++    pub(crate) native_static_objects: std::collections::HashMap<String,ObjectRef>,
+     /// Properties deleted from an object that the builtin-method fast path
+     /// (`builtin_method_for`) would otherwise re-serve — e.g.
+     /// `delete Array.prototype[Symbol.iterator]`. Keyed by the object's heap
+@@ -359,6 +361,7 @@
+             uncaught: None,
+             property_attrs: std::collections::HashMap::new(),
+             temporal_builtin_deleted: std::collections::HashSet::new(),
++            native_static_objects: std::collections::HashMap::new(),
+             deleted_builtin_props: std::collections::HashSet::new(),
+             suspended_gens: std::collections::HashMap::new(),
+             gen_run: None,
+--- a/src/vm/helpers.rs
++++ b/src/vm/helpers.rs
+@@ -1302,6 +1302,7 @@
+     push_opt_value_roots(interp.global_env.as_ref(), &mut roots);
+     push_opt_value_roots(interp.uncaught.as_ref(), &mut roots);
+     roots.extend(interp.builtin_protos.values().copied());
++    roots.extend(interp.native_static_objects.values().copied());
+     if let Ok(reg) = wrapper_prims().lock() {
+         for v in reg.values() {
+             push_value_roots(v, &mut roots);
+@@ -1509,6 +1510,7 @@
+         remap_ref_mut(r, remap);
+     }
+ 
++    for r in interp.native_static_objects.values_mut(){remap_ref_mut(r,remap);}
+     // Per-object metadata keyed by heap index moves with its object; an entry
+     // whose object died describes nothing and is dropped.
+     let attrs = std::mem::take(&mut interp.property_attrs);
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -442,8 +442,29 @@
+     /// Arrays: integer index reads the backing store, "length" reads the
+     /// length; holes and OOB fall through to the prototype chain. Strings:
+     /// integer index reads a code unit, "length" the UTF-16 length.
++    pub(crate) fn temporal_static_key(method:&str,key:&str)->bool{
++        crate::vm::ops_classes::is_constructible_builtin(method) && method.starts_with("Temporal.") &&
++        (matches!(key,"from"|"compare") || (method=="Temporal.Instant" && matches!(key,"fromEpochMilliseconds"|"fromEpochNanoseconds")))
++    }
++    pub(crate) fn native_static_storage(&mut self,obj:&Value,key:&PropKey)->Result<Option<ObjectRef>,String>{
++        let Value::BuiltinMethod{method,..}=obj else{return Ok(None);};
++        let PropKey::Name(key)=key else{return Ok(None);};
++        if !Self::temporal_static_key(method,key){return Ok(None);}
++        if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
++        let names=["from","compare","fromEpochMilliseconds","fromEpochNanoseconds"].into_iter()
++            .filter(|k|Self::temporal_static_key(method,k)).map(str::to_owned).collect::<Vec<_>>();
++        let shape=self.heap.create_shape("Object".into(),names.clone(),vec![crate::vm::helpers::dynamic_field_type();names.len()],0,crate::ir::types::ElemKind::PackedObject);
++        let o=self.heap.try_allocate(shape,names.len())?;
++        for (i,k) in names.iter().enumerate(){
++            heap_get_mut(&mut self.heap,o)?.fields[i]=Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{method}.{k}")};
++            self.property_attrs.insert((o.0,k.clone()),(true,false,true));
++        }
++        self.native_static_objects.insert(method.clone(),o);
++        Ok(Some(o))
++    }
+     pub fn vm_get_prop(&mut self, obj: Value, key: Value) -> Result<Value, String> {
+         let key = prop_key(&key)?;
++        if let Some(o)=self.native_static_storage(&obj,&key)?{return self.get_prop_object(o,&key);}
+         match &obj {
+             Value::Object(o) => self.get_prop_object(*o, &key),
+             Value::Utf16String(units)=>match &key{
+@@ -1063,6 +1084,7 @@
+     /// on null/undefined receivers.
+     pub fn vm_set_prop(&mut self, obj: Value, key: Value, val: Value) -> Result<bool, String> {
+         let key = prop_key(&key)?;
++        if let Some(o)=self.native_static_storage(&obj,&key)?{return self.set_prop_object(o,&key,val);}
+         if let Value::BuiltinMethod{method,..}=&obj{
+             let n=crate::vm::helpers::prop_key_name(&key);
+             if method.starts_with("Reflect.") && builtin_fn_length(method).is_some() &&
+@@ -1565,6 +1587,7 @@
+ 
+     pub fn vm_del_prop(&mut self, obj: Value, key: Value) -> Result<bool, String> {
+         let key = prop_key(&key)?;
++        if let Some(o)=self.native_static_storage(&obj,&key)?{return self.vm_del_prop(Value::Object(o),crate::vm::ops_classes::key_value(&key));}
+         if let Value::BuiltinMethod{method,..}=&obj {
+             if crate::runtime::temporal::function_metadata(method).is_some() || collection_function_metadata(method).is_some() ||
+                 (method.starts_with("Reflect.") && builtin_fn_length(method).is_some()) {
+@@ -1699,6 +1722,7 @@
+     /// `has_prop rd, ro, rk` — the `in` operator: own + prototype chain.
+     pub fn vm_has_prop(&mut self, obj: Value, key: Value) -> Result<bool, String> {
+         let key = prop_key(&key)?;
++        if let Some(o)=self.native_static_storage(&obj,&key)?{return self.vm_has_prop(Value::Object(o),crate::vm::ops_classes::key_value(&key));}
+         // An array-index key is the canonical string key for ordinary
+         // objects (`1 in {1: 1}` → true), and a string that is a canonical
+         // array index reads an array's backing store.
+@@ -1841,6 +1865,9 @@
+         prop: Value,
+     ) -> Result<Value, String> {
+         let key = prop_key(&prop)?;
++        if let Some(o)=self.native_static_storage(&obj,&key)?{
++            return self.vm_object_get_own_property_descriptor(Value::Object(o),crate::vm::ops_classes::key_value(&key));
++        }
+         // An array-index key is the canonical string key for ordinary
+         // objects (`Object.getOwnPropertyDescriptor(o, 1)` describes "1").
+         let key = PropKey::Name(crate::vm::helpers::prop_key_name(&key));
+--- a/src/vm/ops_classes.rs
++++ b/src/vm/ops_classes.rs
+@@ -824,6 +824,9 @@
+     /// (the caller — the GetProp instruction — performs the call).
+     pub fn vm_get_prop_or_accessor(&mut self, obj: Value, key: Value) -> Result<PropOutcome, String> {
+         let key = prop_key(&key)?;
++        if let Some(o)=self.native_static_storage(&obj,&key)?{
++            return self.get_prop_or_accessor_object(o,&key,obj);
++        }
+         match &obj {
+             Value::Object(o) => self.get_prop_or_accessor_object(*o, &key, obj.clone()),
+             other => {
+@@ -843,6 +846,9 @@
+ 
+     pub(crate) fn vm_get_with_receiver(&mut self,target:Value,key:Value,receiver:Value)->Result<PropOutcome,String>{
+         let key=prop_key(&key)?;
++        if let Some(o)=self.native_static_storage(&target,&key)?{
++            return self.get_prop_or_accessor_object(o,&key,receiver);
++        }
+         match target{
+             Value::Object(o)=>self.get_prop_or_accessor_object(o,&key,receiver),
+             v=>Ok(PropOutcome::Value(self.vm_get_prop(v,key_value(&key))?)),
+@@ -1024,7 +1030,7 @@
+                         ));
+                     }
+                     if let Some(parent)=self.vm_class_builtin_parent(cur)?{
+-                        return self.vm_get_prop(parent,key_value(key)).map(PropOutcome::Value);
++                        return self.vm_get_with_receiver(parent,key_value(key),recv.clone());
+                     }
+                     return Ok(PropOutcome::Value(Value::Undefined));
+                 }
+@@ -1199,6 +1205,13 @@
+             Value::Null | Value::Undefined => Err(format!(
+                 "TypeError: set_prop of {obj:?}: cannot set property of null/undefined"
+             )),
++            Value::BuiltinMethod{..} if self.native_static_storage(&obj,&key)?.is_some()=>{
++                let o=self.native_static_storage(&obj,&key)?.unwrap();
++                match self.vm_set_prop_or_accessor(Value::Object(o),key_value(&key),val)?{
++                    SetOutcome::Setter(f,_,v)=>Ok(SetOutcome::Setter(f,obj,v)),
++                    done=>Ok(done),
++                }
++            }
+             Value::BuiltinMethod{ref method,..} if method.starts_with("Reflect.")=>{
+                 Ok(SetOutcome::Done(self.vm_set_prop(obj,key_value(&key),val)?))
+             }
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4082,7 +4082,8 @@
+                     _ => return Err("TypeError: Object.defineProperty requires 3 arguments".into()),
+                 };
+                 if !self.reflect_object(&obj){return Err("TypeError: Object.defineProperty target must be object".into());}
+-                let shared=self.vm_is_proxy(&obj)||matches!(&obj,Value::Object(o) if
++                let native_static=matches!(&obj,Value::BuiltinMethod{method,..} if method.starts_with("Temporal.") && crate::vm::ops_classes::is_constructible_builtin(method));
++                let shared=native_static||self.vm_is_proxy(&obj)||matches!(&obj,Value::Object(o) if
+                     !self.builtin_protos.values().any(|p|p==o) &&
+                     heap_get(&self.heap,*o).ok().and_then(|h|self.heap.get_shape(h.shape_id)).is_some_and(|sh|
+                         sh.name=="Array"||sh.name=="Object"||sh.name=="StringObj"||sh.name=="PropertyDescriptor"||
+@@ -5158,8 +5159,11 @@
+             let proposed=self.normalized_descriptor_object(&desc)?;
+             return self.proxy_descriptor_start(module,target,key,proposed,false);
+         }
+-        let Value::Object(o)=target else{return Err("TypeError: exotic descriptor target".into());};
+-        let name=crate::vm::helpers::prop_key_name(&crate::vm::helpers::prop_key(&key)?);
++        let pk=crate::vm::helpers::prop_key(&key)?;
++        let o=if let Some(o)=self.native_static_storage(&target,&pk)?{o}else{
++            let Value::Object(o)=target else{return Err("TypeError: exotic descriptor target".into());};o
++        };
++        let name=crate::vm::helpers::prop_key_name(&pk);
+         match self.vm_apply_normalized_descriptor(o,&name,&desc)?{
+             Some(b)=>Ok(BuiltinOutcome::Direct(Value::Bool(b))),
+             None=>Err("TypeError: exotic descriptor target requires dispatch".into()),
+@@ -5742,7 +5746,8 @@
+             }
+             "Reflect.deleteProperty"=>{
+                 let key=to_prop_key(arg(1))?;
+-                if !matches!(target,Value::Object(_)) && !matches!(&target,Value::BuiltinMethod{method,..} if method.starts_with("Reflect.")){
++                let static_target=self.native_static_storage(&target,&prop_key(&key)?)?.is_some();
++                if !static_target && !matches!(target,Value::Object(_)) && !matches!(&target,Value::BuiltinMethod{method,..} if method.starts_with("Reflect.")){
+                     return Err("TypeError: intrinsic delete requires dispatch".into());
+                 }
+                 direct(Value::Bool(self.vm_del_prop(target,key)?))
+@@ -5807,7 +5812,9 @@
+                 if self.vm_is_proxy(&recv){
+                     return self.reflect_suboperation(module,ReflectContinuation::ProxyReceiverSet{receiver:recv.clone(),key:key.clone(),value:val},"Reflect.getOwnPropertyDescriptor",vec![recv,key]);
+                 }
+-                let Value::Object(o)=recv else{return direct(Value::Bool(false));};
++                let o=if let Some(o)=self.native_static_storage(&recv,&prop_key(&key)?)?{o}else{
++                    let Value::Object(o)=recv else{return direct(Value::Bool(false));};o
++                };
+                 if bigint_digits(&self.heap,&Value::Object(o)).is_some(){return direct(Value::Bool(false));}
+                 let existing=self.vm_object_get_own_property_descriptor(Value::Object(o),key)?;
+                 let d=if matches!(existing,Value::Undefined){

@@ -1,0 +1,857 @@
+{
+ "arguments-object": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/arguments-object",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 263,
+  "skipped": 60,
+  "run": 203,
+  "passed": 184,
+  "failed": 19,
+  "overall_pct": 90.64,
+  "overall_incl_skips_pct": 69.96,
+  "positive": {
+   "run": 202,
+   "passed": 183,
+   "pct": 90.59
+  },
+  "negative": {
+   "run": 1,
+   "passed": 1,
+   "pct": 100.0
+  },
+  "time_s": 0.4,
+  "categories": {
+   "fallback": 18,
+   "runtime": 1
+  }
+ },
+ "asi": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/asi",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 102,
+  "skipped": 0,
+  "run": 102,
+  "passed": 90,
+  "failed": 12,
+  "overall_pct": 88.24,
+  "overall_incl_skips_pct": 88.24,
+  "positive": {
+   "run": 67,
+   "passed": 55,
+   "pct": 82.09
+  },
+  "negative": {
+   "run": 35,
+   "passed": 35,
+   "pct": 100.0
+  },
+  "time_s": 0.1,
+  "categories": {
+   "parse": 8,
+   "fallback": 4
+  }
+ },
+ "block-scope": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/block-scope",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 145,
+  "skipped": 0,
+  "run": 145,
+  "passed": 137,
+  "failed": 8,
+  "overall_pct": 94.48,
+  "overall_incl_skips_pct": 94.48,
+  "positive": {
+   "run": 43,
+   "passed": 35,
+   "pct": 81.4
+  },
+  "negative": {
+   "run": 102,
+   "passed": 102,
+   "pct": 100.0
+  },
+  "time_s": 0.2,
+  "categories": {
+   "parse": 5,
+   "fallback": 3
+  }
+ },
+ "comments": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/comments",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 52,
+  "skipped": 23,
+  "run": 29,
+  "passed": 21,
+  "failed": 8,
+  "overall_pct": 72.41,
+  "overall_incl_skips_pct": 40.38,
+  "positive": {
+   "run": 21,
+   "passed": 13,
+   "pct": 61.9
+  },
+  "negative": {
+   "run": 8,
+   "passed": 8,
+   "pct": 100.0
+  },
+  "time_s": 0.1,
+  "categories": {
+   "fallback": 4,
+   "runtime": 2,
+   "parse": 2
+  }
+ },
+ "computed-property-names": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/computed-property-names",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 48,
+  "skipped": 0,
+  "run": 48,
+  "passed": 37,
+  "failed": 11,
+  "overall_pct": 77.08,
+  "overall_incl_skips_pct": 77.08,
+  "positive": {
+   "run": 48,
+   "passed": 37,
+   "pct": 77.08
+  },
+  "negative": {
+   "run": 0,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "time_s": 0.1,
+  "categories": {
+   "fallback": 11
+  }
+ },
+ "destructuring": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/destructuring",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 19,
+  "skipped": 0,
+  "run": 19,
+  "passed": 16,
+  "failed": 3,
+  "overall_pct": 84.21,
+  "overall_incl_skips_pct": 84.21,
+  "positive": {
+   "run": 19,
+   "passed": 16,
+   "pct": 84.21
+  },
+  "negative": {
+   "run": 0,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "time_s": 0.0,
+  "categories": {
+   "fallback": 2,
+   "runtime": 1
+  }
+ },
+ "directive-prologue": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/directive-prologue",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 62,
+  "skipped": 5,
+  "run": 57,
+  "passed": 38,
+  "failed": 19,
+  "overall_pct": 66.67,
+  "overall_incl_skips_pct": 61.29,
+  "positive": {
+   "run": 51,
+   "passed": 32,
+   "pct": 62.75
+  },
+  "negative": {
+   "run": 6,
+   "passed": 6,
+   "pct": 100.0
+  },
+  "time_s": 0.1,
+  "categories": {
+   "fallback": 14,
+   "runtime": 5
+  }
+ },
+ "eval-code": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/eval-code",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 347,
+  "skipped": 52,
+  "run": 295,
+  "passed": 84,
+  "failed": 211,
+  "overall_pct": 28.47,
+  "overall_incl_skips_pct": 24.21,
+  "positive": {
+   "run": 292,
+   "passed": 84,
+   "pct": 28.77
+  },
+  "negative": {
+   "run": 3,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "time_s": 0.4,
+  "categories": {
+   "runtime": 163,
+   "fallback": 45,
+   "negative-no-error": 3
+  }
+ },
+ "export": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/export",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 3,
+  "skipped": 3,
+  "run": 0,
+  "passed": 0,
+  "failed": 0,
+  "overall_pct": 0.0,
+  "overall_incl_skips_pct": 0.0,
+  "positive": {
+   "run": 0,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "negative": {
+   "run": 0,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "time_s": 0.0,
+  "categories": {}
+ },
+ "expressions": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/expressions",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 11218,
+  "skipped": 2245,
+  "run": 8973,
+  "passed": 6230,
+  "failed": 2743,
+  "overall_pct": 69.43,
+  "overall_incl_skips_pct": 55.54,
+  "positive": {
+   "run": 6950,
+   "passed": 4207,
+   "pct": 60.53
+  },
+  "negative": {
+   "run": 2023,
+   "passed": 2023,
+   "pct": 100.0
+  },
+  "time_s": 19.6,
+  "categories": {
+   "fallback": 2343,
+   "runtime": 314,
+   "timeout": 2,
+   "parse": 84
+  }
+ },
+ "function-code": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/function-code",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 217,
+  "skipped": 0,
+  "run": 217,
+  "passed": 157,
+  "failed": 60,
+  "overall_pct": 72.35,
+  "overall_incl_skips_pct": 72.35,
+  "positive": {
+   "run": 217,
+   "passed": 157,
+   "pct": 72.35
+  },
+  "negative": {
+   "run": 0,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "time_s": 0.3,
+  "categories": {
+   "fallback": 41,
+   "runtime": 19
+  }
+ },
+ "future-reserved-words": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/future-reserved-words",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 55,
+  "skipped": 0,
+  "run": 55,
+  "passed": 55,
+  "failed": 0,
+  "overall_pct": 100.0,
+  "overall_incl_skips_pct": 100.0,
+  "positive": {
+   "run": 29,
+   "passed": 29,
+   "pct": 100.0
+  },
+  "negative": {
+   "run": 26,
+   "passed": 26,
+   "pct": 100.0
+  },
+  "time_s": 0.1,
+  "categories": {}
+ },
+ "global-code": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/global-code",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 42,
+  "skipped": 0,
+  "run": 42,
+  "passed": 22,
+  "failed": 20,
+  "overall_pct": 52.38,
+  "overall_incl_skips_pct": 52.38,
+  "positive": {
+   "run": 27,
+   "passed": 8,
+   "pct": 29.63
+  },
+  "negative": {
+   "run": 15,
+   "passed": 14,
+   "pct": 93.33
+  },
+  "time_s": 0.1,
+  "categories": {
+   "runtime": 11,
+   "fallback": 8,
+   "negative-no-error": 1
+  }
+ },
+ "identifier-resolution": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/identifier-resolution",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 14,
+  "skipped": 0,
+  "run": 14,
+  "passed": 12,
+  "failed": 2,
+  "overall_pct": 85.71,
+  "overall_incl_skips_pct": 85.71,
+  "positive": {
+   "run": 12,
+   "passed": 11,
+   "pct": 91.67
+  },
+  "negative": {
+   "run": 2,
+   "passed": 1,
+   "pct": 50.0
+  },
+  "time_s": 0.0,
+  "categories": {
+   "fallback": 1,
+   "negative-no-error": 1
+  }
+ },
+ "identifiers": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/identifiers",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 268,
+  "skipped": 0,
+  "run": 268,
+  "passed": 204,
+  "failed": 64,
+  "overall_pct": 76.12,
+  "overall_incl_skips_pct": 76.12,
+  "positive": {
+   "run": 152,
+   "passed": 88,
+   "pct": 57.89
+  },
+  "negative": {
+   "run": 116,
+   "passed": 116,
+   "pct": 100.0
+  },
+  "time_s": 0.4,
+  "categories": {
+   "parse": 64
+  }
+ },
+ "import": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/import",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 191,
+  "skipped": 123,
+  "run": 68,
+  "passed": 30,
+  "failed": 38,
+  "overall_pct": 44.12,
+  "overall_incl_skips_pct": 15.71,
+  "positive": {
+   "run": 62,
+   "passed": 24,
+   "pct": 38.71
+  },
+  "negative": {
+   "run": 6,
+   "passed": 6,
+   "pct": 100.0
+  },
+  "time_s": 0.2,
+  "categories": {
+   "runtime": 32,
+   "parse": 2,
+   "fallback": 4
+  }
+ },
+ "keywords": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/keywords",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 25,
+  "skipped": 0,
+  "run": 25,
+  "passed": 25,
+  "failed": 0,
+  "overall_pct": 100.0,
+  "overall_incl_skips_pct": 100.0,
+  "positive": {
+   "run": 0,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "negative": {
+   "run": 25,
+   "passed": 25,
+   "pct": 100.0
+  },
+  "time_s": 0.0,
+  "categories": {}
+ },
+ "line-terminators": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/line-terminators",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 41,
+  "skipped": 0,
+  "run": 41,
+  "passed": 39,
+  "failed": 2,
+  "overall_pct": 95.12,
+  "overall_incl_skips_pct": 95.12,
+  "positive": {
+   "run": 17,
+   "passed": 17,
+   "pct": 100.0
+  },
+  "negative": {
+   "run": 24,
+   "passed": 22,
+   "pct": 91.67
+  },
+  "time_s": 0.1,
+  "categories": {
+   "negative-no-error": 2
+  }
+ },
+ "literals": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/literals",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 536,
+  "skipped": 0,
+  "run": 536,
+  "passed": 452,
+  "failed": 84,
+  "overall_pct": 84.33,
+  "overall_incl_skips_pct": 84.33,
+  "positive": {
+   "run": 215,
+   "passed": 131,
+   "pct": 60.93
+  },
+  "negative": {
+   "run": 321,
+   "passed": 321,
+   "pct": 100.0
+  },
+  "time_s": 0.8,
+  "categories": {
+   "fallback": 53,
+   "runtime": 20,
+   "parse": 11
+  }
+ },
+ "module-code": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/module-code",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 755,
+  "skipped": 598,
+  "run": 157,
+  "passed": 125,
+  "failed": 32,
+  "overall_pct": 79.62,
+  "overall_incl_skips_pct": 16.56,
+  "positive": {
+   "run": 157,
+   "passed": 125,
+   "pct": 79.62
+  },
+  "negative": {
+   "run": 0,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "time_s": 0.8,
+  "categories": {
+   "fallback": 8,
+   "parse": 5,
+   "runtime": 19
+  }
+ },
+ "punctuators": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/punctuators",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 11,
+  "skipped": 0,
+  "run": 11,
+  "passed": 11,
+  "failed": 0,
+  "overall_pct": 100.0,
+  "overall_incl_skips_pct": 100.0,
+  "positive": {
+   "run": 1,
+   "passed": 1,
+   "pct": 100.0
+  },
+  "negative": {
+   "run": 10,
+   "passed": 10,
+   "pct": 100.0
+  },
+  "time_s": 0.0,
+  "categories": {}
+ },
+ "reserved-words": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/reserved-words",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 27,
+  "skipped": 1,
+  "run": 26,
+  "passed": 26,
+  "failed": 0,
+  "overall_pct": 100.0,
+  "overall_incl_skips_pct": 96.3,
+  "positive": {
+   "run": 14,
+   "passed": 14,
+   "pct": 100.0
+  },
+  "negative": {
+   "run": 12,
+   "passed": 12,
+   "pct": 100.0
+  },
+  "time_s": 0.0,
+  "categories": {}
+ },
+ "rest-parameters": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/rest-parameters",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 11,
+  "skipped": 0,
+  "run": 11,
+  "passed": 10,
+  "failed": 1,
+  "overall_pct": 90.91,
+  "overall_incl_skips_pct": 90.91,
+  "positive": {
+   "run": 10,
+   "passed": 9,
+   "pct": 90.0
+  },
+  "negative": {
+   "run": 1,
+   "passed": 1,
+   "pct": 100.0
+  },
+  "time_s": 0.0,
+  "categories": {
+   "fallback": 1
+  }
+ },
+ "source-text": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/source-text",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 1,
+  "skipped": 0,
+  "run": 1,
+  "passed": 0,
+  "failed": 1,
+  "overall_pct": 0.0,
+  "overall_incl_skips_pct": 0.0,
+  "positive": {
+   "run": 1,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "negative": {
+   "run": 0,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "time_s": 0.0,
+  "categories": {
+   "fallback": 1
+  }
+ },
+ "statementList": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/statementList",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 80,
+  "skipped": 0,
+  "run": 80,
+  "passed": 56,
+  "failed": 24,
+  "overall_pct": 70.0,
+  "overall_incl_skips_pct": 70.0,
+  "positive": {
+   "run": 80,
+   "passed": 56,
+   "pct": 70.0
+  },
+  "negative": {
+   "run": 0,
+   "passed": 0,
+   "pct": 0.0
+  },
+  "time_s": 0.1,
+  "categories": {
+   "fallback": 8,
+   "parse": 8,
+   "runtime": 8
+  }
+ },
+ "statements": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/statements",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 9402,
+  "skipped": 2520,
+  "run": 6882,
+  "passed": 4340,
+  "failed": 2542,
+  "overall_pct": 63.06,
+  "overall_incl_skips_pct": 46.16,
+  "positive": {
+   "run": 5361,
+   "passed": 2824,
+   "pct": 52.68
+  },
+  "negative": {
+   "run": 1521,
+   "passed": 1516,
+   "pct": 99.67
+  },
+  "time_s": 27.6,
+  "categories": {
+   "fallback": 1728,
+   "runtime": 358,
+   "parse": 446,
+   "timeout": 5,
+   "negative-no-error": 5
+  }
+ },
+ "types": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/types",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 113,
+  "skipped": 0,
+  "run": 113,
+  "passed": 82,
+  "failed": 31,
+  "overall_pct": 72.57,
+  "overall_incl_skips_pct": 72.57,
+  "positive": {
+   "run": 102,
+   "passed": 71,
+   "pct": 69.61
+  },
+  "negative": {
+   "run": 11,
+   "passed": 11,
+   "pct": 100.0
+  },
+  "time_s": 0.2,
+  "categories": {
+   "runtime": 8,
+   "fallback": 23
+  }
+ },
+ "white-space": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/white-space",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "run",
+  "total": 67,
+  "skipped": 0,
+  "run": 67,
+  "passed": 65,
+  "failed": 2,
+  "overall_pct": 97.01,
+  "overall_incl_skips_pct": 97.01,
+  "positive": {
+   "run": 61,
+   "passed": 59,
+   "pct": 96.72
+  },
+  "negative": {
+   "run": 6,
+   "passed": 6,
+   "pct": 100.0
+  },
+  "time_s": 0.1,
+  "categories": {
+   "parse": 1,
+   "fallback": 1
+  }
+ },
+ "__LANGUAGE_TOTAL__": {
+  "total": 24115,
+  "skipped": 5630,
+  "run": 18485,
+  "passed": 12548,
+  "overall_pct": 67.88,
+  "positive": {
+   "run": 14211,
+   "passed": 8286,
+   "pct": 58.31
+  },
+  "negative": {
+   "run": 4274,
+   "passed": 4262,
+   "pct": 99.72
+  }
+ },
+ "__CHECK_expressions__": {
+  "dir": "/home/kumarr/extraction/dataset/test262/test/language/expressions",
+  "jx": "/mnt/sharedata/cargo-target/release/jx",
+  "mode": "--check",
+  "total": 11218,
+  "skipped": 2245,
+  "run": 8973,
+  "passed": 6230,
+  "failed": 2743,
+  "overall_pct": 69.43,
+  "overall_incl_skips_pct": 55.54,
+  "positive": {
+   "run": 6950,
+   "passed": 4207,
+   "pct": 60.53
+  },
+  "negative": {
+   "run": 2023,
+   "passed": 2023,
+   "pct": 100.0
+  },
+  "time_s": 19.7,
+  "categories": {
+   "fallback": 2343,
+   "runtime": 314,
+   "timeout": 2,
+   "parse": 84
+  }
+ },
+ "__KERNELS__": {
+  "fib": {
+   "checksum": "832040",
+   "expected": "832040",
+   "ok": true,
+   "jx_s": 0.012,
+   "node_s": 0.03,
+   "jx_over_node": 0.394
+  },
+  "mandelbrot": {
+   "checksum": "97350000",
+   "expected": "97350000",
+   "ok": true,
+   "jx_s": 0.304,
+   "node_s": 0.334,
+   "jx_over_node": 0.91
+  },
+  "spectral": {
+   "checksum": "0",
+   "expected": "0",
+   "ok": true,
+   "jx_s": 0.015,
+   "node_s": 0.04,
+   "jx_over_node": 0.386
+  },
+  "fannkuch": {
+   "checksum": "-29539",
+   "expected": "-29539",
+   "ok": true,
+   "jx_s": 0.045,
+   "node_s": 0.037,
+   "jx_over_node": 1.234
+  },
+  "nbody": {
+   "checksum": "-5902",
+   "expected": "-5902",
+   "ok": true,
+   "jx_s": 0.029,
+   "node_s": 0.039,
+   "jx_over_node": 0.749
+  }
+ },
+ "__FALSE_PASS_AUDIT__": {
+  "sampled": 600,
+  "false_pass": 11,
+  "reverse": 0,
+  "false_pass_pct": 1.83,
+  "false_pass_files": [
+   "/home/kumarr/extraction/dataset/test262/test/language/statements/class/decorator/syntax/valid/class-element-decorator-call-expr-identifier-reference.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/statements/class/elements/escaped-set-field-asi-before-computed-field.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/expressions/this/S11.1.1_A4.1.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/statements/with/S12.10_A3.2_T2.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/statements/with/S12.10_A3.11_T3.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/expressions/dynamic-import/namespace/get-nested-namespace-dflt-skip-named_FIXTURE.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/statements/with/S12.10_A3.2_T5.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/statements/with/S12.10_A3.10_T3.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/expressions/dynamic-import/catch/instn-iee-err-ambiguous_FIXTURE.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/statements/with/S12.10_A3.4_T1.js",
+   "/home/kumarr/extraction/dataset/test262/test/language/expressions/property-accessors/S11.2.1_A4_T1.js"
+  ]
+ }
+}

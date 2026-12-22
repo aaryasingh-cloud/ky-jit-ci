@@ -1,0 +1,57 @@
+/home/kumarr/extraction/dataset/test262/test/language/types/boolean/S8.3_A1_T1.js	runtime	jx: ssa: undefined variable `x` | interpreter: ReferenceError: x is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/number/S8.5_A2.1.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1: var x = 9007199254740994.0; var y = 1.0 - 1/65536.
+/home/kumarr/extraction/dataset/test262/test/language/types/number/S8.5_A2.2.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1: var x = 9007199254740994.0; var y = 1.0 - 1/65536.
+/home/kumarr/extraction/dataset/test262/test/language/types/object/S8.6.1_A2.js	fallback	jx: ssa: fallback: `for-in` requires an object with a statically-known shape | interpreter: TypeError: for-in loop over a non-object
+
+/home/kumarr/extraction/dataset/test262/test/language/types/object/S8.6.1_A3.js	fallback	jx: ssa: fallback: unary `delete` | interpreter: uncaught exception: String("Test262Error: #1: delete Number.NaN === false. Actual: true")
+
+/home/kumarr/extraction/dataset/test262/test/language/types/object/S8.6.2_A1.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: uncaught exception: String("Test262Error: #1: Native ECMAScript objects have an internal property called [[Prototype]]. ")
+
+/home/kumarr/extraction/dataset/test262/test/language/types/object/S8.6.2_A2.js	fallback	jx: ssa: fallback: property access on a function is not supported | interpreter: uncaught exception: String("Test262Error: #1: function FooObj(){}; FooObj.prototype.prop=\"some\"; var foo= new FooObj;
+/home/kumarr/extraction/dataset/test262/test/language/types/object/S8.6.2_A4.js	fallback	jx: ssa: fallback: operator `instanceof` | interpreter: uncaught exception: String("Test262Error: #2: var __obj={}; (__obj instanceof Function) === false. Actual: true")
+
+/home/kumarr/extraction/dataset/test262/test/language/types/object/S8.6.2_A6.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1: var objInstance=new Object; objInstance.constructo
+/home/kumarr/extraction/dataset/test262/test/language/types/object/S8.6.2_A7.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/object/S8.6.2_A8.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: Prototype of non-extensible object mutated")
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/8.7.2-1-s.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/8.7.2-3-a-1gs.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/8.7.2-3-a-2gs.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/8.7.2-3-s.js	fallback	jx: ssa: fallback: Object.defineProperty without a `value` descriptor is not supported | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/8.7.2-4-s.js	fallback	jx: ssa: fallback: Object.defineProperty with an accessor descriptor is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/8.7.2-5-s.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/S8.7.1_A1.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("Test262Error: #2: this.y = 1; (delete this.y) === true; this.y === undefined. Actual: 1")
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/S8.7.1_A2.js	fallback	jx: ssa: fallback: unary `delete` | interpreter: uncaught exception: String("Test262Error: #1: y = 1; (delete y) === false. Actual: true")
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/S8.7_A5_T1.js	runtime	jx: ssa: undefined variable `__ref` | interpreter: ReferenceError: __ref is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/S8.7_A5_T2.js	runtime	jx: ssa: undefined variable `__ref` | interpreter: ReferenceError: __ref is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/get-value-prop-base-primitive-realm.js	fallback	jx: ssa: fallback: field or element store on a non-object value is not supported | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/reference/put-value-prop-base-primitive-realm.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/string/S8.4_A12.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1: var str = \"rock'n'roll\"; str.constructor === Str
+/home/kumarr/extraction/dataset/test262/test/language/types/string/S8.4_A7.1.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/string/S8.4_A7.2.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/string/S8.4_A7.3.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/string/S8.4_A7.4.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/types/string/S8.4_A9_T1.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #3: \"ABC\" !== new String(\"ABC\")")
+
+/home/kumarr/extraction/dataset/test262/test/language/types/string/S8.4_A9_T2.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #4: objects of str=\"\"; and strObj=new String(\"\"); are different")
+
+/home/kumarr/extraction/dataset/test262/test/language/types/string/S8.4_A9_T3.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #2: values of str=\"\"; and strObj=new String(\"\"); are equal")
+

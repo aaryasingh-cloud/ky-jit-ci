@@ -1,0 +1,110 @@
+{
+  "old": {
+    "counts": {
+      "pass": 3977,
+      "fail": 14,
+      "unverified": 83
+    },
+    "binary_sha256": "0d2c43070b6b23a18eecae0b13857564ae73159e83d76c7b4ec9188ff97a99a5",
+    "complete": true
+  },
+  "new": {
+    "counts": {
+      "pass": 3977,
+      "fail": 14,
+      "unverified": 83
+    },
+    "binary_sha256": "5806db479e088a4422a1b37c99f90b1d4dad3247eefc62abf394f4a2ad072c24",
+    "complete": true
+  },
+  "transitions": {
+    "pass -> pass": 3977,
+    "unverified -> unverified": 83,
+    "fail -> fail": 14
+  },
+  "groups": {
+    "Array/length": {
+      "pass -> pass": 58,
+      "unverified -> unverified": 2
+    },
+    "Object/defineProperty": {
+      "pass -> pass": 2250
+    },
+    "Object/freeze": {
+      "pass -> pass": 102,
+      "fail -> fail": 2
+    },
+    "Object/getOwnPropertyNames": {
+      "pass -> pass": 90
+    },
+    "Object/isExtensible": {
+      "pass -> pass": 76
+    },
+    "Object/isFrozen": {
+      "pass -> pass": 118
+    },
+    "Object/isSealed": {
+      "pass -> pass": 66
+    },
+    "Object/keys": {
+      "pass -> pass": 118
+    },
+    "Object/preventExtensions": {
+      "pass -> pass": 78
+    },
+    "Object/seal": {
+      "pass -> pass": 178,
+      "unverified -> unverified": 8
+    },
+    "Object/setPrototypeOf": {
+      "pass -> pass": 24
+    },
+    "Proxy": {
+      "unverified -> unverified": 73,
+      "pass -> pass": 523,
+      "fail -> fail": 10
+    },
+    "Reflect/apply": {
+      "pass -> pass": 18
+    },
+    "Reflect/construct": {
+      "pass -> pass": 20
+    },
+    "Reflect/defineProperty": {
+      "pass -> pass": 24
+    },
+    "Reflect/deleteProperty": {
+      "pass -> pass": 22
+    },
+    "Reflect/get": {
+      "pass -> pass": 22
+    },
+    "Reflect/getOwnPropertyDescriptor": {
+      "pass -> pass": 26
+    },
+    "Reflect/getPrototypeOf": {
+      "pass -> pass": 20
+    },
+    "Reflect/has": {
+      "pass -> pass": 20
+    },
+    "Reflect/isExtensible": {
+      "pass -> pass": 16
+    },
+    "Reflect/ownKeys": {
+      "pass -> pass": 24,
+      "fail -> fail": 2
+    },
+    "Reflect/preventExtensions": {
+      "pass -> pass": 20
+    },
+    "Reflect/set": {
+      "pass -> pass": 36
+    },
+    "Reflect/setPrototypeOf": {
+      "pass -> pass": 28
+    }
+  },
+  "losses": [],
+  "gains": []
+}

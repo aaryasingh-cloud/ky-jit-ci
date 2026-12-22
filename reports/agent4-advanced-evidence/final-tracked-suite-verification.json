@@ -1,0 +1,12 @@
+{
+  "binary_sha256": "bdb2fb6bbe4846cf1a80099aeb33476e91519a8968b452b808f4004b368cd7f5",
+  "suites": {
+    "agent4-instant-full-splice-after": 934,
+    "agent4-now-splice-after": 132,
+    "agent4-regexp-exec-splice-after": 158,
+    "agent4-regexp-test-splice-after": 90
+  },
+  "total": 1314,
+  "failed": 0,
+  "unverified": 0
+}

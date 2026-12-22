@@ -1,0 +1,348 @@
+--- a/src/runtime/regexp.rs
++++ b/src/runtime/regexp.rs
+@@ -223,6 +223,7 @@
+     pub names: Vec<(String, usize)>,
+ }
+ 
++#[derive(Debug,Clone)]
+ pub struct Match {
+     pub start: usize,
+     pub end: usize,
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -299,6 +299,7 @@
+     /// Canonical heap-backed own properties for migrated native statics.
+     pub(crate) native_static_objects: std::collections::HashMap<String,ObjectRef>,
+     /// Native epoch-bearing Temporal slots, independent of guest property shape.
++    pub(crate) regexp_slots: std::collections::HashMap<usize,std::sync::Arc<crate::runtime::regexp::Regex>>,
+     pub(crate) temporal_epoch_slots: std::collections::HashMap<usize,crate::runtime::temporal::NativeTemporal>,
+     /// Properties deleted from an object that the builtin-method fast path
+     /// (`builtin_method_for`) would otherwise re-serve — e.g.
+@@ -365,6 +366,7 @@
+             temporal_builtin_deleted: std::collections::HashSet::new(),
+             native_static_objects: std::collections::HashMap::new(),
+             temporal_epoch_slots: std::collections::HashMap::new(),
++            regexp_slots: std::collections::HashMap::new(),
+             deleted_builtin_props: std::collections::HashSet::new(),
+             suspended_gens: std::collections::HashMap::new(),
+             gen_run: None,
+@@ -1053,7 +1055,7 @@
+                     method.strip_prefix("Temporal.").and_then(|m|m.split_once('.')).is_some_and(|(name,key)|
+                         crate::runtime::temporal::prototype_field_kind(name,key)==Some(false) ||
+                         crate::runtime::temporal::extension_method(name,key) || key=="valueOf");
+-                let recv = if use_this_arg || temporal_receiver { this_arg.clone() } else { *receiver };
++                let recv = if use_this_arg || temporal_receiver || matches!(method.as_str(),"RegExp.test"|"RegExp.exec") { this_arg.clone() } else { *receiver };
+                 self.call_builtin(module, &method, recv, args)
+             }
+             other => {
+--- a/src/vm/helpers.rs
++++ b/src/vm/helpers.rs
+@@ -1511,6 +1511,10 @@
+     }
+ 
+     for r in interp.native_static_objects.values_mut(){remap_ref_mut(r,remap);}
++    let regexps=std::mem::take(&mut interp.regexp_slots);
++    for (old,slot) in regexps{
++        if let Some(new)=remap.get(old).copied().filter(|i|*i!=usize::MAX){interp.regexp_slots.insert(new,slot);}
++    }
+     let slots=std::mem::take(&mut interp.temporal_epoch_slots);
+     for (old,slot) in slots{
+         if let Some(new)=remap.get(old).copied().filter(|i|*i!=usize::MAX){
+@@ -1607,6 +1611,7 @@
+         }
+     }
+ 
++    interp.regexp_slots.retain(|i,_|live.get(*i).copied().unwrap_or(false));
+     interp.temporal_epoch_slots.retain(|i,_|live.get(*i).copied().unwrap_or(false));
+     stats.fields_freed = sweep_dead_fields(&mut interp.heap, &live);
+     stats
+--- a/src/vm/ops_classes.rs
++++ b/src/vm/ops_classes.rs
+@@ -140,6 +140,15 @@
+     pub fn builtin_proto_for(&mut self, method: &str) -> ObjectRef {
+         if let Some(p) = self.builtin_protos.get(method) {
+             return *p;
++        }
++        if method=="RegExp"{
++            let keys=vec!["constructor".into(),"exec".into(),"test".into()];
++            let shape=self.heap.create_shape("RegExpPrototype".into(),keys.clone(),vec![crate::vm::helpers::dynamic_field_type();3],0,crate::vm::helpers::object_elem_kind());
++            let obj=self.heap.allocate(shape,3);let parent=self.object_prototype();
++            let h=self.heap.get_mut(obj);h.fields=["RegExp","RegExp.exec","RegExp.test"].into_iter().map(|m|Value::BuiltinMethod{receiver:Box::new(Value::Null),method:m.into()}).collect();
++            set_proto_link(h,Some(parent));
++            for key in keys{self.property_attrs.insert((obj.0,key),(true,false,true));}
++            self.builtin_protos.insert(method.into(),obj);return obj;
+         }
+         if method=="Temporal.Instant"{
+             let tag=format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("toStringTag").unwrap());
+@@ -2596,6 +2605,7 @@
+                 flags = canonical_regexp_flags(&crate::vm::helpers::render(f))?;
+             }
+         }
++        let compiled=std::sync::Arc::new(crate::runtime::regexp::Regex::compile(&pattern,&flags).map_err(|e|format!("SyntaxError: {e}"))?);
+         // `new RegExp(re)` without flags copies source/flags unchanged;
+         // otherwise the pattern text is escaped for `source`.
+         if !from_regexp || argv.get(1).is_some() {
+@@ -2617,6 +2627,8 @@
+             h.fields[2] = Value::Number(0.0);
+             set_proto_link(h, Some(proto));
+         }
++        self.property_attrs.insert((obj.0,"lastIndex".into()),(true,false,false));
++        self.regexp_slots.insert(obj.0,compiled);
+         Ok(Value::Object(obj))
+     }
+ }
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -319,7 +319,7 @@
+     // Global functions.
+     "eval" | "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent"
+     | "encodeURI" | "decodeURI" | "escape" | "unescape" | "print" => 1,
+-    "RegExp.escape" => 1,
++    "RegExp.escape" | "RegExp.test" | "RegExp.exec" => 1,
+     "parseInt" | "BigInt.asIntN" | "BigInt.asUintN" => 2,
+     // Object statics.
+     "Object.keys" | "Object.values" | "Object.entries" | "Object.getPrototypeOf"
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -3311,6 +3311,13 @@
+         if method == "ThrowTypeError" {
+             return Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError", "restricted arguments callee")?));
+         }
++        if matches!(method,"RegExp.test"|"RegExp.exec"){
++            let test=method=="RegExp.test";
++            if !self.reflect_object(&receiver){return Err("TypeError: RegExp receiver must be an object".into());}
++            if !test&&!matches!(&receiver,Value::Object(o) if self.regexp_slots.contains_key(&o.0)){return Err("TypeError: incompatible RegExp receiver".into());}
++            let input=argv.first().cloned().unwrap_or(Value::Undefined);
++            return self.reflect_callback(module,ReflectContinuation::RegExpInput{receiver,test},Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"TemplateToString".into()},Value::Undefined,vec![input]);
++        }
+         if matches!(method,"Temporal.Duration.toString"|"Temporal.Duration.toJSON") &&
+             (method.ends_with("toJSON") || argv.first().is_none_or(|v|matches!(v,Value::Undefined))){
+             let crate::runtime::temporal::NativeTemporal::Duration(d)=self.temporal_ext_value("Duration",receiver,false)? else{return Err("TypeError: invalid Duration receiver".into());};
+@@ -4954,6 +4961,11 @@
+ pub(crate) struct DurationReadState{action:DurationAction,source:Value,field:usize,provided:bool,fields:[i128;10]}
+ #[derive(Debug,Clone)]
+ pub(crate) enum ReflectContinuation {
++    RegExpInput{receiver:Value,test:bool},
++    RegExpExecLookup{receiver:Value,input:Value},
++    RegExpCustomResult,
++    RegExpIndex{receiver:Value,input:Value,test:bool,converted:bool},
++    RegExpWrite{input:Vec<u16>,matched:Option<crate::runtime::regexp::Match>,indices:bool,test:bool},
+     RelationalLeft{op:crate::vm::helpers::CmpOp,right:Value},
+     RelationalRight{op:crate::vm::helpers::CmpOp,left:Value},
+     InstantSuper{instance:Value},
+@@ -5015,6 +5027,9 @@
+             Self::DurationRead{state,..}=>f(&state.source),
+             Self::RelationalLeft{right,..}=>f(right),
+             Self::RelationalRight{left,..}=>f(left),
++            Self::RegExpInput{receiver,..}=>f(receiver),
++            Self::RegExpExecLookup{receiver,input}|Self::RegExpIndex{receiver,input,..}=>{f(receiver);f(input);},
++            Self::RegExpCustomResult|Self::RegExpWrite{..}=>{},
+             Self::InstantSuper{instance}|Self::InstantNewProto{instance}=>f(instance),
+             Self::InstantNewTarget{instance,new_target}=>{f(instance);f(new_target);},
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values(&mut f),
+@@ -5051,6 +5066,9 @@
+             Self::DurationRead{state,..}=>f(&mut state.source),
+             Self::RelationalLeft{right,..}=>f(right),
+             Self::RelationalRight{left,..}=>f(left),
++            Self::RegExpInput{receiver,..}=>f(receiver),
++            Self::RegExpExecLookup{receiver,input}|Self::RegExpIndex{receiver,input,..}=>{f(receiver);f(input);},
++            Self::RegExpCustomResult|Self::RegExpWrite{..}=>{},
+             Self::InstantSuper{instance}|Self::InstantNewProto{instance}=>f(instance),
+             Self::InstantNewTarget{instance,new_target}=>{f(instance);f(new_target);},
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values_mut(&mut f),
+@@ -5065,6 +5083,32 @@
+     }
+ }
+ impl Interpreter {
++    fn regexp_builtin_start(&mut self,module:&BytecodeModule,receiver:Value,input:Value,test:bool)->Result<BuiltinOutcome,String>{
++        if !matches!(&receiver,Value::Object(o) if self.regexp_slots.contains_key(&o.0)){return Err("TypeError: incompatible RegExp receiver".into());}
++        self.reflect_suboperation(module,ReflectContinuation::RegExpIndex{receiver:receiver.clone(),input,test,converted:false},"Reflect.get",vec![receiver,Value::String("lastIndex".into())])
++    }
++    fn regexp_index_ready(&mut self,module:&BytecodeModule,receiver:Value,input:Value,test:bool,converted:bool,v:Value)->Result<BuiltinOutcome,String>{
++        if !converted&&self.reflect_object(&v){
++            return self.reflect_callback(module,ReflectContinuation::RegExpIndex{receiver,input,test,converted:true},Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"«InstantRoundNumber»".into()},Value::Undefined,vec![v]);
++        }
++        if crate::vm::helpers::bigint_digits(&self.heap,&v).is_some(){return Err("TypeError: BigInt lastIndex".into());}
++        let n=crate::runtime::coercion::primitive_to_number(&v).ok_or("TypeError: invalid lastIndex")??;
++        let index=if n.is_nan()||n<=0.0{0}else{n.floor().min(9007199254740991.0) as u64};
++        let Value::Object(o)=receiver else{return Err("TypeError: incompatible RegExp receiver".into());};
++        let rx=self.regexp_slots.get(&o.0).cloned().ok_or("TypeError: incompatible RegExp receiver")?;
++        let units=match input{Value::String(s)=>s.encode_utf16().collect(),Value::Utf16String(u)=>u,_=>return Err("InternalError: RegExp input conversion".into())};
++        let plan=crate::runtime::regexp_protocol::plan_utf16_exec(&rx,&units,index,true,&mut Default::default())?;
++        let indices=rx.flags.has_indices;
++        if let Some(i)=plan.last_index_write{
++            let receiver=Value::Object(o);
++            return self.reflect_suboperation(module,ReflectContinuation::RegExpWrite{input:units,matched:plan.matched,indices,test},"Reflect.set",vec![receiver,Value::String("lastIndex".into()),Value::Number(i as f64)]);
++        }
++        self.regexp_finish_match(units,plan.matched,indices,test)
++    }
++    fn regexp_finish_match(&mut self,input:Vec<u16>,matched:Option<crate::runtime::regexp::Match>,indices:bool,test:bool)->Result<BuiltinOutcome,String>{
++        if test{return Ok(BuiltinOutcome::Direct(Value::Bool(matched.is_some())));}
++        Ok(BuiltinOutcome::Direct(match matched{Some(m)=>regexp_vm_materialize::materialize(self,&input,&m,indices)?,None=>Value::Null}))
++    }
+     pub(crate) fn relational_needs_primitive(&self,v:&Value)->bool{self.reflect_object(v)}
+     pub(crate) fn relational_primitive_start(&mut self,module:&BytecodeModule,op:crate::vm::helpers::CmpOp,left:Value,right:Value)->Result<BuiltinOutcome,String>{
+         if self.reflect_object(&left){
+@@ -6012,6 +6056,24 @@
+             ReflectContinuation::InstantConvert(state)=>self.instant_convert_text(module,state,v),
+             ReflectContinuation::InstantDifference{state,converted}=>self.instant_difference_accept(module,state,v,converted),
+             ReflectContinuation::DurationRead{state,converted}=>self.duration_read_accept(module,state,v,converted),
++            ReflectContinuation::RegExpInput{receiver,test}=>{
++                if test{self.reflect_suboperation(module,ReflectContinuation::RegExpExecLookup{receiver:receiver.clone(),input:v},"Reflect.get",vec![receiver,Value::String("exec".into())])}
++                else{self.regexp_builtin_start(module,receiver,v,false)}
++            }
++            ReflectContinuation::RegExpExecLookup{receiver,input}=>{
++                if self.reflect_callable(&v)&&!matches!(&v,Value::BuiltinMethod{method,..} if method=="RegExp.exec"){
++                    self.reflect_callback(module,ReflectContinuation::RegExpCustomResult,v,receiver,vec![input])
++                }else{self.regexp_builtin_start(module,receiver,input,true)}
++            }
++            ReflectContinuation::RegExpCustomResult=>{
++                if !matches!(v,Value::Null)&&!self.reflect_object(&v){return Err("TypeError: RegExp exec returned a non-object value".into());}
++                Ok(BuiltinOutcome::Direct(Value::Bool(!matches!(v,Value::Null))))
++            }
++            ReflectContinuation::RegExpIndex{receiver,input,test,converted}=>self.regexp_index_ready(module,receiver,input,test,converted,v),
++            ReflectContinuation::RegExpWrite{input,matched,indices,test}=>{
++                if v!=Value::Bool(true){return Err("TypeError: cannot write RegExp lastIndex".into());}
++                self.regexp_finish_match(input,matched,indices,test)
++            }
+             ReflectContinuation::RelationalLeft{op,right}=>self.relational_right(module,op,v,right),
+             ReflectContinuation::RelationalRight{op,left}=>Ok(BuiltinOutcome::Direct(Value::Bool(self.compare_values(op,left,v)?))),
+             ReflectContinuation::InstantSuper{instance}=>self.instant_super_done(instance,v),
+@@ -6232,3 +6294,137 @@
+         }
+     }
+ }
++
++mod regexp_vm_materialize {
++use crate::{ir::types::{ElemKind,Type},runtime::{object::set_proto_link,regexp::Match,value::Value},vm::Interpreter};
++fn named(m: &Match) -> Vec<(String, Option<usize>)> {
++    let mut pairs: Vec<(String, Option<usize>)> = Vec::new();
++    for (name, idx) in &m.names {
++        let capture = m.groups.get(*idx).and_then(|v| v.as_ref()).map(|_| *idx);
++        if let Some(p) = pairs.iter_mut().find(|p| p.0 == *name) {
++            if capture.is_some() {
++                p.1 = capture;
++            }
++        } else {
++            pairs.push((name.clone(), capture));
++        }
++    }
++    pairs
++}
++fn array(vm: &mut Interpreter, values: Vec<Value>) -> Result<Value, String> {
++    let a = vm.vm_new_array(0)?;
++    vm.vm_array_push_multi(a.clone(), values)?;
++    Ok(a)
++}
++fn named_object(vm: &mut Interpreter, pairs: Vec<(String, Value)>) -> Result<Value, String> {
++    if pairs.is_empty() {
++        return Ok(Value::Undefined);
++    }
++    let shape = vm.heap.create_shape(
++        "Object".into(),
++        pairs.iter().map(|p| p.0.clone()).collect(),
++        vec![Type::JxValue; pairs.len()],
++        0,
++        ElemKind::PackedObject,
++    );
++    let o = vm.heap.try_allocate(shape, pairs.len())?;
++    let h = vm.heap.get_mut(o);
++    h.fields = pairs.into_iter().map(|p| p.1).collect();
++    set_proto_link(h, None);
++    Ok(Value::Object(o))
++}
++fn put(vm: &mut Interpreter, o: &Value, key: &str, val: Value) -> Result<(), String> {
++    // All callers create fresh unexposed dense arrays. CreateDataProperty
++    // must not invoke inherited setters. Reuse the canonical named sidecar.
++    let r = o.as_object().ok_or("InternalError: match array expected")?;
++    let h = vm.heap.get(r);
++    let shape = vm
++        .heap
++        .get_shape(h.shape_id)
++        .ok_or("InternalError: match array shape missing")?;
++    if shape.name != "Array"
++        || !shape.field_names.is_empty()
++        || vm.heap.array_named_property(r, key).is_some()
++    {
++        return Err("InternalError: nonfresh match property".into());
++    }
++    vm.heap.set_array_named_property(
++        r,
++        key.into(),
++        crate::runtime::object::PropertyDesc {
++            value: Some(val),
++            writable: Some(true),
++            enumerable: Some(true),
++            configurable: Some(true),
++            ..Default::default()
++        },
++    );
++    Ok(())
++}
++/// Must be called only AFTER required lastIndex Set succeeds and legacy
++/// RegExp statics are recorded. Never materialize on the boolean-only path.
++pub fn materialize(
++    vm: &mut Interpreter,
++    subject: &[u16],
++    m: &Match,
++    indices: bool,
++) -> Result<Value, String> {
++    let mut captures = Vec::with_capacity(m.groups.len());
++    for g in &m.groups {
++        captures.push(match *g {
++            Some((a, b)) => Value::from_utf16_units(
++                subject
++                    .get(a..b)
++                    .ok_or("InternalError: invalid matcher range")?
++                    .to_vec(),
++            ),
++            None => Value::Undefined,
++        });
++    }
++    let names = named(m);
++    let groups = named_object(
++        vm,
++        names
++            .iter()
++            .map(|(n, i)| {
++                (
++                    n.clone(),
++                    i.map(|i| captures[i].clone()).unwrap_or(Value::Undefined),
++                )
++            })
++            .collect(),
++    )?;
++    let arr = array(vm, captures)?;
++    put(vm, &arr, "index", Value::Number(m.start as f64))?;
++    put(vm, &arr, "input", Value::from_utf16_units(subject.to_vec()))?;
++    put(vm, &arr, "groups", groups)?;
++    if indices {
++        let mut pairs = Vec::new();
++        for g in &m.groups {
++            pairs.push(match *g {
++                Some((a, b)) => array(vm, vec![Value::Number(a as f64), Value::Number(b as f64)])?,
++                None => Value::Undefined,
++            });
++        }
++        // MakeIndicesArray aliases the corresponding indexed pair.
++        let groups = named_object(
++            vm,
++            names
++                .iter()
++                .map(|(n, i)| {
++                    (
++                        n.clone(),
++                        i.map(|i| pairs[i].clone()).unwrap_or(Value::Undefined),
++                    )
++                })
++                .collect(),
++        )?;
++        let ix = array(vm, pairs)?;
++        put(vm, &ix, "groups", groups)?;
++        put(vm, &arr, "indices", ix)?;
++    }
++    Ok(arr)
++}
++
++
++}

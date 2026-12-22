@@ -1,0 +1,26 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/computed-property-names",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 48,
+ "skipped": 0,
+ "run": 48,
+ "passed": 37,
+ "failed": 11,
+ "overall_pct": 77.08,
+ "overall_incl_skips_pct": 77.08,
+ "positive": {
+  "run": 48,
+  "passed": 37,
+  "pct": 77.08
+ },
+ "negative": {
+  "run": 0,
+  "passed": 0,
+  "pct": 0.0
+ },
+ "time_s": 0.1,
+ "categories": {
+  "fallback": 11
+ }
+}

@@ -1,0 +1,186 @@
+{
+  "updated_utc": "2026-11-29T09:24:43.138522+00:00",
+  "status": "selected_verified_full_semantic_abi_not_certified",
+  "modules": [
+    {
+      "family": "Math/Number",
+      "canonical_sources": "runtime/math.rs;runtime/number.rs;runtime/coercion.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "ToPrimitive; ToNumeric; exact Number rounding",
+      "metal_abi_dependency": "native coercion completion ABI",
+      "full_family_certified": false
+    },
+    {
+      "family": "BigInt",
+      "canonical_sources": "runtime/bigint.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "primitive/valueOf; BigInt/Number; wrapper callbacks",
+      "metal_abi_dependency": "bigint identity and rooted native bridge",
+      "full_family_certified": false
+    },
+    {
+      "family": "String/UTF-16",
+      "canonical_sources": "runtime/string.rs",
+      "classification": "verified_selected",
+      "remaining_guest_semantics": "remaining string methods; ToString observables",
+      "metal_abi_dependency": "UTF-16 pin/copy and error completion",
+      "full_family_certified": false
+    },
+    {
+      "family": "RegExp/symbol protocols",
+      "canonical_sources": "runtime/regexp_protocol.rs;runtime/regexp.rs;runtime/regexp_getters.rs",
+      "classification": "partial_verified_selected",
+      "remaining_guest_semantics": "custom exec; symbol replace/split/match; createRealm",
+      "metal_abi_dependency": "real realms; rooted exec callback",
+      "full_family_certified": false
+    },
+    {
+      "family": "Temporal",
+      "canonical_sources": "runtime/temporal.rs;runtime/temporal_now.rs",
+      "classification": "partial_verified_selected",
+      "remaining_guest_semantics": "class newTarget; property bags; relational ToPrimitive",
+      "metal_abi_dependency": "native i128 slot rooting and realm identity",
+      "full_family_certified": false
+    },
+    {
+      "family": "Intl",
+      "canonical_sources": "runtime/intl.rs;runtime/intl_datetime.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "locale/options iterators and getters",
+      "metal_abi_dependency": "ICU lifetime and completion ABI",
+      "full_family_certified": false
+    },
+    {
+      "family": "Date",
+      "canonical_sources": "runtime/date.rs;runtime/intl_datetime.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "ToPrimitive and getters",
+      "metal_abi_dependency": "native backing and realm identity",
+      "full_family_certified": false
+    },
+    {
+      "family": "JSON",
+      "canonical_sources": "runtime/string.rs json_quote_units; VM JSON",
+      "classification": "partial",
+      "remaining_guest_semantics": "toJSON; replacer and enumerable getters",
+      "metal_abi_dependency": "suspended per-field state and allocation",
+      "full_family_certified": false
+    },
+    {
+      "family": "Array/species",
+      "canonical_sources": "runtime/collections.rs;vm/ops_arrays.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "species ctor; proxies; getters; sparse descriptor writes",
+      "metal_abi_dependency": "callback-return phase reentry",
+      "full_family_certified": false
+    },
+    {
+      "family": "TypedArrays/DataView",
+      "canonical_sources": "runtime/buffer.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "detach resize; indexed callbacks; ToIndex",
+      "metal_abi_dependency": "stable backing, safepoints",
+      "full_family_certified": false
+    },
+    {
+      "family": "ArrayBuffer/SharedArrayBuffer",
+      "canonical_sources": "runtime/buffer.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "resizing/detach; options",
+      "metal_abi_dependency": "native backing and atomics",
+      "full_family_certified": false
+    },
+    {
+      "family": "Map/Set/weak",
+      "canonical_sources": "runtime/collections.rs;vm/ops_classes.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "iterator callback; weak identity",
+      "metal_abi_dependency": "ephemeron GC and relocation",
+      "full_family_certified": false
+    },
+    {
+      "family": "Object/Reflect/Proxy",
+      "canonical_sources": "runtime/context.rs;runtime/object.rs;runtime/value.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "getter/setter/Proxy trap and descriptors",
+      "metal_abi_dependency": "raw slots are not [[Get]]; owner epoch root",
+      "full_family_certified": false
+    },
+    {
+      "family": "Promise/iterator",
+      "canonical_sources": "vm/continuation.rs;vm/ops_async.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "thenables; IteratorClose; abrupt completion",
+      "metal_abi_dependency": "guest suspension and microtasks",
+      "full_family_certified": false
+    },
+    {
+      "family": "Annex B",
+      "canonical_sources": "runtime/annex_b_strings.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "HTML string wrappers and legacy realm",
+      "metal_abi_dependency": "rooted getters / host realm",
+      "full_family_certified": false
+    }
+  ],
+  "evidence": {
+    "accepted_binary_sha256": "ab9a3b9f783ef2d5ca166200857cea036a16d77582596314d03d1f685c010c0f",
+    "first_round53_binary_sha256": "c4ea957b95ec37446dea8c738719931fa67ad2da7c7752a43e2590549b9d9849",
+    "first_round53_strict_1314": {
+      "pass_count": 1304,
+      "fail_count": 10,
+      "unverified": 0,
+      "old_pass_losses": 0
+    },
+    "latest_build": {
+      "binary_sha256": "08ec2744a1f008c21b4b4fb9d238925796a69c43226a01d01831fdf911aa93c6",
+      "full1314": {
+        "pass": 1312,
+        "fail": 2,
+        "unverified": 0,
+        "prior_pass_losses": 0,
+        "recovered": 16
+      },
+      "temporal18": {
+        "pass": 16,
+        "fail": 2,
+        "unverified": 0
+      },
+      "regexp274": {
+        "pass": 256,
+        "fail": 0,
+        "unverified": 18
+      },
+      "pad52": {
+        "pass": 52,
+        "fail": 0,
+        "unverified": 0
+      },
+      "trim350": {
+        "pass": 350,
+        "fail": 0,
+        "unverified": 0
+      },
+      "reflect20": {
+        "pass": 20,
+        "fail": 0,
+        "unverified": 0
+      },
+      "linked_rust_integration": {
+        "pass": 17,
+        "fail": 0
+      },
+      "pad_utf16_differential": {
+        "compared": 2048,
+        "mismatch": 0
+      },
+      "metal_certified": false
+    },
+    "regexp_crossrealm": {
+      "pass_count": 0,
+      "fail_count": 0,
+      "unverified": 18,
+      "reason": "unsupported_host_api:$262.createRealm"
+    }
+  }
+}

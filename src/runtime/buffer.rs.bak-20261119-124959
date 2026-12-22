@@ -1,0 +1,303 @@
+// JX-IR Runtime — ArrayBuffer backing-store side table (M1 packaged path).
+//
+// Heap objects have a fixed field count, so the byte backing store of an
+// ArrayBuffer (and the views over it) lives in a side table keyed by the
+// buffer object's id (`ObjectRef.0`). TypedArray and DataView objects keep a
+// link to the buffer id plus their byte offset/length; every element access
+// goes through this table, so all views over one buffer observe the same
+// bytes (subarray/set/slice sharing semantics).
+//
+// All multi-byte accesses are little-endian on the wire; the `little_endian`
+// flag of DataView accessors selects the byte order at read/write time.
+
+use std::collections::HashMap;
+
+/// One buffer's backing store.
+#[derive(Debug, Clone)]
+pub struct BufferData {
+    pub bytes: Vec<u8>,
+    /// Detached buffers have no bytes; every view operation on them throws.
+    pub detached: bool,
+    /// `Some(max)` for resizable buffers (`new ArrayBuffer(n, {maxByteLength})`).
+    pub max_byte_length: Option<usize>,
+}
+
+/// Side table: buffer object id -> backing store.
+#[derive(Debug, Default)]
+pub struct BufferTable {
+    map: HashMap<usize, BufferData>,
+}
+
+/// TypedArray element type (ES §23.2): bytes-per-element and the
+/// little-endian wire encoding of one element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElemType {
+    I8,
+    U8,
+    U8C,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    F64,
+    I64, // BigInt64Array
+    U64, // BigUint64Array
+}
+
+impl ElemType {
+    /// The constructor name for this element type, if any.
+    pub fn ctor_name(self) -> &'static str {
+        match self {
+            ElemType::I8 => "Int8Array",
+            ElemType::U8 => "Uint8Array",
+            ElemType::U8C => "Uint8ClampedArray",
+            ElemType::I16 => "Int16Array",
+            ElemType::U16 => "Uint16Array",
+            ElemType::I32 => "Int32Array",
+            ElemType::U32 => "Uint32Array",
+            ElemType::F32 => "Float32Array",
+            ElemType::F64 => "Float64Array",
+            ElemType::I64 => "BigInt64Array",
+            ElemType::U64 => "BigUint64Array",
+        }
+    }
+
+    /// The element type for a TypedArray constructor name.
+    pub fn from_ctor(name: &str) -> Option<ElemType> {
+        Some(match name {
+            "Int8Array" => ElemType::I8,
+            "Uint8Array" => ElemType::U8,
+            "Uint8ClampedArray" => ElemType::U8C,
+            "Int16Array" => ElemType::I16,
+            "Uint16Array" => ElemType::U16,
+            "Int32Array" => ElemType::I32,
+            "Uint32Array" => ElemType::U32,
+            "Float32Array" => ElemType::F32,
+            "Float64Array" => ElemType::F64,
+            "BigInt64Array" => ElemType::I64,
+            "BigUint64Array" => ElemType::U64,
+            _ => return None,
+        })
+    }
+
+    pub fn bpe(self) -> usize {
+        match self {
+            ElemType::I8 | ElemType::U8 | ElemType::U8C => 1,
+            ElemType::I16 | ElemType::U16 => 2,
+            ElemType::I32 | ElemType::U32 | ElemType::F32 => 4,
+            ElemType::F64 | ElemType::I64 | ElemType::U64 => 8,
+        }
+    }
+
+    pub fn is_bigint(self) -> bool {
+        matches!(self, ElemType::I64 | ElemType::U64)
+    }
+}
+
+impl BufferTable {
+    pub fn new() -> Self {
+        Self { map: HashMap::new() }
+    }
+
+    pub fn insert(&mut self, id: usize, bytes: Vec<u8>, max_byte_length: Option<usize>) {
+        self.map.insert(
+            id,
+            BufferData { bytes, detached: false, max_byte_length },
+        );
+    }
+
+    pub fn get(&self, id: usize) -> Option<&BufferData> {
+        self.map.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: usize) -> Option<&mut BufferData> {
+        self.map.get_mut(&id)
+    }
+
+    pub fn remove(&mut self, id: usize) {
+        self.map.remove(&id);
+    }
+
+    /// The live byte length (0 when detached or unknown).
+    pub fn byte_len(&self, id: usize) -> usize {
+        match self.map.get(&id) {
+            Some(b) if !b.detached => b.bytes.len(),
+            _ => 0,
+        }
+    }
+
+    pub fn is_detached(&self, id: usize) -> bool {
+        matches!(self.map.get(&id), Some(b) if b.detached)
+    }
+
+    pub fn detach(&mut self, id: usize) {
+        if let Some(b) = self.map.get_mut(&id) {
+            b.detached = true;
+            b.bytes = Vec::new();
+        }
+    }
+
+    /// Resize a resizable buffer (zero-fill on grow). Returns false when the
+    /// buffer is not resizable or the new length exceeds maxByteLength.
+    pub fn resize(&mut self, id: usize, new_len: usize) -> bool {
+        let Some(b) = self.map.get_mut(&id) else { return false };
+        if b.detached {
+            return false;
+        }
+        if let Some(max) = b.max_byte_length {
+            if new_len > max {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        b.bytes.resize(new_len, 0);
+        true
+    }
+
+    // ---- raw little-endian accessors (None when out of bounds) ----
+
+    fn rd<const N: usize>(&self, id: usize, off: usize, le: bool) -> Option<[u8; N]> {
+        let b = self.map.get(&id)?;
+        if b.detached {
+            return None;
+        }
+        let end = off.checked_add(N)?;
+        let src = b.bytes.get(off..end)?;
+        let mut a = [0u8; N];
+        if le {
+            a.copy_from_slice(src);
+        } else {
+            for (i, byte) in src.iter().enumerate() {
+                a[N - 1 - i] = *byte;
+            }
+        }
+        Some(a)
+    }
+
+    fn wr<const N: usize>(&mut self, id: usize, off: usize, bytes: [u8; N], le: bool) -> bool {
+        let b = self.map.get_mut(&id)?;
+        if b.detached {
+            return false;
+        }
+        let end = match off.checked_add(N) {
+            Some(e) => e,
+            None => return false,
+        };
+        if end > b.bytes.len() {
+            return false;
+        }
+        if le {
+            b.bytes[off..end].copy_from_slice(&bytes);
+        } else {
+            for (i, byte) in bytes.iter().enumerate() {
+                b.bytes[off + i] = *byte;
+            }
+        }
+        true
+    }
+
+    pub fn read_i8(&self, id: usize, off: usize) -> Option<i8> {
+        self.rd::<1>(id, off, true).map(|a| a[0] as i8)
+    }
+    pub fn read_u8(&self, id: usize, off: usize) -> Option<u8> {
+        self.rd::<1>(id, off, true).map(|a| a[0])
+    }
+    pub fn read_i16(&self, id: usize, off: usize, le: bool) -> Option<i16> {
+        self.rd::<2>(id, off, le).map(|a| i16::from_ne_bytes(a))
+    }
+    pub fn read_u16(&self, id: usize, off: usize, le: bool) -> Option<u16> {
+        self.rd::<2>(id, off, le).map(|a| u16::from_ne_bytes(a))
+    }
+    pub fn read_i32(&self, id: usize, off: usize, le: bool) -> Option<i32> {
+        self.rd::<4>(id, off, le).map(|a| i32::from_ne_bytes(a))
+    }
+    pub fn read_u32(&self, id: usize, off: usize, le: bool) -> Option<u32> {
+        self.rd::<4>(id, off, le).map(|a| u32::from_ne_bytes(a))
+    }
+    pub fn read_i64(&self, id: usize, off: usize, le: bool) -> Option<i64> {
+        self.rd::<8>(id, off, le).map(|a| i64::from_ne_bytes(a))
+    }
+    pub fn read_u64(&self, id: usize, off: usize, le: bool) -> Option<u64> {
+        self.rd::<8>(id, off, le).map(|a| u64::from_ne_bytes(a))
+    }
+    pub fn read_f32(&self, id: usize, off: usize, le: bool) -> Option<f32> {
+        self.rd::<4>(id, off, le).map(|a| f32::from_ne_bytes(a))
+    }
+    pub fn read_f64(&self, id: usize, off: usize, le: bool) -> Option<f64> {
+        self.rd::<8>(id, off, le).map(|a| f64::from_ne_bytes(a))
+    }
+
+    pub fn write_i8(&mut self, id: usize, off: usize, v: i8) -> bool {
+        self.wr::<1>(id, off, [v as u8], true)
+    }
+    pub fn write_u8(&mut self, id: usize, off: usize, v: u8) -> bool {
+        self.wr::<1>(id, off, [v], true)
+    }
+    pub fn write_i16(&mut self, id: usize, off: usize, v: i16, le: bool) -> bool {
+        self.wr::<2>(id, off, v.to_ne_bytes(), le)
+    }
+    pub fn write_u16(&mut self, id: usize, off: usize, v: u16, le: bool) -> bool {
+        self.wr::<2>(id, off, v.to_ne_bytes(), le)
+    }
+    pub fn write_i32(&mut self, id: usize, off: usize, v: i32, le: bool) -> bool {
+        self.wr::<4>(id, off, v.to_ne_bytes(), le)
+    }
+    pub fn write_u32(&mut self, id: usize, off: usize, v: u32, le: bool) -> bool {
+        self.wr::<4>(id, off, v.to_ne_bytes(), le)
+    }
+    pub fn write_i64(&mut self, id: usize, off: usize, v: i64, le: bool) -> bool {
+        self.wr::<8>(id, off, v.to_ne_bytes(), le)
+    }
+    pub fn write_u64(&mut self, id: usize, off: usize, v: u64, le: bool) -> bool {
+        self.wr::<8>(id, off, v.to_ne_bytes(), le)
+    }
+    pub fn write_f32(&mut self, id: usize, off: usize, v: f32, le: bool) -> bool {
+        self.wr::<4>(id, off, v.to_ne_bytes(), le)
+    }
+    pub fn write_f64(&mut self, id: usize, off: usize, v: f64, le: bool) -> bool {
+        self.wr::<8>(id, off, v.to_ne_bytes(), le)
+    }
+
+    /// Read one element of `ty` at element index `i` of a view starting at
+    /// `byte_offset`. Returns the raw little-endian bytes of the element.
+    pub fn read_elem(&self, id: usize, byte_offset: usize, ty: ElemType, i: usize) -> Option<Vec<u8>> {
+        let bpe = ty.bpe();
+        let off = byte_offset.checked_add(i.checked_mul(bpe)?)?;
+        let b = self.map.get(&id)?;
+        if b.detached {
+            return None;
+        }
+        let end = off.checked_add(bpe)?;
+        Some(b.bytes.get(off..end)?.to_vec())
+    }
+
+    /// Write one element (raw little-endian bytes) at element index `i`.
+    pub fn write_elem(&mut self, id: usize, byte_offset: usize, ty: ElemType, i: usize, raw: &[u8]) -> bool {
+        let bpe = ty.bpe();
+        if raw.len() != bpe {
+            return false;
+        }
+        let off = match byte_offset.checked_add(i.checked_mul(bpe)?) {
+            Some(o) => o,
+            None => return false,
+        };
+        let b = match self.map.get_mut(&id) {
+            Some(b) => b,
+            None => return false,
+        };
+        if b.detached {
+            return false;
+        }
+        let end = match off.checked_add(bpe) {
+            Some(e) => e,
+            None => return false,
+        };
+        if end > b.bytes.len() {
+            return false;
+        }
+        b.bytes[off..end].copy_from_slice(raw);
+        true
+    }
+}

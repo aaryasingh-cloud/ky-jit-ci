@@ -1,0 +1,36 @@
+name: JX Build and Test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      CARGO_BUILD_JOBS: 2
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Rust version
+        run: rustup show
+
+      - name: VM unit tests
+        run: cargo test --locked --no-default-features --lib
+
+      - name: Release build
+        run: cargo build --locked --release --no-default-features --bin jx
+
+      - name: Upload JX binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: jx-linux-x64
+          path: target/release/jx
+          retention-days: 7

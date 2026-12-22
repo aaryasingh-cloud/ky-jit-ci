@@ -1,0 +1,8 @@
+use jx_ir::runtime::value::Value;
+use jx_ir::vm::{helpers::heap_get,source::run_source_vm};
+fn check(src:&str){let(v,vm)=run_source_vm(src).expect("VM execution");let Value::Object(o)=v else{panic!("expected promise")};let f=&heap_get(&vm.heap,o).unwrap().fields;assert_eq!(f.first(),Some(&Value::String("fulfilled".into())),"{f:?}");assert_eq!(f.get(1),Some(&Value::Bool(true)),"{f:?}");}
+#[test] fn broken_promise_before_start(){check("var e={},x=0;var p=Promise.resolve(7);Object.defineProperty(p,'constructor',{get:function(){throw e;}});async function* f(){x=1;yield 2;}return f().return(p).catch(function(v){return v===e&&x===0;});");}
+#[test] fn broken_promise_after_yield(){check("var e={};var p=Promise.resolve(7);Object.defineProperty(p,'constructor',{get:function(){throw e;}});async function* f(){try{yield 1;}catch(v){return v===e;}}var g=f();g.next();return g.return(p).then(function(r){return r.value===true&&r.done;});");}
+#[test] fn broken_promise_after_close(){check("var e={};var p=Promise.resolve(7);Object.defineProperty(p,'constructor',{get:function(){throw e;}});async function* f(){}var g=f();g.next();return g.return(p).catch(function(v){return v===e;});");}
+#[test] fn promise_constructor_getter_called_once(){check("var n=0,p=Promise.resolve(7);Object.defineProperty(p,'constructor',{get:function(){n++;return Promise;}});async function* f(){}return f().return(p).then(function(r){return n===1&&r.value===7&&r.done;});");}
+#[test] fn generator_brand_survives_named_properties(){check("async function* f(){yield 7;}var g=f();g.extra=1;delete g.extra;return g.next().then(function(r){return r.value===7&&!r.done;});");}

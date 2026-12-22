@@ -1,0 +1,138 @@
+{
+  "old": {
+    "counts": {
+      "pass": 3594,
+      "fail": 405,
+      "unverified": 75
+    },
+    "binary_sha256": "5806db479e088a4422a1b37c99f90b1d4dad3247eefc62abf394f4a2ad072c24",
+    "complete": true
+  },
+  "new": {
+    "counts": {
+      "pass": 3598,
+      "fail": 401,
+      "unverified": 75
+    },
+    "binary_sha256": "71035cfb65b5d6aec6f41420159db1138fb9b09cdf43e43b55171c66f7340a30",
+    "complete": true
+  },
+  "transitions": {
+    "pass -> pass": 3594,
+    "fail -> fail": 401,
+    "unverified -> unverified": 75,
+    "fail -> pass": 4
+  },
+  "groups": {
+    "Array/length": {
+      "pass -> pass": 48,
+      "fail -> fail": 10,
+      "unverified -> unverified": 2
+    },
+    "Object/defineProperty": {
+      "pass -> pass": 2102,
+      "fail -> fail": 148
+    },
+    "Object/freeze": {
+      "pass -> pass": 82,
+      "fail -> fail": 22
+    },
+    "Object/getOwnPropertyNames": {
+      "pass -> pass": 84,
+      "fail -> fail": 6
+    },
+    "Object/isExtensible": {
+      "pass -> pass": 72,
+      "fail -> fail": 4
+    },
+    "Object/isFrozen": {
+      "pass -> pass": 114,
+      "fail -> fail": 4
+    },
+    "Object/isSealed": {
+      "pass -> pass": 64,
+      "fail -> fail": 2
+    },
+    "Object/keys": {
+      "pass -> pass": 112,
+      "fail -> fail": 4,
+      "fail -> pass": 2
+    },
+    "Object/preventExtensions": {
+      "pass -> pass": 46,
+      "fail -> fail": 32
+    },
+    "Object/seal": {
+      "pass -> pass": 108,
+      "fail -> fail": 78
+    },
+    "Object/setPrototypeOf": {
+      "pass -> pass": 18,
+      "fail -> fail": 6
+    },
+    "Proxy": {
+      "unverified -> unverified": 73,
+      "pass -> pass": 446,
+      "fail -> fail": 85,
+      "fail -> pass": 2
+    },
+    "Reflect/apply": {
+      "pass -> pass": 18
+    },
+    "Reflect/construct": {
+      "pass -> pass": 20
+    },
+    "Reflect/defineProperty": {
+      "pass -> pass": 24
+    },
+    "Reflect/deleteProperty": {
+      "pass -> pass": 22
+    },
+    "Reflect/get": {
+      "pass -> pass": 22
+    },
+    "Reflect/getOwnPropertyDescriptor": {
+      "pass -> pass": 26
+    },
+    "Reflect/getPrototypeOf": {
+      "pass -> pass": 20
+    },
+    "Reflect/has": {
+      "pass -> pass": 20
+    },
+    "Reflect/isExtensible": {
+      "pass -> pass": 16
+    },
+    "Reflect/ownKeys": {
+      "pass -> pass": 26
+    },
+    "Reflect/preventExtensions": {
+      "pass -> pass": 20
+    },
+    "Reflect/set": {
+      "pass -> pass": 36
+    },
+    "Reflect/setPrototypeOf": {
+      "pass -> pass": 28
+    }
+  },
+  "losses": [],
+  "gains": [
+    [
+      "test/built-ins/Object/keys/15.2.3.14-3-2.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/keys/15.2.3.14-3-2.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/deleteProperty/trap-is-missing-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/deleteProperty/trap-is-missing-target-is-proxy.js",
+      "strict mode"
+    ]
+  ]
+}

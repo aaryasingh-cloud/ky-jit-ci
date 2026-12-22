@@ -1,0 +1,181 @@
+--- a/src/runtime/temporal.rs
++++ b/src/runtime/temporal.rs
+@@ -796,3 +796,9 @@
+         settings
+     }
+ }
++
++pub const DURATION_FIELD_ORDER:[(&str,usize);10]=[("days",3),("hours",4),("microseconds",8),("milliseconds",7),("minutes",5),("months",1),("nanoseconds",9),("seconds",6),("weeks",2),("years",0)];
++pub fn duration_field_integer(n:f64)->Result<i128,String>{
++    if !n.is_finite()||n.fract()!=0.0||n.abs()>=i128::MAX as f64{return Err("RangeError: invalid Duration field integer".into());}
++    Ok(n as i128)
++}
+--- a/src/reference/interpreter/temporal_prepare.rs
++++ b/src/reference/interpreter/temporal_prepare.rs
+@@ -302,14 +302,12 @@
+         if !self.temporal_object_value(source) {return Err("TypeError: Duration requires object fields".into());}
+         let mut provided=false;
+         // ToTemporalDurationRecord requires alphabetical field order.
+-        for (key,index) in [("days",3),("hours",4),("microseconds",8),("milliseconds",7),("minutes",5),
+-            ("months",1),("nanoseconds",9),("seconds",6),("weeks",2),("years",0)] {
++        for (key,index) in crate::runtime::temporal::DURATION_FIELD_ORDER {
+             let raw=self.get_prop(source.clone(),Value::String(key.into()))?;
+             if matches!(raw,Value::Undefined){continue;}
+             provided=true;
+             let n=self.temporal_integer(&raw,true)?;
+-            if n.abs()>=i128::MAX as f64 {return Err("RangeError: Duration field out of range".into());}
+-            args[index]=NativeArg::Integer(n as i128);
++            args[index]=NativeArg::Integer(crate::runtime::temporal::duration_field_integer(n)?);
+         }
+         if !provided{return Err("TypeError: Duration requires at least one duration field".into());}
+         construct_native("Duration",&args)
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -1057,6 +1057,9 @@
+                 ),
+             };
+ 
++            if name=="Duration"{
++                converted.push(NativeArg::Integer(crate::runtime::temporal::duration_field_integer(number)?));continue;
++            }
+             if !number.is_finite()
+                 || number.abs() > 9_007_199_254_740_991.0
+             {
+@@ -1072,7 +1075,7 @@
+         }
+ 
+         let native = construct_native(name, &converted)?;
+-        if matches!(name,"Instant" | "ZonedDateTime")
++        if matches!(name,"Instant" | "ZonedDateTime" | "Duration")
+             || native.text_property("calendarId").as_deref().is_some_and(|c|c!="iso8601")
+         {
+             return self.temporal_wrap_native(native);
+@@ -1660,6 +1663,7 @@
+         native: crate::runtime::temporal::NativeTemporal,
+     ) -> Result<Value,String> {
+         use crate::runtime::temporal::NativeTemporal;
++        let native=native.into_js_duration_slots()?;
+         let name = native.constructor_name();
+         let mut keys = Vec::new();
+         let mut values = Vec::new();
+@@ -1724,7 +1728,7 @@
+         self.heap.get_mut(obj).fields = values;
+         let proto = self.builtin_proto_for(&format!("Temporal.{name}"));
+         crate::vm::helpers::set_proto_link(self.heap.get_mut(obj),Some(proto));
+-        if matches!(name,"Instant"|"ZonedDateTime"){
++        if matches!(name,"Instant"|"ZonedDateTime"|"Duration"){
+             self.temporal_epoch_slots.insert(obj.0,native);
+         }
+         Ok(Value::Object(obj))
+@@ -3307,6 +3311,20 @@
+         if method == "ThrowTypeError" {
+             return Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError", "restricted arguments callee")?));
+         }
++        if matches!(method,"Temporal.Duration.toString"|"Temporal.Duration.toJSON") &&
++            (method.ends_with("toJSON") || argv.first().is_none_or(|v|matches!(v,Value::Undefined))){
++            let crate::runtime::temporal::NativeTemporal::Duration(d)=self.temporal_ext_value("Duration",receiver,false)? else{return Err("TypeError: invalid Duration receiver".into());};
++            return Ok(BuiltinOutcome::Direct(Value::String(d.as_temporal_string(Default::default()).map_err(|e|e.to_string())?)));
++        }
++        if matches!(method,"Temporal.Instant.add"|"Temporal.Instant.subtract"|"Temporal.Duration.from"|"Temporal.Duration.add"|"Temporal.Duration.subtract"){
++            use crate::runtime::temporal::NativeTemporal;
++            let action=match method{
++                "Temporal.Duration.from"=>DurationAction::From,
++                "Temporal.Instant.add"|"Temporal.Instant.subtract"=>DurationAction::Arithmetic{left:NativeTemporal::Instant(self.instant_native_receiver(receiver)?),subtract:method.ends_with("subtract")},
++                _=>DurationAction::Arithmetic{left:self.temporal_ext_value("Duration",receiver,false)?,subtract:method.ends_with("subtract")},
++            };
++            return self.duration_read_start(module,action,argv.first().cloned().unwrap_or(Value::Undefined));
++        }
+         if method=="«InstantPrimitive»" || method=="«InstantRoundNumber»"{
+             let value=argv.first().cloned().unwrap_or(Value::Undefined);
+             let marker=if method=="«InstantPrimitive»"{"InstantPrimitive"}else{"TemporalEpoch:RoundNumber"};
+@@ -4931,7 +4949,12 @@
+     prepared:crate::runtime::temporal::PreparedDifference,field:usize,
+ }
+ #[derive(Debug,Clone)]
++pub(crate) enum DurationAction{From,Arithmetic{left:crate::runtime::temporal::NativeTemporal,subtract:bool}}
++#[derive(Debug,Clone)]
++pub(crate) struct DurationReadState{action:DurationAction,source:Value,field:usize,provided:bool,fields:[i128;10]}
++#[derive(Debug,Clone)]
+ pub(crate) enum ReflectContinuation {
++    DurationRead{state:DurationReadState,converted:bool},
+     InstantDifference{state:InstantDifferenceState,converted:bool},
+     InstantConvert(InstantConvertState),
+     InstantRound{state:InstantRoundState,converted:bool},
+@@ -4984,6 +5007,7 @@
+             Self::InstantRound{state,..}=>f(&state.source),
+             Self::InstantConvert(state)=>{if let Some(v)=&state.remaining{f(v);}f(&state.options);},
+             Self::InstantDifference{state,..}=>f(&state.source),
++            Self::DurationRead{state,..}=>f(&state.source),
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -5015,6 +5039,7 @@
+             Self::InstantRound{state,..}=>f(&mut state.source),
+             Self::InstantConvert(state)=>{if let Some(v)=&mut state.remaining{f(v);}f(&mut state.options);},
+             Self::InstantDifference{state,..}=>f(&mut state.source),
++            Self::DurationRead{state,..}=>f(&mut state.source),
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values_mut(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values_mut(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -5508,6 +5533,53 @@
+             return Ok(BuiltinOutcome::Direct(v));
+         }
+         Ok(BuiltinOutcome::Direct(Value::String(self.render_val(&v))))
++    }
++    fn duration_read_start(&mut self,module:&BytecodeModule,action:DurationAction,source:Value)->Result<BuiltinOutcome,String>{
++        use crate::runtime::temporal::NativeTemporal;
++        if let Value::Object(o)=&source{
++            if let Some(NativeTemporal::Duration(d))=self.temporal_epoch_slots.get(&o.0){return self.duration_read_done(action,d.clone());}
++        }
++        if matches!(source,Value::String(_)|Value::Utf16String(_)){
++            let text=match source{Value::String(s)=>s,Value::Utf16String(u)=>String::from_utf16(&u).map_err(|_|"RangeError: invalid duration string")?,_=>unreachable!()};
++            let NativeTemporal::Duration(d)=NativeTemporal::parse_external("Duration",&text)?.into_js_duration_slots()? else{return Err("InternalError: invalid duration native".into());};
++            return self.duration_read_done(action,d);
++        }
++        if !self.reflect_object(&source){return Err("TypeError: Duration requires object or string".into());}
++        self.duration_read_next(module,DurationReadState{action,source,field:0,provided:false,fields:[0;10]})
++    }
++    fn duration_read_done(&mut self,action:DurationAction,d:temporal_rs::Duration)->Result<BuiltinOutcome,String>{
++        use crate::runtime::temporal::NativeTemporal;
++        let native=match action{DurationAction::From=>NativeTemporal::Duration(d),DurationAction::Arithmetic{left,subtract}=>left.native_add_sub(&d,subtract)?};
++        Ok(BuiltinOutcome::Direct(self.temporal_wrap_native(native)?))
++    }
++    fn duration_read_next(&mut self,module:&BytecodeModule,state:DurationReadState)->Result<BuiltinOutcome,String>{
++        use crate::vm::ops_classes::PropOutcome;
++        use crate::runtime::temporal::{NativeArg,NativeTemporal};
++        let Some((key,_))=crate::runtime::temporal::DURATION_FIELD_ORDER.get(state.field) else{
++            if !state.provided{return Err("TypeError: Duration requires at least one duration field".into());}
++            let args=state.fields.map(NativeArg::Integer);
++            let NativeTemporal::Duration(d)=crate::runtime::temporal::construct_native("Duration",&args)? else{return Err("InternalError: invalid duration native".into());};
++            return self.duration_read_done(state.action,d);
++        };
++        let source=state.source.clone();let key=Value::String((*key).into());
++        if self.vm_is_proxy(&source){return self.reflect_suboperation(module,ReflectContinuation::DurationRead{state,converted:false},"Reflect.get",vec![source,key]);}
++        match self.vm_get_prop_or_accessor(source,key)?{
++            PropOutcome::Value(v)=>self.duration_read_accept(module,state,v,false),
++            PropOutcome::Getter(f,recv)=>self.reflect_callback(module,ReflectContinuation::DurationRead{state,converted:false},f,recv,vec![]),
++        }
++    }
++    fn duration_read_accept(&mut self,module:&BytecodeModule,mut state:DurationReadState,v:Value,converted:bool)->Result<BuiltinOutcome,String>{
++        if converted || !matches!(v,Value::Undefined){
++            state.provided=true;
++            if !converted && self.reflect_object(&v){
++                return self.reflect_callback(module,ReflectContinuation::DurationRead{state,converted:true},Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"«InstantRoundNumber»".into()},Value::Undefined,vec![v]);
++            }
++            if crate::vm::helpers::bigint_digits(&self.heap,&v).is_some(){return Err("TypeError: Cannot convert BigInt to number".into());}
++            let n=crate::runtime::coercion::primitive_to_number(&v).ok_or("TypeError: Duration field requires primitive")??;
++            let (_,index)=crate::runtime::temporal::DURATION_FIELD_ORDER[state.field];
++            state.fields[index]=crate::runtime::temporal::duration_field_integer(n)?;
++        }
++        state.field+=1;self.duration_read_next(module,state)
+     }
+     fn instant_native_receiver(&mut self,v:Value)->Result<temporal_rs::Instant,String>{
+         let crate::runtime::temporal::NativeTemporal::Instant(i)=self.temporal_ext_value("Instant",v,false)? else{return Err("TypeError: Instant receiver required".into());};Ok(i)
+@@ -5876,6 +5948,7 @@
+             ReflectContinuation::InstantRound{state,converted}=>self.instant_round_accept(module,state,v,converted),
+             ReflectContinuation::InstantConvert(state)=>self.instant_convert_text(module,state,v),
+             ReflectContinuation::InstantDifference{state,converted}=>self.instant_difference_accept(module,state,v,converted),
++            ReflectContinuation::DurationRead{state,converted}=>self.duration_read_accept(module,state,v,converted),
+             ReflectContinuation::ToStringTag{fallback}=>{
+                 let tag=if let Value::String(s)=v{s}else{fallback};
+                 Ok(BuiltinOutcome::Direct(Value::String(format!("[object {tag}]"))))

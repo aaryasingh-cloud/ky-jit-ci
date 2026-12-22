@@ -1,0 +1,3696 @@
+    Blocking waiting for file lock on build directory
+warning: unused import: `parse`
+  --> /root/extraction/build/m0/src/connection.rs:10:23
+   |
+10 | use crate::frontend::{parse, lower, Env};
+   |                       ^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `iv`
+   --> /root/extraction/build/m0/src/decide/m6.rs:102:47
+    |
+102 |                         RangeExpr::ModParam { iv, modulus } => {
+    |                                               ^^ help: try ignoring the field: `iv: _`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `modulus`
+   --> /root/extraction/build/m0/src/decide/m6.rs:102:51
+    |
+102 |                         RangeExpr::ModParam { iv, modulus } => {
+    |                                                   ^^^^^^^ help: try ignoring the field: `modulus: _`
+
+warning: value assigned to `old_r` is never read
+   --> /root/extraction/build/m0/src/decide/m4.rs:471:9
+    |
+471 |         old_r = -old_r;
+    |         ^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `res`
+    --> /root/extraction/build/m0/src/decide/m4.rs:1450:21
+     |
+1450 |                 let res = constant_prop(&annotated, &chains);
+     |                     ^^^ help: if this is intentional, prefix it with an underscore: `_res`
+
+warning: unused variable: `ip`
+    --> /root/extraction/build/m0/src/decide/m4.rs:1430:9
+     |
+1430 |     let ip = ap.index[0];
+     |         ^^ help: if this is intentional, prefix it with an underscore: `_ip`
+
+warning: unused variable: `iq`
+    --> /root/extraction/build/m0/src/decide/m4.rs:1431:9
+     |
+1431 |     let iq = aq.index[0];
+     |         ^^ help: if this is intentional, prefix it with an underscore: `_iq`
+
+warning: unused variable: `base_iv`
+    --> /root/extraction/build/m0/src/decide/m4.rs:1433:9
+     |
+1433 |     let base_iv = &loop_.ivs[0];
+     |         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_base_iv`
+
+warning: unused variable: `annotated`
+    --> /root/extraction/build/m0/src/decide/m4.rs:1460:73
+     |
+1460 |     if let (Some(ref const_prop), Some(ref chains), Some(ref cfg), Some(ref annotated)) =
+     |                                                                         ^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_annotated`
+
+warning: variable does not need to be mutable
+   --> /root/extraction/build/m0/src/solver/integer.rs:154:29
+    |
+154 |                         let mut acc: i128 = 0;
+    |                             ----^^^
+    |                             |
+    |                             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `acc`
+   --> /root/extraction/build/m0/src/solver/integer.rs:154:29
+    |
+154 |                         let mut acc: i128 = 0;
+    |                             ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_acc`
+
+warning: variable does not need to be mutable
+  --> /root/extraction/build/m0/src/connection.rs:94:13
+   |
+94 |         let mut access = Access {
+   |             ----^^^^^^
+   |             |
+   |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> /root/extraction/build/m0/src/connection.rs:119:13
+    |
+119 |         let mut access = Access {
+    |             ----^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: function `ceil_div` is never used
+   --> /root/extraction/build/m0/src/decide/prefilter.rs:395:4
+    |
+395 | fn ceil_div(a: i128, b: i128) -> i128 {
+    |    ^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `floor_div` is never used
+   --> /root/extraction/build/m0/src/decide/prefilter.rs:400:4
+    |
+400 | fn floor_div(a: i128, b: i128) -> i128 {
+    |    ^^^^^^^^^
+
+warning: function `solve_side` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:164:4
+    |
+164 | fn solve_side(access: &Access, l: i64, ivs: &[IV]) -> Option<i64> {
+    |    ^^^^^^^^^^
+
+warning: function `solve_side_with` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:171:4
+    |
+171 | fn solve_side_with(
+    |    ^^^^^^^^^^^^^^^
+
+warning: function `solve_side_env` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:513:4
+    |
+513 | fn solve_side_env(
+    |    ^^^^^^^^^^^^^^
+
+warning: enum `Realized` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:538:6
+    |
+538 | enum Realized {
+    |      ^^^^^^^^
+
+warning: method `intervals` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:548:8
+    |
+547 | impl Realized {
+    | ------------- method in this implementation
+548 |     fn intervals(&self) -> Vec<(i64, i64)> {
+    |        ^^^^^^^^^
+
+warning: function `realized_set` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:559:4
+    |
+559 | fn realized_set(
+    |    ^^^^^^^^^^^^
+
+warning: function `first_in_interval` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:643:4
+    |
+643 | fn first_in_interval(start: i64, step: i64, count: i64, lo: i64, hi: i64) -> Option<i64> {
+    |    ^^^^^^^^^^^^^^^^^
+
+warning: function `min_common` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:664:4
+    |
+664 | fn min_common(a: &Realized, b: &Realized) -> Option<i64> {
+    |    ^^^^^^^^^^
+
+warning: function `t_low` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:740:4
+    |
+740 | fn t_low(x0: i64, d: i64, count: i64) -> Option<i64> {
+    |    ^^^^^
+
+warning: function `t_high` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:759:4
+    |
+759 | fn t_high(x0: i64, d: i64, count: i64) -> Option<i64> {
+    |    ^^^^^^
+
+warning: function `ceil_div_pos` is never used
+   --> /root/extraction/build/m0/src/decide/m2b.rs:777:4
+    |
+777 | fn ceil_div_pos(n: i64, d: i64) -> i64 {
+    |    ^^^^^^^^^^^^
+
+warning: function `large_witness_1d` is never used
+   --> /root/extraction/build/m0/src/decide/m6.rs:466:4
+    |
+466 | fn large_witness_1d(loop_: &Loop, ap: &Access, aq: &Access) -> Option<(i64, i64)> {
+    |    ^^^^^^^^^^^^^^^^
+
+warning: function `find_intersection_offset` is never used
+   --> /root/extraction/build/m0/src/decide/m8.rs:161:4
+    |
+161 | fn find_intersection_offset(
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `narrow_iv_range` is never used
+  --> /root/extraction/build/m0/src/decide/m13.rs:26:4
+   |
+26 | fn narrow_iv_range(iv_lower: i64, iv_upper: i64, a: &Assertion) -> Option<(i64, i64)> {
+   |    ^^^^^^^^^^^^^^^
+
+warning: function `enumerate_subdomains` is never used
+  --> /root/extraction/build/m0/src/decide/m13.rs:53:4
+   |
+53 | fn enumerate_subdomains(loop_: &Loop) -> Option<Vec<Loop>> {
+   |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: fields `pos` and `neg` are never read
+  --> /root/extraction/build/m0/src/solver/mod.rs:72:5
+   |
+70 | struct FmStep {
+   |        ------ fields in this struct
+71 |     /// Index of the positive-parent constraint (coeff[var] > 0) in `parents`.
+72 |     pos: usize,
+   |     ^^^
+73 |     /// Index of the negative-parent constraint (coeff[var] < 0) in `parents`.
+74 |     neg: usize,
+   |     ^^^
+   |
+   = note: `FmStep` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: field `final_constraints` is never read
+  --> /root/extraction/build/m0/src/solver/mod.rs:85:5
+   |
+80 | struct FmTrace {
+   |        ------- field in this struct
+...
+85 |     final_constraints: Vec<Constraint>,
+   |     ^^^^^^^^^^^^^^^^^
+   |
+   = note: `FmTrace` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: fields `output` and `steps` are never read
+  --> /root/extraction/build/m0/src/solver/mod.rs:93:5
+   |
+89 | struct FmLevel {
+   |        ------- fields in this struct
+...
+93 |     output: Vec<Constraint>,
+   |     ^^^^^^
+94 |     /// For each output constraint, how it was produced.
+95 |     steps: Vec<Option<FmStep>>,
+   |     ^^^^^
+   |
+   = note: `FmLevel` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: methods `reaching_op_of_use` and `is_phi` are never used
+   --> /root/extraction/build/m0/src/fud/induct.rs:261:12
+    |
+259 | impl OpGraph {
+    | ------------ methods in this implementation
+260 |     /// The op (def or φ vertex) that reaches use `u`.
+261 |     pub fn reaching_op_of_use(&self, u: UseId) -> Option<usize> {
+    |            ^^^^^^^^^^^^^^^^^^
+...
+271 |     pub fn is_phi(&self, op: usize) -> bool {
+    |            ^^^^^^
+
+warning: fields `op_stmt`, `use_reaching`, and `use_lookup` are never read
+   --> /root/extraction/build/m0/src/fud/induct.rs:397:5
+    |
+387 | struct Builder {
+    |        ------- fields in this struct
+...
+397 |     op_stmt: Vec<usize>,
+    |     ^^^^^^^
+...
+405 |     use_reaching: Vec<Option<usize>>,
+    |     ^^^^^^^^^^^^
+406 |     /// (block, stmt-index, var) → the first use of `var` at that statement.
+407 |     use_lookup: HashMap<(usize, usize, usize), usize>,
+    |     ^^^^^^^^^^
+
+warning: `m0` (lib) generated 35 warnings (run `cargo fix --lib -p m0` to apply 12 suggestions)
+   Compiling jx-ir v0.1.0 (/root/extraction/dataset/data/ky-jit/ir)
+warning: unused import: `std::collections::HashMap`
+ --> /root/extraction/build/spp/src/layer2/emit/mod.rs:8:5
+  |
+8 | use std::collections::HashMap;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `CompiledKernel`
+ --> /root/extraction/build/spp/src/layer2/autotuner.rs:7:77
+  |
+7 |     emit_candidates_with_advice, loop_ir_from_analysis, AccelerationAdvice, CompiledKernel,
+  |                                                                             ^^^^^^^^^^^^^^
+
+warning: unused import: `LoopKind`
+  --> /root/extraction/build/spp/src/layer2/autotuner.rs:10:48
+   |
+10 | use crate::layer1::types::{DependenceAnalysis, LoopKind};
+   |                                                ^^^^^^^^
+
+warning: unused import: `std::collections::HashMap`
+  --> /root/extraction/build/spp/src/layer2/autotuner.rs:12:5
+   |
+12 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::time::Duration`
+  --> /root/extraction/build/spp/src/layer2/autotuner.rs:17:5
+   |
+17 | use std::time::Duration;
+   |     ^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `CompiledKernel`, `TransformCandidate`, `TransformParams`, `emit_candidates`, and `loop_ir_from_analysis`
+ --> /root/extraction/build/spp/src/layer2/runtime.rs:6:27
+  |
+6 | use crate::layer2::emit::{emit_candidates, loop_ir_from_analysis, CompiledKernel, TransformCandidate, TransformKind, TransformParams};
+  |                           ^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^                 ^^^^^^^^^^^^^^^
+
+warning: unused imports: `AutotuneResult` and `ConfigResult`
+ --> /root/extraction/build/spp/src/layer2/runtime.rs:7:60
+  |
+7 | use crate::layer2::autotuner::{Autotuner, AutotunerConfig, AutotuneResult, ConfigResult, WorkingSetSize, BestConfig};
+  |                                                            ^^^^^^^^^^^^^^  ^^^^^^^^^^^^
+
+warning: unused imports: `DependenceAnalysis` and `LoopKind`
+ --> /root/extraction/build/spp/src/layer2/runtime.rs:8:28
+  |
+8 | use crate::layer1::types::{DependenceAnalysis, LoopKind};
+  |                            ^^^^^^^^^^^^^^^^^^  ^^^^^^^^
+
+warning: unused imports: `Duration` and `Instant`
+  --> /root/extraction/build/spp/src/layer2/runtime.rs:12:17
+   |
+12 | use std::time::{Duration, Instant};
+   |                 ^^^^^^^^  ^^^^^^^
+
+warning: unused import: `ParallelizationResult`
+  --> /root/extraction/build/spp/src/layer2/mod.rs:12:78
+   |
+12 |     DependenceAnalysis, DependenceEdge, DependenceType, Direction, LoopKind, ParallelizationResult,
+   |                                                                              ^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `HashMap` and `HashSet`
+  --> /root/extraction/build/spp/src/layer2/mod.rs:15:24
+   |
+15 | use std::collections::{HashMap, HashSet};
+   |                        ^^^^^^^  ^^^^^^^
+
+warning: unused import: `DependenceAnalysis`
+  --> /root/extraction/build/spp/src/layer3/mod.rs:13:28
+   |
+13 | use crate::layer1::types::{DependenceAnalysis, DependenceEdge, DependenceType, LoopKind};
+   |                            ^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `CacheHierarchy`, `MemoryBandwidth`, `NumaTopology`, and `SyncCosts`
+  --> /root/extraction/build/spp/src/layer3/detect/cpu.rs:10:36
+   |
+10 |     CpuTopology, SimdCapabilities, CacheHierarchy,
+   |                                    ^^^^^^^^^^^^^^
+11 |     MemoryBandwidth, NumaTopology, SyncCosts,
+   |     ^^^^^^^^^^^^^^^  ^^^^^^^^^^^^  ^^^^^^^^^
+
+warning: unused import: `std::fs`
+ --> /root/extraction/build/spp/src/layer3/detect/memory.rs:3:5
+  |
+3 | use std::fs;
+  |     ^^^^^^^
+
+warning: unused import: `std::time::Duration`
+ --> /root/extraction/build/spp/src/layer3/detect/sync.rs:9:5
+  |
+9 | use std::time::Duration;
+  |     ^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::thread`
+ --> /root/extraction/build/spp/src/layer3/detect/bench.rs:6:5
+  |
+6 | use std::thread;
+  |     ^^^^^^^^^^^
+
+warning: unused import: `super::HardwareModel`
+  --> /root/extraction/build/spp/src/layer3/detect/mod.rs:13:5
+   |
+13 | use super::HardwareModel;
+   |     ^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::collections::HashMap`
+  --> /root/extraction/build/spp/src/layer4/mod.rs:36:5
+   |
+36 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `AtomicU64` and `Ordering`
+  --> /root/extraction/build/spp/src/layer4/mod.rs:37:25
+   |
+37 | use std::sync::atomic::{AtomicU64, Ordering};
+   |                         ^^^^^^^^^  ^^^^^^^^
+
+warning: unused imports: `Arc` and `Mutex`
+  --> /root/extraction/build/spp/src/layer4/mod.rs:38:17
+   |
+38 | use std::sync::{Arc, Mutex};
+   |                 ^^^  ^^^^^
+
+warning: unused import: `std::collections::HashMap`
+  --> /root/extraction/build/spp/src/layer5/mod.rs:15:5
+   |
+15 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: variable does not need to be mutable
+   --> /root/extraction/build/spp/src/layer1/alias.rs:189:13
+    |
+189 |         let mut globals = self.program.globals.clone();
+    |             ----^^^^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `context`
+   --> /root/extraction/build/spp/src/layer1/alias.rs:187:63
+    |
+187 |     fn build_ptr_program(&self, proc_id: ProcId, proc: &Proc, context: &Context) -> PtrProgram {
+    |                                                               ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_context`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `globals`
+   --> /root/extraction/build/spp/src/layer1/alias.rs:189:13
+    |
+189 |         let mut globals = self.program.globals.clone();
+    |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_globals`
+
+warning: unused variable: `name`
+   --> /root/extraction/build/spp/src/layer1/alias.rs:192:17
+    |
+192 |         for (i, name) in proc.params.iter().enumerate() {
+    |                 ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+
+warning: unused variable: `name`
+   --> /root/extraction/build/spp/src/layer1/alias.rs:201:17
+    |
+201 |         for (i, name) in proc.locals.iter().enumerate() {
+    |                 ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+
+warning: unused variable: `name`
+   --> /root/extraction/build/spp/src/layer1/alias.rs:209:17
+    |
+209 |         for (i, name) in self.program.globals.iter().enumerate() {
+    |                 ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+
+warning: unused variable: `ret_slot`
+   --> /root/extraction/build/spp/src/layer1/alias.rs:284:29
+    |
+284 |                 if let Some(ret_slot) = call.ret {
+    |                             ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_ret_slot`
+
+warning: variable does not need to be mutable
+   --> /root/extraction/build/spp/src/layer1/alias.rs:321:13
+    |
+321 |         let mut globals_read = HashSet::new();
+    |             ----^^^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> /root/extraction/build/spp/src/layer1/alias.rs:322:13
+    |
+322 |         let mut globals_written = HashSet::new();
+    |             ----^^^^^^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> /root/extraction/build/spp/src/layer1/alias.rs:325:13
+    |
+325 |         let mut ret_param_must_alias = Vec::new();
+    |             ----^^^^^^^^^^^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unused variable: `ret`
+   --> /root/extraction/build/spp/src/layer1/alias.rs:362:21
+    |
+362 |         if let Some(ret) = &proc.ret {
+    |                     ^^^ help: if this is intentional, prefix it with an underscore: `_ret`
+
+warning: variable does not need to be mutable
+   --> /root/extraction/build/spp/src/layer1/alias.rs:481:9
+    |
+481 |     let mut may_alias = Vec::new();
+    |         ----^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> /root/extraction/build/spp/src/layer1/effects.rs:486:17
+    |
+486 |             let mut s = LoopEffectSummary::new(format!("math::{}", func_name));
+    |                 ----^
+    |                 |
+    |                 help: remove this `mut`
+
+warning: unused variable: `with_openmp`
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:2612:42
+     |
+2612 | fn function_signature(spec: &KernelSpec, with_openmp: bool, with_simd: bool, with_intrinsics: bool) -> String {
+     |                                          ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_with_openmp`
+
+warning: unused variable: `with_simd`
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:2612:61
+     |
+2612 | fn function_signature(spec: &KernelSpec, with_openmp: bool, with_simd: bool, with_intrinsics: bool) -> String {
+     |                                                             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_with_simd`
+
+warning: unused variable: `with_intrinsics`
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:2612:78
+     |
+2612 | fn function_signature(spec: &KernelSpec, with_openmp: bool, with_simd: bool, with_intrinsics: bool) -> String {
+     |                                                                              ^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_with_intrinsics`
+
+warning: unused variable: `spec`
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:2764:17
+     |
+2764 | fn hw_for_flags(spec: &KernelSpec) -> &HardwareModel {
+     |                 ^^^^ help: if this is intentional, prefix it with an underscore: `_spec`
+
+warning: unused variable: `loop_ir`
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:2963:5
+     |
+2963 |     loop_ir: &LoopIR,
+     |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_loop_ir`
+
+warning: unused variable: `config`
+   --> /root/extraction/build/spp/src/layer2/autotuner.rs:212:70
+    |
+212 |     fn filter_candidates(&self, candidates: Vec<TransformCandidate>, config: &AutotunerConfig) -> Vec<TransformCandidate> {
+    |                                                                      ^^^^^^ help: if this is intentional, prefix it with an underscore: `_config`
+
+warning: unused variable: `analysis`
+   --> /root/extraction/build/spp/src/layer2/mod.rs:209:27
+    |
+209 |     fn generate_version_d(analysis: &DependenceAnalysis) -> Version {
+    |                           ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_analysis`
+
+warning: unused variable: `analysis`
+   --> /root/extraction/build/spp/src/layer2/mod.rs:247:30
+    |
+247 |     fn doall_transformations(analysis: &DependenceAnalysis) -> Vec<Transformation> {
+    |                              ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_analysis`
+
+warning: unused variable: `analysis`
+   --> /root/extraction/build/spp/src/layer2/mod.rs:284:30
+    |
+284 |     fn dopar_transformations(analysis: &DependenceAnalysis) -> Vec<Transformation> {
+    |                              ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_analysis`
+
+warning: variable does not need to be mutable
+   --> /root/extraction/build/spp/src/layer3/detect/cpu.rs:108:9
+    |
+108 |     let mut neon = false;
+    |         ----^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable `x` is assigned to, but never used
+  --> /root/extraction/build/spp/src/layer3/detect/sync.rs:62:13
+   |
+62 |         let mut x = 0u64;
+   |             ^^^^^
+   |
+   = note: consider using `_x` instead
+
+warning: value assigned to `x` is never read
+  --> /root/extraction/build/spp/src/layer3/detect/sync.rs:63:26
+   |
+63 |         for i in 0..10 { x += i; }
+   |                          ^^^^^^
+   |
+   = help: maybe it is overwritten before being read?
+   = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable `x` is assigned to, but never used
+   --> /root/extraction/build/spp/src/layer3/detect/sync.rs:113:17
+    |
+113 |             let mut x = 0u64;
+    |                 ^^^^^
+    |
+    = note: consider using `_x` instead
+
+warning: value assigned to `x` is never read
+   --> /root/extraction/build/spp/src/layer3/detect/sync.rs:114:30
+    |
+114 |             for i in 0..10 { x += i; }
+    |                              ^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: unused variable: `start`
+  --> /root/extraction/build/spp/src/layer3/detect/bench.rs:50:13
+   |
+50 |         let start = Instant::now();
+   |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_start`
+
+warning: unused variable: `work`
+   --> /root/extraction/build/spp/src/layer5/mod.rs:408:65
+    |
+408 |         pub fn generate_schedule(&self, policy: SchedulePolicy, work: usize) -> ScheduleCode {
+    |                                                                 ^^^^ help: if this is intentional, prefix it with an underscore: `_work`
+
+warning: field `checker` is never read
+   --> /root/extraction/build/spp/src/layer1/cert.rs:184:5
+    |
+175 | struct RawCertificate {
+    |        -------------- field in this struct
+...
+184 |     checker: String,
+    |     ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `atomic_accesses` and `fences` are never read
+  --> /root/extraction/build/spp/src/layer1/memory_model.rs:53:5
+   |
+51 | pub struct MemoryModelAnalyzer {
+   |            ------------------- fields in this struct
+52 |     /// Always empty: the loop IR records no atomic operations.
+53 |     atomic_accesses: Vec<AtomicAccess>,
+   |     ^^^^^^^^^^^^^^^
+54 |     /// Always empty: the loop IR records no fences.
+55 |     fences: Vec<Fence>,
+   |     ^^^^^^
+
+warning: function `omp_schedule_clause` is never used
+   --> /root/extraction/build/spp/src/layer2/emit/mod.rs:121:4
+    |
+121 | fn omp_schedule_clause(params: &TransformParams) -> &'static str {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+warning: field `access_patterns` is never read
+   --> /root/extraction/build/spp/src/layer2/emit/mod.rs:185:9
+    |
+170 | struct KernelSpec {
+    |        ---------- field in this struct
+...
+185 |     pub access_patterns: Vec<AccessPattern>,
+    |         ^^^^^^^^^^^^^^^
+    |
+    = note: `KernelSpec` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: field `dimensions` is never read
+   --> /root/extraction/build/spp/src/layer2/emit/mod.rs:208:5
+    |
+206 | pub struct ArraySpec {
+    |            --------- field in this struct
+207 |     name: String,
+208 |     dimensions: Vec<String>,
+    |     ^^^^^^^^^^
+    |
+    = note: `ArraySpec` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: field `protocol` is never read
+  --> /root/extraction/build/spp/src/layer2/runtime.rs:74:5
+   |
+67 | pub struct RuntimeAutotuner {
+   |            ---------------- field in this struct
+...
+74 |     protocol: MeasurementProtocol,
+   |     ^^^^^^^^
+
+warning: field `hw_model` is never read
+   --> /root/extraction/build/spp/src/layer2/runtime.rs:107:5
+    |
+106 | struct MeasurementProtocol {
+    |        ------------------- field in this struct
+107 |     hw_model: crate::HardwareModel,
+    |     ^^^^^^^^
+
+warning: field `hardware` is never read
+    --> /root/extraction/build/spp/src/layer3/mod.rs:1002:5
+     |
+1001 | pub struct OnlineReoptimizer {
+     |            ----------------- field in this struct
+1002 |     hardware: HardwareModel,
+     |     ^^^^^^^^
+     |
+     = note: `OnlineReoptimizer` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: function `pin_to_cpu` is never used
+  --> /root/extraction/build/spp/src/layer3/detect/bench.rs:10:8
+   |
+10 | pub fn pin_to_cpu(cpu: usize) {
+   |        ^^^^^^^^^^
+
+warning: function `measure_median_instant` is never used
+  --> /root/extraction/build/spp/src/layer3/detect/bench.rs:42:8
+   |
+42 | pub fn measure_median_instant<F: FnMut()>(warmup: usize, iters: usize, mut f: F) -> Duration {
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `measure_rdtsc_median` is never used
+  --> /root/extraction/build/spp/src/layer3/detect/bench.rs:68:8
+   |
+68 | pub fn measure_rdtsc_median<F: FnMut()>(warmup: usize, iters: usize, mut f: F) -> u64 {
+   |        ^^^^^^^^^^^^^^^^^^^^
+
+warning: variable `M` should have a snake case name
+   --> /root/extraction/build/spp/src/layer2/emit/mod.rs:871:17
+    |
+871 |             let M = spec.bounds[0].clone();
+    |                 ^ help: convert the identifier to snake case: `m`
+    |
+    = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: variable `N` should have a snake case name
+   --> /root/extraction/build/spp/src/layer2/emit/mod.rs:872:17
+    |
+872 |             let N = spec.bounds[1].clone();
+    |                 ^ help: convert the identifier to snake case: `n`
+
+warning: variable `K` should have a snake case name
+   --> /root/extraction/build/spp/src/layer2/emit/mod.rs:873:17
+    |
+873 |             let K = spec.bounds[2].clone();
+    |                 ^ help: convert the identifier to snake case (notice the capitalization): `k`
+
+warning: variable `M` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1080:17
+     |
+1080 |             let M = spec.bounds[0].clone();
+     |                 ^ help: convert the identifier to snake case: `m`
+
+warning: variable `N` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1081:17
+     |
+1081 |             let N = spec.bounds[1].clone();
+     |                 ^ help: convert the identifier to snake case: `n`
+
+warning: variable `K` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1082:17
+     |
+1082 |             let K = spec.bounds[2].clone();
+     |                 ^ help: convert the identifier to snake case (notice the capitalization): `k`
+
+warning: variable `M` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1188:17
+     |
+1188 |             let M = spec.bounds[0].clone();
+     |                 ^ help: convert the identifier to snake case: `m`
+
+warning: variable `N` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1189:17
+     |
+1189 |             let N = spec.bounds[1].clone();
+     |                 ^ help: convert the identifier to snake case: `n`
+
+warning: variable `K` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1190:17
+     |
+1190 |             let K = spec.bounds[2].clone();
+     |                 ^ help: convert the identifier to snake case (notice the capitalization): `k`
+
+warning: variable `M` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1302:17
+     |
+1302 |             let M = spec.bounds[0].clone();
+     |                 ^ help: convert the identifier to snake case: `m`
+
+warning: variable `N` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1303:17
+     |
+1303 |             let N = spec.bounds[1].clone();
+     |                 ^ help: convert the identifier to snake case: `n`
+
+warning: variable `K` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1304:17
+     |
+1304 |             let K = spec.bounds[2].clone();
+     |                 ^ help: convert the identifier to snake case (notice the capitalization): `k`
+
+warning: variable `M` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1392:17
+     |
+1392 |             let M = spec.bounds[0].clone();
+     |                 ^ help: convert the identifier to snake case: `m`
+
+warning: variable `N` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1393:17
+     |
+1393 |             let N = spec.bounds[1].clone();
+     |                 ^ help: convert the identifier to snake case: `n`
+
+warning: variable `K` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1394:17
+     |
+1394 |             let K = spec.bounds[2].clone();
+     |                 ^ help: convert the identifier to snake case (notice the capitalization): `k`
+
+warning: variable `M` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1510:17
+     |
+1510 |             let M = spec.bounds[0].clone();
+     |                 ^ help: convert the identifier to snake case: `m`
+
+warning: variable `N` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1511:17
+     |
+1511 |             let N = spec.bounds[1].clone();
+     |                 ^ help: convert the identifier to snake case: `n`
+
+warning: variable `K` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1512:17
+     |
+1512 |             let K = spec.bounds[2].clone();
+     |                 ^ help: convert the identifier to snake case (notice the capitalization): `k`
+
+warning: variable `M` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1605:17
+     |
+1605 |             let M = spec.bounds[0].clone();
+     |                 ^ help: convert the identifier to snake case: `m`
+
+warning: variable `N` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1606:17
+     |
+1606 |             let N = spec.bounds[1].clone();
+     |                 ^ help: convert the identifier to snake case: `n`
+
+warning: variable `K` should have a snake case name
+    --> /root/extraction/build/spp/src/layer2/emit/mod.rs:1607:17
+     |
+1607 |             let K = spec.bounds[2].clone();
+     |                 ^ help: convert the identifier to snake case (notice the capitalization): `k`
+
+warning: `spp` (lib) generated 82 warnings (run `cargo fix --lib -p spp` to apply 46 suggestions)
+warning: unused import: `Type`
+ --> src/reference/interpreter.rs:8:24
+  |
+8 | use crate::ir::types::{Type, ElemKind};
+  |                        ^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `symbol_key` and `well_known_symbol`
+ --> src/reference/interpreter/regexp_symbol.rs:8:5
+  |
+8 |     symbol_key, well_known_symbol, Interpreter, Value,
+  |     ^^^^^^^^^^  ^^^^^^^^^^^^^^^^^
+
+warning: unused import: `escape_regexp_source`
+  --> src/reference/interpreter.rs:68:57
+   |
+68 | pub(crate) use regexp_getters::{canonical_regexp_flags, escape_regexp_source};
+   |                                                         ^^^^^^^^^^^^^^^^^^^^
+
+warning: unused doc comment
+  --> src/reference/interpreter/proxy.rs:29:1
+   |
+29 | / /// Guard against pathological proxy→proxy trap recursion (a handler that
+30 | | /// is itself a proxy whose handler is the first proxy, …). The call-depth
+31 | | /// limit does not cover `get_prop` recursion, so keep a local counter.
+   | |_----------------------------------------------------------------------^
+   |   |
+   |   rustdoc does not generate documentation for macro invocations
+   |
+   = help: to document an item produced by a macro, the macro must produce the documentation as part of its expansion
+   = note: `#[warn(unused_doc_comments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::runtime::buffer::integer_modulo`
+    --> src/reference/interpreter/typed_arrays.rs:1232:5
+     |
+1232 | use crate::runtime::buffer::integer_modulo;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `f64_to_f16`
+    --> src/reference/interpreter/typed_arrays.rs:1234:53
+     |
+1234 | pub(super) use crate::runtime::number::{f16_to_f64, f64_to_f16};
+     |                                                     ^^^^^^^^^^
+
+warning: unused import: `BuiltinKind`
+     --> src/lower/ast_to_ssa.rs:13229:54
+      |
+13229 |         use crate::runtime::builtins::{builtin_kind, BuiltinKind};
+      |                                                      ^^^^^^^^^^^
+
+warning: unused import: `crate::ir::pcssa::ids::ValueId`
+  --> src/vm/continuation.rs:12:5
+   |
+12 | use crate::ir::pcssa::ids::ValueId;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate::ir::pcssa::effects::EffectSummary`
+  --> src/vm/continuation.rs:13:5
+   |
+13 | use crate::ir::pcssa::effects::EffectSummary;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `ConstantPool`, `FunctionBytecode`, and `ModuleRecord`
+ --> src/vm/loader.rs:8:5
+  |
+8 |     ConstantPool, FunctionBytecode, InstalledVariant, LoadedPackage, ModuleRecord, NativeVariant,
+  |     ^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^                                   ^^^^^^^^^^^^
+
+warning: unused import: `object_elem_kind`
+  --> src/vm/interpreter.rs:23:40
+   |
+23 | use crate::vm::helpers::{heap_get_mut, object_elem_kind};
+   |                                        ^^^^^^^^^^^^^^^^
+
+warning: unused import: `ObjectRef`
+  --> src/vm/ops_async.rs:36:37
+   |
+36 | use crate::reference::interpreter::{ObjectRef, Value};
+   |                                     ^^^^^^^^^
+
+warning: unnecessary parentheses around closure body
+    --> src/vm/ops_async.rs:2109:74
+     |
+2109 | ...v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+     |       ^                                                                                                                                  ^
+     |
+     = note: `#[warn(unused_parens)]` (part of `#[warn(unused)]`) on by default
+help: remove these parentheses
+     |
+2109 -         if matches!(op,"until" | "since") && args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+2109 +         if matches!(op,"until" | "since") && args.get(1).is_some_and(|v| !matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt"))) {
+     |
+
+warning: unnecessary parentheses around closure body
+    --> src/vm/ops_async.rs:2117:44
+     |
+2117 | ...v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+     |       ^                                                                                                                                  ^
+     |
+help: remove these parentheses
+     |
+2117 -             if args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+2117 +             if args.get(1).is_some_and(|v| !matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt"))) {
+     |
+
+warning: unused import: `crate::vm::Instr`
+  --> src/vm/ops_calls.rs:15:5
+   |
+15 | use crate::vm::Instr;
+   |     ^^^^^^^^^^^^^^^^
+
+warning: unused import: `FLAG_ARRAY`
+  --> src/vm/ops_iter.rs:28:98
+   |
+28 | use crate::vm::helpers::{heap_get, heap_get_mut, is_array, obj_flags, proto_of, to_boolean_heap, FLAG_ARRAY};
+   |                                                                                                  ^^^^^^^^^^
+
+warning: unused import: `crate::vm::ops_strings::vm_str_len`
+  --> src/vm/ops_objects.rs:18:5
+   |
+18 | use crate::vm::ops_strings::vm_str_len;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate::region::Region`
+ --> src/ir/types.rs:4:5
+  |
+4 | use crate::region::Region;
+  |     ^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `BId`, `Block`, and `TrapId`
+ --> src/ir/effects.rs:2:54
+  |
+2 | use crate::ssa::braun::{Op, FunctionEffects, Effect, Block, BId, VReg, TrapId};
+  |                                                      ^^^^^  ^^^        ^^^^^^
+
+warning: unused imports: `Fault` and `apply_fault`
+  --> src/ir/pcssa/gate.rs:38:32
+   |
+38 | use super::verify_structural::{apply_fault, verify_structural, Fault};
+   |                                ^^^^^^^^^^^                     ^^^^^
+
+warning: unused imports: `BlockId` and `ValueId`
+ --> src/ir/pcssa/transform.rs:2:18
+  |
+2 | use super::ids::{BlockId, InstId, ValueId};
+  |                  ^^^^^^^          ^^^^^^^
+
+warning: unused imports: `BTreeMap`, `BTreeSet`, and `HashSet`
+ --> src/ir/pcssa/transform.rs:4:24
+  |
+4 | use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+  |                        ^^^^^^^^  ^^^^^^^^           ^^^^^^^
+
+warning: unused import: `EdgeId`
+ --> src/ir/pcssa/spp_adapter.rs:2:27
+  |
+2 | use super::ids::{BlockId, EdgeId, InstId, ValueId};
+  |                           ^^^^^^
+
+warning: unused import: `std::collections::HashMap`
+  --> src/ir/mod.rs:22:5
+   |
+22 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `EdgeId`
+ --> src/opt/fact_producers.rs:7:38
+  |
+7 | use crate::ir::pcssa::ids::{BlockId, EdgeId, InstId, ValueId};
+  |                                      ^^^^^^
+
+warning: unused import: `RegClass`
+ --> src/opt/simd_tiling.rs:7:93
+  |
+7 | use crate::backend::mssa::{MssaBuilder, MFunction, MInstId, MType, MValueId, MBlockId, MOp, RegClass};
+  |                                                                                             ^^^^^^^^
+
+warning: unused import: `EdgeId`
+ --> src/opt/simd_tiling.rs:8:55
+  |
+8 | use crate::ir::pcssa::ids::{InstId, ValueId, BlockId, EdgeId};
+  |                                                       ^^^^^^
+
+warning: unused import: `crate::ir::pcssa::effects::DependencyGraph`
+ --> src/opt/simd_tiling.rs:9:5
+  |
+9 | use crate::ir::pcssa::effects::DependencyGraph;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `BTreeMap` and `HashSet`
+  --> src/opt/simd_tiling.rs:12:24
+   |
+12 | use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+   |                        ^^^^^^^^                     ^^^^^^^
+
+warning: unused imports: `MValueId` and `RegClass`
+ --> src/opt/wavefront.rs:7:68
+  |
+7 | use crate::backend::mssa::{MssaBuilder, MFunction, MInstId, MType, MValueId, MBlockId, MOp, RegClass};
+  |                                                                    ^^^^^^^^                 ^^^^^^^^
+
+warning: unused imports: `BlockId`, `EdgeId`, and `ValueId`
+ --> src/opt/wavefront.rs:8:37
+  |
+8 | use crate::ir::pcssa::ids::{InstId, ValueId, BlockId, EdgeId};
+  |                                     ^^^^^^^  ^^^^^^^  ^^^^^^
+
+warning: unused imports: `LocationSet` and `Location`
+ --> src/opt/wavefront.rs:9:65
+  |
+9 | use crate::ir::pcssa::effects::{DependencyGraph, EffectSummary, Location, LocationSet};
+  |                                                                 ^^^^^^^^  ^^^^^^^^^^^
+
+warning: unused imports: `BTreeMap`, `BTreeSet`, and `HashSet`
+  --> src/opt/wavefront.rs:10:24
+   |
+10 | use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+   |                        ^^^^^^^^  ^^^^^^^^           ^^^^^^^
+
+warning: unused import: `std::collections::HashMap`
+  --> src/opt/advanced.rs:10:5
+   |
+10 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `ArenaVec` and `Region`
+  --> src/ic/full_ic.rs:13:21
+   |
+13 | use crate::region::{Region, ArenaVec};
+   |                     ^^^^^^  ^^^^^^^^
+
+warning: unused imports: `FeedbackSlot` and `TypeFeedback`
+ --> src/ic/adaptive.rs:6:43
+  |
+6 | use crate::ic::feedback::{FeedbackVector, FeedbackSlot, TypeFeedback};
+  |                                           ^^^^^^^^^^^^  ^^^^^^^^^^^^
+
+warning: unused import: `Block`
+ --> src/dynamic/t0_runtime.rs:6:39
+  |
+6 | use crate::ssa::braun::{BraunBuilder, Block, Op};
+  |                                       ^^^^^
+
+warning: unused imports: `Block` and `FId`
+ --> src/dynamic/proxy_ops.rs:4:35
+  |
+4 | use crate::ir::{Module, Function, Block, Op, VReg, BId, FId, ShapeId, Type};
+  |                                   ^^^^^                 ^^^
+
+warning: unused import: `ArenaVec`
+ --> src/dynamic/proxy_ops.rs:5:29
+  |
+5 | use crate::region::{Region, ArenaVec};
+  |                             ^^^^^^^^
+
+warning: unused import: `super::*`
+   --> src/dynamic/proxy_ops.rs:238:9
+    |
+238 |     use super::*;
+    |         ^^^^^^^^
+
+warning: unused import: `IcEntry`
+   --> src/dynamic/proxy_ops.rs:239:38
+    |
+239 |     use crate::ic::full_ic::{FullIc, IcEntry}; use crate::{ShapeId, FId};
+    |                                      ^^^^^^^
+
+warning: unused imports: `Block`, `FId`, and `ShapeId`
+ --> src/dynamic/with_scope.rs:4:35
+  |
+4 | use crate::ir::{Module, Function, Block, Op, VReg, BId, FId, ShapeId, Type};
+  |                                   ^^^^^                 ^^^  ^^^^^^^
+
+warning: unused import: `ArenaVec`
+ --> src/dynamic/with_scope.rs:5:29
+  |
+5 | use crate::region::{Region, ArenaVec};
+  |                             ^^^^^^^^
+
+warning: unused import: `crate::ir::EffectAnalyzer`
+   --> src/dynamic/with_scope.rs:194:9
+    |
+194 |     use crate::ir::EffectAnalyzer; use crate::ssa::braun::Effect;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `super::*`
+   --> src/dynamic/with_scope.rs:218:9
+    |
+218 |     use super::*;
+    |         ^^^^^^^^
+
+warning: unused imports: `BId`, `Block`, and `Type`
+  --> src/dynamic/proto_invalid.rs:16:35
+   |
+16 | use crate::ir::{Module, Function, Block, Op, VReg, BId, FId, ShapeId, Type};
+   |                                   ^^^^^            ^^^                ^^^^
+
+warning: unused import: `ArenaVec`
+  --> src/dynamic/proto_invalid.rs:18:29
+   |
+18 | use crate::region::{Region, ArenaVec};
+   |                             ^^^^^^^^
+
+warning: unused import: `AtomicU64`
+  --> src/dynamic/proto_invalid.rs:19:36
+   |
+19 | use std::sync::atomic::{AtomicU32, AtomicU64, AtomicBool, Ordering};
+   |                                    ^^^^^^^^^
+
+warning: unused imports: `IcEntry` and `IcState`
+   --> src/dynamic/proto_invalid.rs:208:38
+    |
+208 |     use crate::ic::full_ic::{FullIc, IcEntry, IcState};
+    |                                      ^^^^^^^  ^^^^^^^
+
+warning: unused imports: `Block`, `Op`, and `ShapeId`
+  --> src/dynamic/recompile.rs:28:35
+   |
+28 | use crate::ir::{Module, Function, Block, Op, VReg, BId, FId, ShapeId, Type, Profile, TypeFeedback, CompiledCode};
+   |                                   ^^^^^  ^^                  ^^^^^^^
+
+warning: unused imports: `IcKind`, `IcState`, and `IcStats`
+  --> src/dynamic/recompile.rs:29:37
+   |
+29 | use crate::ic::full_ic::{IcManager, IcStats, IcKind, IcState};
+   |                                     ^^^^^^^  ^^^^^^  ^^^^^^^
+
+warning: unused import: `ArenaVec`
+  --> src/dynamic/recompile.rs:31:29
+   |
+31 | use crate::region::{Region, ArenaVec};
+   |                             ^^^^^^^^
+
+warning: unused import: `AtomicPtr`
+  --> src/dynamic/recompile.rs:33:47
+   |
+33 | use std::sync::atomic::{AtomicU32, AtomicU64, AtomicPtr, Ordering};
+   |                                               ^^^^^^^^^
+
+warning: unused imports: `BId`, `Block`, `CompiledCode`, `Function`, `Op`, `Type`, and `VReg`
+ --> src/dynamic/code_cache.rs:4:25
+  |
+4 | use crate::ir::{Module, Function, Block, Op, VReg, BId, FId, ShapeId, Type, CompiledCode};
+  |                         ^^^^^^^^  ^^^^^  ^^  ^^^^  ^^^                ^^^^  ^^^^^^^^^^^^
+
+warning: unused import: `ArenaVec`
+ --> src/dynamic/code_cache.rs:5:29
+  |
+5 | use crate::region::{Region, ArenaVec};
+  |                             ^^^^^^^^
+
+warning: unused import: `CacheEntry`
+ --> src/dynamic/code_cache.rs:6:45
+  |
+6 | use crate::dynamic::t0_runtime::{CodeCache, CacheEntry};
+  |                                             ^^^^^^^^^^
+
+warning: unused import: `AtomicUsize`
+ --> src/dynamic/code_cache.rs:7:36
+  |
+7 | use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+  |                                    ^^^^^^^^^^^
+
+warning: unused import: `Arc`
+   --> src/dynamic/code_cache.rs:194:21
+    |
+194 |     use std::sync::{Arc, RwLock};
+    |                     ^^^
+
+warning: unused import: `std::collections::HashMap`
+   --> src/dynamic/code_cache.rs:195:9
+    |
+195 |     use std::collections::HashMap;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `GcInfo` and `Marker`
+ --> src/gc/background.rs:5:53
+  |
+5 | use crate::gc::generational::{GcHeap, ObjectHeader, GcInfo, MarkPhase, Marker, INITIAL_SCAN_RATE, MIN_SCAN_RATE, MAX_SCAN_RATE};
+  |                                                     ^^^^^^             ^^^^^^
+
+warning: unused imports: `GcConfig` and `MarkPhase`
+ --> src/gc/concurrent.rs:9:39
+  |
+9 | use crate::gc::generational::{GcHeap, GcConfig, MarkPhase};
+  |                                       ^^^^^^^^  ^^^^^^^^^
+
+warning: unused imports: `SafepointKind` and `Safepoint`
+  --> src/gc/concurrent.rs:11:57
+   |
+11 | use crate::gc::safepoints::{SafepointManager, PollFlag, Safepoint, SafepointKind};
+   |                                                         ^^^^^^^^^  ^^^^^^^^^^^^^
+
+warning: unused import: `GC_HEADER_SIZE`
+ --> src/runtime/heap.rs:6:63
+  |
+6 | use crate::gc::generational::{GcHeap, GcConfig, ObjectHeader, GC_HEADER_SIZE};
+  |                                                               ^^^^^^^^^^^^^^
+
+warning: unused imports: `FieldLayout`, `ObjectLayout`, and `PropertyKey`
+ --> src/runtime/measurements.rs:6:43
+  |
+6 | use crate::runtime::layout::{LayoutTable, ObjectLayout, LayoutShapeId, FieldLayout, PropertyKey};
+  |                                           ^^^^^^^^^^^^                 ^^^^^^^^^^^  ^^^^^^^^^^^
+
+warning: unused import: `crate::vm::opcodes::FuncIdx`
+ --> src/compile/concurrent.rs:6:5
+  |
+6 | use crate::vm::opcodes::FuncIdx;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `Safepoint` and `SpillSlot`
+ --> src/backend/mssa/continuation.rs:9:5
+  |
+9 |     Safepoint, SpillSlot, StateId, UnwindInfo,
+  |     ^^^^^^^^^  ^^^^^^^^^
+
+warning: unused import: `InstId`
+  --> src/backend/mssa/continuation.rs:11:29
+   |
+11 | use crate::ir::pcssa::ids::{InstId, ValueId};
+   |                             ^^^^^^
+
+warning: unused import: `crate::ir::pcssa::effects::EffectSummary`
+  --> src/backend/mssa/continuation.rs:12:5
+   |
+12 | use crate::ir::pcssa::effects::EffectSummary;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate::ir::pcssa::runtime::WorldId`
+  --> src/backend/mssa/continuation.rs:13:5
+   |
+13 | use crate::ir::pcssa::runtime::WorldId;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `make_executable`
+ --> src/backend/compare.rs:7:42
+  |
+7 | use crate::backend::x86_64::{X86Codegen, make_executable};
+  |                                          ^^^^^^^^^^^^^^^
+
+warning: unused imports: `ShapeId`, `SpillSlot`, `StackMapEntry`, `StackMap`, and `TrapId`
+ --> src/backend/compare.rs:8:92
+  |
+8 | ...Id, FId, Op, CompiledCode, StackMap, StackMapEntry, SpillSlot, Block, FunctionEffects, TrapId, ShapeId};
+  |                               ^^^^^^^^  ^^^^^^^^^^^^^  ^^^^^^^^^                          ^^^^^^  ^^^^^^^
+
+warning: unused import: `ElemKind`
+ --> src/backend/compare.rs:9:30
+  |
+9 | use crate::ir::types::{Type, ElemKind};
+  |                              ^^^^^^^^
+
+warning: unused import: `Handler`
+  --> src/backend/compare.rs:11:89
+   |
+11 | use crate::vm::bytecode::{BytecodeModule, BytecodeFunction, Block as VmBlock, Constant, Handler, Marker, MarkerKind, Pc};
+   |                                                                                         ^^^^^^^
+
+warning: unused imports: `BlockId`, `FuncIdx`, and `Reg`
+  --> src/backend/compare.rs:12:26
+   |
+12 | use crate::vm::opcodes::{BlockId, FuncIdx, Instr, Reg};
+   |                          ^^^^^^^  ^^^^^^^         ^^^
+
+warning: unused import: `std::collections::HashMap`
+  --> src/backend/compare.rs:14:5
+   |
+14 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `ContinuationLink`, `FuncId`, `LocKind`, `MachineLoc`, `Relocation`, and `UnwindInfo`
+  --> src/backend/llvm/builder.rs:9:16
+   |
+ 9 |     Safepoint, ContinuationLink, UnwindInfo, Relocation, MachineLoc, LocKind,
+   |                ^^^^^^^^^^^^^^^^  ^^^^^^^^^^  ^^^^^^^^^^  ^^^^^^^^^^  ^^^^^^^
+10 |     FuncId, ConstImm, CmpOp, FCmpOp, BinOp,
+   |     ^^^^^^
+
+warning: unused imports: `BlockId` and `InstId`
+  --> src/backend/llvm/builder.rs:12:29
+   |
+12 | use crate::ir::pcssa::ids::{BlockId, InstId, ValueId};
+   |                             ^^^^^^^  ^^^^^^
+
+warning: unused import: `BTreeMap`
+  --> src/backend/llvm/builder.rs:23:33
+   |
+23 | use std::collections::{HashMap, BTreeMap};
+   |                                 ^^^^^^^^
+
+warning: unused import: `std::collections::HashMap`
+  --> src/backend/llvm/gc.rs:16:5
+   |
+16 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `LocKind`, `MachineLoc`, and `Safepoint`
+ --> src/backend/llvm/emit.rs:6:95
+  |
+6 | use crate::backend::mssa::{Relocation, RelocKind, RelocTarget, UnwindInfo, FuncId, SpillSlot, Safepoint, MachineLoc, LocKind};
+  |                                                                                               ^^^^^^^^^  ^^^^^^^^^^  ^^^^^^^
+
+warning: unused import: `MValueId`
+ --> src/backend/llvm/debug.rs:6:61
+  |
+6 | use crate::backend::mssa::{MssaFunction, MBlockId, MInstId, MValueId};
+  |                                                             ^^^^^^^^
+
+warning: unused import: `ComparisonReport`
+ --> src/backend/custom/eval.rs:5:86
+  |
+5 | use crate::backend::custom::metrics::{BackendMetrics, MetricComparison, BackendKind, ComparisonReport};
+  |                                                                                      ^^^^^^^^^^^^^^^^
+
+warning: unused imports: `Block`, `Module`, `Op`, `ShapeId`, and `VReg`
+ --> src/pgo/drift.rs:4:17
+  |
+4 | use crate::ir::{Module, Function, Block, Op, VReg, BId, FId, ShapeId, Type, Profile, TypeFeedback, PerfMap};
+  |                 ^^^^^^            ^^^^^  ^^  ^^^^            ^^^^^^^
+
+warning: unused imports: `ArenaVec` and `Region`
+ --> src/pgo/drift.rs:6:21
+  |
+6 | use crate::region::{Region, ArenaVec};
+  |                     ^^^^^^  ^^^^^^^^
+
+warning: unused import: `AtomicU32`
+ --> src/pgo/drift.rs:9:36
+  |
+9 | use std::sync::atomic::{AtomicU64, AtomicU32, Ordering};
+  |                                    ^^^^^^^^^
+
+warning: unused imports: `BytecodeFunction` and `BytecodeModule`
+  --> src/artifact/format.rs:15:27
+   |
+15 | use crate::vm::bytecode::{BytecodeFunction, BytecodeModule, Constant, Handler, Pc};
+   |                           ^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^
+
+warning: unused import: `BlockId`
+  --> src/artifact/format.rs:16:26
+   |
+16 | use crate::vm::opcodes::{BlockId, FuncIdx, Reg};
+   |                          ^^^^^^^
+
+warning: unused imports: `DependencyKind`, `ExceptionTable`, `FunctionEffects`, `GcRefLocation`, `ManifestEntryKind`, `ManifestEntry`, `ModuleRecord`, `RelocKind`, `Relocation`, `StackMap`, `TargetFeatures`, and `UnwindInfo`
+  --> src/artifact/validate.rs:7:36
+   |
+ 7 |     ConstantPool, DependencyGraph, DependencyKind, ExceptionTable, FunctionBytecode,
+   |                                    ^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^
+ 8 |     FunctionEffects, FunctionSummary, GcRefLocation, Manifest, ManifestEntry, ManifestEntryKind,
+   |     ^^^^^^^^^^^^^^^                   ^^^^^^^^^^^^^            ^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^
+ 9 |     ModuleRecord, NativeVariant, Package, PackageHeader, RelocKind, RelocTarget, Relocation,
+   |     ^^^^^^^^^^^^                                         ^^^^^^^^^               ^^^^^^^^^^
+10 |     StackMap, TargetFeatures, UnwindInfo,
+   |     ^^^^^^^^  ^^^^^^^^^^^^^^  ^^^^^^^^^^
+
+warning: unused import: `FuncIdx`
+  --> src/artifact/validate.rs:13:35
+   |
+13 | use crate::vm::opcodes::{BlockId, FuncIdx, Reg};
+   |                                   ^^^^^^^
+
+warning: unused import: `blake3::Hasher`
+  --> src/artifact/cache.rs:19:5
+   |
+19 | use blake3::Hasher;
+   |     ^^^^^^^^^^^^^^
+
+warning: unused imports: `NativeVariant`, `StackMap`, and `UnwindInfo`
+  --> src/artifact/cache.rs:21:31
+   |
+21 | use crate::artifact::format::{NativeVariant, Package, StackMap, UnwindInfo};
+   |                               ^^^^^^^^^^^^^           ^^^^^^^^  ^^^^^^^^^^
+
+warning: unused import: `Path`
+  --> src/artifact/cache.rs:25:17
+   |
+25 | use std::path::{Path, PathBuf};
+   |                 ^^^^
+
+warning: unused import: `UNIX_EPOCH`
+  --> src/artifact/cache.rs:27:29
+   |
+27 | use std::time::{SystemTime, UNIX_EPOCH};
+   |                             ^^^^^^^^^^
+
+warning: unused import: `blake3::Hasher`
+ --> src/artifact/install.rs:9:5
+  |
+9 | use blake3::Hasher;
+  |     ^^^^^^^^^^^^^^
+
+warning: unused imports: `StackMap` and `UnwindInfo`
+  --> src/artifact/install.rs:11:64
+   |
+11 | use crate::artifact::format::{InstalledVariant, NativeVariant, StackMap, UnwindInfo};
+   |                                                                ^^^^^^^^  ^^^^^^^^^^
+
+warning: unused import: `std::path::Path`
+  --> src/artifact/install.rs:15:5
+   |
+15 | use std::path::Path;
+   |     ^^^^^^^^^^^^^^^
+
+warning: unused imports: `ContKind`, `ContinuationLink`, `MValueId`, and `Safepoint`
+ --> src/artifact/reconcile.rs:4:60
+  |
+4 | ...hineLoc, LocKind, Safepoint, StateId, UnwindInfo, RegClass, MType, ContinuationLink, ContKind, FuncId, MValueId};
+  |                      ^^^^^^^^^                                        ^^^^^^^^^^^^^^^^  ^^^^^^^^          ^^^^^^^^
+
+warning: unused imports: `Safepoint as PcSafepoint`, `SlotLocation`, `Slot`, and `StackMap as PcStackMap`
+ --> src/artifact/reconcile.rs:5:47
+  |
+5 | use crate::ir::pcssa::runtime::{Continuation, StackMap as PcStackMap, Slot, SlotLocation, Safepoint as PcSafepoint};
+  |                                               ^^^^^^^^^^^^^^^^^^^^^^  ^^^^  ^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate::ir::pcssa::builder::VarId`
+ --> src/artifact/reconcile.rs:7:5
+  |
+7 | use crate::ir::pcssa::builder::VarId;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `BTreeMap` and `BTreeSet`
+ --> src/artifact/reconcile.rs:9:24
+  |
+9 | use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+  |                        ^^^^^^^^  ^^^^^^^^
+
+warning: unused import: `TargetFeatures`
+ --> src/artifact/selection.rs:9:46
+  |
+9 | use crate::artifact::format::{NativeVariant, TargetFeatures};
+  |                                              ^^^^^^^^^^^^^^
+
+warning: unused import: `crate::artifact::cache::CachedVariant`
+  --> src/artifact/selection.rs:10:5
+   |
+10 | use crate::artifact::cache::CachedVariant;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `HashSet`
+  --> src/artifact/selection.rs:11:33
+   |
+11 | use std::collections::{HashMap, HashSet};
+   |                                 ^^^^^^^
+
+warning: unused import: `ShapeId`
+ --> src/artifact/profile.rs:9:91
+  |
+9 | use crate::artifact::selection::{CorpusProfile, ExecutionProfile, HotPath, ShapeFeedback, ShapeId, TypeFeedback};
+  |                                                                                           ^^^^^^^
+
+warning: unused import: `Duration`
+  --> src/artifact/profile.rs:13:17
+   |
+13 | use std::time::{Duration, Instant};
+   |                 ^^^^^^^^
+
+warning: unexpected `cfg` condition value: `dbg`
+    --> src/spp_bridge.rs:4827:17
+     |
+4827 | #[cfg(any(test, feature = "dbg"))]
+     |                 ^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `inkwell`, `llvm-backend`, `llvm-sys`, and `test262-audit`
+     = help: consider adding `dbg` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+     = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `RegClass`
+ --> src/spp/adapter/request.rs:4:45
+  |
+4 | use crate::backend::mssa::{MValueId, MType, RegClass};
+  |                                             ^^^^^^^^
+
+warning: unused import: `std::collections::HashMap`
+ --> src/spp/adapter/result.rs:3:5
+  |
+3 | use std::collections::HashMap;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate::backend::mssa::MValueId`
+ --> src/spp/adapter/result.rs:4:5
+  |
+4 | use crate::backend::mssa::MValueId;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `MType` and `MValueId`
+ --> src/spp/adapter/witness.rs:4:28
+  |
+4 | use crate::backend::mssa::{MValueId, MType};
+  |                            ^^^^^^^^  ^^^^^
+
+warning: unused import: `VectorPlan`
+ --> src/spp/adapter/witness.rs:5:71
+  |
+5 | use crate::spp::adapter::result::{SPPResult, SPPWitness, WitnessType, VectorPlan};
+  |                                                                       ^^^^^^^^^^
+
+warning: unused import: `Location`
+ --> src/spp/adapter/witness.rs:6:48
+  |
+6 | use crate::ir::pcssa::effects::{EffectSummary, Location};
+  |                                                ^^^^^^^^
+
+warning: unused imports: `BlockId` and `EdgeId`
+ --> src/spp/adapter/witness.rs:7:46
+  |
+7 | use crate::ir::pcssa::ids::{InstId, ValueId, BlockId, EdgeId};
+  |                                              ^^^^^^^  ^^^^^^
+
+warning: unused imports: `AccessMode` and `ResourceId`
+ --> src/doradd/graph.rs:5:51
+  |
+5 | use crate::doradd::resources::{ResourceFootprint, ResourceId, AccessMode};
+  |                                                   ^^^^^^^^^^  ^^^^^^^^^^
+
+warning: unused import: `HashMap`
+ --> src/doradd/scheduler.rs:4:24
+  |
+4 | use std::collections::{HashMap, HashSet, BinaryHeap};
+  |                        ^^^^^^^
+
+warning: unused imports: `AccessMode`, `ResourceFootprint`, and `ResourceId`
+ --> src/doradd/scheduler.rs:6:32
+  |
+6 | use crate::doradd::resources::{ResourceFootprint, ResourceId, AccessMode};
+  |                                ^^^^^^^^^^^^^^^^^  ^^^^^^^^^^  ^^^^^^^^^^
+
+warning: unused imports: `ContKind`, `ContinuationLink`, `RelocKind`, `Relocation`, `Safepoint`, and `UnwindInfo`
+ --> src/verify/stackmaps.rs:5:74
+  |
+5 | ...c, LocKind, Safepoint, StateId, UnwindInfo, RegClass, MType, FuncId, ContinuationLink, ContKind, Relocation, RelocKind, RelocTarget};
+  |                ^^^^^^^^^           ^^^^^^^^^^                           ^^^^^^^^^^^^^^^^  ^^^^^^^^  ^^^^^^^^^^  ^^^^^^^^^
+
+warning: unused imports: `SlotLocation` and `Slot`
+ --> src/verify/stackmaps.rs:6:71
+  |
+6 | use crate::ir::pcssa::runtime::{Continuation, StackMap as PcStackMap, Slot, SlotLocation};
+  |                                                                       ^^^^  ^^^^^^^^^^^^
+
+warning: unused import: `crate::ir::pcssa::edge::TransferPhase`
+ --> src/verify/stackmaps.rs:7:5
+  |
+7 | use crate::ir::pcssa::edge::TransferPhase;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `BlockId`
+ --> src/verify/stackmaps.rs:8:37
+  |
+8 | use crate::ir::pcssa::ids::{InstId, BlockId, ValueId};
+  |                                     ^^^^^^^
+
+warning: unused import: `crate::ir::pcssa::builder::VarId`
+ --> src/verify/stackmaps.rs:9:5
+  |
+9 | use crate::ir::pcssa::builder::VarId;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `BTreeMap` and `BTreeSet`
+  --> src/verify/stackmaps.rs:10:42
+   |
+10 | use std::collections::{HashMap, HashSet, BTreeSet, BTreeMap};
+   |                                          ^^^^^^^^  ^^^^^^^^
+
+warning: unused import: `Duration`
+ --> src/validation.rs:5:26
+  |
+5 | use std::time::{Instant, Duration};
+  |                          ^^^^^^^^
+
+warning: unused attribute
+   --> src/runtime/temporal.rs:385:1
+    |
+385 | #[inline]
+    | ^^^^^^^^^ help: remove this attribute
+    |
+note: attribute also specified here
+   --> src/runtime/temporal.rs:383:1
+    |
+383 | #[inline]
+    | ^^^^^^^^^
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: `#[warn(unused_attributes)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Hasher`
+  --> src/artifact/selection.rs:12:23
+   |
+12 | use std::hash::{Hash, Hasher};
+   |                       ^^^^^^
+
+warning: unused import: `types`
+  --> src/backend/llvm/gc.rs:13:5
+   |
+13 |     types::*,
+   |     ^^^^^
+
+warning: unused variable: `op`
+   --> src/reference/interpreter/suspend_expr.rs:183:47
+    |
+183 |                         let prior=if let Some(op)=op{
+    |                                               ^^ help: if this is intentional, prefix it with an underscore: `_op`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `args`
+   --> src/reference/interpreter/intl.rs:256:58
+    |
+256 |     fn intl_locale_method(&mut self,name:&str,recv:Value,args:&[Value])->Result<Value,String>{
+    |                                                          ^^^^ help: if this is intentional, prefix it with an underscore: `_args`
+
+warning: unused variable: `src_end`
+   --> src/reference/interpreter/typed_arrays.rs:803:33
+    |
+803 | ...                   let src_end = src_start + src_len*bpe;
+    |                           ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_src_end`
+
+warning: variable does not need to be mutable
+    --> src/reference/interpreter.rs:3415:21
+     |
+3415 |                 let mut obj_ref = {
+     |                     ----^^^^^^^
+     |                     |
+     |                     help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+     --> src/reference/interpreter.rs:10885:13
+      |
+10366 |             (Value::String(s), "toString" | "valueOf") => Ok(Value::String(s.clone())),
+      |             ------------------------------------------ matches all the relevant values
+...
+10885 |             (Value::String(s), "toString" | "valueOf") => Ok(Value::String(s.clone())),
+      |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no value can reach this
+      |
+      = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+     --> src/reference/interpreter.rs:12963:13
+      |
+10946 |             (recv, "ObjectProto") => {
+      |             --------------------- matches all the relevant values
+...
+12963 |             (Value::Object(o), "ObjectProto") => {
+      |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+warning: unused variable: `o`
+     --> src/reference/interpreter.rs:11004:43
+      |
+11004 | ...                   Value::Object(o) => {
+      |                                     ^ help: if this is intentional, prefix it with an underscore: `_o`
+
+warning: unused variable: `pos`
+     --> src/reference/interpreter.rs:12858:45
+      |
+12858 | ...                   let pos = match &fields[2] {
+      |                           ^^^ help: if this is intentional, prefix it with an underscore: `_pos`
+
+warning: unused variable: `b`
+     --> src/reference/interpreter.rs:15250:33
+      |
+15250 | ...                   let b = match self.heap.get(o).fields.first() {
+      |                           ^ help: if this is intentional, prefix it with an underscore: `_b`
+
+warning: unreachable pattern
+    --> src/frontend/ast.rs:1847:13
+     |
+1847 |             other => Err(format!(
+     |             ^^^^^ no value can reach this
+     |
+note: multiple earlier patterns match some of the same values
+    --> src/frontend/ast.rs:1847:13
+     |
+1819 |             BinOp::Add => Ok(refi::BinOp::Add),
+     |             ---------- matches some of the same values
+1820 |             BinOp::Sub => Ok(refi::BinOp::Sub),
+     |             ---------- matches some of the same values
+1821 |             BinOp::Mul => Ok(refi::BinOp::Mul),
+     |             ---------- matches some of the same values
+1822 |             BinOp::Div => Ok(refi::BinOp::Div),
+     |             ---------- matches some of the same values
+...
+1847 |             other => Err(format!(
+     |             ^^^^^ ...and 21 other patterns collectively make this unreachable
+
+warning: unused variable: `name_tok`
+    --> src/frontend/parser.rs:3316:13
+     |
+3316 |         let name_tok = self.cur_token().clone();
+     |             ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_name_tok`
+
+warning: unused variable: `ck`
+    --> src/frontend/parser.rs:3820:41
+     |
+3820 | ...                   if let Some(ck) = &q.computed_key {
+     |                                   ^^ help: if this is intentional, prefix it with an underscore: `_ck`
+
+warning: unreachable pattern
+    --> src/frontend/parser.rs:6382:13
+     |
+6370 |             Tok::LegacyOctal(i) => {
+     |             ------------------- matches all the relevant values
+...
+6382 |             Tok::LegacyOctal(i) => {
+     |             ^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+warning: unused variable: `binding`
+   --> src/lower/ast_to_ssa.rs:673:27
+    |
+673 |             Stmt::ForOf { binding, iterable, body, .. } => {
+    |                           ^^^^^^^ help: try ignoring the field: `binding: _`
+
+warning: unused variable: `binding`
+   --> src/lower/ast_to_ssa.rs:677:27
+    |
+677 |             Stmt::ForIn { binding, object, body } => {
+    |                           ^^^^^^^ help: try ignoring the field: `binding: _`
+
+warning: unused variable: `i`
+    --> src/lower/ast_to_ssa.rs:9675:20
+     |
+9675 |             .map(|(i, r)| (r.vreg, Type::JxValue))
+     |                    ^ help: if this is intentional, prefix it with an underscore: `_i`
+
+warning: variable does not need to be mutable
+     --> src/lower/ast_to_ssa.rs:12774:13
+      |
+12774 |         let mut boxed = Box::new(root);
+      |             ----^^^^^
+      |             |
+      |             help: remove this `mut`
+
+warning: unused variable: `tname`
+     --> src/lower/ast_to_ssa.rs:19324:21
+      |
+19324 |                 let tname = self.lower_held(&args[0])?;
+      |                     ^^^^^ help: if this is intentional, prefix it with an underscore: `_tname`
+
+warning: unused variable: `fid`
+     --> src/lower/ast_to_ssa.rs:20178:13
+      |
+20178 |         let fid = self.call_fid(callee).unwrap();
+      |             ^^^ help: if this is intentional, prefix it with an underscore: `_fid`
+
+warning: unreachable pattern
+     --> src/lower/ast_to_ssa.rs:21232:13
+      |
+21232 |             _ => Type::JxValue,
+      |             ^ no value can reach this
+      |
+note: multiple earlier patterns match some of the same values
+     --> src/lower/ast_to_ssa.rs:21232:13
+      |
+20639 |             Expr::Lit(l) => literal_type(l),
+      |             ------------ matches some of the same values
+20640 |             Expr::Var(name) => {
+      |             --------------- matches some of the same values
+...
+20708 |             Expr::Binary { op, left, right } => self.binary_type(*op, left, right),
+      |             -------------------------------- matches some of the same values
+20709 |             Expr::Unary { op, arg } => match op {
+      |             ----------------------- matches some of the same values
+...
+21232 |             _ => Type::JxValue,
+      |             ^ ...and 10 other patterns collectively make this unreachable
+
+warning: unused variable: `i`
+    --> src/lower/semantic_to_bytecode.rs:3505:14
+     |
+3505 |         for (i, p) in params.iter().enumerate().skip(fm) {
+     |              ^ help: if this is intentional, prefix it with an underscore: `_i`
+
+warning: unused variable: `fn_strict`
+    --> src/lower/semantic_to_bytecode.rs:4317:5
+     |
+4317 |     fn_strict: &HashMap<usize, bool>,
+     |     ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_fn_strict`
+
+warning: unreachable pattern
+    --> src/lower/semantic_to_bytecode.rs:6050:13
+     |
+6050 |             other => Err(format!(
+     |             ^^^^^ no value can reach this
+     |
+note: multiple earlier patterns match some of the same values
+    --> src/lower/semantic_to_bytecode.rs:6050:13
+     |
+5885 |             Stmt::Expr(e) => {
+     |             ------------- matches some of the same values
+...
+5897 |             Stmt::VarDecl { kind, decls } => self.lower_var_decl(kind, decls),
+     |             ----------------------------- matches some of the same values
+5898 |             Stmt::Return(opt) => {
+     |             ----------------- matches some of the same values
+...
+5906 |             Stmt::If { cond, then, else_ } => self.lower_if(cond, then, else_),
+     |             ------------------------------ matches some of the same values
+...
+6050 |             other => Err(format!(
+     |             ^^^^^ ...and 15 other patterns collectively make this unreachable
+
+warning: unreachable pattern
+     --> src/lower/semantic_to_bytecode.rs:11092:13
+      |
+11092 |             other => Err(format!(
+      |             ^^^^^ no value can reach this
+      |
+note: multiple earlier patterns match some of the same values
+     --> src/lower/semantic_to_bytecode.rs:11092:13
+      |
+10286 |             Expr::Lit(l) => {
+      |             ------------ matches some of the same values
+...
+10317 |             Expr::Var(name) => self.lower_var_value(name),
+      |             --------------- matches some of the same values
+10318 |             Expr::Binary { op, left, right } => {
+      |             -------------------------------- matches some of the same values
+...
+10390 |             Expr::Ternary { cond, then, else_ } => {
+      |             ----------------------------------- matches some of the same values
+...
+11092 |             other => Err(format!(
+      |             ^^^^^ ...and 9 other patterns collectively make this unreachable
+
+warning: unused variable: `reason`
+   --> src/vm/adaptive.rs:237:48
+    |
+237 |     pub fn invalidate(&mut self, func_id: FId, reason: InvalidationReason) {
+    |                                                ^^^^^^ help: if this is intentional, prefix it with an underscore: `_reason`
+
+warning: unused variable: `ctx`
+   --> src/vm/callback.rs:137:25
+    |
+137 | pub fn execute_callback(ctx: CallbackContext) -> CallbackResult {
+    |                         ^^^ help: if this is intentional, prefix it with an underscore: `_ctx`
+
+warning: unused variable: `obj_ref`
+   --> src/vm/callback.rs:167:42
+    |
+167 |                     if let Value::Object(obj_ref) = receiver_reg {
+    |                                          ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_obj_ref`
+
+warning: unused variable: `reason`
+  --> src/vm/continuation.rs:96:5
+   |
+96 |     reason: DeoptReason,
+   |     ^^^^^^ help: if this is intentional, prefix it with an underscore: `_reason`
+
+warning: unused variable: `obj_ref`
+   --> src/vm/continuation.rs:204:46
+    |
+204 |                         if let Value::Object(obj_ref) = value {
+    |                                              ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_obj_ref`
+
+warning: variable does not need to be mutable
+   --> src/vm/loader.rs:106:13
+    |
+106 |         let mut package = Package::decode(&bytes)?;
+    |             ----^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unused variable: `field_names`
+    --> src/vm/interpreter.rs:3635:28
+     |
+3635 |             let (shape_id, field_names) = {
+     |                            ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_field_names`
+
+warning: unreachable pattern
+   --> src/vm/opcodes.rs:996:13
+    |
+990 | /             Instr::SetProto { .. } | Instr::SetElem { .. } | Instr::SetEnv { .. }
+991 | |             | Instr::IteratorClose { .. } | Instr::SetGlobalEnv { .. }
+992 | |             | Instr::PushEnv { .. } | Instr::PopEnv | Instr::PushWithEnv { .. }
+993 | |             | Instr::SetEnvStrict { .. } | Instr::GenParamBound
+994 | |             | Instr::CheckBase { .. } | Instr::DefineField { .. } => vec![],
+    | |_________________________________________________________________- matches all the relevant values
+995 |               // `define_field` writes a heap field, not a register.
+996 |               Instr::DefineField { .. } => vec![],
+    |               ^^^^^^^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+warning: variable does not need to be mutable
+    --> src/vm/ops_async.rs:5651:45
+     |
+5651 |             ReflectContinuation::Key{method,mut args,stage,getter:true}=>self.reflect_key_method(module,method,args,stage,v),
+     |                                             ----^^^^
+     |                                             |
+     |                                             help: remove this `mut`
+
+warning: unreachable pattern
+   --> src/vm/ops_classes.rs:946:21
+    |
+946 |                     _ => None,
+    |                     ^ no value can reach this
+    |
+note: multiple earlier patterns match some of the same values
+   --> src/vm/ops_classes.rs:946:21
+    |
+944 |                     PropKey::Index(i) => Some(*i),
+    |                     ----------------- matches some of the same values
+945 |                     PropKey::Name(n) => crate::vm::helpers::canonical_array_index(n),
+    |                     ---------------- matches some of the same values
+946 |                     _ => None,
+    |                     ^ collectively making this unreachable
+
+warning: unused variable: `nfields`
+    --> src/vm/ops_classes.rs:1545:9
+     |
+1545 |         nfields: usize,
+     |         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_nfields`
+
+warning: unused variable: `rest`
+    --> src/vm/ops_classes.rs:2167:21
+     |
+2167 |         if let Some(rest) = m.strip_prefix("set") {
+     |                     ^^^^ help: if this is intentional, prefix it with an underscore: `_rest`
+
+warning: unused variable: `i`
+   --> src/vm/ops_objects.rs:509:24
+    |
+509 |             Value::Int(i) => match &key {
+    |                        ^ help: if this is intentional, prefix it with an underscore: `_i`
+
+warning: unused variable: `f`
+   --> src/vm/ops_objects.rs:524:26
+    |
+524 |             Value::Float(f) => match &key {
+    |                          ^ help: if this is intentional, prefix it with an underscore: `_f`
+
+warning: unused variable: `f`
+   --> src/vm/ops_objects.rs:539:27
+    |
+539 |             Value::Number(f) => match &key {
+    |                           ^ help: if this is intentional, prefix it with an underscore: `_f`
+
+warning: unused variable: `b`
+   --> src/vm/ops_objects.rs:559:25
+    |
+559 |             Value::Bool(b) => match &key {
+    |                         ^ help: if this is intentional, prefix it with an underscore: `_b`
+
+warning: unreachable pattern
+   --> src/vm/ops_objects.rs:917:21
+    |
+917 |                     _ => None,
+    |                     ^ no value can reach this
+    |
+note: multiple earlier patterns match some of the same values
+   --> src/vm/ops_objects.rs:917:21
+    |
+915 |                     PropKey::Index(i) => Some(*i),
+    |                     ----------------- matches some of the same values
+916 |                     PropKey::Name(n) => crate::vm::helpers::canonical_array_index(n),
+    |                     ---------------- matches some of the same values
+917 |                     _ => None,
+    |                     ^ collectively making this unreachable
+
+warning: unused variable: `enumerable`
+    --> src/vm/ops_objects.rs:2365:39
+     |
+2365 |                 let (value, writable, enumerable, configurable) = {
+     |                                       ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_enumerable`
+
+warning: unused variable: `lo1`
+   --> src/ir/types.rs:264:39
+    |
+264 |             (Type::U32 { range: Some((lo1, hi1)) }, Type::U32 { range: Some((lo2, hi2)) }) => {
+    |                                       ^^^ help: if this is intentional, prefix it with an underscore: `_lo1`
+
+warning: unused variable: `lo2`
+   --> src/ir/types.rs:264:78
+    |
+264 |             (Type::U32 { range: Some((lo1, hi1)) }, Type::U32 { range: Some((lo2, hi2)) }) => {
+    |                                                                              ^^^ help: if this is intentional, prefix it with an underscore: `_lo2`
+
+warning: unused variable: `ilo`
+  --> src/ir/guards.rs:79:55
+   |
+79 | ...   if let (Some(Type::I32 { range: Some((ilo, ihi)) }), Some(Type::I32 { range: Some((llo, lhi)) })) = (index_ty, length_ty) {
+   |                                             ^^^ help: if this is intentional, prefix it with an underscore: `_ilo`
+
+warning: unused variable: `lhi`
+  --> src/ir/guards.rs:79:105
+   |
+79 | ...ype::I32 { range: Some((llo, lhi)) })) = (index_ty, length_ty) {
+   |                                 ^^^ help: if this is intentional, prefix it with an underscore: `_lhi`
+
+warning: unused variable: `ilo`
+  --> src/ir/guards.rs:85:55
+   |
+85 | ...   if let (Some(Type::U32 { range: Some((ilo, ihi)) }), Some(Type::U32 { range: Some((llo, lhi)) })) = (index_ty, length_ty) {
+   |                                             ^^^ help: if this is intentional, prefix it with an underscore: `_ilo`
+
+warning: unused variable: `lhi`
+  --> src/ir/guards.rs:85:105
+   |
+85 | ...ype::U32 { range: Some((llo, lhi)) })) = (index_ty, length_ty) {
+   |                                 ^^^ help: if this is intentional, prefix it with an underscore: `_lhi`
+
+warning: variable does not need to be mutable
+  --> src/ir/memory_ssa.rs:66:13
+   |
+66 |         let mut builder = MemorySSABuilder::new(func, region);
+   |             ----^^^^^^^
+   |             |
+   |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/ir/mod.rs:98:18
+   |
+98 |     pub fn build(mut self) -> Module {
+   |                  ----^^^^
+   |                  |
+   |                  help: remove this `mut`
+
+warning: unused variable: `bi`
+   --> src/opt/bce.rs:123:5
+    |
+123 |     bi: usize,
+    |     ^^ help: if this is intentional, prefix it with an underscore: `_bi`
+
+warning: unused variable: `base`
+   --> src/opt/fact_producers.rs:520:51
+    |
+520 | pub fn no_byte_offset_overflow(input: &FactInput, base: ValueId, idx: ValueId, scale: i64) -> bool {
+    |                                                   ^^^^ help: if this is intentional, prefix it with an underscore: `_base`
+
+warning: unused variable: `phi_id`
+   --> src/opt/fact_producers.rs:591:18
+    |
+591 |             for &phi_id in &block_data.phi_list {
+    |                  ^^^^^^ help: if this is intentional, prefix it with an underscore: `_phi_id`
+
+warning: variable does not need to be mutable
+   --> src/opt/t1_numeric.rs:593:17
+    |
+593 |             let mut e = EffectSummary::pure();
+    |                 ----^
+    |                 |
+    |                 help: remove this `mut`
+
+warning: unused variable: `exp_time`
+   --> src/opt/research.rs:148:13
+    |
+148 |         let exp_time = self.simulate_compilation(&exp.workload, &exp.config);
+    |             ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_exp_time`
+
+warning: unused variable: `old_state`
+   --> src/ic/full_ic.rs:324:13
+    |
+324 |         let old_state = self.state;
+    |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_old_state`
+
+warning: variable does not need to be mutable
+   --> src/ic/adaptive.rs:214:44
+    |
+214 |             AdaptiveIcState::Polymorphic { mut shapes, mut handlers, max } => {
+    |                                            ----^^^^^^
+    |                                            |
+    |                                            help: remove this `mut`
+
+warning: unused variable: `reason`
+   --> src/ic/adaptive.rs:276:44
+    |
+276 |             AdaptiveIcState::Deoptimized { reason } => {
+    |                                            ^^^^^^ help: try ignoring the field: `reason: _`
+
+warning: unused variable: `unit`
+   --> src/dynamic/t0_runtime.rs:761:26
+    |
+761 |     pub fn submit(&self, unit: T0CompilationUnit) {
+    |                          ^^^^ help: if this is intentional, prefix it with an underscore: `_unit`
+
+warning: unused variable: `func`
+   --> src/dynamic/proxy_ops.rs:214:29
+    |
+214 |     pub fn try_devirtualize(func: &Function, proxy_vreg: VReg, trap: &str) -> Option<DevirtualizedTrap> {
+    |                             ^^^^ help: if this is intentional, prefix it with an underscore: `_func`
+
+warning: unused variable: `proxy_vreg`
+   --> src/dynamic/proxy_ops.rs:214:46
+    |
+214 |     pub fn try_devirtualize(func: &Function, proxy_vreg: VReg, trap: &str) -> Option<DevirtualizedTrap> {
+    |                                              ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_proxy_vreg`
+
+warning: unused variable: `trap`
+   --> src/dynamic/proxy_ops.rs:214:64
+    |
+214 |     pub fn try_devirtualize(func: &Function, proxy_vreg: VReg, trap: &str) -> Option<DevirtualizedTrap> {
+    |                                                                ^^^^ help: if this is intentional, prefix it with an underscore: `_trap`
+
+warning: unused variable: `ic`
+   --> src/dynamic/proxy_ops.rs:250:28
+    |
+250 |     pub fn proxy_ic_lookup(ic: &FullIc, proxy_shape: ShapeId, handler_shape: ShapeId, target_shape: ShapeId) -> Option<FId> {
+    |                            ^^ help: if this is intentional, prefix it with an underscore: `_ic`
+
+warning: unused variable: `proxy_shape`
+   --> src/dynamic/proxy_ops.rs:250:41
+    |
+250 |     pub fn proxy_ic_lookup(ic: &FullIc, proxy_shape: ShapeId, handler_shape: ShapeId, target_shape: ShapeId) -> Option<FId> {
+    |                                         ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_proxy_shape`
+
+warning: unused variable: `handler_shape`
+   --> src/dynamic/proxy_ops.rs:250:63
+    |
+250 |     pub fn proxy_ic_lookup(ic: &FullIc, proxy_shape: ShapeId, handler_shape: ShapeId, target_shape: ShapeId) -> Option<FId> {
+    |                                                               ^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_handler_shape`
+
+warning: unused variable: `target_shape`
+   --> src/dynamic/proxy_ops.rs:250:87
+    |
+250 |     pub fn proxy_ic_lookup(ic: &FullIc, proxy_shape: ShapeId, handler_shape: ShapeId, target_shape: ShapeId) -> Option<FId> {
+    |                                                                                       ^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_target_shape`
+
+warning: unused variable: `func`
+   --> src/dynamic/with_scope.rs:171:26
+    |
+171 |     pub fn try_speculate(func: &Function, with_object: VReg, name: &str) -> Option<SpeculatedWithAccess> {
+    |                          ^^^^ help: if this is intentional, prefix it with an underscore: `_func`
+
+warning: unused variable: `with_object`
+   --> src/dynamic/with_scope.rs:171:43
+    |
+171 |     pub fn try_speculate(func: &Function, with_object: VReg, name: &str) -> Option<SpeculatedWithAccess> {
+    |                                           ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_with_object`
+
+warning: unused variable: `name`
+   --> src/dynamic/with_scope.rs:171:62
+    |
+171 |     pub fn try_speculate(func: &Function, with_object: VReg, name: &str) -> Option<SpeculatedWithAccess> {
+    |                                                              ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+
+warning: unused variable: `name`
+   --> src/dynamic/with_scope.rs:205:36
+    |
+205 |                 Op::WithScopeGet { name } | Op::WithScopeSet { name, .. } => {
+    |                                    ^^^^                        ^^^^
+    |
+help: try ignoring the field
+    |
+205 |                 Op::WithScopeGet { name: _ } | Op::WithScopeSet { name: _, .. } => {
+    |                                        +++                            +++
+
+warning: unused variable: `obj`
+   --> src/dynamic/with_scope.rs:303:25
+    |
+303 |         fn get_property(obj: &Value, name: &str) -> Option<Value> {
+    |                         ^^^ help: if this is intentional, prefix it with an underscore: `_obj`
+
+warning: unused variable: `name`
+   --> src/dynamic/with_scope.rs:303:38
+    |
+303 |         fn get_property(obj: &Value, name: &str) -> Option<Value> {
+    |                                      ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+
+warning: unused variable: `obj`
+   --> src/dynamic/with_scope.rs:308:25
+    |
+308 |         fn set_property(obj: &Value, name: &str, value: Value) -> bool {
+    |                         ^^^ help: if this is intentional, prefix it with an underscore: `_obj`
+
+warning: unused variable: `name`
+   --> src/dynamic/with_scope.rs:308:38
+    |
+308 |         fn set_property(obj: &Value, name: &str, value: Value) -> bool {
+    |                                      ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+
+warning: unused variable: `value`
+   --> src/dynamic/with_scope.rs:308:50
+    |
+308 |         fn set_property(obj: &Value, name: &str, value: Value) -> bool {
+    |                                                  ^^^^^ help: if this is intentional, prefix it with an underscore: `_value`
+
+warning: unused variable: `epoch_table`
+   --> src/dynamic/proto_invalid.rs:231:112
+    |
+231 | ...Vec<(ShapeId, u32)>, epoch_table: &ProtoEpochTable) {
+    |                         ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_epoch_table`
+
+warning: unused variable: `func`
+   --> src/dynamic/recompile.rs:382:32
+    |
+382 |     fn specialize_calls(&self, func: &Function) {
+    |                                ^^^^ help: if this is intentional, prefix it with an underscore: `_func`
+
+warning: unused variable: `func`
+   --> src/dynamic/recompile.rs:387:40
+    |
+387 |     fn remove_discharged_guards(&self, func: &Function) {
+    |                                        ^^^^ help: if this is intentional, prefix it with an underscore: `_func`
+
+warning: unused variable: `func`
+   --> src/dynamic/recompile.rs:391:34
+    |
+391 |     fn inline_hot_callees(&self, func: &Function) {
+    |                                  ^^^^ help: if this is intentional, prefix it with an underscore: `_func`
+
+warning: unused variable: `func`
+   --> src/dynamic/recompile.rs:395:30
+    |
+395 |     fn optimize_loops(&self, func: &Function) {
+    |                              ^^^^ help: if this is intentional, prefix it with an underscore: `_func`
+
+warning: unused variable: `t0_frame`
+   --> src/dynamic/recompile.rs:455:25
+    |
+455 |     fn map_frame(&self, t0_frame: *mut u8, mapping: &FrameMapping) {
+    |                         ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_t0_frame`
+
+warning: unused variable: `mapping`
+   --> src/dynamic/recompile.rs:455:44
+    |
+455 |     fn map_frame(&self, t0_frame: *mut u8, mapping: &FrameMapping) {
+    |                                            ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_mapping`
+
+warning: unused variable: `t1_frame`
+   --> src/dynamic/recompile.rs:515:33
+    |
+515 |     fn reconstruct_frame(&self, t1_frame: *mut u8, recon: &FrameReconstruction) {
+    |                                 ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_t1_frame`
+
+warning: unused variable: `recon`
+   --> src/dynamic/recompile.rs:515:52
+    |
+515 |     fn reconstruct_frame(&self, t1_frame: *mut u8, recon: &FrameReconstruction) {
+    |                                                    ^^^^^ help: if this is intentional, prefix it with an underscore: `_recon`
+
+warning: unused variable: `cache`
+   --> src/dynamic/code_cache.rs:173:31
+    |
+173 |     pub fn on_global_mutation(cache: &mut EvalCodeCache, _global_name: &str) {
+    |                               ^^^^^ help: if this is intentional, prefix it with an underscore: `_cache`
+
+warning: unused variable: `cache`
+   --> src/dynamic/code_cache.rs:180:28
+    |
+180 |     pub fn on_scope_change(cache: &mut EvalCodeCache) {
+    |                            ^^^^^ help: if this is intentional, prefix it with an underscore: `_cache`
+
+warning: unused variable: `state`
+   --> src/gc/concurrent.rs:150:9
+    |
+150 |         state: Arc<CollectorState>,
+    |         ^^^^^ help: if this is intentional, prefix it with an underscore: `_state`
+
+warning: unused variable: `budget`
+   --> src/gc/concurrent.rs:160:40
+    |
+160 |                 GcCommand::MarkSlice { budget } => {
+    |                                        ^^^^^^ help: try ignoring the field: `budget: _`
+
+warning: unused variable: `budget`
+   --> src/gc/concurrent.rs:168:41
+    |
+168 |                 GcCommand::SweepSlice { budget } => {
+    |                                         ^^^^^^ help: try ignoring the field: `budget: _`
+
+warning: unused variable: `roots`
+   --> src/gc/concurrent.rs:223:13
+    |
+223 |         let roots = self.heap.gather_roots();
+    |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_roots`
+
+warning: unused variable: `name`
+   --> src/runtime/heap.rs:112:36
+    |
+112 |     pub fn define_shape(&mut self, name: &str, fields: &[(&str, bool)]) -> LayoutShapeId {
+    |                                    ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+
+warning: unused variable: `shape_id`
+   --> src/runtime/heap.rs:195:13
+    |
+195 |         let shape_id = LayoutShapeId(0); // Strings also use shape_id 0 (distinguished by flags)
+    |             ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_shape_id`
+
+warning: variable does not need to be mutable
+   --> src/runtime/layout.rs:228:38
+    |
+228 |         let new_layout = if let Some(mut layout) = from_layout {
+    |                                      ----^^^^^^
+    |                                      |
+    |                                      help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/runtime/measurements.rs:95:13
+   |
+95 |         let mut inner = self.inner.lock().unwrap();
+   |             ----^^^^^
+   |             |
+   |             help: remove this `mut`
+
+warning: unused variable: `saved`
+    --> src/runtime/regexp.rs:1891:21
+     |
+1891 |                 let saved = span.map(|_| self.caps.clone());
+     |                     ^^^^^ help: if this is intentional, prefix it with an underscore: `_saved`
+
+warning: unused variable: `id`
+   --> src/compile/concurrent.rs:124:20
+    |
+124 |     fn worker_loop(id: usize, state: Arc<CompilerState>) {
+    |                    ^^ help: if this is intentional, prefix it with an underscore: `_id`
+
+warning: variable does not need to be mutable
+   --> src/backend/x86_64.rs:843:18
+    |
+843 |             let (mut x, mut y) = (a.bits as *const u8, b.bits as *const u8);
+    |                  ----^
+    |                  |
+    |                  help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> src/backend/x86_64.rs:843:25
+    |
+843 |             let (mut x, mut y) = (a.bits as *const u8, b.bits as *const u8);
+    |                         ----^
+    |                         |
+    |                         help: remove this `mut`
+
+warning: unreachable pattern
+    --> src/backend/x86_64.rs:5014:9
+     |
+4973 |         Branch { then_args, else_args, .. } => {
+     |         ----------------------------------- matches all the relevant values
+...
+5014 |         Branch { cond, .. } => f(*cond),
+     |         ^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+warning: unused variable: `length`
+    --> src/backend/x86_64.rs:6011:42
+     |
+6011 |                         Op::AllocArray { length, elem_kind } => {
+     |                                          ^^^^^^ help: try ignoring the field: `length: _`
+
+warning: unused variable: `guard_off_debug`
+    --> src/backend/x86_64.rs:8499:9
+     |
+8499 |     let guard_off_debug = guard_off.clone();
+     |         ^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_guard_off_debug`
+
+warning: unused variable: `block_idx`
+     --> src/backend/x86_64.rs:13492:9
+      |
+13492 |         block_idx: usize,
+      |         ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_block_idx`
+
+warning: unused variable: `block_idx`
+     --> src/backend/x86_64.rs:13602:9
+      |
+13602 |         block_idx: usize,
+      |         ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_block_idx`
+
+warning: unused variable: `str_size`
+   --> src/backend/elf.rs:121:28
+    |
+121 |     let (_, _, _, str_off, str_size, _, _, _) = sh(e_shstrndx);
+    |                            ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_str_size`
+
+warning: unused variable: `v`
+   --> src/backend/mssa.rs:605:14
+    |
+605 |         for (v, ty) in needs_spill {
+    |              ^ help: if this is intentional, prefix it with an underscore: `_v`
+
+warning: variable `safepoint_id` is assigned to, but never used
+   --> src/backend/mssa.rs:615:13
+    |
+615 |         let mut safepoint_id = 0u64;
+    |             ^^^^^^^^^^^^^^^^
+    |
+    = note: consider using `_safepoint_id` instead
+
+warning: value assigned to `safepoint_id` is never read
+   --> src/backend/mssa.rs:666:21
+    |
+666 |                     safepoint_id += 1;
+    |                     ^^^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> src/backend/mssa.rs:687:13
+    |
+687 |         let mut spill_slot_map: HashMap<MValueId, u32> = HashMap::new();
+    |             ----^^^^^^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unused variable: `spill_slot_map`
+   --> src/backend/mssa.rs:687:13
+    |
+687 |         let mut spill_slot_map: HashMap<MValueId, u32> = HashMap::new();
+    |             ^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_spill_slot_map`
+
+warning: unused variable: `idx`
+   --> src/backend/mssa.rs:688:14
+    |
+688 |         for (idx, slot) in self.spill_slots.iter().enumerate() {
+    |              ^^^ help: if this is intentional, prefix it with an underscore: `_idx`
+
+warning: unused variable: `slot`
+   --> src/backend/mssa.rs:688:19
+    |
+688 |         for (idx, slot) in self.spill_slots.iter().enumerate() {
+    |                   ^^^^ help: if this is intentional, prefix it with an underscore: `_slot`
+
+warning: variable does not need to be mutable
+   --> src/backend/mssa.rs:765:13
+    |
+765 |         let mut spill_map = HashMap::new();
+    |             ----^^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unused variable: `idx`
+   --> src/backend/mssa.rs:776:14
+    |
+776 |         for (idx, slot) in self.spill_slots.iter().enumerate() {
+    |              ^^^ help: if this is intentional, prefix it with an underscore: `_idx`
+
+warning: unused variable: `offset`
+   --> src/backend/mssa.rs:777:17
+    |
+777 |             let offset = frame_size;
+    |                 ^^^^^^ help: if this is intentional, prefix it with an underscore: `_offset`
+
+warning: unused variable: `v`
+   --> src/backend/mssa.rs:788:17
+    |
+788 |             for v in &sp.live_gc_refs {
+    |                 ^ help: if this is intentional, prefix it with an underscore: `_v`
+
+warning: unused variable: `slot`
+   --> src/backend/mssa.rs:790:29
+    |
+790 |                 if let Some(slot) = self.spill_slots.iter().find(|s| s.mtype == MType::Ptr) {
+    |                             ^^^^ help: if this is intentional, prefix it with an underscore: `_slot`
+
+warning: unused variable: `block_id`
+   --> src/backend/mssa.rs:819:14
+    |
+819 |         for (block_id, inst_ids) in &self.blocks {
+    |              ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_block_id`
+
+warning: unused variable: `live_values`
+   --> src/backend/mssa/continuation.rs:110:5
+    |
+110 |     live_values: &BTreeMap<ValueId, MValueId>,
+    |     ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_live_values`
+
+warning: unused variable: `live_gc_refs`
+   --> src/backend/mssa/continuation.rs:111:5
+    |
+111 |     live_gc_refs: &BTreeSet<ValueId>,
+    |     ^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_live_gc_refs`
+
+warning: unused variable: `deopt_stub_block`
+   --> src/backend/mssa/continuation.rs:181:5
+    |
+181 |     deopt_stub_block: crate::backend::mssa::MBlockId,
+    |     ^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_deopt_stub_block`
+
+warning: unused variable: `name`
+   --> src/backend/compare.rs:164:25
+    |
+164 | fn run_kernel_benchmark(name: &str, module: BytecodeModule, expected_checksum: &'static str) -> BenchmarkResult {
+    |                         ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+
+warning: unused variable: `block`
+   --> src/backend/compare.rs:273:5
+    |
+273 |     block: &mut Block,
+    |     ^^^^^ help: if this is intentional, prefix it with an underscore: `_block`
+
+warning: unused variable: `region`
+   --> src/backend/compare.rs:274:5
+    |
+274 |     region: &mut Region,
+    |     ^^^^^^ help: if this is intentional, prefix it with an underscore: `_region`
+
+warning: unused variable: `compile_time`
+   --> src/backend/compare.rs:345:9
+    |
+345 |     let compile_time = start.elapsed();
+    |         ^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_compile_time`
+
+warning: unused variable: `mtype`
+   --> src/backend/llvm/builder.rs:219:27
+    |
+219 |         for (i, (mval_id, mtype)) in mssa.params.iter().enumerate() {
+    |                           ^^^^^ help: if this is intentional, prefix it with an underscore: `_mtype`
+
+warning: unused variable: `catch`
+   --> src/backend/llvm/builder.rs:629:51
+    |
+629 |     fn lower_try_enter(&mut self, body: MBlockId, catch: MBlockId, finally: Option<MBlockId>) -> Result<(), String> {
+    |                                                   ^^^^^ help: if this is intentional, prefix it with an underscore: `_catch`
+
+warning: unused variable: `finally`
+   --> src/backend/llvm/builder.rs:629:68
+    |
+629 |     fn lower_try_enter(&mut self, body: MBlockId, catch: MBlockId, finally: Option<MBlockId>) -> Result<(), String> {
+    |                                                                    ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_finally`
+
+warning: unused variable: `from_type`
+   --> src/backend/llvm/builder.rs:808:13
+    |
+808 |         let from_type = self.lower_mtype(from);
+    |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_from_type`
+
+warning: unused variable: `arg`
+   --> src/backend/llvm/debug.rs:171:9
+    |
+171 |         arg: u32,
+    |         ^^^ help: if this is intentional, prefix it with an underscore: `_arg`
+
+warning: variable `total_margin` is assigned to, but never used
+  --> src/backend/custom/metrics.rs:85:13
+   |
+85 |         let mut total_margin = 0.0;
+   |             ^^^^^^^^^^^^^^^^
+   |
+   = note: consider using `_total_margin` instead
+
+warning: variable `metric_count` is assigned to, but never used
+  --> src/backend/custom/metrics.rs:86:13
+   |
+86 |         let mut metric_count = 0;
+   |             ^^^^^^^^^^^^^^^^
+   |
+   = note: consider using `_metric_count` instead
+
+warning: value assigned to `total_margin` is never read
+   --> src/backend/custom/metrics.rs:137:13
+    |
+137 |             total_margin += margin_vs_llvm;
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: value assigned to `metric_count` is never read
+   --> src/backend/custom/metrics.rs:138:13
+    |
+138 |             metric_count += 1;
+    |             ^^^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: unused variable: `data`
+  --> src/pgo/drift.rs:99:24
+   |
+99 |     pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+   |                        ^^^^ help: if this is intentional, prefix it with an underscore: `_data`
+
+warning: unused variable: `trap_id`
+   --> src/pgo/drift.rs:307:14
+    |
+307 |         for (trap_id, count) in self.profile.call_counts.iter().enumerate() {
+    |              ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_trap_id`
+
+warning: unused variable: `count`
+   --> src/pgo/drift.rs:307:23
+    |
+307 |         for (trap_id, count) in self.profile.call_counts.iter().enumerate() {
+    |                       ^^^^^ help: if this is intentional, prefix it with an underscore: `_count`
+
+warning: unused variable: `op_idx`
+   --> src/pgo/drift.rs:330:18
+    |
+330 |             for (op_idx, op) in block.ops.as_mut_slice().iter_mut().enumerate() {
+    |                  ^^^^^^ help: if this is intentional, prefix it with an underscore: `_op_idx`
+
+warning: unused variable: `nblocks`
+   --> src/artifact/validate.rs:337:9
+    |
+337 |     let nblocks = decoded_func.blocks.len() as u32;
+    |         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_nblocks`
+
+warning: unused variable: `fid`
+   --> src/artifact/validate.rs:541:35
+    |
+541 |             RelocTarget::Function(fid) => {
+    |                                   ^^^ help: if this is intentional, prefix it with an underscore: `_fid`
+
+warning: unused variable: `idx`
+   --> src/artifact/validate.rs:544:35
+    |
+544 |             RelocTarget::Constant(idx) => {
+    |                                   ^^^ help: if this is intentional, prefix it with an underscore: `_idx`
+
+warning: unused variable: `entry`
+   --> src/artifact/cache.rs:170:13
+    |
+170 |         let entry = index.entries.get(package_hash)?;
+    |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_entry`
+
+warning: unused variable: `entry`
+   --> src/artifact/cache.rs:262:13
+    |
+262 |         let entry = index.entries.get(package_hash).ok_or_else(|| {
+    |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_entry`
+
+warning: unused variable: `code_file`
+   --> src/artifact/install.rs:102:9
+    |
+102 |     let code_file = fs::File::open(&code_path)?;
+    |         ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_code_file`
+
+warning: value assigned to `gc_refs_missing` is never read
+   --> src/artifact/reconcile.rs:176:17
+    |
+176 |                 gc_refs_missing += 1;
+    |                 ^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: unused variable: `o_lo`
+    --> src/spp_bridge.rs:3716:5
+     |
+3716 |     o_lo: i64,
+     |     ^^^^ help: if this is intentional, prefix it with an underscore: `_o_lo`
+
+warning: unused variable: `i_lo`
+    --> src/spp_bridge.rs:3719:5
+     |
+3719 |     i_lo: i64,
+     |     ^^^^ help: if this is intentional, prefix it with an underscore: `_i_lo`
+
+warning: unused variable: `else_`
+    --> src/spp_bridge.rs:4735:25
+     |
+4735 |                         else_,
+     |                         ^^^^^ help: try ignoring the field: `else_: _`
+
+warning: unused variable: `inlined_func`
+  --> src/spp/adapter/remap.rs:90:44
+   |
+90 |     pub fn remap_after_inlining(&mut self, inlined_func: u32, value_map: &HashMap<MValueId, MValueId>) {
+   |                                            ^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_inlined_func`
+
+warning: variable does not need to be mutable
+   --> src/spp/adapter/reject.rs:300:13
+    |
+300 |         let mut modified = request.clone();
+    |             ----^^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unused variable: `mode`
+  --> src/doradd/reentrancy.rs:80:74
+   |
+80 |     pub fn check_access(&self, task_id: TaskId, resource_id: ResourceId, mode: AccessMode) -> Result<(), ReentrancyError> {
+   |                                                                          ^^^^ help: if this is intentional, prefix it with an underscore: `_mode`
+
+warning: unused variable: `idx`
+   --> src/verify/stackmaps.rs:157:35
+    |
+157 |             RelocTarget::Constant(idx) => {
+    |                                   ^^^ help: if this is intentional, prefix it with an underscore: `_idx`
+
+warning: type `ArrayTys` is more private than the item `ShapeInfo::field_elem_tys`
+    --> src/lower/ast_to_ssa.rs:79:5
+     |
+  79 |     pub field_elem_tys: Vec<Option<ArrayTys>>,
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ field `ShapeInfo::field_elem_tys` is reachable at visibility `pub`
+     |
+note: but type `ArrayTys` is only usable at visibility `pub(self)`
+    --> src/lower/ast_to_ssa.rs:1617:1
+     |
+1617 | struct ArrayTys {
+     | ^^^^^^^^^^^^^^^
+     = note: `#[warn(private_interfaces)]` on by default
+
+warning: type `PendingUnwind` is more private than the item `SuspendedGen::pending`
+   --> src/vm/interpreter.rs:223:5
+    |
+223 |     pub pending: Option<PendingUnwind>,
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ field `SuspendedGen::pending` is reachable at visibility `pub`
+    |
+note: but type `PendingUnwind` is only usable at visibility `pub(self)`
+   --> src/vm/interpreter.rs:199:1
+    |
+199 | struct PendingUnwind {
+    | ^^^^^^^^^^^^^^^^^^^^
+
+warning: type `ClassItem` is more private than the item `Node::Class::items`
+   --> src/runtime/regexp.rs:186:24
+    |
+186 |     Class { neg: bool, items: Vec<ClassItem> },
+    |                        ^^^^^^^^^^^^^^^^^^^^^ field `Node::Class::items` is reachable at visibility `pub`
+    |
+note: but type `ClassItem` is only usable at visibility `pub(self)`
+   --> src/runtime/regexp.rs:101:1
+    |
+101 | enum ClassItem {
+    | ^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_new`
+   --> src/backend/x86_64.rs:981:1
+    |
+981 | pub extern "sysv64" fn jx_map_new() -> *mut CollTable {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_new` is reachable at visibility `pub`
+    |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+   --> src/backend/x86_64.rs:697:1
+    |
+697 | struct CollTable {
+    | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_set_new`
+   --> src/backend/x86_64.rs:986:1
+    |
+986 | pub extern "sysv64" fn jx_set_new() -> *mut CollTable {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_set_new` is reachable at visibility `pub`
+    |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+   --> src/backend/x86_64.rs:697:1
+    |
+697 | struct CollTable {
+    | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_set`
+   --> src/backend/x86_64.rs:992:1
+    |
+992 | / pub extern "sysv64" fn jx_map_set(
+993 | |     m: *mut CollTable,
+994 | |     key: i64,
+995 | |     kkind: i64,
+996 | |     val: i64,
+997 | |     vkind: i64,
+998 | | ) -> *mut CollTable {
+    | |___________________^ function `jx_map_set` is reachable at visibility `pub`
+    |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+   --> src/backend/x86_64.rs:697:1
+    |
+697 | struct CollTable {
+    | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_set_add`
+    --> src/backend/x86_64.rs:1007:1
+     |
+1007 | pub extern "sysv64" fn jx_set_add(s: *mut CollTable, key: i64, kkind: i64) -> *mut CollTable {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_set_add` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_get`
+    --> src/backend/x86_64.rs:1016:1
+     |
+1016 | pub extern "sysv64" fn jx_map_get(m: *mut CollTable, key: i64, kkind: i64) -> i64 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_get` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_has`
+    --> src/backend/x86_64.rs:1025:1
+     |
+1025 | pub extern "sysv64" fn jx_map_has(m: *mut CollTable, key: i64, kkind: i64) -> i64 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_has` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_delete`
+    --> src/backend/x86_64.rs:1035:1
+     |
+1035 | pub extern "sysv64" fn jx_map_delete(m: *mut CollTable, key: i64, kkind: i64) -> i64 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_delete` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_clear`
+    --> src/backend/x86_64.rs:1045:1
+     |
+1045 | pub extern "sysv64" fn jx_map_clear(m: *mut CollTable) {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_clear` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_size`
+    --> src/backend/x86_64.rs:1051:1
+     |
+1051 | pub extern "sysv64" fn jx_map_size(m: *mut CollTable) -> i64 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_size` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_live_at`
+    --> src/backend/x86_64.rs:1060:1
+     |
+1060 | pub extern "sysv64" fn jx_map_live_at(m: *mut CollTable, j: i64) -> i64 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_live_at` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_key_at`
+    --> src/backend/x86_64.rs:1081:1
+     |
+1081 | pub extern "sysv64" fn jx_map_key_at(m: *mut CollTable, i: i64) -> i64 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_key_at` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_val_at`
+    --> src/backend/x86_64.rs:1092:1
+     |
+1092 | pub extern "sysv64" fn jx_map_val_at(m: *mut CollTable, i: i64) -> i64 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_val_at` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_map_print`
+    --> src/backend/x86_64.rs:1141:1
+     |
+1141 | pub extern "sysv64" fn jx_map_print(m: *mut CollTable) {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_map_print` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_set_print`
+    --> src/backend/x86_64.rs:1160:1
+     |
+1160 | pub extern "sysv64" fn jx_set_print(s: *mut CollTable) {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_set_print` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: type `CollTable` is more private than the item `jx_print_mapval_key`
+    --> src/backend/x86_64.rs:1205:1
+     |
+1205 | pub extern "sysv64" fn jx_print_mapval_key(m: *mut CollTable, key: i64, kkind: i64) {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `jx_print_mapval_key` is reachable at visibility `pub`
+     |
+note: but type `CollTable` is only usable at visibility `pub(self)`
+    --> src/backend/x86_64.rs:697:1
+     |
+ 697 | struct CollTable {
+     | ^^^^^^^^^^^^^^^^
+
+warning: method `into_value` is never used
+  --> src/reference/interpreter.rs:97:8
+   |
+89 | impl ExecResult {
+   | --------------- method in this implementation
+...
+97 |     fn into_value(self) -> Result<Value, String> {
+   |        ^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `ret` is never read
+   --> src/reference/interpreter.rs:646:5
+    |
+644 | struct GenFrame {
+    |        -------- field in this struct
+645 |     yields: Vec<Value>,
+646 |     ret: Option<Value>,
+    |     ^^^
+    |
+    = note: `GenFrame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: multiple associated items are never used
+     --> src/reference/interpreter.rs:4200:8
+      |
+  753 | impl Interpreter {
+      | ---------------- associated items in this implementation
+...
+ 4200 |     fn member_key(&mut self, m: &ClassMemberDef) -> Result<String, String> {
+      |        ^^^^^^^^^^
+...
+ 5072 |     fn proto_chain_owns(&self, o: ObjectRef, key: &str) -> bool {
+      |        ^^^^^^^^^^^^^^^^
+...
+ 5483 |     fn regex_replace(
+      |        ^^^^^^^^^^^^^
+...
+ 5569 |     fn regex_replace_fn(
+      |        ^^^^^^^^^^^^^^^^
+...
+ 5943 |     fn set_like_values(&mut self, v: &Value) -> Result<Vec<Value>, String> {
+      |        ^^^^^^^^^^^^^^^
+...
+ 5982 |     fn set_like_keys_iter(&mut self, keys_fn: &Value, v: &Value) -> Result<Vec<Value>, String> {
+      |        ^^^^^^^^^^^^^^^^^^
+...
+ 6811 |     fn json_stringify(&mut self, v: &Value, depth: usize) -> Result<String, String> {
+      |        ^^^^^^^^^^^^^^
+...
+ 6884 |     fn json_stringify_full(&mut self,value:&Value,replacer:&Value,space:&Value)->Result<Option<String>,String>{
+      |        ^^^^^^^^^^^^^^^^^^^
+...
+ 7186 |     fn to_int32(v: &Value) -> Result<i32, String> {
+      |        ^^^^^^^^
+...
+16121 |     fn iter_collect_pattern(
+      |        ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `date_is_leap` is never used
+     --> src/reference/interpreter.rs:16938:4
+      |
+16938 | fn date_is_leap(y: i64) -> bool {
+      |    ^^^^^^^^^^^^
+
+warning: function `date_days_in_month` is never used
+     --> src/reference/interpreter.rs:16942:4
+      |
+16942 | fn date_days_in_month(y: i64, m: u32) -> u32 {
+      |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `make_day` is never used
+     --> src/reference/interpreter.rs:17017:4
+      |
+17017 | fn make_day(y: i64, m: i64, d: i64) -> i64 {
+      |    ^^^^^^^^
+
+warning: function `pad_string` is never used
+     --> src/reference/interpreter.rs:17961:4
+      |
+17961 | fn pad_string(s: &str, len: usize, pad: &str, start: bool) -> String {
+      |    ^^^^^^^^^^
+
+warning: method `register_backing` is never used
+  --> src/reference/interpreter/agent_host.rs:77:12
+   |
+56 | impl AgentHost {
+   | -------------- method in this implementation
+...
+77 |     pub fn register_backing(&self, b: Arc<SharedBacking>) {
+   |            ^^^^^^^^^^^^^^^^
+
+warning: method `disposal_construct_into` is never used
+  --> src/reference/interpreter/disposable.rs:37:19
+   |
+11 | impl Interpreter{
+   | ---------------- method in this implementation
+...
+37 |     pub(super) fn disposal_construct_into(&mut self,name:&str,o:ObjectRef)->Value{
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: method `uint8_proto` is never used
+  --> src/reference/interpreter/uint8_encoding.rs:80:19
+   |
+79 | impl Interpreter{
+   | ---------------- method in this implementation
+80 |     pub(super) fn uint8_proto(&mut self)->ObjectRef{
+   |                   ^^^^^^^^^^^
+
+warning: fields `target` and `holdings` are never read
+ --> src/reference/interpreter/weak_refs.rs:9:34
+  |
+9 | pub(super) struct RegistryCell { target:Value, holdings:Value, token:Value }
+  |                   ------------   ^^^^^^        ^^^^^^^^
+  |                   |
+  |                   fields in this struct
+
+warning: field `cleanup` is never read
+  --> src/reference/interpreter/weak_refs.rs:10:35
+   |
+10 | pub(super) struct RegistrySlots { cleanup:Value, cells:Vec<RegistryCell> }
+   |                   -------------   ^^^^^^^
+   |                   |
+   |                   field in this struct
+
+warning: function `code_points` is never used
+   --> src/reference/interpreter/utf16_string.rs:284:15
+    |
+284 | pub(super) fn code_points(u:&[u16])->Vec<Value>{
+    |               ^^^^^^^^^^^
+
+warning: method `atomics_write_raw` is never used
+  --> src/reference/interpreter/atomics.rs:97:8
+   |
+25 | impl Interpreter {
+   | ---------------- method in this implementation
+...
+97 |     fn atomics_write_raw(&mut self,view:ObjectRef,buffer:ObjectRef,
+   |        ^^^^^^^^^^^^^^^^^
+
+warning: associated items `make_ta_iterator`, `f16_to_f32`, and `f32_to_f16` are never used
+   --> src/reference/interpreter/buffer_views.rs:204:19
+    |
+ 13 | impl Interpreter {
+    | ---------------- associated items in this implementation
+...
+204 |     pub(super) fn make_ta_iterator(&mut self, ta: ObjectRef, kind: &str) -> Value {
+    |                   ^^^^^^^^^^^^^^^^
+...
+285 |     pub(super) fn f16_to_f32(bits: u16) -> f32 {
+    |                   ^^^^^^^^^^
+...
+317 |     pub(super) fn f32_to_f16(v: f32) -> u16 {
+    |                   ^^^^^^^^^^
+
+warning: methods `regexp_exec_abstract` and `advance_last_index_past_empty` are never used
+   --> src/reference/interpreter/regexp_symbol.rs:55:19
+    |
+ 11 | impl Interpreter {
+    | ---------------- methods in this implementation
+...
+ 55 |     pub(crate) fn regexp_exec_abstract(
+    |                   ^^^^^^^^^^^^^^^^^^^^
+...
+132 |     pub(super) fn advance_last_index_past_empty(
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: method `proxy_set_impl` is never used
+   --> src/reference/interpreter/proxy.rs:252:19
+    |
+ 36 | impl Interpreter {
+    | ---------------- method in this implementation
+...
+252 |     pub(crate) fn proxy_set_impl(
+    |                   ^^^^^^^^^^^^^^
+
+warning: function `sym_id_from_field` is never used
+  --> src/reference/interpreter/species.rs:44:15
+   |
+44 | pub(crate) fn sym_id_from_field(n: &str) -> Option<u64> {
+   |               ^^^^^^^^^^^^^^^^^
+
+warning: associated functions `find_bare_super` and `expr_has_super_getprop` are never used
+    --> src/frontend/ast.rs:2067:8
+     |
+1171 | impl<'a> ReferenceLowering<'a> {
+     | ------------------------------ associated functions in this implementation
+...
+2067 |     fn find_bare_super(stmts: &[refi::Stmt]) -> bool {
+     |        ^^^^^^^^^^^^^^^
+...
+2151 |     fn expr_has_super_getprop(e: &refi::Expr) -> bool {
+     |        ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: field `in_arrow_body` is never read
+   --> src/frontend/parser.rs:595:5
+    |
+334 | pub struct Parser {
+    |            ------ field in this struct
+...
+595 |     in_arrow_body: bool,
+    |     ^^^^^^^^^^^^^
+
+warning: field `is_switch` is never read
+   --> src/frontend/parser.rs:623:5
+    |
+612 | struct LabelFrame {
+    |        ---------- field in this struct
+...
+623 |     is_switch: bool,
+    |     ^^^^^^^^^
+    |
+    = note: `LabelFrame` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: methods `skip_module_statement`, `desugar_pattern`, and `bind_pattern_elem` are never used
+    --> src/frontend/parser.rs:2336:8
+     |
+ 638 | impl Parser {
+     | ----------- methods in this implementation
+...
+2336 |     fn skip_module_statement(&mut self) -> Result<Stmt, String> {
+     |        ^^^^^^^^^^^^^^^^^^^^^
+...
+3755 |     fn desugar_pattern(&mut self, pat: &Pattern, src: Expr, out: &mut Vec<Stmt>) {
+     |        ^^^^^^^^^^^^^^^
+...
+3885 |     fn bind_pattern_elem(
+     |        ^^^^^^^^^^^^^^^^^
+
+warning: constant `ARITH_NONNUM_ERR` is never used
+    --> src/lower/ast_to_ssa.rs:1462:7
+     |
+1462 | const ARITH_NONNUM_ERR: &str =
+     |       ^^^^^^^^^^^^^^^^
+
+warning: constant `NUMBER_STRING_EQ_ERR` is never used
+    --> src/lower/ast_to_ssa.rs:1529:7
+     |
+1529 | const NUMBER_STRING_EQ_ERR: &str =
+     |       ^^^^^^^^^^^^^^^^^^^^
+
+warning: constant `BITWISE_FLOAT_ERR` is never used
+    --> src/lower/ast_to_ssa.rs:1541:7
+     |
+1541 | const BITWISE_FLOAT_ERR: &str =
+     |       ^^^^^^^^^^^^^^^^^
+
+warning: constant `BITWISE_NONNUM_ERR` is never used
+    --> src/lower/ast_to_ssa.rs:1550:7
+     |
+1550 | const BITWISE_NONNUM_ERR: &str =
+     |       ^^^^^^^^^^^^^^^^^^
+
+warning: constant `BITWISE_USHR_ERR` is never used
+    --> src/lower/ast_to_ssa.rs:1561:7
+     |
+1561 | const BITWISE_USHR_ERR: &str =
+     |       ^^^^^^^^^^^^^^^^
+
+warning: multiple associated items are never used
+     --> src/lower/ast_to_ssa.rs:2784:8
+      |
+ 2327 | impl<'a> AstLowerer<'a> {
+      | ----------------------- associated items in this implementation
+...
+ 2784 |     fn live_param_vregs(count: usize) -> Vec<VReg> {
+      |        ^^^^^^^^^^^^^^^^
+...
+ 3656 |     fn open_block(&mut self, params: Vec<(VReg, Type)>) -> BId {
+      |        ^^^^^^^^^^
+...
+ 3812 |     fn lower_pattern_decl_with_kind(
+      |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+ 4103 |     fn bind_array(&mut self, name: &str, vreg: VReg, ty: Type, len: i32) {
+      |        ^^^^^^^^^^
+...
+ 4883 |     fn value_of(&mut self, name: &str) -> Result<VReg, String> {
+      |        ^^^^^^^^
+...
+ 8991 |     fn bitwise_low_bit(&mut self, q: VReg, two: VReg) -> Result<(VReg, VReg), String> {
+      |        ^^^^^^^^^^^^^^^
+...
+ 9003 |     fn bitwise_and_bits(&mut self, lu: VReg, ru: VReg, nbits: u32) -> Result<VReg, String> {
+      |        ^^^^^^^^^^^^^^^^
+...
+ 9094 |     fn bitwise_shr_const(&mut self, x: VReg, k: u32) -> Result<VReg, String> {
+      |        ^^^^^^^^^^^^^^^^^
+...
+10016 |     fn lower_update(&mut self, expr: &Expr) -> Result<VReg, String> {
+      |        ^^^^^^^^^^^^
+...
+15097 |     fn env_offset(&self, fid: FId, name: &str) -> Option<u32> {
+      |        ^^^^^^^^^^
+...
+17937 |     fn coll_valkind_of_ty(&self, ty: &Type) -> i64 {
+      |        ^^^^^^^^^^^^^^^^^^
+...
+22365 |     fn truthy_of(&mut self, expr: &Expr, a: VReg) -> Result<VReg, String> {
+      |        ^^^^^^^^^
+
+warning: function `shl_no_overflow` is never used
+     --> src/lower/ast_to_ssa.rs:23870:4
+      |
+23870 | fn shl_no_overflow(r: Option<(i32, i32)>, k: u32) -> bool {
+      |    ^^^^^^^^^^^^^^^
+
+warning: function `collect_top_written_pattern` is never used
+   --> src/lower/semantic_to_bytecode.rs:315:4
+    |
+315 | fn collect_top_written_pattern(p: &Pattern, out: &mut Vec<String>) {
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `is_undef_assign_if` is never used
+    --> src/lower/semantic_to_bytecode.rs:3897:4
+     |
+3897 | fn is_undef_assign_if(s: &Stmt) -> bool {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `stmt_contains_with` is never used
+    --> src/lower/semantic_to_bytecode.rs:4899:4
+     |
+4899 | fn stmt_contains_with(s: &Stmt) -> bool {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `pattern_contains_with` is never used
+    --> src/lower/semantic_to_bytecode.rs:4963:4
+     |
+4963 | fn pattern_contains_with(p: &Pattern) -> bool {
+     |    ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `expr_writes_binding` is never used
+    --> src/lower/semantic_to_bytecode.rs:4987:4
+     |
+4987 | fn expr_writes_binding(e: &Expr) -> bool {
+     |    ^^^^^^^^^^^^^^^^^^^
+
+warning: function `expr_contains_with` is never used
+    --> src/lower/semantic_to_bytecode.rs:5089:4
+     |
+5089 | fn expr_contains_with(e: &Expr) -> bool {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: method `lower_array_rest` is never used
+    --> src/lower/semantic_to_bytecode.rs:9460:8
+     |
+5599 | impl FnBuilder {
+     | -------------- method in this implementation
+...
+9460 |     fn lower_array_rest(&mut self, v: Reg, skip: usize) -> Result<Reg, String> {
+     |        ^^^^^^^^^^^^^^^^
+
+warning: constant `FUNC_ID_SIZE` is never used
+   --> src/vm/frame.rs:278:15
+    |
+278 |         const FUNC_ID_SIZE: usize = 4;
+    |               ^^^^^^^^^^^^
+
+warning: constant `PADDING` is never used
+   --> src/vm/frame.rs:279:15
+    |
+279 |         const PADDING: usize = 4;
+    |               ^^^^^^^
+
+warning: function `strict_eq` is never used
+    --> src/vm/interpreter.rs:3915:4
+     |
+3915 | fn strict_eq(a: &Value, b: &Value) -> bool {
+     |    ^^^^^^^^^
+
+warning: method `vm_yield` is never used
+   --> src/vm/ops_async.rs:189:19
+    |
+101 | impl Interpreter {
+    | ---------------- method in this implementation
+...
+189 |     pub(crate) fn vm_yield(&mut self, module: &BytecodeModule, value: Value) -> Result<(), String> {
+    |                   ^^^^^^^^
+
+warning: function `shape_name` is never used
+  --> src/vm/ops_iter.rs:87:4
+   |
+87 | fn shape_name(vm: &Interpreter, o: ObjectRef) -> Option<String> {
+   |    ^^^^^^^^^^
+
+warning: function `ok` is never used
+  --> src/e2e.rs:63:4
+   |
+63 | fn ok(src: &str, want: i64) {
+   |    ^^
+
+warning: field `region` is never read
+  --> src/ir/memory_ssa.rs:73:5
+   |
+71 | struct MemorySSABuilder<'a> {
+   |        ---------------- field in this struct
+72 |     func: &'a crate::ssa::braun::Function,
+73 |     region: &'a mut crate::region::Region,
+   |     ^^^^^^
+
+warning: function `test_i32` is never used
+    --> src/opt/escape.rs:2309:15
+     |
+2309 | pub(crate) fn test_i32() -> Type {
+     |               ^^^^^^^^
+
+warning: function `test_int` is never used
+    --> src/opt/escape.rs:2314:15
+     |
+2314 | pub(crate) fn test_int(v: i32) -> Op {
+     |               ^^^^^^^^
+
+warning: function `check_typed_array_facts` is never used
+   --> src/opt/t1_numeric.rs:304:4
+    |
+304 | fn check_typed_array_facts(
+    |    ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `check_int_arith_facts` is never used
+   --> src/opt/t1_numeric.rs:385:4
+    |
+385 | fn check_int_arith_facts(
+    |    ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `check_bitwise_facts` is never used
+   --> src/opt/t1_numeric.rs:421:4
+    |
+421 | fn check_bitwise_facts(
+    |    ^^^^^^^^^^^^^^^^^^^
+
+warning: field `next_stamp` is never read
+  --> src/ic/feedback.rs:57:5
+   |
+54 | pub struct FeedbackVector {
+   |            -------------- field in this struct
+...
+57 |     next_stamp: u32,
+   |     ^^^^^^^^^^
+   |
+   = note: `FeedbackVector` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: field `workers` is never read
+   --> src/dynamic/t0_runtime.rs:752:5
+    |
+751 | pub struct T0CompilerPool {
+    |            -------------- field in this struct
+752 |     workers: usize,
+    |     ^^^^^^^
+
+warning: fields `region` and `module` are never read
+  --> src/dynamic/proxy_ops.rs:90:5
+   |
+89 | pub struct ProxyLowering<'a> {
+   |            ------------- fields in this struct
+90 |     region: &'a mut Region,
+   |     ^^^^^^
+91 |     module: &'a mut Module,
+   |     ^^^^^^
+
+warning: fields `region` and `module` are never read
+   --> src/dynamic/with_scope.rs:110:5
+    |
+109 | pub struct WithScopeLowering<'a> {
+    |            ----------------- fields in this struct
+110 |     region: &'a mut Region,
+    |     ^^^^^^
+111 |     module: &'a mut Module,
+    |     ^^^^^^
+
+warning: fields `region`, `module`, and `epoch_table` are never read
+   --> src/dynamic/proto_invalid.rs:158:5
+    |
+157 | pub struct ProtoMutationLowering<'a> {
+    |            --------------------- fields in this struct
+158 |     region: &'a mut Region,
+    |     ^^^^^^
+159 |     module: &'a mut Module,
+    |     ^^^^^^
+160 |     epoch_table: &'a ProtoEpochTable,
+    |     ^^^^^^^^^^^
+
+warning: field `profile` is never read
+   --> src/dynamic/recompile.rs:359:5
+    |
+358 | pub struct PgoOptimizer {
+    |            ------------ field in this struct
+359 |     profile: Profile,
+    |     ^^^^^^^
+
+warning: variants `StartMajorCycle`, `MarkSlice`, and `SweepSlice` are never constructed
+  --> src/gc/concurrent.rs:57:5
+   |
+56 | enum GcCommand {
+   |      --------- variants in this enum
+57 |     StartMajorCycle,
+   |     ^^^^^^^^^^^^^^^
+58 |     MarkSlice { budget: usize },
+   |     ^^^^^^^^^
+59 |     SweepSlice { budget: usize },
+   |     ^^^^^^^^^^
+
+warning: fields `done` and `scanned_bytes` are never read
+  --> src/gc/concurrent.rs:65:21
+   |
+65 |     MarkSliceDone { done: bool, scanned_bytes: usize },
+   |     -------------   ^^^^        ^^^^^^^^^^^^^
+   |     |
+   |     fields in this variant
+
+warning: field `done` is never read
+  --> src/gc/concurrent.rs:66:22
+   |
+66 |     SweepSliceDone { done: bool },
+   |     --------------   ^^^^
+   |     |
+   |     field in this variant
+
+warning: variant `Error` is never constructed
+  --> src/gc/concurrent.rs:68:5
+   |
+64 | enum GcResponse {
+   |      ---------- variant in this enum
+...
+68 |     Error(String),
+   |     ^^^^^
+
+warning: field `rsp_rx` is never read
+  --> src/gc/concurrent.rs:90:5
+   |
+72 | struct CollectorState {
+   |        -------------- field in this struct
+...
+90 |     rsp_rx: Mutex<Option<mpsc::Receiver<GcResponse>>>,
+   |     ^^^^^^
+
+warning: method `start_background_thread` is never used
+   --> src/gc/concurrent.rs:132:8
+    |
+103 | impl ConcurrentCollector {
+    | ------------------------ method in this implementation
+...
+132 |     fn start_background_thread(
+    |        ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: method `matches` is never used
+   --> src/runtime/regexp.rs:135:8
+    |
+134 | impl Prop {
+    | --------- method in this implementation
+135 |     fn matches(self, c: char) -> bool {
+    |        ^^^^^^^
+
+warning: fields `gvreg` and `size` are never read
+    --> src/backend/x86_64.rs:4869:5
+     |
+4867 | struct AllocSlot {
+     |        --------- fields in this struct
+4868 |     /// The allocating value's GVReg.
+4869 |     gvreg: GVReg,
+     |     ^^^^^
+...
+4873 |     size: i32,
+     |     ^^^^
+     |
+     = note: `AllocSlot` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: method `consts` is never used
+    --> src/backend/x86_64.rs:7671:8
+     |
+7634 | impl VecNode {
+     | ------------ method in this implementation
+...
+7671 |     fn consts(&self, out: &mut Vec<usize>) {
+     |        ^^^^^^
+
+warning: field `encoder` is never read
+     --> src/backend/x86_64.rs:13945:9
+      |
+13944 |     pub struct Arm64Codegen {
+      |                ------------ field in this struct
+13945 |         encoder: Arm64Encoder,
+      |         ^^^^^^^
+
+warning: field `spill_slots` is never read
+  --> src/backend/llvm/builder.rs:48:5
+   |
+40 | pub struct LlvmBuilder<'ctx> {
+   |            ----------- field in this struct
+...
+48 |     spill_slots: HashMap<MValueId, SpillSlot>,
+   |     ^^^^^^^^^^^
+
+warning: field `gc_strategy_name` is never read
+  --> src/backend/llvm/gc.rs:21:5
+   |
+19 | pub struct LlvmGc<'ctx> {
+   |            ------ field in this struct
+20 |     context: &'ctx Context,
+21 |     gc_strategy_name: String,
+   |     ^^^^^^^^^^^^^^^^
+
+warning: field `module` is never read
+   --> src/backend/llvm/gc.rs:121:5
+    |
+120 | pub struct StackMapEmitter<'a, 'ctx> {
+    |            --------------- field in this struct
+121 |     module: &'a Module<'ctx>,
+    |     ^^^^^^
+
+warning: field `hot_guards` is never read
+   --> src/pgo/drift.rs:282:5
+    |
+278 | struct GuardSpecialization {
+    |        ------------------- field in this struct
+...
+282 |     hot_guards: Vec<TrapId>,
+    |     ^^^^^^^^^^
+    |
+    = note: `GuardSpecialization` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `max_size_bytes` is never read
+  --> src/artifact/cache.rs:87:5
+   |
+83 | pub struct ArtifactCache {
+   |            ------------- field in this struct
+...
+87 |     max_size_bytes: u64,
+   |     ^^^^^^^^^^^^^^
+
+warning: function `align_down` is never used
+  --> src/artifact/install.rs:62:4
+   |
+62 | fn align_down(addr: usize, align: usize) -> usize {
+   |    ^^^^^^^^^^
+
+warning: variants `RAW`, `WAR`, and `WAW` are never constructed
+   --> src/spp/adapter/witness.rs:525:5
+    |
+524 | enum DepType {
+    |      ------- variants in this enum
+525 |     RAW, // Read-After-Write
+    |     ^^^
+526 |     WAR, // Write-After-Read
+    |     ^^^
+527 |     WAW, // Write-After-Write
+    |     ^^^
+    |
+    = note: `DepType` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: fields `base`, `index`, `coeff`, and `offset` are never read
+   --> src/spp/adapter/witness.rs:540:5
+    |
+539 | struct AffineAccess {
+    |        ------------ fields in this struct
+540 |     base: ValueId,
+    |     ^^^^
+541 |     index: ValueId,
+    |     ^^^^^
+542 |     coeff: i64,
+    |     ^^^^^
+543 |     offset: i64,
+    |     ^^^^^^
+    |
+    = note: `AffineAccess` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: fields `op`, `lhs`, and `rhs` are never read
+   --> src/spp/adapter/witness.rs:558:5
+    |
+557 | struct OverflowCheck {
+    |        ------------- fields in this struct
+558 |     op: InstId,
+    |     ^^
+559 |     lhs: ValueId,
+    |     ^^^
+560 |     rhs: ValueId,
+    |     ^^^
+    |
+    = note: `OverflowCheck` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: field `next_task_id` is never read
+  --> src/doradd/scheduler.rs:94:5
+   |
+91 | pub struct DeterministicScheduler {
+   |            ---------------------- field in this struct
+...
+94 |     next_task_id: u64,
+   |     ^^^^^^^^^^^^
+   |
+   = note: `DeterministicScheduler` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `wait_for` is never read
+   --> src/doradd/reentrancy.rs:137:5
+    |
+133 | pub struct ReentrancyTracker {
+    |            ----------------- field in this struct
+...
+137 |     wait_for: std::collections::HashMap<TaskId, std::collections::HashSet<TaskId>>,
+    |     ^^^^^^^^
+    |
+    = note: `ReentrancyTracker` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: method `open_envCell` should have a snake case name
+     --> src/lower/ast_to_ssa.rs:15223:8
+      |
+15223 |     fn open_envCell(&mut self, fid: FId) -> Result<(), String> {
+      |        ^^^^^^^^^^^^ help: convert the identifier to snake case: `open_env_cell`
+      |
+      = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: unused `std::result::Result` that must be used
+    --> src/vm/ops_async.rs:4095:25
+     |
+4095 |                         self.del_shape_field(*o, &base);
+     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+     = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+     |
+4095 |                         let _ = self.del_shape_field(*o, &base);
+     |                         +++++++
+
+warning: unused `std::result::Result` that must be used
+    --> src/vm/ops_async.rs:4096:25
+     |
+4096 |                         self.del_shape_field(*o, &format!("«m»{base}"));
+     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+     |
+4096 |                         let _ = self.del_shape_field(*o, &format!("«m»{base}"));
+     |                         +++++++
+
+warning: returned pointer of `as_ptr` call is never null, so checking it for null will always return false
+  --> src/runtime/heap.rs:22:9
+   |
+22 |         self.0.as_ptr().is_null()
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(useless_ptr_null_checks)]` on by default
+
+warning: comparison is useless due to type limits
+    --> src/spp_bridge.rs:1656:28
+     |
+1656 |                 Some(d) if d >= 0 && d % 8 == 0 => d / 8,
+     |                            ^^^^^^
+     |
+     = note: `#[warn(unused_comparisons)]` on by default
+
+warning: comparison is useless due to type limits
+    --> src/spp_bridge.rs:1870:28
+     |
+1870 |                 Some(d) if d >= 0 && d % 8 == 0 => d / 8,
+     |                            ^^^^^^
+
+warning: comparison is useless due to type limits
+    --> src/spp_bridge.rs:2805:28
+     |
+2805 |                 Some(d) if d >= 0 && d % 8 == 0 => d / 8,
+     |                            ^^^^^^
+
+warning: comparison is useless due to type limits
+    --> src/spp_bridge.rs:2949:28
+     |
+2949 |                 Some(d) if d >= 0 && d % 8 == 0 => d / 8,
+     |                            ^^^^^^
+
+warning: `jx-ir` (lib) generated 378 warnings (run `cargo fix --lib -p jx-ir` to apply 255 suggestions)
+warning: unused import: `std::io::Write as _`
+  --> src/bin/jx.rs:18:5
+   |
+18 | use std::io::Write as _;
+   |     ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Expr`
+    --> src/bin/jx.rs:2663:27
+     |
+2663 |     use jx_ir::frontend::{Expr, ForInit, Stmt};
+     |                           ^^^^
+
+warning: `jx-ir` (bin "jx") generated 2 warnings (run `cargo fix --bin "jx" -p jx-ir` to apply 2 suggestions)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 3m 44s

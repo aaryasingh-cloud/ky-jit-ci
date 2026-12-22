@@ -1,0 +1,113 @@
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -449,17 +449,21 @@
+     pub(crate) fn native_static_storage(&mut self,obj:&Value,key:&PropKey)->Result<Option<ObjectRef>,String>{
+         let Value::BuiltinMethod{method,..}=obj else{return Ok(None);};
+         let PropKey::Name(key)=key else{return Ok(None);};
+-        if !Self::temporal_static_key(method,key){return Ok(None);}
++        let regexp=matches!(method.as_str(),"RegExp.exec"|"RegExp.test");
++        if !Self::temporal_static_key(method,key) && !(regexp && matches!(key.as_str(),"name"|"length")){return Ok(None);}
+         if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+-        let names=["from","compare","fromEpochMilliseconds","fromEpochNanoseconds","prototype"].into_iter()
+-            .filter(|k|Self::temporal_static_key(method,k)).map(str::to_owned).collect::<Vec<_>>();
++        let names=if regexp{vec!["length".to_string(),"name".to_string()]}else{
++            ["from","compare","fromEpochMilliseconds","fromEpochNanoseconds","prototype"].into_iter()
++                .filter(|k|Self::temporal_static_key(method,k)).map(str::to_owned).collect::<Vec<_>>()};
+         let shape=self.heap.create_shape("Object".into(),names.clone(),vec![crate::vm::helpers::dynamic_field_type();names.len()],0,crate::ir::types::ElemKind::PackedObject);
+         let o=self.heap.try_allocate(shape,names.len())?;
+         for (i,k) in names.iter().enumerate(){
+-            let value=if k=="prototype"{Value::Object(self.builtin_proto_for(method))}
++            let value=if regexp{
++                if k=="length"{Value::Int(1)}else{Value::String(builtin_fn_name(method).unwrap())}
++            }else if k=="prototype"{Value::Object(self.builtin_proto_for(method))}
+                 else{Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{method}.{k}")}};
+             heap_get_mut(&mut self.heap,o)?.fields[i]=value;
+-            self.property_attrs.insert((o.0,k.clone()),if k=="prototype"{(false,false,false)}else{(true,false,true)});
++            self.property_attrs.insert((o.0,k.clone()),if regexp{(false,false,true)}else if k=="prototype"{(false,false,false)}else{(true,false,true)});
+         }
+         self.native_static_objects.insert(method.clone(),o);
+         Ok(Some(o))
+@@ -775,7 +779,7 @@
+                         method: format!("FunctionProto.{n}"),
+                     })
+                 }
+-                _ if crate::runtime::temporal::function_metadata(method).is_some()=>{
++                _ if crate::runtime::temporal::function_metadata(method).is_some() || matches!(method.as_str(),"RegExp.exec"|"RegExp.test")=>{
+                     let p=self.builtin_proto_for("Function");
+                     self.vm_get_prop(Value::Object(p),crate::vm::ops_classes::key_value(&key))
+                 }
+--- a/src/vm/ops_classes.rs
++++ b/src/vm/ops_classes.rs
+@@ -245,15 +245,17 @@
+         self.builtin_protos.insert(method.to_string(), obj);
+         if matches!(method,"Number"|"Boolean"|"String"){
+             let primitive=match method{"Number"=>Value::Int(0),"Boolean"=>Value::Bool(false),_=>Value::String(String::new())};
+-            let shape=self.heap.create_shape(format!("{method}Prototype"),vec!["«prim»".into(),"valueOf".into()],
+-                vec![crate::vm::helpers::dynamic_field_type();2],0,crate::vm::helpers::object_elem_kind());
+-            let p=self.heap.allocate(shape,2);
++            let shape=self.heap.create_shape(format!("{method}Prototype"),vec!["«prim»".into(),"valueOf".into(),"toString".into()],
++                vec![crate::vm::helpers::dynamic_field_type();3],0,crate::vm::helpers::object_elem_kind());
++            let p=self.heap.allocate(shape,3);
+             let parent=self.object_prototype();
+             let h=self.heap.get_mut(p);
+             h.fields[0]=primitive;
+             h.fields[1]=Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{method}.valueOf")};
++            h.fields[2]=Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{method}.toString")};
+             set_proto_link(h,Some(parent));
+             self.property_attrs.insert((p.0,"valueOf".into()),(true,false,true));
++            self.property_attrs.insert((p.0,"toString".into()),(true,false,true));
+             self.builtin_protos.insert(method.into(),p);
+             return p;
+         }
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -1026,7 +1026,7 @@
+                         | "String.lastIndexOf"
+                         | "String.isWellFormed"
+                         | "String.toWellFormed"
+-                        | "String.valueOf" | "Number.valueOf" | "Boolean.valueOf"
++                        | "String.valueOf" | "Number.valueOf" | "Boolean.valueOf" | "Number.toString" | "Boolean.toString"
+                         | "String.indexOf"
+                         | "String.slice"
+                         | "String.substring"
+@@ -1729,7 +1729,7 @@
+                 let (dst, arr, idx) = (*dst, *arr, *idx);
+                 let (a, i) = (self.get_reg(arr)?, self.get_reg(idx)?);
+                 let native_static=matches!(&a,Value::BuiltinMethod{method,..} if
+-                    crate::vm::ops_classes::is_constructible_builtin(method) && method.starts_with("Temporal."));
++                    (crate::vm::ops_classes::is_constructible_builtin(method) && method.starts_with("Temporal.")) || matches!(method.as_str(),"RegExp.exec"|"RegExp.test"));
+                 if native_static || self.vm_is_proxy(&a){
+                     let strict=self.cur_strict();
+                     let outcome=self.vm_proxy_opcode(module,"Reflect.get",vec![a,i],strict)?;
+@@ -1773,7 +1773,7 @@
+                 let (arr, idx, val) = (*arr, *idx, *val);
+                 let (a, i, v) = (self.get_reg(arr)?, self.get_reg(idx)?, self.get_reg(val)?);
+                 let native_static=matches!(&a,Value::BuiltinMethod{method,..} if
+-                    crate::vm::ops_classes::is_constructible_builtin(method) && method.starts_with("Temporal."));
++                    (crate::vm::ops_classes::is_constructible_builtin(method) && method.starts_with("Temporal.")) || matches!(method.as_str(),"RegExp.exec"|"RegExp.test"));
+                 if native_static || self.vm_is_proxy(&a){
+                     let strict=self.cur_strict();
+                     let outcome=self.vm_proxy_opcode(module,"Reflect.set",vec![a,i,v],strict)?;
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -3915,9 +3915,9 @@
+             }
+             // `Boolean.prototype.toString()` — for primitive booleans.
+             "Boolean.toString" => {
+-                match &receiver {
++                match self.vm_primitive_wrapper_value(&receiver) {
+                     Value::Bool(b) => Ok(BuiltinOutcome::Direct(Value::String(b.to_string()))),
+-                    _ => Ok(BuiltinOutcome::Direct(Value::String("false".to_string()))),
++                    _ => Err("TypeError: incompatible Boolean.toString receiver".into()),
+                 }
+             }
+             "Number.valueOf" | "Boolean.valueOf" => {
+@@ -4157,7 +4157,7 @@
+                     _ => return Err("TypeError: Object.defineProperty requires 3 arguments".into()),
+                 };
+                 if !self.reflect_object(&obj){return Err("TypeError: Object.defineProperty target must be object".into());}
+-                let native_static=matches!(&obj,Value::BuiltinMethod{method,..} if method.starts_with("Temporal.") && crate::vm::ops_classes::is_constructible_builtin(method));
++                let native_static=matches!(&obj,Value::BuiltinMethod{method,..} if (method.starts_with("Temporal.") && crate::vm::ops_classes::is_constructible_builtin(method)) || matches!(method.as_str(),"RegExp.exec"|"RegExp.test"));
+                 let shared=native_static||self.vm_is_proxy(&obj)||matches!(&obj,Value::Object(o) if
+                     !self.builtin_protos.values().any(|p|p==o) &&
+                     heap_get(&self.heap,*o).ok().and_then(|h|self.heap.get_shape(h.shape_id)).is_some_and(|sh|

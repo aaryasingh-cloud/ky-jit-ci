@@ -1,0 +1,26 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/rest-parameters",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 11,
+ "skipped": 0,
+ "run": 11,
+ "passed": 10,
+ "failed": 1,
+ "overall_pct": 90.91,
+ "overall_incl_skips_pct": 90.91,
+ "positive": {
+  "run": 10,
+  "passed": 9,
+  "pct": 90.0
+ },
+ "negative": {
+  "run": 1,
+  "passed": 1,
+  "pct": 100.0
+ },
+ "time_s": 0.0,
+ "categories": {
+  "fallback": 1
+ }
+}

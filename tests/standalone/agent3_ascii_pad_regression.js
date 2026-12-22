@@ -1,0 +1,32 @@
+function eq(actual, expected, name){
+ if(actual!==expected)throw new Error(name+" actual="+JSON.stringify(actual)+" expected="+JSON.stringify(expected));
+}
+eq("abc".padStart(6,"ab"),"abaabc","padStart repeated filler");
+eq("abc".padEnd(6,"ab"),"abcaba","padEnd repeated filler");
+eq("abc".padStart(8,"ab"),"ababaabc","padStart odd remainder");
+eq("abc".padEnd(8,"ab"),"abcababa","padEnd odd remainder");
+eq("😀".padStart(4,"0"),"00😀","Unicode receiver UTF16 length");
+eq("😀".padEnd(4,"a"),"😀aa","Unicode receiver padEnd");
+eq("é中😀".padStart(7,"."),"...é中😀","mixed Unicode receiver");
+eq("é中😀".padEnd(6,"-"),"é中😀--","mixed Unicode end");
+eq("abc".padStart(4,"\u0000"),"\u0000abc","embedded NUL fill");
+eq("abc".padEnd(4,"\t"),"abc\t","ASCII control fill");
+eq("abc".padStart(6,""),"abc","empty filler no pad");
+eq("abc".padEnd(6,""),"abc","empty filler no pad end");
+eq("abc".padStart(2,"z"),"abc","smaller target");
+eq("abc".padEnd(3,"z"),"abc","equal target");
+eq("😀".padStart(3,"😀"),"\uD83D😀","nonASCII fill surrogate truncation");
+eq("😀".padEnd(3,"😀"),"😀\uD83D","nonASCII fill surrogate truncation end");
+eq("x".padStart(3,"\uD800"),"\uD800\uD800x","lone high surrogate fill fallback");
+eq("x".padEnd(3,"\uDC00"),"x\uDC00\uDC00","lone low surrogate fill fallback");
+eq("\uD800x".padStart(4,"a"),"aa\uD800x","illformed receiver fallback");
+eq("\uDC00x".padEnd(4,"."),"\uDC00x..","illformed receiver end fallback");
+eq("x".padStart(3,0),"00x","number filler string conversion");
+eq("x".padEnd(3,false),"xfa","boolean false filler truncation");
+var called=0;
+var f={toString:function(){called++;return "z";}};
+eq("already".padStart(1,f),"already","skip filler coercion when no pad");
+eq(called,0,"filler observable coercion skip");
+eq("abc".padStart(5,f),"zzabc","object filler is converted");
+eq(called,1,"filler observable coercion exactly once");
+print("AGENT3_ASCII_PAD_REGRESSION_OK");

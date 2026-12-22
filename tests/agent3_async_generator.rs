@@ -1,0 +1,15 @@
+use jx_ir::runtime::value::Value;
+use jx_ir::vm::{helpers::heap_get,source::run_source_vm};
+fn check(src:&str){let (v,vm)=run_source_vm(src).expect("VM execution");let Value::Object(o)=v else{panic!("expected promise")};let f=&heap_get(&vm.heap,o).unwrap().fields;assert_eq!(f.first(),Some(&Value::String("fulfilled".into())),"{f:?}");assert_eq!(f.get(1),Some(&Value::Bool(true)),"{f:?}");}
+#[test] fn lazy_body_and_awaited_yield(){check("var x=0;async function* f(){x=1;yield Promise.resolve(7);x=2;}var g=f();var lazy=x===0;var p=g.next();var sync=x===1;return p.then(function(r){return lazy&&sync&&x===1&&r.value===7&&!r.done;});");}
+#[test] fn request_queue_waits_for_pending_await(){check("var resolve;var p=new Promise(function(r){resolve=r;});async function* f(){var x=await p;yield x;return x+1;}var g=f();var a=g.next(),b=g.next();resolve(7);return a.then(function(r){return b.then(function(s){return r.value===7&&!r.done&&s.value===8&&s.done;});});");}
+#[test] fn next_argument_binds_yield(){check("async function* f(){var x=yield 1;yield x;}var g=f();var a=g.next(9),b=g.next(7),c=g.next();return a.then(function(r){return b.then(function(s){return c.then(function(t){return r.value===1&&s.value===7&&!s.done&&t.done;});});});");}
+#[test] fn rejected_yield_caught(){check("var e={};async function* f(){try{yield Promise.reject(e);}catch(v){yield v===e;}}return f().next().then(function(r){return r.value===true&&!r.done;});");}
+#[test] fn throw_request_caught(){check("async function* f(){try{yield 1;}catch(e){yield e;}}var g=f();g.next();return g.throw(7).then(function(r){return r.value===7&&!r.done;});");}
+#[test] fn return_runs_awaited_finally(){check("var x=0;async function* f(){try{yield 1;}finally{await 0;x=7;}}var g=f();g.next();return g.return(Promise.resolve(9)).then(function(r){return x===7&&r.value===9&&r.done;});");}
+#[test] fn return_before_start_is_lazy(){check("var x=0;async function* f(){x=1;yield 2;}var g=f();return g.return(9).then(function(r){return g.next().then(function(s){return x===0&&r.value===9&&r.done&&s.done&&s.value===undefined;});});");}
+#[test] fn body_throw_rejects_request(){check("var e={};async function* f(){throw e;}var g=f();return g.next().catch(function(v){return g.next().then(function(r){return v===e&&r.done;});});");}
+#[test] fn reentrant_next_is_queued(){check("var q;async function* f(){q=g.next(7);var x=yield 1;yield x;}var g=f();return g.next().then(function(r){return q.then(function(s){return r.value===1&&s.value===7;});});");}
+#[test] fn foreign_thenable_yield(){check("async function* f(){yield {then:function(r){r(7);}};}return f().next().then(function(r){return r.value===7&&!r.done;});");}
+#[test] fn closed_return_awaits_thenable(){check("async function* f(){}var g=f();g.next();return g.return({then:function(r){r(7);}}).then(function(r){return r.value===7&&r.done;});");}
+#[test] fn async_iterator_identity(){check("async function* f(){}var g=f();return Promise.resolve(g[Symbol.asyncIterator]()===g&&g[Symbol.iterator]===undefined);");}

@@ -1,0 +1,5351 @@
+// JX-VM Array Operations — Phase 2 (spec/bytecode-semantics.md §1.5)
+//
+// Arrays are heap objects with the FLAG_ARRAY flag; the backing store is the
+// object's `fields` vector and the length is `fields.len()` (spec §1.5:
+// `array_length` is zero-extended, never negative). Element writes may grow
+// the backing store (alloc + safepoint); OOB reads are undefined (holes fall
+// through to the prototype chain in vm_get_prop).
+//
+// M2 Core Built-ins (AGENTS.md §2.1): Array.prototype methods using shared
+// guard recipes from vm_ic.rs (GuardArrayKind, GuardBounds, GuardWritableLength).
+
+use crate::reference::interpreter::{ObjectRef, Value};
+use crate::vm::helpers::{heap_get, heap_get_mut, obj_flags, FLAG_ARRAY};
+use crate::vm::interpreter::Interpreter;
+
+/// Maximum array length accepted by `new_array` (spec: RangeError above this).
+pub const MAX_ARRAY_LENGTH: i64 = 4_294_967_295; // 2^32 - 1
+
+/// A resumable implementation of Array.prototype.forEach. Snapshot the
+/// length once, but perform HasProperty/Get at each visit.
+#[derive(Debug,Clone)]
+pub struct ArrayForEachState {
+    pub receiver:Value,
+    pub callback:Value,
+    pub this_arg:Value,
+    pub length:u64,
+    pub cursor:u64,
+    pub stage:ArrayForEachStage,
+    pub length_object:Option<Value>,
+    pub mode:ArrayPredicate,
+    pub current:Value,
+    pub accumulator:Option<Value>,
+    pub output:Option<Value>,
+    pub output_pos:u64,
+    pub flatten_source:Option<Value>,
+    pub flatten_length:u64,
+    pub flatten_index:u64,
+    pub concat_items:Vec<Value>,
+    pub concat_item:usize,
+    pub fresh_output:bool,
+    pub from_ctor:Value,
+    pub from_method:Option<Value>,
+    pub from_iterator:Option<Value>,
+    pub from_next:Option<Value>,
+    pub ta_coercing_element:bool,
+    pub typed_callback:bool,
+    pub typed_sort:Option<TypedSortState>,
+    /// The defining Realm of a foreign native builtin whose guest callback
+    /// may suspend on the actual JX-VM frame stack. No heap aliases here.
+    pub native_realm:Option<u32>,
+}
+#[derive(Debug,Clone)]
+pub struct TypedSortState{
+    snapshot:Vec<u8>,
+    merge:crate::runtime::buffer::StableMergeOrder,
+}
+#[derive(Debug,Clone,Copy)]
+pub enum ArrayForEachStage { Length, CoerceGet(u8), CoerceCall(u8), CoerceResult(u8), BeginSpecies, SpeciesConstructor, SpeciesValue, SpeciesResult, Visit, Element, CallbackResult, FlattenVisit, FlattenElement, ConcatItem, ConcatSpread, ConcatLength, ConcatVisit, ConcatElement, ConcatDone, FromMethod, FromConstruct, FromConstructed, FromIterator, FromNextMethod, FromNext, FromStep, FromDone, FromVisit, FromValue, FromMapped, FromFinish, FromCloseGet, FromCloseCall, FromCloseDone, TypedConvert, TypedStore, DataViewArgument, DataViewConverted, BufferLength, BufferOptions, BufferMaximum, BufferAllocate, BufferMethodConverted, TypedMutationArgument, TypedMutationConverted, TypedMapStore, TypedFilterStore, TypedSetOffset, TypedSetSource, TypedSetLength, TypedSetVisit, TypedSetValue, TypedSetStore, TypedSortCompare, TypedSortResult, TypedStaticConstruct, TypedStaticConstructed, TypedStaticMap, TypedJoinSeparator, ArrayToStringJoin, EncodingAlphabet, EncodingOption, HtmlConvert, DatePrimGet, DatePrimCall, DatePrimResult, DateSetterArgument, DateSetterConverted, DateJsonPrimitive, DateJsonCall, DateJsonDone, DateConstructArgument, DateConstructConverted, DateParseValue, RegExpFlagGet, RegExpFlagValue }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ArrayPredicate { ForEach, Some, Every, Find, FindIndex, FindLast, FindLastIndex, Reduce, ReduceRight, Map, Filter, FlatMap, Concat, From, Typed, DataView, Buffer, BufferMethod, TypedMutation, TypedSet, TypedSort, TypedStatic, TypedJoin, ToString, Uint8Encoding, Html, DatePrimitive, DateSetter, DateJson, DateConstruct, DateParse, RegExpFlags }
+impl ArrayPredicate {
+    fn visits_holes(self)->bool{matches!(self,Self::Find|Self::FindIndex|Self::FindLast|Self::FindLastIndex)}
+    fn reverse(self)->bool{matches!(self,Self::FindLast|Self::FindLastIndex|Self::ReduceRight)}
+    fn creates_array(self)->bool{matches!(self,Self::Map|Self::Filter|Self::FlatMap|Self::Concat)}
+    fn reduces(self)->bool{matches!(self,Self::Reduce|Self::ReduceRight)}
+    fn empty_result(self)->Value{match self{
+        Self::Some=>Value::Bool(false),
+        Self::Every=>Value::Bool(true),
+        Self::FindIndex|Self::FindLastIndex=>Value::Int(-1),
+        _=>Value::Undefined,
+    }}
+}
+
+/// Dedicated, effect-preserving Array indexOf/lastIndexOf/includes search state.
+/// Every user getter/coercion call parks on the ordinary VM callback stack.
+#[derive(Debug,Clone)]
+pub struct ArraySearchState {
+    pub(crate) receiver:Value,
+    method:String,
+    pub(crate) wanted:Value,
+    pub(crate) from:Value,
+    from_omitted:bool,
+    len:i64,
+    cursor:i64,
+    /// Limit actual HasProperty visits rather than refusing a huge logical
+    /// length before even inspecting an early match.
+    visited:u64,
+    stage:ArraySearchStage,
+    pub(crate) coercion_object:Option<Value>,
+    coercion_target:u8, // 0 length, 1 fromIndex
+}
+#[derive(Debug,Clone,Copy)]
+enum ArraySearchStage { Start, Length, From, Visit, Element,
+    CoerceGet(u8), CoerceCall(u8), CoerceResult(u8) }
+
+/// An effect-aware Array.prototype.sort continuation. Getters, setters, and
+/// user comparators run on the existing register-VM call stack. A stable
+/// binary insertion order minimizes callback count while preserving ties.
+#[derive(Debug, Clone)]
+pub struct ArraySortState {
+    pub(crate) receiver:Value,
+    pub(crate) comparator:Option<Value>,
+    pub(crate) elements:Vec<Value>,
+    pub(crate) sorted:Vec<Value>,
+    pub(crate) incoming:Option<Value>,
+    pub(crate) conversion_object:Option<Value>,
+    copying:bool, // non-mutating toSorted uses Get for holes and a fresh result
+    conversion_target:u8, // 0 default-left ToString, 1 default-right ToString, 2 comparator ToNumber, 3 length ToNumber
+    left_key:Option<Vec<u16>>,
+    len:usize,
+    visit:usize,
+    next_item:usize,
+    lo:usize,
+    hi:usize,
+    midpoint:usize,
+    write:usize,
+    stage:ArraySortStage,
+}
+#[derive(Debug,Clone,Copy)]
+enum ArraySortStage {
+    Start,Length,Collect,GotElement,Sort,CompareResult,
+    DefaultLeft,DefaultRight,CoerceGet(u8),CoerceCall(u8),CoerceResult(u8),AfterPrimitive,
+    Write,AfterSetter,Delete,
+}
+
+/// Resumable Array.prototype.join: LengthOfArrayLike, separator conversion,
+/// indexed Get, and element ToString all preserve guest callback ordering.
+/// Its only allocations while suspended are rooted in the canonical VM.
+#[derive(Debug,Clone)]
+pub struct ArrayJoinState {
+    pub(crate) receiver:Value,
+    pub(crate) separator_arg:Value,
+    pub(crate) conversion_object:Option<Value>,
+    out:Vec<u16>,
+    separator:Vec<u16>,
+    len:usize,
+    idx:usize,
+    conversion_target:u8, // 0 separator, 1 element, 2 length
+    stage:ArrayJoinStage,
+}
+#[derive(Debug,Clone,Copy)]
+enum ArrayJoinStage {
+    Start,Length,Separator,Visit,GotElement,
+    CoerceGet(u8),CoerceCall(u8),CoerceResult(u8),AfterPrimitive,
+}
+
+/// Array.prototype.slice, with VM-native resumable argument coercion,
+/// indexed getters and ArraySpeciesCreate. No AST execution or effects replay.
+#[derive(Debug,Clone)]
+pub struct ArraySliceState {
+    pub(crate) receiver:Value,
+    pub(crate) start_arg:Value,
+    pub(crate) end_arg:Value,
+    pub(crate) conversion_object:Option<Value>,
+    pub(crate) output:Option<Value>,
+    len:f64,
+    start:f64,
+    end:f64,
+    count:usize,
+    cursor:usize,
+    output_index:usize,
+    fresh_output:bool,
+    conversion_target:u8, // 0 length, 1 start, 2 end
+    stage:ArraySliceStage,
+}
+#[derive(Debug,Clone,Copy)]
+enum ArraySliceStage {
+    Start,Length,StartArg,EndArg,BeginSpecies,SpeciesCtor,SpeciesValue,
+    SpeciesResult,Visit,Element,Finish,AfterLengthSetter,
+    CoerceGet(u8),CoerceCall(u8),CoerceResult(u8),AfterPrimitive,
+}
+
+/// Live, effect-aware Array.prototype.copyWithin continuation.
+/// Every callback returns to the original VM frame (never the AST interpreter),
+/// and its owned values are visited by Frame's canonical GC root traversal.
+#[derive(Debug,Clone)]
+pub struct ArrayCopyWithinState {
+    pub(crate) receiver:Value,
+    pub(crate) target_arg:Value,
+    pub(crate) start_arg:Value,
+    pub(crate) end_arg:Value,
+    pub(crate) conversion_object:Option<Value>,
+    len:u64,
+    target:u64,
+    start:u64,
+    end:u64,
+    count:u64,
+    cursor:u64,
+    backward:bool,
+    conversion_target:u8, // 0 length, 1 target, 2 start, 3 end
+    stage:ArrayCopyWithinStage,
+}
+#[derive(Debug,Clone,Copy)]
+enum ArrayCopyWithinStage {
+    Start,Length,Target,From,End,Visit,GotElement,AfterSetter,
+    CoerceGet(u8),CoerceCall(u8),CoerceResult(u8),AfterPrimitive,
+}
+
+/// Canonical typed-array view probe (writer-tawire agent).
+///
+/// `%TypedArray%` element access goes through the Tier-0 fast element paths
+/// (`ta_fast_get`/`ta_fast_set`, `vm/ops_typedarray.rs`) only when the receiver
+/// carries the exact three-slot `«buffer»/«off»/«len»` layout that `ta_view`
+/// reads. A TypedArray that has grown a named property keeps its TypedArray
+/// shape *name* on a wider shape, and on such a view the canonical
+/// `ta_get_elem`/`ta_set_elem` answer `undefined` for a read and silently
+/// no-op a write (their `ta_length` is 0). Those objects therefore decline the
+/// fast paths and keep the canonical answer exactly — the fast path is an
+/// admissible optimisation, never a semantic decision.
+#[inline]
+fn ta_view_is_plain(h: &crate::runtime::value::HeapObject) -> bool {
+    matches!(
+        h.fields.as_slice(),
+        [Value::Object(_), Value::Number(_), Value::Number(_) | Value::Undefined]
+    )
+}
+
+impl Interpreter {
+    /// Exact dense append shortcut for ordinary Array indexed assignments.
+    /// A newly inserted index must observe inherited numeric setters and
+    /// non-writable data properties. Only bypass [[Set]] after proving that
+    /// the entire prototype chain has no indexed properties or proxy traps.
+    /// No realm/global cache is used: arbitrary prototype mutation is seen
+    /// on the next write, and exotic arrays take the existing continuation.
+    pub(crate) fn vm_try_dense_array_append(
+        &mut self, arr: &Value, key: &Value, value: &Value,
+    ) -> Result<bool, String> {
+        let Value::Object(o) = arr else { return Ok(false); };
+        // ToPropertyKey(Number) canonicalizes integral finite numbers to
+        // decimal array-index keys (including -0 -> "0"). The VM represents
+        // numeric JS variables as Int, Float, OR Number: guards covering only
+        // Int missed essentially every `codePoints[length++] = codePoint`
+        // write in the generated Unicode property-escape stress suite.
+        // Non-integral, NaN, Infinity and out-of-range values retain the
+        // generic, observable ToPropertyKey / [[Set]] path unchanged.
+        let index = match key {
+            Value::Int(i) if *i >= 0 && *i < (1 << 22) => *i as usize,
+            Value::Float(n) | Value::Number(n)
+                if *n >= 0.0 && *n < (1 << 22) as f64 && n.fract() == 0.0 => *n as usize,
+            _ => return Ok(false),
+        };
+        let own = heap_get(&self.heap, *o)?;
+        let Some(own_shape) = self.heap.get_shape(own.shape_id) else {return Ok(false)};
+        // obj_flags reads exactly own_shape.flags, and array_length() reads
+        // fields.len() unless ARRAY_LENGTH_OVERRIDE is set. The sidecar
+        // presence bits are conservative: rejecting an object with a stale
+        // bit takes the original spec path; it never invents a successful
+        // fast write. Eliminate duplicate arena lookups on EVERY append.
+        if own_shape.flags & FLAG_ARRAY == 0
+            || own_shape.name != "Array"
+            || index != own.fields.len()
+            || own.flags & (crate::runtime::object::ARRAY_LENGTH_OVERRIDE
+                |crate::runtime::object::ARRAY_NAMED_PROPERTIES) != 0
+            || crate::runtime::object::has_indexed_descriptors(own)
+            || !crate::runtime::object::is_extensible(own)
+        {
+            // Any Array.length whose Writable is false MUST carry
+            // INDEXED_DESCRIPTORS: `apply_dense_array_length` sets it, as
+            // does freeze/seal. Thus the indexed-descriptor proof above
+            // also proves writable length. Calling array_length_writable
+            // here created a new String("length") and hash probe on every
+            // `array[index++] = val`, even for pristine arrays.
+
+            return Ok(false);
+        }
+        // Only completely index-free, ordinary intrinsic prototype chains
+        // are admissible. Checking every time is intentional: guest code may
+        // mutate Array.prototype/Object.prototype between adjacent writes.
+        let mut p = crate::vm::helpers::proto_of(own);
+        let mut hops = 0;
+        while let Some(parent) = p {
+            hops += 1;
+            if hops > 256 { return Ok(false); }
+            let h = heap_get(&self.heap, parent)?;
+            let Some(sh) = self.heap.get_shape(h.shape_id) else { return Ok(false); };
+            let sh_idx=h.shape_id as usize;
+            let contains_numeric_shape_fields=match self.indexed_shape_name_cache.get(sh_idx).copied(){
+                Some(1)=>false,
+                Some(2)=>true,
+                _=>{
+                    // Hidden shapes are INTERNED and immutable; transitions
+                    // allocate a new ID. Accessors and own numeric properties
+                    // must be checked by exactly the same canonical routine.
+                    let indexed=sh.field_names.iter().any(|name|{
+                        let name=name.strip_prefix("«get»")
+                            .or_else(||name.strip_prefix("«set»"))
+                            .unwrap_or(name);
+                        name.as_bytes().first().is_some_and(|b|b.is_ascii_digit())
+                            && crate::runtime::property_key::canonical_index(name).is_some()
+                    });
+                    // Cap lookup cache space; out-of-range shape ids simply
+                    // rescan, never accept an unsound fast path.
+                    if sh_idx<65_536 {
+                        if self.indexed_shape_name_cache.len()<=sh_idx {
+                            self.indexed_shape_name_cache.resize(sh_idx+1,0);
+                        }
+                        self.indexed_shape_name_cache[sh_idx]=if indexed{2}else{1};
+                    }
+                    indexed
+                }
+            };
+            if h.flags & crate::runtime::object::PROXY_INSTANCE != 0
+                || !matches!(sh.name.as_str(), "ArrayPrototype" | "ObjectPrototype" | "Object")
+                || crate::runtime::object::has_indexed_descriptors(h)
+                || (sh.flags & FLAG_ARRAY != 0
+                    && h.fields.iter().any(|v| !matches!(v, Value::TdzSentinel)))
+                || contains_numeric_shape_fields
+                // The named-sidecar bit is on the header already in hand, so
+                // the (absent) sidecar costs one flag test instead of a second
+                // `object_at` indirection per prototype hop. `Heap::array_named`
+                // performs exactly this bit test before touching its map.
+                || (h.flags & crate::runtime::object::ARRAY_NAMED_PROPERTIES != 0
+                    && self.heap.array_named(parent).is_some_and(|entries| entries.iter().any(|(name, _)| {
+                    name.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+                        && crate::runtime::property_key::canonical_index(name).is_some()
+                })))
+            {
+                return Ok(false);
+            }
+            p = crate::vm::helpers::proto_of(h);
+        }
+        // Same write barrier contract as vm_set_elem_index, including no
+        // hidden allocation other than growing the traced fields vector.
+        heap_get_mut(&mut self.heap, *o)?.fields.push(value.clone());
+        Ok(true)
+    }
+    /// The reference TypedArray callback algorithms snapshot the internal
+    /// view length, then visit every index even if a callback detaches or
+    /// shrinks the backing buffer. Reuse the existing guest call loop.
+    /// All six Uint8Array encoders share the reference algorithms. The
+    /// VM adapter owns only guest property calls and canonical heap access.
+    /// Reference Date.prototype.toJSON algorithm, with guest operations
+    /// suspended on the verified VM call stack instead of AST fallback.
+    pub(crate) fn start_regexp_getter(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,name:&str)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        if name!="flags"{return Ok(BuiltinOutcome::Direct(self.vm_regexp_getter(receiver,name)?));}
+        if !matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+            || crate::vm::helpers::bigint_digits(&self.heap,&receiver).is_some(){
+            return Err("TypeError: RegExp.flags requires object".into());
+        }
+        if self.vm_is_proxy(&receiver){return Err("TypeError: RegExp.flags requires proxy property dispatch".into());}
+        let state=ArrayForEachState{receiver,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:8,cursor:0,stage:ArrayForEachStage::RegExpFlagGet,length_object:None,
+            mode:ArrayPredicate::RegExpFlags,current:Value::Undefined,accumulator:None,output:None,
+            output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,concat_items:vec![],
+            concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,
+            from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_date_parse(&mut self,module:&crate::vm::bytecode::BytecodeModule,arg:Value)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        let state=ArrayForEachState{receiver:Value::Undefined,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:0,cursor:0,stage:ArrayForEachStage::DateParseValue,length_object:None,
+            mode:ArrayPredicate::DateParse,current:Value::Undefined,accumulator:None,output:None,output_pos:0,
+            flatten_source:None,flatten_length:0,flatten_index:0,concat_items:vec![],concat_item:0,
+            fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,
+            ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        if matches!(arg,Value::Object(_))&&crate::vm::helpers::bigint_digits(&self.heap,&arg).is_none(){
+            if self.vm_is_proxy(&arg){return Err("TypeError: Date.parse requires proxy string coercion dispatch".into());}
+            let mut state=state;state.length_object=Some(arg);state.stage=ArrayForEachStage::CoerceGet(0);
+            return self.resume_array_foreach(module,state,Value::Undefined);
+        }
+        self.resume_array_foreach(module,state,arg)
+    }
+
+    pub(crate) fn start_date_utc(&mut self,module:&crate::vm::bytecode::BytecodeModule,argv:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        let len=argv.len().min(7);
+        if !argv.iter().take(len).any(|v|matches!(v,Value::Object(_))&&crate::vm::helpers::bigint_digits(&self.heap,v).is_none()){
+            return Ok(BuiltinOutcome::Direct(Value::Number(crate::runtime::date::components(
+                &argv.iter().take(len).map(|v|crate::vm::helpers::as_f64(v)).collect::<Result<Vec<_>,_>>()?
+            ))));
+        }
+        let mut inputs=argv;inputs.truncate(len);
+        let state=ArrayForEachState{receiver:Value::Undefined,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:len as u64,cursor:0,stage:ArrayForEachStage::DateConstructArgument,length_object:None,
+            mode:ArrayPredicate::DateConstruct,current:Value::String("UTC".into()),accumulator:None,output:None,
+            output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,concat_items:inputs,concat_item:0,
+            fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,
+            ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_date_construct(&mut self,module:&crate::vm::bytecode::BytecodeModule,argv:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        if argv.is_empty(){return Ok(BuiltinOutcome::Direct(self.vm_construct_builtin("Date",&[])?));}
+        // Date has a dedicated [[DateValue]] copy case before ToPrimitive.
+        if argv.len()==1{
+            if let Value::Object(o)=argv[0]{
+                if crate::vm::helpers::shape_name_of(&self.heap,o).as_deref()==Some("Date"){
+                    let t=self.vm_date_method(Value::Object(o),"getTime",&[])?;
+                    return Ok(BuiltinOutcome::Direct(self.vm_construct_builtin("Date",&[t])?));
+                }
+            }
+        }
+        let general=argv.iter().any(|v|matches!(v,Value::Object(_))
+            && crate::vm::helpers::bigint_digits(&self.heap,v).is_none());
+        if !general{return Ok(BuiltinOutcome::Direct(self.vm_construct_builtin("Date",&argv)?));}
+        let len=argv.len().min(7);
+        let mut inputs=argv;inputs.truncate(len);
+        let state=ArrayForEachState{receiver:Value::Undefined,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:len as u64,cursor:0,stage:ArrayForEachStage::DateConstructArgument,length_object:None,
+            mode:ArrayPredicate::DateConstruct,current:Value::String("construct".into()),accumulator:None,output:None,
+            output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,concat_items:inputs,
+            concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,
+            from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_date_json(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        if matches!(receiver,Value::Null|Value::Undefined){return Err("TypeError: Date.toJSON on nullish receiver".into());}
+        let receiver=if self.date_primitive_object(&receiver){receiver}else{self.vm_wrap_primitive(receiver)?};
+        if self.vm_is_proxy(&receiver){return Err("TypeError: Date.toJSON requires proxy dispatch".into());}
+        let state=ArrayForEachState{receiver:receiver.clone(),callback:Value::Undefined,this_arg:Value::Undefined,
+            length:0,cursor:0,stage:ArrayForEachStage::CoerceGet(0),length_object:Some(receiver),
+            mode:ArrayPredicate::DateJson,current:Value::Undefined,accumulator:None,output:None,
+            output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
+            concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,
+            from_method:None,from_iterator:None,from_next:None,ta_coercing_element:false,
+            typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_date_setter(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,m:&str,argv:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        let n=crate::runtime::date::setter_arity(m);
+        let argc=argv.len().max(1).min(n);
+        // Primitive numeric arguments stay on the optimized direct path.
+        // Other kinds (including strings, booleans, Symbol and BigInt) use
+        // the shared, observable ToNumber path in source order.
+        let general=argv.iter().take(argc).any(|v|
+            !matches!(v,Value::Number(_)|Value::Float(_)|Value::Int(_)|Value::Undefined));
+        if !general{
+            return Ok(BuiltinOutcome::Direct(self.vm_date_method(receiver,m,&argv)?));
+        }
+        let Value::Object(o)=receiver.clone() else{return Err("TypeError: incompatible Date receiver".into());};
+        // Capture [[DateValue]] before the first observable ToNumber.
+        let orig=self.vm_date_method(receiver.clone(),"getTime",&[])?;
+        let t=crate::runtime::coercion::primitive_to_number(&orig).ok_or("invalid Date internal time")??;
+        let mut inputs=argv;
+        inputs.truncate(argc);
+        while inputs.len()<argc{inputs.push(Value::Undefined);}
+        let state=ArrayForEachState{receiver,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:argc as u64,cursor:0,stage:ArrayForEachStage::DateSetterArgument,length_object:None,
+            mode:ArrayPredicate::DateSetter,current:Value::String(m.into()),accumulator:Some(Value::Number(t)),
+            output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
+            concat_items:inputs,concat_item:0,fresh_output:false,from_ctor:Value::Undefined,
+            from_method:None,from_iterator:None,from_next:None,ta_coercing_element:false,
+            typed_callback:false,typed_sort:None,native_realm:None};
+        // The receiver remains rooted by state.receiver even if the callback
+        // allocates, reenters Date setters, or triggers a GC safepoint.
+        let _=o;
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    fn date_primitive_object(&self,v:&Value)->bool{
+        matches!(v,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+            && crate::vm::helpers::bigint_digits(&self.heap,v).is_none()
+    }
+
+    pub(crate) fn start_date_primitive(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        if !self.date_primitive_object(&receiver){return Err("TypeError: Date @@toPrimitive requires object receiver".into());}
+        let preferred=match args.first(){
+            Some(Value::String(s)) if matches!(s.as_str(),"default"|"string")=>"string",
+            Some(Value::String(s)) if s=="number"=>"number",
+            _=>return Err("TypeError: invalid Date @@toPrimitive hint".into()),
+        };
+        if self.vm_is_proxy(&receiver){return Err("TypeError: Date @@toPrimitive requires proxy dispatch".into());}
+        let state=ArrayForEachState{receiver,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:0,cursor:0,stage:ArrayForEachStage::DatePrimGet,length_object:None,mode:ArrayPredicate::DatePrimitive,
+            current:Value::String(preferred.into()),accumulator:None,output:None,output_pos:0,flatten_source:None,
+            flatten_length:0,flatten_index:0,concat_items:vec![],concat_item:0,fresh_output:false,
+            from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,
+            ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_string_html(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,method:&str,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        if matches!(receiver,Value::Null|Value::Undefined){return Err("TypeError: String HTML method called on null or undefined".into());}
+        let state=ArrayForEachState{receiver:Value::Undefined,callback:args.first().cloned().unwrap_or(Value::Undefined),this_arg:Value::Undefined,
+            length:0,cursor:0,stage:ArrayForEachStage::HtmlConvert,length_object:None,mode:ArrayPredicate::Html,
+            current:Value::String(method.into()),accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
+            concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,
+            ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,receiver)
+    }
+
+    pub(crate) fn start_uint8_encoding(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,method:&str,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::runtime::uint8_encoding::{EncodingOp,EncodingOptions};
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::{PropOutcome,CollectionCallback};
+        let op=EncodingOp::parse(method)?;
+        if !op.is_static(){
+            let Value::Object(o)=receiver else{return Err("TypeError: incompatible Uint8Array receiver".into());};
+            if crate::vm::helpers::shape_name_of(&self.heap,o).as_deref()!=Some("Uint8Array")||self.ta_view(o).is_none(){return Err("TypeError: incompatible Uint8Array receiver".into());}
+            if !op.encode(){self.ta_validate_mutable(o)?;}
+        }
+        // Validate the input type before any observable options lookup.
+        let input=if op.encode(){Value::Undefined}else{
+            let v=args.first().cloned().unwrap_or(Value::Undefined);
+            if !matches!(v,Value::String(_)|Value::Utf16String(_)){return Err("TypeError: encoding input must be String".into());}v
+        };
+        let options=args.get(if op.encode(){0}else{1}).cloned().unwrap_or(Value::Undefined);
+        if !op.base64()||matches!(options,Value::Undefined){
+            return Ok(BuiltinOutcome::Direct(self.vm_uint8_encoding_finish(receiver,op,&input,EncodingOptions::default())?));
+        }
+        if !matches!(options,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})||crate::vm::helpers::bigint_digits(&self.heap,&options).is_some(){return Err("TypeError: encoding options must be object".into());}
+        if self.vm_is_proxy(&options){return Err("TypeError: encoding options require proxy dispatch".into());}
+        let state=ArrayForEachState{receiver,callback:options.clone(),this_arg:Value::Undefined,
+            length:0,cursor:0,stage:ArrayForEachStage::EncodingAlphabet,length_object:None,mode:ArrayPredicate::Uint8Encoding,
+            current:Value::String(method.into()),accumulator:Some(input),output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
+            concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,
+            ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        match self.vm_get_prop_or_accessor(options,Value::String("alphabet".into()))?{
+            PropOutcome::Value(v)=>self.resume_array_foreach(module,state,v),
+            PropOutcome::Getter(f,recv)=>{
+                self.frames.last_mut().ok_or("missing encoding caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
+                match self.call_function_value(module,f,recv,vec![])?{
+                    BuiltinOutcome::Direct(v)=>{
+                        let Some(CollectionCallback::ArrayForEach(state))=self.frames.last_mut().and_then(|f|f.pending_collection.pop())else{return Err("missing encoding continuation".into());};
+                        self.resume_array_foreach(module,state,v)
+                    }
+                    outcome=>Ok(outcome),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn start_array_to_string(&mut self,module:&crate::vm::bytecode::BytecodeModule,mut receiver:Value)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_classes::{PropOutcome,CollectionCallback};
+        use crate::vm::ops_async::BuiltinOutcome;
+        if matches!(receiver,Value::Null|Value::Undefined){return Err("TypeError: nullish Array.toString receiver".into());}
+        if !matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+            receiver=self.vm_wrap_primitive(receiver)?;
+        }
+        if self.vm_is_proxy(&receiver){return Err("TypeError: Array.toString requires proxy dispatch".into());}
+        let state=ArrayForEachState{receiver:receiver.clone(),callback:Value::Undefined,this_arg:Value::Undefined,
+            length:0,cursor:0,stage:ArrayForEachStage::ArrayToStringJoin,length_object:None,mode:ArrayPredicate::ToString,
+            current:Value::Undefined,accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
+            concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,
+            ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        match self.vm_get_prop_or_accessor(receiver,Value::String("join".into()))?{
+            PropOutcome::Value(v)=>self.resume_array_foreach(module,state,v),
+            PropOutcome::Getter(f,recv)=>{
+                self.frames.last_mut().ok_or("missing Array.toString caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
+                match self.call_function_value(module,f,recv,vec![])?{
+                    BuiltinOutcome::Direct(v)=>{
+                        let Some(CollectionCallback::ArrayForEach(state))=self.frames.last_mut().and_then(|f|f.pending_collection.pop())else{return Err("missing Array.toString continuation".into());};
+                        self.resume_array_foreach(module,state,v)
+                    }
+                    outcome=>Ok(outcome),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn start_typed_join(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        let Value::Object(o)=receiver else{return Err("TypeError: incompatible TypedArray receiver".into());};
+        let len=self.ta_valid_view_length(o)?;
+        let sep=match args.first(){None|Some(Value::Undefined)=>Value::String(",".into()),Some(v)=>v.clone()};
+        let state=ArrayForEachState{receiver:Value::Object(o),callback:Value::Undefined,this_arg:Value::Undefined,
+            length:len as u64,cursor:0,stage:ArrayForEachStage::TypedJoinSeparator,length_object:None,mode:ArrayPredicate::TypedJoin,
+            current:Value::Undefined,accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
+            concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,
+            ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,sep)
+    }
+
+    pub(crate) fn start_typed_sort(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,method:&str,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        let compare=args.first().cloned().unwrap_or(Value::Undefined);
+        if matches!(compare,Value::Undefined){return Ok(BuiltinOutcome::Direct(self.ta_default_sort(receiver,method,&args)?));}
+        if !self.reflect_callable(&compare){return Err("TypeError: comparefn is not callable".into());}
+        let Value::Object(src)=receiver else{return Err("TypeError: incompatible TypedArray receiver".into());};
+        let len=self.ta_valid_view_length(src)?;
+        if method=="sort"{self.ta_validate_mutable(src)?;}
+        let name=crate::vm::helpers::shape_name_of(&self.heap,src).ok_or("TypeError: invalid TypedArray")?;
+        let ty=crate::runtime::buffer::ElemType::from_ctor(&name).ok_or("TypeError: invalid TypedArray kind")?;
+        let (b,off,_)=self.ta_view(src).ok_or("TypeError: invalid source view")?;
+        let snapshot=self.buffers.read_range(b.0,off,len*ty.bpe()).ok_or("TypeError: invalid sort snapshot")?;
+        let mut values=Vec::new();values.try_reserve_exact(len).map_err(|_|"RangeError: TypedArray sort allocation failed")?;
+        for i in 0..len{values.push(self.ta_get_elem(src,i)?);}
+        let state=ArrayForEachState{receiver:Value::Object(src),callback:compare,this_arg:Value::Undefined,
+            length:len as u64,cursor:0,stage:ArrayForEachStage::TypedSortCompare,length_object:None,mode:ArrayPredicate::TypedSort,
+            current:Value::String(method.into()),accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,
+            flatten_index:0,concat_items:values,concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,
+            from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,
+            typed_sort:Some(TypedSortState{snapshot,merge:crate::runtime::buffer::StableMergeOrder::new(len)?}),native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_typed_set(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        let Value::Object(o)=receiver else{return Err("TypeError: incompatible TypedArray receiver".into());};
+        self.ta_valid_view_length(o)?;
+        self.ta_validate_mutable(o)?;
+        let source=args.first().cloned().unwrap_or(Value::Undefined);
+        let offset=args.get(1).cloned().unwrap_or(Value::Undefined);
+        let state=ArrayForEachState{receiver:Value::Object(o),callback:Value::Undefined,this_arg:Value::Undefined,
+            length:0,cursor:0,stage:ArrayForEachStage::TypedSetOffset,length_object:None,mode:ArrayPredicate::TypedSet,
+            current:source,accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,
+            flatten_index:0,concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,
+            from_method:None,from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,offset)
+    }
+
+    pub(crate) fn start_typed_mutation(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,method:&str,mut args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        let Value::Object(o)=receiver else{return Err("TypeError: incompatible TypedArray receiver".into());};
+        let len=if method=="subarray"{
+            if !crate::vm::helpers::shape_name_of(&self.heap,o).is_some_and(|n|crate::vm::helpers::is_typed_array_name(&n)){return Err("TypeError: incompatible TypedArray receiver".into());}
+            self.ta_length(o)
+        }else{self.ta_valid_view_length(o)?};
+        let search=matches!(method,"includes"|"indexOf"|"lastIndexOf");
+        if !search&&!matches!(method,"at"|"slice"|"subarray"|"with"|"toReversed"){self.ta_validate_mutable(o)?;}
+        if search&&len==0{return Ok(BuiltinOutcome::Direct(if method=="includes"{Value::Bool(false)}else{Value::Int(-1)}));}
+        if method=="reverse"{return Ok(BuiltinOutcome::Direct(self.ta_finish_mutation(o,method,len,&[],0)?));}
+        if method=="toReversed"{return Ok(BuiltinOutcome::Direct(self.ta_to_reversed(o,len)?));}
+        let tracking=method=="subarray"&&self.ta_view(o).is_some_and(|(_,_,n)|n.is_none())&&matches!(args.get(1),None|Some(Value::Undefined));
+        let seek=if search{args.first().cloned().unwrap_or(Value::Undefined)}else{Value::Undefined};
+        if search{
+            let from=args.get(1).cloned().unwrap_or_else(||if method=="lastIndexOf"{Value::Number((len-1) as f64)}else{Value::Undefined});
+            args=vec![from];
+        }
+        let count=if method=="at"||search{1}else if matches!(method,"slice"|"subarray"|"with"){2}else{3};
+        args.resize(count,Value::Undefined);
+        let state=ArrayForEachState{receiver:Value::Object(o),callback:seek,this_arg:Value::Undefined,
+            length:len as u64,cursor:0,stage:ArrayForEachStage::TypedMutationArgument,length_object:None,mode:ArrayPredicate::TypedMutation,
+            current:Value::String(method.into()),accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,
+            flatten_index:0,concat_items:args,concat_item:0,fresh_output:tracking,from_ctor:Value::Undefined,from_method:None,
+            from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_typed_callback(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,mode:ArrayPredicate,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        let Value::Object(o)=receiver else{return Err("TypeError: incompatible TypedArray receiver".into());};
+        let len=self.ta_valid_view_length(o)?;
+        let callback=args.first().cloned().unwrap_or(Value::Undefined);
+        if !self.vm_promise_callable(&callback)||matches!(&callback,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name(method).is_none()){
+            return Err("TypeError: TypedArray callback is not callable".into());
+        }
+        let initial=if mode.reduces(){args.get(1).cloned()}else{None};
+        let state=ArrayForEachState{receiver:Value::Object(o),callback,this_arg:args.get(1).cloned().unwrap_or(Value::Undefined),
+            length:len as u64,cursor:0,stage:if mode==ArrayPredicate::Map{ArrayForEachStage::BeginSpecies}else{ArrayForEachStage::Visit},length_object:None,mode,current:Value::Undefined,
+            accumulator:initial,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
+            concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,
+            from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:true,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_array_foreach(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,callback:Value,this_arg:Value,mode:ArrayPredicate,initial:Option<Value>)
+        ->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_classes::{CollectionCallback,PropOutcome};
+        use crate::vm::ops_async::BuiltinOutcome;
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Array.prototype.forEach on nullish receiver".into());
+        }
+        let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){receiver}
+            else{self.vm_wrap_primitive(receiver)?};
+        let state=ArrayForEachState{receiver:receiver.clone(),callback,this_arg,length:0,cursor:0,stage:ArrayForEachStage::Length,length_object:None,mode,current:Value::Undefined,accumulator:initial,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:self.native_call_realm};
+        match self.vm_get_prop_or_accessor(receiver,Value::String("length".into()))?{
+            PropOutcome::Value(v)=>self.resume_array_foreach(module,state,v),
+            PropOutcome::Getter(f,recv)=>{
+                self.frames.last_mut().ok_or("missing array caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
+                match self.call_function_value(module,f,recv,vec![])?{
+                    BuiltinOutcome::Direct(v)=>{
+                        let Some(CollectionCallback::ArrayForEach(state))=self.frames.last_mut().and_then(|f|f.pending_collection.pop()) else{
+                            return Err("missing array continuation".into());
+                        };
+                        self.resume_array_foreach(module,state,v)
+                    }
+                    outcome=>Ok(outcome),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn start_array_concat(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        if matches!(receiver,Value::Null|Value::Undefined){return Err("TypeError: Array.concat on nullish receiver".into());}
+        let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&receiver).is_none(){receiver}
+            else{self.vm_wrap_primitive(receiver)?};
+        let mut items=Vec::with_capacity(args.len()+1);
+        items.push(receiver.clone());items.extend(args);
+        let state=ArrayForEachState{receiver,callback:Value::Undefined,this_arg:Value::Undefined,length:0,cursor:0,
+            stage:ArrayForEachStage::BeginSpecies,length_object:None,mode:ArrayPredicate::Concat,current:Value::Undefined,
+            accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
+            concat_items:items,concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_typed_static(&mut self,module:&crate::vm::bytecode::BytecodeModule,ctor:Value,method:&str,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        if !crate::vm::ops_classes::is_constructible_value(&self.heap,&ctor){return Err("TypeError: TypedArray static receiver is not a constructor".into());}
+        if method=="from"{return self.start_array_from_mode(module,ctor,args,ArrayPredicate::TypedStatic);}
+        let state=ArrayForEachState{receiver:Value::Undefined,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:args.len() as u64,cursor:0,stage:ArrayForEachStage::TypedStaticConstruct,length_object:None,mode:ArrayPredicate::TypedStatic,
+            current:Value::Undefined,accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
+            concat_items:args,concat_item:0,fresh_output:true,from_ctor:ctor,from_method:None,from_iterator:None,from_next:None,
+            ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_array_from(&mut self,module:&crate::vm::bytecode::BytecodeModule,ctor:Value,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        self.start_array_from_mode(module,ctor,args,ArrayPredicate::From)
+    }
+
+    // The primitive length and TypedArray-copy branches keep their direct
+    // constructor path. Other object sources use the same GetMethod and
+    // IteratorRecord machinery as Array.from, but collect iterable values
+    // before converting, and interleave Get/conversion for array-like inputs.
+    pub(crate) fn start_typed_array_ctor(&mut self,module:&crate::vm::bytecode::BytecodeModule,name:&str,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        let source=args.first().cloned().unwrap_or(Value::Undefined);
+        if crate::vm::helpers::bigint_digits(&self.heap,&source).is_some(){
+            return Err("TypeError: Cannot convert BigInt to index".into());
+        }
+        if let Value::Object(o)=&source{
+            let sn=crate::vm::helpers::shape_name_of(&self.heap,*o).unwrap_or_default();
+            if crate::vm::helpers::is_typed_array_name(&sn){
+                return Ok(BuiltinOutcome::Direct(self.vm_typed_array_ctor(name,&args)?));
+            }
+            if self.buffers.get(o.0).is_some(){
+                // Primitive fast path remains direct; only guest conversions
+                // need the rooted number-hint continuation.
+                if args.iter().skip(1).take(2).any(|v|self.reflect_object(v)){
+                    return self.vm_typed_buffer_ctor_next(module,name,args,1);
+                }
+                return Ok(BuiltinOutcome::Direct(self.vm_typed_array_ctor(name,&args)?));
+            }
+        }else if !matches!(source,Value::Closure{..}|Value::BuiltinMethod{..}){
+            return Ok(BuiltinOutcome::Direct(self.vm_typed_array_ctor(name,&args)?));
+        }
+        let ctor=Value::BuiltinMethod{receiver:Box::new(Value::Null),method:name.into()};
+        self.start_array_from_mode(module,ctor,vec![source],ArrayPredicate::Typed)
+    }
+
+    fn start_array_from_mode(&mut self,module:&crate::vm::bytecode::BytecodeModule,ctor:Value,args:Vec<Value>,mode:ArrayPredicate)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_classes::{CollectionCallback,PropOutcome};
+        use crate::vm::ops_async::BuiltinOutcome;
+        let source=args.first().cloned().unwrap_or(Value::Undefined);
+        let mapper=args.get(1).cloned().unwrap_or(Value::Undefined);
+        if !matches!(mapper,Value::Undefined)&&!self.reflect_callable(&mapper){return Err("TypeError: Array.from mapper is not callable".into());}
+        if matches!(source,Value::Null|Value::Undefined){return Err("TypeError: Array.from on nullish source".into());}
+        if self.vm_is_proxy(&source){return Err("TypeError: Array.from proxy source requires canonical dispatch".into());}
+        let state=ArrayForEachState{receiver:source.clone(),callback:mapper,this_arg:args.get(2).cloned().unwrap_or(Value::Undefined),
+            length:0,cursor:0,stage:ArrayForEachStage::FromMethod,length_object:None,mode,current:Value::Undefined,
+            accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,concat_items:vec![],concat_item:0,
+            fresh_output:false,from_ctor:ctor,from_method:None,from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:self.native_call_realm};
+        match self.vm_get_prop_or_accessor(source,Value::Symbol(crate::vm::ops_iter::SYMBOL_ITERATOR))?{
+            PropOutcome::Value(v)=>self.resume_array_foreach(module,state,v),
+            PropOutcome::Getter(f,recv)=>{
+                self.frames.last_mut().ok_or("missing Array.from caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
+                match self.call_function_value(module,f,recv,vec![])?{
+                    BuiltinOutcome::Direct(v)=>{
+                        let Some(CollectionCallback::ArrayForEach(state))=self.frames.last_mut().and_then(|f|f.pending_collection.pop())else{return Err("missing Array.from continuation".into());};
+                        self.resume_array_foreach(module,state,v)
+                    }
+                    outcome=>Ok(outcome),
+                }
+            }
+        }
+    }
+
+    // ArrayBuffer construction shares the resumable number-hint coercion
+    // path with Array.from and DataView. No guest callback executes while
+    // a backing-store borrow is held.
+    pub(crate) fn start_buffer_method(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,method:&str,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        let transfer=method.starts_with("ArrayBuffer.transfer");
+        let shared=method=="SharedArrayBuffer.grow";
+        let Some(v)=args.first()else{
+            return Ok(BuiltinOutcome::Direct(if transfer{self.vm_transfer_buffer(receiver,method,&args)?}else{self.vm_resize_buffer(receiver,shared,&args)?}));
+        };
+        let object=matches!(v,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,v).is_none();
+        if !object{return Ok(BuiltinOutcome::Direct(if transfer{self.vm_transfer_buffer(receiver,method,&args)?}else{self.vm_resize_buffer(receiver,shared,&args)?}));}
+        // Validate the receiver before running any guest conversion code.
+        self.vm_validate_buffer_method(&receiver,transfer,shared)?;
+        if self.vm_is_proxy(v){return Err("TypeError: buffer method requires proxy coercion dispatch".into());}
+        let state=ArrayForEachState{receiver,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:0,cursor:0,stage:ArrayForEachStage::CoerceGet(0),length_object:Some(v.clone()),mode:ArrayPredicate::BufferMethod,
+            current:Value::String(method.into()),accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,
+            flatten_index:0,concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,
+            from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn start_buffer_ctor(&mut self,module:&crate::vm::bytecode::BytecodeModule,name:&str,args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        let len=args.first().cloned().unwrap_or(Value::Undefined);
+        let options=args.get(1).cloned().unwrap_or(Value::Undefined);
+        let is_obj=|v:&Value|matches!(v,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,v).is_none();
+        if !is_obj(&len)&&!is_obj(&options){
+            return Ok(crate::vm::ops_async::BuiltinOutcome::Direct(self.vm_construct_builtin(name,&args)?));
+        }
+        let state=ArrayForEachState{receiver:options,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:0,cursor:0,stage:ArrayForEachStage::BufferLength,length_object:None,mode:ArrayPredicate::Buffer,
+            current:Value::String(name.into()),accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,
+            flatten_index:0,concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,
+            from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,len)
+    }
+
+    pub(crate) fn start_dataview_method(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,method:&str,mut args:Vec<Value>)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        // Validate receiver and immutable setter guard before any conversion.
+        self.vm_validate_dataview(&receiver,method.starts_with("set"))?;
+        let count=if method.starts_with("set"){2}else{1};
+        if args.len()<count{args.resize(count,Value::Undefined);}
+        if !args[..count].iter().any(|v|matches!(v,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,v).is_none()){
+            return Ok(crate::vm::ops_async::BuiltinOutcome::Direct(self.vm_dataview_method(receiver,method,&args)?));
+        }
+        let state=ArrayForEachState{receiver,callback:Value::Undefined,this_arg:Value::Undefined,
+            length:count as u64,cursor:0,stage:ArrayForEachStage::DataViewArgument,length_object:None,mode:ArrayPredicate::DataView,
+            current:Value::String(method.into()),accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,
+            flatten_index:0,concat_items:args,concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,
+            from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
+        self.resume_array_foreach(module,state,Value::Undefined)
+    }
+
+    pub(crate) fn resume_array_foreach(&mut self,module:&crate::vm::bytecode::BytecodeModule,mut state:ArrayForEachState,mut value:Value)
+        ->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_classes::{CollectionCallback,PropOutcome};
+        use crate::vm::ops_async::BuiltinOutcome;
+        loop {
+            let (callee,this_arg,args)=match state.stage{
+                ArrayForEachStage::Length=>{
+                    // ToLength precedes IsCallable. Object coercion is
+                    // still delegated to the existing conversion interface.
+                    if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
+                        return Err("TypeError: Cannot convert a BigInt value to a number".into());
+                    }
+                    let n=match crate::runtime::coercion::primitive_to_number(&value){
+                        Some(n)=>n?,
+                        None=>{
+                            state.length_object=Some(value);
+                            state.stage=ArrayForEachStage::CoerceGet(0);
+                            value=Value::Undefined;
+                            continue;
+                        }
+                    };
+                    state.length=if n.is_nan()||n<=0.0{0}else{n.trunc().min(9007199254740991.0) as u64};
+                    if matches!(state.mode,ArrayPredicate::From|ArrayPredicate::Typed|ArrayPredicate::TypedStatic){
+                        state.stage=ArrayForEachStage::FromConstruct;
+                        continue;
+                    }
+                    if state.mode==ArrayPredicate::Concat{
+                        if state.output_pos.checked_add(state.length).is_none_or(|n|n>9007199254740991){
+                            return Err("TypeError: array length overflow".into());
+                        }
+                        if state.fresh_output && state.length>(1<<22){
+                            if let Some(indices)=self.concat_sparse_indices(&state.current,state.length)?{
+                                for i in indices{
+                                    let v=self.vm_get_prop(state.current.clone(),Value::String(i.to_string().into()))?;
+                                    self.array_create_data_unbounded(state.output.as_ref().ok_or("missing concat result")?,state.fresh_output,state.output_pos+i,v)?;
+                                }
+                                state.output_pos+=state.length;
+                                state.concat_item+=1;
+                                state.stage=ArrayForEachStage::ConcatItem;
+                                continue;
+                            }
+                        }
+                        state.flatten_length=state.length;state.flatten_index=0;
+                        state.stage=ArrayForEachStage::ConcatVisit;
+                        continue;
+                    }
+                    if !self.vm_promise_callable(&state.callback) ||
+                        matches!(&state.callback,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name(method).is_none()){
+                        return Err("TypeError: Array.forEach callback is not callable".into());
+                    }
+                    if state.mode.creates_array(){state.stage=ArrayForEachStage::BeginSpecies;}
+                    else{state.stage=ArrayForEachStage::Visit;}
+                    continue;
+                }
+                ArrayForEachStage::BeginSpecies=>{
+                    let len=if state.mode==ArrayPredicate::Map{state.length}else{0};
+                    if self.vm_is_proxy(&state.receiver){return Err("TypeError: array species Proxy IsArray requires canonical dispatch".into());}
+                    if state.typed_callback || matches!(&state.receiver,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o)){
+                        state.stage=ArrayForEachStage::SpeciesConstructor;
+                        match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("constructor".into()))?{
+                            PropOutcome::Value(v)=>{value=v;continue;}
+                            PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                        }
+                    }else{
+                        state.output=Some(self.vm_new_array_holes(len as i64)?);
+                        state.fresh_output=true;
+                        state.stage=if state.mode==ArrayPredicate::Concat{ArrayForEachStage::ConcatItem}else{ArrayForEachStage::Visit};
+                        continue;
+                    }
+                }
+                // OrdinaryToPrimitive(number), preceded by GetMethod(@@toPrimitive).
+                // All getter and method calls use the same verified guest-call stack.
+                ArrayForEachStage::CoerceGet(step)=>{
+                    if step>=3{return Err("TypeError: Cannot convert object to primitive value".into());}
+                    let obj=state.length_object.clone().ok_or("missing length conversion receiver")?;
+                    let key=match step{
+                        0=>Value::Symbol(crate::runtime::symbol::well_known_symbol("toPrimitive").unwrap()),
+                        1 if matches!(state.mode,ArrayPredicate::TypedJoin|ArrayPredicate::Html|ArrayPredicate::DateParse)=>Value::String("toString".into()),
+                        1=>Value::String("valueOf".into()),
+                        _ if matches!(state.mode,ArrayPredicate::TypedJoin|ArrayPredicate::Html|ArrayPredicate::DateParse)=>Value::String("valueOf".into()),
+                        _=>Value::String("toString".into()),
+                    };
+                    state.stage=ArrayForEachStage::CoerceCall(step);
+                    match self.vm_get_prop_or_accessor(obj,key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::CoerceCall(step)=>{
+                    let callable=self.vm_promise_callable(&value)
+                        && !matches!(&value,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name(method).is_none());
+                    if !callable{
+                        if step==0 && !matches!(value,Value::Undefined|Value::Null){
+                            return Err("TypeError: @@toPrimitive is not callable".into());
+                        }
+                        state.stage=ArrayForEachStage::CoerceGet(step+1);
+                        continue;
+                    }
+                    let recv=state.length_object.clone().ok_or("missing length conversion receiver")?;
+                    state.stage=ArrayForEachStage::CoerceResult(step);
+                    (value,recv,if step==0{
+                        let hint=if matches!(state.mode,ArrayPredicate::TypedJoin|ArrayPredicate::Html|ArrayPredicate::DateParse){"string"}
+                            else if state.mode==ArrayPredicate::DateConstruct&&state.length==1
+                                && matches!(&state.current,Value::String(s) if s=="construct"){"default"}else{"number"};
+                        vec![Value::String(hint.into())]
+                    }else{vec![]})
+                }
+                ArrayForEachStage::CoerceResult(step)=>{
+                    let object=matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none();
+                    if object{
+                        if step==0{return Err("TypeError: @@toPrimitive returned an object".into());}
+                        state.stage=ArrayForEachStage::CoerceGet(step+1);
+                    }else{
+                        state.length_object=None;
+                        state.stage=if state.mode==ArrayPredicate::DataView{ArrayForEachStage::DataViewConverted}
+                            else if state.mode==ArrayPredicate::BufferMethod{ArrayForEachStage::BufferMethodConverted}
+                            else if state.mode==ArrayPredicate::TypedSort{ArrayForEachStage::TypedSortResult}
+                            else if state.mode==ArrayPredicate::DateSetter{ArrayForEachStage::DateSetterConverted}
+                            else if state.mode==ArrayPredicate::DateConstruct{ArrayForEachStage::DateConstructConverted}
+                            else if state.mode==ArrayPredicate::DateParse{ArrayForEachStage::DateParseValue}
+                            else if state.mode==ArrayPredicate::DateJson{ArrayForEachStage::DateJsonPrimitive}
+                            else if state.mode==ArrayPredicate::TypedJoin{ArrayForEachStage::TypedJoinSeparator}
+                            else if state.mode==ArrayPredicate::Html{ArrayForEachStage::HtmlConvert}
+                            else if state.mode==ArrayPredicate::TypedSet{
+                                match state.concat_item{
+                                    0=>ArrayForEachStage::TypedSetOffset,
+                                    1=>ArrayForEachStage::TypedSetLength,
+                                    _=>ArrayForEachStage::TypedSetStore,
+                                }
+                            }
+                            else if state.mode==ArrayPredicate::TypedMutation{
+                                if matches!(value,Value::Undefined)&&!matches!((&state.current,state.cursor),(Value::String(m),0) if m=="fill")&&!matches!((&state.current,state.cursor),(Value::String(m),1) if m=="with"){value=Value::Number(f64::NAN);}
+                                ArrayForEachStage::TypedMutationConverted
+                            }
+                            else if state.mode==ArrayPredicate::Buffer{
+                                if state.cursor==0{ArrayForEachStage::BufferLength}else{ArrayForEachStage::BufferAllocate}
+                            }
+                            else if state.typed_callback&&state.mode==ArrayPredicate::Map{ArrayForEachStage::TypedMapStore}
+                            else if state.ta_coercing_element{ArrayForEachStage::TypedStore}else{ArrayForEachStage::Length};
+                        if state.mode!=ArrayPredicate::Buffer{state.ta_coercing_element=false;}
+                    }
+                    continue;
+                }
+                // ArraySpeciesCreate: observable constructor lookup followed by
+                // @@species lookup, both before visiting the first element.
+                ArrayForEachStage::SpeciesConstructor=>{
+                    if matches!(value,Value::Undefined){
+                        state.stage=ArrayForEachStage::SpeciesValue;
+                        continue;
+                    }
+                    if !matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        || crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
+                        return Err("TypeError: array constructor is not an object".into());
+                    }
+                    state.stage=ArrayForEachStage::SpeciesValue;
+                    let key=Value::Symbol(crate::runtime::symbol::well_known_symbol("species").unwrap());
+                    match self.vm_get_prop_or_accessor(value,key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::SpeciesValue=>{
+                    let len=if state.mode==ArrayPredicate::Map{state.length}else if state.typed_callback{state.concat_items.len() as u64}else{0};
+                    let argv=if state.typed_callback&&state.mode==ArrayPredicate::TypedMutation{state.concat_items.clone()}else{vec![Value::Number(len as f64)]};
+                    if state.typed_callback&&matches!(value,Value::Undefined|Value::Null){
+                        let Value::Object(src)=state.receiver else{return Err("missing TypedArray source".into());};
+                        let name=crate::vm::helpers::shape_name_of(&self.heap,src).ok_or("missing TypedArray kind")?;
+                        value=self.vm_typed_array_ctor(&name,&argv)?;
+                        state.stage=ArrayForEachStage::SpeciesResult;continue;
+                    }
+                    if state.typed_callback&&matches!(&value,Value::BuiltinMethod{method,..} if method=="Array"){
+                        // Ordinary Array is not an acceptable typed species result.
+                        return Err("TypeError: incompatible TypedArray species result".into());
+                    }
+                    if matches!(value,Value::Undefined|Value::Null) || matches!(&value,Value::BuiltinMethod{method,..} if method=="Array"){
+                        state.output=Some(self.vm_new_array_holes(len as i64)?);
+                        state.fresh_output=true;
+                        state.stage=if state.mode==ArrayPredicate::Concat{ArrayForEachStage::ConcatItem}else{ArrayForEachStage::Visit};
+                        continue;
+                    }
+                    if !crate::vm::ops_classes::is_constructible_value(&self.heap,&value){
+                        return Err("TypeError: array species is not a constructor".into());
+                    }
+                    state.stage=ArrayForEachStage::SpeciesResult;
+                    self.frames.last_mut().ok_or("missing species caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
+                    match self.vm_construct_value(module,value.clone(),value,argv)?{
+                        BuiltinOutcome::Direct(v)=>{
+                            let Some(CollectionCallback::ArrayForEach(next))=self.frames.last_mut().and_then(|f|f.pending_collection.pop()) else{
+                                return Err("missing species continuation".into());
+                            };
+                            state=next;value=v;continue;
+                        }
+                        outcome=>return Ok(outcome),
+                    }
+                }
+                ArrayForEachStage::SpeciesResult=>{
+                    if state.typed_callback{
+                        let (Value::Object(src),Value::Object(dst))=(&state.receiver,&value)else{return Err("TypeError: species result is not a TypedArray".into());};
+                        let kind=|o|crate::vm::helpers::shape_name_of(&self.heap,o).and_then(|n|crate::runtime::buffer::ElemType::from_ctor(&n));
+                        if !matches!((kind(*src),kind(*dst)),(Some(a),Some(b)) if a.is_bigint()==b.is_bigint()){
+                            return Err("TypeError: incompatible TypedArray species result".into());
+                        }
+                        if state.mode==ArrayPredicate::TypedMutation{
+                            self.ta_valid_view_length(*dst)?;
+                            if matches!(&state.current,Value::String(m) if m=="subarray"){return Ok(BuiltinOutcome::Direct(value));}
+                            let count=state.flatten_length as usize;
+                            if self.ta_valid_view_length(*dst)?<count{return Err("TypeError: undersized TypedArray species result".into());}
+                            self.ta_validate_mutable(*dst)?;
+                            self.ta_slice_copy(*src,*dst,state.flatten_index as usize,count)?;
+                            return Ok(BuiltinOutcome::Direct(value));
+                        }
+                        let needed=if state.mode==ArrayPredicate::Map{state.length as usize}else{state.concat_items.len()};
+                        if self.ta_valid_view_length(*dst)?<needed{return Err("TypeError: undersized TypedArray species result".into());}
+                        self.ta_validate_mutable(*dst)?;
+                        state.output=Some(value);
+                        state.stage=if state.mode==ArrayPredicate::Filter{state.cursor=0;ArrayForEachStage::TypedFilterStore}else{ArrayForEachStage::Visit};
+                        value=Value::Undefined;continue;
+                    }
+                    if !matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                        return Err("TypeError: species constructor did not produce an object".into());
+                    }
+                    state.output=Some(std::mem::replace(&mut value,Value::Undefined));
+                    state.stage=if state.mode==ArrayPredicate::Concat{ArrayForEachStage::ConcatItem}else{ArrayForEachStage::Visit};
+                    continue;
+                }
+                ArrayForEachStage::FromMethod=>{
+                    if matches!(value,Value::Undefined|Value::Null){
+                        if !matches!(state.receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                            state.receiver=self.vm_wrap_primitive(state.receiver.clone())?;
+                        }
+                        state.stage=ArrayForEachStage::Length;
+                        match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("length".into()))?{
+                            PropOutcome::Value(v)=>{value=v;continue;}
+                            PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                        }
+                    }else{
+                        if !self.reflect_callable(&value){return Err("TypeError: Array.from iterator method is not callable".into());}
+                        state.from_method=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::FromConstruct;
+                        continue;
+                    }
+                }
+                ArrayForEachStage::FromConstruct=>{
+                    let len=if state.from_method.is_some(){0}else{state.length};
+                    if state.mode==ArrayPredicate::TypedStatic{
+                        if let Some(method)=state.from_method.clone(){
+                            state.stage=ArrayForEachStage::FromIterator;
+                            (method,state.receiver.clone(),vec![])
+                        }else{state.stage=ArrayForEachStage::TypedStaticConstruct;continue;}
+                    }else if state.mode==ArrayPredicate::Typed{
+                        if let Some(method)=state.from_method.clone(){
+                            state.stage=ArrayForEachStage::FromIterator;
+                            (method,state.receiver.clone(),vec![])
+                        }else{
+                            let Value::BuiltinMethod{method,..}=&state.from_ctor else{return Err("missing typed constructor".into());};
+                            state.output=Some(self.vm_typed_array_ctor(method,&[Value::Number(len as f64)])?);
+                            state.stage=ArrayForEachStage::FromVisit;
+                            continue;
+                        }
+                    }else{
+                    if !crate::vm::ops_classes::is_constructible_value(&self.heap,&state.from_ctor)
+                        || matches!(&state.from_ctor,Value::BuiltinMethod{method,..} if method=="Array"){
+                        value=self.vm_new_array_holes(len as i64)?;
+                        // Array.from's default %Array% is the *receiver*
+                        // constructor's realm, not the JS mapper's realm.
+                        // Only the actual foreign intrinsic Array is eligible;
+                        // custom constructors and species keep their result.
+                        if let Value::BuiltinMethod{method,..}=&state.from_ctor {
+                            if let Some((home,"Array"))=crate::vm::realms::split_realm_builtin(method){
+                                let proto=self.vm_realm_prototype(home,"Array")?;
+                                if let Value::Object(o)=value{
+                                    crate::vm::helpers::set_proto_link(
+                                        heap_get_mut(&mut self.heap,o)?,Some(proto));
+                                }
+                            }
+                        }
+                        state.fresh_output=true;
+                        state.stage=ArrayForEachStage::FromConstructed;
+                        continue;
+                    }
+                    let ctor=state.from_ctor.clone();
+                    let argv=if state.from_method.is_some(){vec![]}else{vec![Value::Number(len as f64)]};
+                    state.stage=ArrayForEachStage::FromConstructed;
+                    self.frames.last_mut().ok_or("missing Array.from constructor caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
+                    match self.vm_construct_value(module,ctor.clone(),ctor,argv)?{
+                        BuiltinOutcome::Direct(v)=>{
+                            let Some(CollectionCallback::ArrayForEach(next))=self.frames.last_mut().and_then(|f|f.pending_collection.pop())else{return Err("missing Array.from constructor continuation".into());};
+                            state=next;value=v;continue;
+                        }
+                        outcome=>return Ok(outcome),
+                    }
+                    }
+                }
+                ArrayForEachStage::FromConstructed=>{
+                    if !matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){return Err("TypeError: Array.from constructor result is not an object".into());}
+                    state.output=Some(std::mem::replace(&mut value,Value::Undefined));
+                    if let Some(method)=state.from_method.clone(){
+                        state.stage=ArrayForEachStage::FromIterator;
+                        (method,state.receiver.clone(),vec![])
+                    }else{state.stage=ArrayForEachStage::FromVisit;continue;}
+                }
+                ArrayForEachStage::FromIterator=>{
+                    if !matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})||crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){return Err("TypeError: Array.from iterator is not an object".into());}
+                    if self.vm_is_proxy(&value){return Err("TypeError: Array.from proxy iterator requires canonical dispatch".into());}
+                    state.from_iterator=Some(value.clone());
+                    state.stage=ArrayForEachStage::FromNextMethod;
+                    match self.vm_get_prop_or_accessor(value,Value::String("next".into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::FromNextMethod=>{
+                    if !self.reflect_callable(&value){return Err("TypeError: Array.from iterator next is not callable".into());}
+                    state.from_next=Some(std::mem::replace(&mut value,Value::Undefined));
+                    state.stage=ArrayForEachStage::FromNext;continue;
+                }
+                ArrayForEachStage::FromNext=>{
+                    if state.cursor>=(1<<22){return Err("RangeError: Array.from iteration exceeds allocation limit".into());}
+                    state.stage=ArrayForEachStage::FromStep;
+                    (state.from_next.clone().ok_or("missing Array.from next")?,state.from_iterator.clone().ok_or("missing Array.from iterator")?,vec![])
+                }
+                ArrayForEachStage::FromStep=>{
+                    if !matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})||crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){return Err("TypeError: iterator result is not an object".into());}
+                    state.current=value.clone();state.stage=ArrayForEachStage::FromDone;
+                    match self.vm_get_prop_or_accessor(value,Value::String("done".into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::FromDone=>{
+                    if crate::vm::helpers::to_boolean_heap(&self.heap,&value){
+                        if state.mode==ArrayPredicate::TypedStatic{
+                            state.length=state.concat_items.len() as u64;state.cursor=0;state.fresh_output=true;
+                            state.from_method=None;state.from_iterator=None;state.from_next=None;
+                            state.stage=ArrayForEachStage::TypedStaticConstruct;
+                        }else if state.mode==ArrayPredicate::Typed{
+                            let Value::BuiltinMethod{method,..}=&state.from_ctor else{return Err("missing typed constructor".into());};
+                            state.length=state.concat_items.len() as u64;
+                            state.output=Some(self.vm_typed_array_ctor(method,&[Value::Number(state.length as f64)])?);
+                            state.cursor=0;
+                            state.stage=ArrayForEachStage::TypedConvert;
+                        }else{state.stage=ArrayForEachStage::FromFinish;}
+                        continue;
+                    }
+                    state.stage=ArrayForEachStage::FromValue;
+                    match self.vm_get_prop_or_accessor(state.current.clone(),Value::String("value".into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::FromVisit=>{
+                    if state.cursor>=state.length{state.stage=ArrayForEachStage::FromFinish;continue;}
+                    if state.cursor>=(1<<22){return Err("RangeError: Array.from iteration exceeds allocation limit".into());}
+                    state.stage=ArrayForEachStage::FromValue;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String(state.cursor.to_string().into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::FromValue=>{
+                    if state.mode==ArrayPredicate::TypedStatic{
+                        if state.from_method.is_some(){
+                            state.concat_items.push(std::mem::replace(&mut value,Value::Undefined));
+                            state.cursor+=1;state.stage=ArrayForEachStage::FromNext;continue;
+                        }
+                        state.stage=ArrayForEachStage::TypedStaticMap;continue;
+                    }
+                    if state.mode==ArrayPredicate::Typed{
+                        if state.from_method.is_some(){
+                            state.concat_items.push(std::mem::replace(&mut value,Value::Undefined));
+                            state.cursor+=1;state.stage=ArrayForEachStage::FromNext;continue;
+                        }
+                        state.stage=ArrayForEachStage::TypedStore;
+                        continue;
+                    }
+                    state.stage=ArrayForEachStage::FromMapped;
+                    if matches!(state.callback,Value::Undefined){continue;}
+                    (state.callback.clone(),state.this_arg.clone(),vec![value,Value::Number(state.cursor as f64)])
+                }
+                ArrayForEachStage::HtmlConvert=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: HTML conversion requires proxy dispatch".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));state.stage=ArrayForEachStage::CoerceGet(0);continue;
+                    }
+                    if matches!(value,Value::Symbol(_)){return Err("TypeError: Cannot convert Symbol to string".into());}
+                    let units=match value{Value::Utf16String(u)=>u,_=>self.render_val(&value).encode_utf16().collect()};
+                    let Value::String(method)=&state.current else{return Err("missing HTML method".into());};
+                    let (_,attr)=crate::runtime::annex_b_strings::tag_and_attr(method)?;
+                    if state.cursor==0{
+                        if attr.is_none(){return Ok(BuiltinOutcome::Direct(Value::from_utf16_units(crate::runtime::annex_b_strings::create_html(method,&units,None)?)));}
+                        state.accumulator=Some(Value::Utf16String(units));state.cursor=1;value=state.callback.clone();continue;
+                    }
+                    let Some(Value::Utf16String(text))=state.accumulator.as_ref() else{return Err("missing HTML receiver string".into());};
+                    return Ok(BuiltinOutcome::Direct(Value::from_utf16_units(crate::runtime::annex_b_strings::create_html(method,text,Some(&units))?)));
+                }
+                ArrayForEachStage::RegExpFlagGet=>{
+                    if state.cursor>=8{
+                        let values:[Value;8]=state.concat_items.try_into().map_err(|_|"invalid RegExp flags state")?;
+                        return Ok(BuiltinOutcome::Direct(Value::String(crate::runtime::regexp_getters::flags_from_observed(&values).into())));
+                    }
+                    let prop=crate::runtime::regexp_getters::FLAG_READ[state.cursor as usize].0;
+                    state.stage=ArrayForEachStage::RegExpFlagValue;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String(prop.into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::RegExpFlagValue=>{
+                    state.concat_items.push(std::mem::replace(&mut value,Value::Undefined));
+                    state.cursor+=1;state.stage=ArrayForEachStage::RegExpFlagGet;continue;
+                }
+                ArrayForEachStage::DateParseValue=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: Date.parse requires proxy string coercion dispatch".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);continue;
+                    }
+                    if matches!(value,Value::Symbol(_)){return Err("TypeError: Cannot convert a Symbol value to a string".into());}
+                    let text=match value{
+                        Value::String(s)=>Some(s.to_string()),
+                        Value::Utf16String(u)=>String::from_utf16(&u).ok(),
+                        other=>Some(self.render_val(&other)),
+                    };
+                    let ms=text.map_or(f64::NAN,|s|crate::runtime::date::date_parse(&s));
+                    return Ok(BuiltinOutcome::Direct(Value::Number(ms)));
+                }
+                ArrayForEachStage::DateConstructArgument=>{
+                    if state.cursor>=state.length{
+                        if matches!(&state.current,Value::String(s) if s=="UTC"){
+                            let nums=state.concat_items.iter().map(|v|crate::runtime::coercion::primitive_to_number(v).ok_or("incomplete Date.UTC coercion")?).collect::<Result<Vec<_>,_>>()?;
+                            return Ok(BuiltinOutcome::Direct(Value::Number(crate::runtime::date::components(&nums))));
+                        }
+                        return Ok(BuiltinOutcome::Direct(self.vm_construct_builtin("Date",&state.concat_items)?));
+                    }
+                    value=state.concat_items[state.cursor as usize].clone();
+                    if matches!(value,Value::Object(_))&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: Date constructor requires proxy coercion dispatch".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);continue;
+                    }
+                    state.stage=ArrayForEachStage::DateConstructConverted;continue;
+                }
+                ArrayForEachStage::DateConstructConverted=>{
+                    if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){return Err("TypeError: Cannot convert BigInt to Number".into());}
+                    if state.length==1&&matches!(&state.current,Value::String(s) if s=="construct"){
+                        let out=match value{
+                            Value::String(s)=>Value::Number(crate::runtime::date::date_parse(&s)),
+                            Value::Utf16String(u)=>Value::Number(String::from_utf16(&u).map_or(f64::NAN,|s|crate::runtime::date::date_parse(&s))),
+                            other=>Value::Number(crate::runtime::coercion::primitive_to_number(&other).ok_or("TypeError: Date constructor requires primitive")??),
+                        };
+                        return Ok(BuiltinOutcome::Direct(self.vm_construct_builtin("Date",&[out])?));
+                    }
+                    let n=crate::runtime::coercion::primitive_to_number(&value).ok_or("TypeError: Date constructor requires numeric primitive")??;
+                    state.concat_items[state.cursor as usize]=Value::Number(n);
+                    state.cursor+=1;state.stage=ArrayForEachStage::DateConstructArgument;continue;
+                }
+                ArrayForEachStage::DateJsonPrimitive=>{
+                    if matches!(value,Value::Number(n)|Value::Float(n) if !n.is_finite()){
+                        return Ok(BuiltinOutcome::Direct(Value::Null));
+                    }
+                    state.stage=ArrayForEachStage::DateJsonCall;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("toISOString".into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::DateJsonCall=>{
+                    if !self.reflect_callable(&value){return Err("TypeError: toISOString is not callable".into());}
+                    state.stage=ArrayForEachStage::DateJsonDone;
+                    (value,state.receiver.clone(),vec![])
+                }
+                ArrayForEachStage::DateJsonDone=>return Ok(BuiltinOutcome::Direct(value)),
+                ArrayForEachStage::DateSetterArgument=>{
+                    if state.cursor>=state.length{
+                        let Value::Object(o)=state.receiver else{return Err("missing Date setter receiver".into());};
+                        let Value::String(m)=state.current else{return Err("missing Date setter method".into());};
+                        let Some(Value::Number(t))=state.accumulator else{return Err("missing captured Date time".into());};
+                        let mut numbers=Vec::new();
+                        numbers.try_reserve_exact(state.concat_items.len()).map_err(|_|"RangeError: setter argument allocation failed")?;
+                        for v in &state.concat_items{
+                            numbers.push(crate::runtime::coercion::primitive_to_number(v).ok_or("incomplete Date setter coercion")??);
+                        }
+                        return Ok(BuiltinOutcome::Direct(self.vm_date_setter_complete(o,&m,t,&numbers)?));
+                    }
+                    value=state.concat_items[state.cursor as usize].clone();
+                    if self.date_primitive_object(&value){
+                        if self.vm_is_proxy(&value){return Err("TypeError: Date setter requires proxy coercion dispatch".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);continue;
+                    }
+                    state.stage=ArrayForEachStage::DateSetterConverted;continue;
+                }
+                ArrayForEachStage::DateSetterConverted=>{
+                    if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){return Err("TypeError: Cannot convert BigInt to Number".into());}
+                    let n=crate::runtime::coercion::primitive_to_number(&value).ok_or("TypeError: Date setter requires numeric primitive")??;
+                    state.concat_items[state.cursor as usize]=Value::Number(n);
+                    state.cursor+=1;state.stage=ArrayForEachStage::DateSetterArgument;continue;
+                }
+                ArrayForEachStage::DatePrimGet=>{
+                    if state.cursor>=2{return Err("TypeError: Cannot convert object to primitive value".into());}
+                    let name=if matches!(&state.current,Value::String(s) if s=="string"){
+                        if state.cursor==0{"toString"}else{"valueOf"}
+                    }else if state.cursor==0{"valueOf"}else{"toString"};
+                    state.stage=ArrayForEachStage::DatePrimCall;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String(name.into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::DatePrimCall=>{
+                    if !self.reflect_callable(&value){state.cursor+=1;state.stage=ArrayForEachStage::DatePrimGet;continue;}
+                    state.stage=ArrayForEachStage::DatePrimResult;
+                    (value,state.receiver.clone(),vec![])
+                }
+                ArrayForEachStage::DatePrimResult=>{
+                    if self.date_primitive_object(&value){state.cursor+=1;state.stage=ArrayForEachStage::DatePrimGet;continue;}
+                    return Ok(BuiltinOutcome::Direct(value));
+                }
+                ArrayForEachStage::EncodingAlphabet=>{
+                    use crate::runtime::uint8_encoding::{self as encoding,EncodingOp};
+                    let Value::String(method)=&state.current else{return Err("missing encoding method".into());};
+                    let op=EncodingOp::parse(method)?;
+                    state.fresh_output=encoding::alphabet(&value)?;
+                    state.stage=ArrayForEachStage::EncodingOption;
+                    let key=if op.encode(){"omitPadding"}else{"lastChunkHandling"};
+                    match self.vm_get_prop_or_accessor(state.callback.clone(),Value::String(key.into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::EncodingOption=>{
+                    use crate::runtime::uint8_encoding::{self as encoding,EncodingOp,EncodingOptions};
+                    let Value::String(method)=&state.current else{return Err("missing encoding method".into());};
+                    let op=EncodingOp::parse(method)?;
+                    let mut opts=EncodingOptions{url:state.fresh_output,..Default::default()};
+                    if op.encode(){opts.omit=crate::vm::helpers::to_boolean_heap(&self.heap,&value);}
+                    else{opts.mode=encoding::last_chunk(&value)?;}
+                    return Ok(BuiltinOutcome::Direct(self.vm_uint8_encoding_finish(state.receiver,op,state.accumulator.as_ref().ok_or("missing encoding input")?,opts)?));
+                }
+                ArrayForEachStage::ArrayToStringJoin=>{
+                    if self.reflect_callable(&value){
+                        return self.call_function_value(module,value,state.receiver,vec![]);
+                    }
+                    return self.call_builtin(module,"ObjectProto.toString",state.receiver,vec![]);
+                }
+                ArrayForEachStage::TypedJoinSeparator=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: TypedArray.join requires proxy coercion dispatch".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);continue;
+                    }
+                    if matches!(value,Value::Symbol(_)){return Err("TypeError: Cannot convert a Symbol value to a string".into());}
+                    let sep=match value{Value::Utf16String(u)=>u,_=>self.render_val(&value).encode_utf16().collect()};
+                    let Value::Object(o)=state.receiver else{return Err("missing TypedArray receiver".into());};
+                    return Ok(BuiltinOutcome::Direct(self.ta_join_units(o,state.length as usize,&sep)?));
+                }
+                ArrayForEachStage::TypedSortCompare=>{
+                    let sort=state.typed_sort.as_mut().ok_or("missing sort state")?;
+                    if let Some((i,j))=sort.merge.pair(){
+                        state.stage=ArrayForEachStage::TypedSortResult;
+                        (state.callback.clone(),Value::Undefined,vec![state.concat_items[i].clone(),state.concat_items[j].clone()])
+                    }else{
+                        let Value::Object(src)=state.receiver else{return Err("missing sort receiver".into());};
+                        let Value::String(method)=state.current else{return Err("missing sort method".into());};
+                        return Ok(BuiltinOutcome::Direct(self.ta_finish_custom_sort(src,&method,state.length as usize,&sort.snapshot,sort.merge.order())?));
+                    }
+                }
+                ArrayForEachStage::TypedSortResult=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: comparator result requires proxy coercion".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));state.stage=ArrayForEachStage::CoerceGet(0);continue;
+                    }
+                    if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){return Err("TypeError: Cannot convert BigInt to Number".into());}
+                    let n=crate::runtime::coercion::primitive_to_number(&value).ok_or("TypeError: invalid comparator result")??;
+                    state.typed_sort.as_mut().ok_or("missing sort state")?.merge.accept(n.is_nan()||n<=0.0);
+                    state.stage=ArrayForEachStage::TypedSortCompare;continue;
+                }
+                ArrayForEachStage::TypedSetOffset|ArrayForEachStage::TypedSetLength|ArrayForEachStage::TypedSetValue=>{
+                    let stage=state.stage;
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: TypedArray.set requires proxy coercion dispatch".into());}
+                        state.concat_item=match stage{ArrayForEachStage::TypedSetOffset=>0,ArrayForEachStage::TypedSetLength=>1,_=>2};
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);continue;
+                    }
+                    match stage{
+                        ArrayForEachStage::TypedSetOffset=>{
+                            state.output_pos=self.vm_buffer_index(Some(&value))? as u64;
+                            state.stage=ArrayForEachStage::TypedSetSource;
+                        }
+                        ArrayForEachStage::TypedSetLength=>{
+                            if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){return Err("TypeError: Cannot convert BigInt to Number".into());}
+                            let n=crate::runtime::coercion::primitive_to_number(&value).ok_or("TypeError: missing length conversion")??;
+                            state.length=if n.is_nan()||n<=0.0{0}else{n.trunc().min(9007199254740991.0) as u64};
+                            if state.output_pos.checked_add(state.length).is_none_or(|n|n>state.flatten_length){return Err("RangeError: source too large".into());}
+                            state.stage=ArrayForEachStage::TypedSetVisit;
+                        }
+                        _=>state.stage=ArrayForEachStage::TypedSetStore,
+                    }
+                    continue;
+                }
+                ArrayForEachStage::TypedSetSource=>{
+                    let Value::Object(dst)=state.receiver else{return Err("missing TypedArray destination".into());};
+                    state.flatten_length=self.ta_valid_view_length(dst)? as u64;
+                    if let Value::Object(src)=&state.current{
+                        if crate::vm::helpers::shape_name_of(&self.heap,*src).is_some_and(|s|crate::vm::helpers::is_typed_array_name(&s)){
+                            self.ta_set_from_typed(dst,*src,state.output_pos as usize)?;
+                            return Ok(BuiltinOutcome::Direct(Value::Undefined));
+                        }
+                    }
+                    if matches!(state.current,Value::Undefined|Value::Null){return Err("TypeError: nullish TypedArray.set source".into());}
+                    if !matches!(state.current,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})||crate::vm::helpers::bigint_digits(&self.heap,&state.current).is_some(){
+                        state.current=self.vm_wrap_primitive(state.current.clone())?;
+                    }
+                    if self.vm_is_proxy(&state.current){return Err("TypeError: TypedArray.set source requires proxy dispatch".into());}
+                    state.stage=ArrayForEachStage::TypedSetLength;
+                    match self.vm_get_prop_or_accessor(state.current.clone(),Value::String("length".into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::TypedSetVisit=>{
+                    if state.cursor>=state.length{return Ok(BuiltinOutcome::Direct(Value::Undefined));}
+                    state.stage=ArrayForEachStage::TypedSetValue;
+                    match self.vm_get_prop_or_accessor(state.current.clone(),Value::String(state.cursor.to_string().into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::TypedSetStore=>{
+                    let Value::Object(dst)=state.receiver else{return Err("missing TypedArray destination".into());};
+                    let name=crate::vm::helpers::shape_name_of(&self.heap,dst).ok_or("missing TypedArray kind")?;
+                    self.ta_set_elem(&name,dst,(state.output_pos+state.cursor) as usize,std::mem::replace(&mut value,Value::Undefined))?;
+                    state.cursor+=1;state.stage=ArrayForEachStage::TypedSetVisit;continue;
+                }
+                ArrayForEachStage::TypedMapStore=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: TypedArray mapped value requires proxy conversion".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);continue;
+                    }
+                    let Some(Value::Object(dst))=state.output.as_ref()else{return Err("missing mapped TypedArray".into());};
+                    let name=crate::vm::helpers::shape_name_of(&self.heap,*dst).ok_or("missing species kind")?;
+                    self.ta_set_elem(&name,*dst,state.cursor as usize,std::mem::replace(&mut value,Value::Undefined))?;
+                    state.cursor+=1;state.stage=ArrayForEachStage::Visit;continue;
+                }
+                ArrayForEachStage::TypedFilterStore=>{
+                    if state.cursor>=state.concat_items.len() as u64{
+                        return Ok(BuiltinOutcome::Direct(state.output.take().ok_or("missing filtered TypedArray")?));
+                    }
+                    let Some(Value::Object(dst))=state.output.as_ref()else{return Err("missing filtered TypedArray".into());};
+                    let name=crate::vm::helpers::shape_name_of(&self.heap,*dst).ok_or("missing species kind")?;
+                    self.ta_set_elem(&name,*dst,state.cursor as usize,state.concat_items[state.cursor as usize].clone())?;
+                    state.cursor+=1;continue;
+                }
+                ArrayForEachStage::TypedMutationArgument=>{
+                    let Value::String(method)=&state.current else{return Err("missing TypedArray operation".into());};
+                    if state.cursor>=state.concat_items.len() as u64{
+                        let Value::Object(o)=state.receiver else{return Err("missing TypedArray receiver".into());};
+                        if matches!(method.as_str(),"includes"|"indexOf"|"lastIndexOf"){
+                            let Value::Number(n)=state.concat_items[0]else{return Err("missing TypedArray search index".into());};
+                            return Ok(BuiltinOutcome::Direct(self.ta_search(o,method,state.length as usize,&state.callback,n)?));
+                        }
+                        if method=="at"{
+                            let Value::Number(n)=state.concat_items[0]else{return Err("missing TypedArray index".into());};
+                            let n=if n.is_nan(){0.0}else{n.trunc()};
+                            let index=if n<0.0{state.length as f64+n}else{n};
+                            return Ok(BuiltinOutcome::Direct(if index>=0.0&&index<state.length as f64{self.ta_get_elem(o,index as usize)?}else{Value::Undefined}));
+                        }
+                        if method=="with"{
+                            let Value::Number(n)=state.concat_items[0]else{return Err("missing TypedArray replacement index".into());};
+                            return Ok(BuiltinOutcome::Direct(self.ta_with(o,state.length as usize,n,state.output_pos)?));
+                        }
+                        if matches!(method.as_str(),"slice"|"subarray"){
+                            let (Value::Number(a),Value::Number(b))=(&state.concat_items[0],&state.concat_items[1])else{return Err("missing TypedArray slice range".into());};
+                            let start=*a as usize;let count=(*b as usize).saturating_sub(start);
+                            state.flatten_index=start as u64;state.flatten_length=count as u64;
+                            state.concat_items=if method=="subarray"{
+                                let (buffer,off,_)=self.ta_view(o).ok_or("TypeError: invalid TypedArray view")?;
+                                let bpe=crate::vm::helpers::shape_name_of(&self.heap,o).and_then(|n|crate::runtime::buffer::ElemType::from_ctor(&n)).ok_or("TypeError: invalid TypedArray kind")?.bpe();
+                                let mut argv=vec![Value::Object(buffer),Value::Number((off+start*bpe) as f64)];
+                                if !state.fresh_output{argv.push(Value::Number(count as f64));}argv
+                            }else{vec![Value::Number(count as f64)]};
+                            state.typed_callback=true;state.stage=ArrayForEachStage::BeginSpecies;continue;
+                        }
+                        let start=usize::from(method=="fill");
+                        let indices=state.concat_items[start..].iter().map(|v|match v{Value::Number(n)=>Ok(*n as usize),_=>Err("missing TypedArray range")}).collect::<Result<Vec<_>,_>>()?;
+                        return Ok(BuiltinOutcome::Direct(self.ta_finish_mutation(o,method,state.length as usize,&indices,state.output_pos)?));
+                    }
+                    value=state.concat_items[state.cursor as usize].clone();
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: TypedArray coercion requires proxy dispatch".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);
+                    }else{state.stage=ArrayForEachStage::TypedMutationConverted;}
+                    continue;
+                }
+                ArrayForEachStage::TypedMutationConverted=>{
+                    let Value::String(method)=&state.current else{return Err("missing TypedArray operation".into());};
+                    if (method=="fill"&&state.cursor==0)||(method=="with"&&state.cursor==1){
+                        let Value::Object(o)=state.receiver else{return Err("missing TypedArray receiver".into());};
+                        state.output_pos=self.ta_primitive_bits(o,std::mem::replace(&mut value,Value::Undefined))?;
+                    }else{
+                        if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){return Err("TypeError: Cannot convert BigInt to Number".into());}
+                        let n=if matches!(value,Value::Undefined)&&(state.cursor==2||(state.cursor==1&&matches!(method.as_str(),"slice"|"subarray"))){state.length as f64}else{
+                            crate::runtime::coercion::primitive_to_number(&value).ok_or("TypeError: missing primitive conversion")??
+                        };
+                        value=Value::Number(if matches!(method.as_str(),"at"|"includes"|"indexOf"|"lastIndexOf"|"with"){n}else{crate::runtime::number::relative_clamped_index(n,state.length as usize) as f64});
+                    }
+                    state.concat_items[state.cursor as usize]=std::mem::replace(&mut value,Value::Undefined);
+                    state.cursor+=1;state.stage=ArrayForEachStage::TypedMutationArgument;continue;
+                }
+                ArrayForEachStage::BufferMethodConverted=>{
+                    let Value::String(method)=state.current else{return Err("missing buffer operation".into());};
+                    let len=Value::Number(self.vm_buffer_index(Some(&value))? as f64);
+                    // Re-read backing-store state following observable conversion.
+                    let result=if method.starts_with("ArrayBuffer.transfer"){
+                        self.vm_transfer_buffer(state.receiver,&method,&[len])?
+                    }else{self.vm_resize_buffer(state.receiver,method=="SharedArrayBuffer.grow",&[len])?};
+                    return Ok(BuiltinOutcome::Direct(result));
+                }
+                ArrayForEachStage::BufferLength=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: buffer length requires proxy coercion dispatch".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);
+                        continue;
+                    }
+                    state.length=self.vm_buffer_index(Some(&value))? as u64;
+                    state.stage=ArrayForEachStage::BufferOptions;
+                    continue;
+                }
+                ArrayForEachStage::BufferOptions=>{
+                    state.cursor=1;
+                    state.stage=ArrayForEachStage::BufferMaximum;
+                    if matches!(state.receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        &&crate::vm::helpers::bigint_digits(&self.heap,&state.receiver).is_none(){
+                        if self.vm_is_proxy(&state.receiver){return Err("TypeError: buffer options require proxy dispatch".into());}
+                        match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("maxByteLength".into()))?{
+                            PropOutcome::Value(v)=>{value=v;continue;}
+                            PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                        }
+                    }else{value=Value::Undefined;continue;}
+                }
+                ArrayForEachStage::BufferMaximum=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: buffer maximum requires proxy coercion dispatch".into());}
+                        // Undefined returned by ToPrimitive is a numeric zero,
+                        // not the absent maxByteLength option.
+                        state.ta_coercing_element=true;
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);
+                    }else{state.stage=ArrayForEachStage::BufferAllocate;}
+                    continue;
+                }
+                ArrayForEachStage::BufferAllocate=>{
+                    let max=if matches!(value,Value::Undefined)&&!state.ta_coercing_element{None}else{Some(self.vm_buffer_index(Some(&value))?)};
+                    let Value::String(name)=state.current else{return Err("missing buffer constructor".into());};
+                    return Ok(BuiltinOutcome::Direct(self.vm_alloc_buffer_max(&name,state.length as usize,max)?));
+                }
+                ArrayForEachStage::DataViewArgument=>{
+                    if state.cursor>=state.length{
+                        let Value::String(method)=state.current else{return Err("missing DataView operation".into());};
+                        return Ok(BuiltinOutcome::Direct(self.vm_dataview_method(state.receiver,&method,&state.concat_items)?));
+                    }
+                    value=state.concat_items[state.cursor as usize].clone();
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if self.vm_is_proxy(&value){return Err("TypeError: DataView coercion requires proxy dispatch".into());}
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.stage=ArrayForEachStage::CoerceGet(0);
+                    }else{state.stage=ArrayForEachStage::DataViewConverted;}
+                    continue;
+                }
+                ArrayForEachStage::DataViewConverted=>{
+                    // ToIndex completes (including RangeError) before the
+                    // setter's value conversion begins. Bounds checks follow
+                    // both conversions, against the live backing store.
+                    if state.cursor==0{value=Value::Number(self.vm_buffer_index(Some(&value))? as f64);}
+                    state.concat_items[state.cursor as usize]=std::mem::replace(&mut value,Value::Undefined);
+                    state.cursor+=1;state.stage=ArrayForEachStage::DataViewArgument;continue;
+                }
+                ArrayForEachStage::TypedStaticConstruct=>{
+                    let ctor=state.from_ctor.clone();
+                    let argv=vec![Value::Number(state.length as f64)];
+                    state.stage=ArrayForEachStage::TypedStaticConstructed;
+                    self.frames.last_mut().ok_or("missing TypedArray static caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
+                    match self.vm_construct_value(module,ctor.clone(),ctor,argv)?{
+                        BuiltinOutcome::Direct(v)=>{
+                            let Some(CollectionCallback::ArrayForEach(next))=self.frames.last_mut().and_then(|f|f.pending_collection.pop())else{return Err("missing TypedArray static continuation".into());};
+                            state=next;value=v;continue;
+                        }
+                        outcome=>return Ok(outcome),
+                    }
+                }
+                ArrayForEachStage::TypedStaticConstructed=>{
+                    let Value::Object(o)=value else{return Err("TypeError: invalid TypedArray constructor result".into());};
+                    if self.ta_valid_view_length(o)?<state.length as usize{return Err("TypeError: undersized TypedArray constructor result".into());}
+                    self.ta_validate_mutable(o)?;
+                    state.output=Some(Value::Object(o));state.cursor=0;
+                    state.stage=if state.fresh_output{ArrayForEachStage::TypedConvert}else{ArrayForEachStage::FromVisit};
+                    continue;
+                }
+                ArrayForEachStage::TypedStaticMap=>{
+                    state.stage=ArrayForEachStage::TypedStore;
+                    if matches!(state.callback,Value::Undefined){continue;}
+                    (state.callback.clone(),state.this_arg.clone(),vec![value,Value::Number(state.cursor as f64)])
+                }
+                ArrayForEachStage::TypedConvert=>{
+                    if state.cursor>=state.length{
+                        return Ok(BuiltinOutcome::Direct(state.output.take().ok_or("missing TypedArray result")?));
+                    }
+                    value=state.concat_items[state.cursor as usize].clone();
+                    state.stage=if state.mode==ArrayPredicate::TypedStatic{ArrayForEachStage::TypedStaticMap}else{ArrayForEachStage::TypedStore};
+                    continue;
+                }
+                ArrayForEachStage::TypedStore=>{
+                    let is_object=matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&value).is_none();
+                    if is_object{
+                        state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));
+                        state.ta_coercing_element=true;
+                        state.stage=ArrayForEachStage::CoerceGet(0);
+                        continue;
+                    }
+                    let Some(Value::Object(o))=state.output.as_ref()else{return Err("missing TypedArray result".into());};
+                    let method=crate::vm::helpers::shape_name_of(&self.heap,*o).ok_or("missing TypedArray result kind")?;
+                    self.ta_set_elem(&method,*o,state.cursor as usize,std::mem::replace(&mut value,Value::Undefined))?;
+                    state.cursor+=1;
+                    state.stage=if state.from_method.is_some()||(state.mode==ArrayPredicate::TypedStatic&&state.fresh_output){ArrayForEachStage::TypedConvert}else{ArrayForEachStage::FromVisit};
+                    continue;
+                }
+                ArrayForEachStage::FromMapped=>{
+                    if let Err(e)=self.array_callback_create_data(state.output.as_ref().ok_or("missing Array.from output")?,state.fresh_output,state.cursor,std::mem::replace(&mut value,Value::Undefined)){
+                        if state.from_iterator.is_some(){
+                            if let Some((kind,msg))=crate::vm::helpers::js_exception(&e){
+                                let reason=self.vm_make_error(kind,msg)?;
+                                state.accumulator=Some(reason);
+                                state.stage=ArrayForEachStage::FromCloseGet;
+                                continue;
+                            }
+                        }
+                        return Err(e);
+                    }
+                    state.cursor+=1;state.current=Value::Undefined;
+                    state.stage=if state.from_method.is_some(){ArrayForEachStage::FromNext}else{ArrayForEachStage::FromVisit};
+                    continue;
+                }
+                // IteratorClose on an abrupt mapper/CreateDataProperty
+                // completion. The original exception wins over any error
+                // during GetMethod(return) or Call(return).
+                ArrayForEachStage::FromCloseGet=>{
+                    let iterator=state.from_iterator.clone().ok_or("missing Array.from close iterator")?;
+                    state.stage=ArrayForEachStage::FromCloseCall;
+                    match self.vm_get_prop_or_accessor(iterator,Value::String("return".into())){
+                        Ok(PropOutcome::Value(v))=>{value=v;continue;}
+                        Ok(PropOutcome::Getter(f,recv))=>(f,recv,vec![]),
+                        Err(_)=>return Ok(BuiltinOutcome::Raise(state.accumulator.take().ok_or("missing original Array.from exception")?)),
+                    }
+                }
+                ArrayForEachStage::FromCloseCall=>{
+                    if !self.reflect_callable(&value){
+                        return Ok(BuiltinOutcome::Raise(state.accumulator.take().ok_or("missing original Array.from exception")?));
+                    }
+                    state.stage=ArrayForEachStage::FromCloseDone;
+                    (value,state.from_iterator.clone().ok_or("missing Array.from close iterator")?,vec![])
+                }
+                ArrayForEachStage::FromCloseDone=>{
+                    return Ok(BuiltinOutcome::Raise(state.accumulator.take().ok_or("missing original Array.from exception")?));
+                }
+                ArrayForEachStage::FromFinish=>{
+                    if matches!(state.mode,ArrayPredicate::Typed|ArrayPredicate::TypedStatic){return Ok(BuiltinOutcome::Direct(state.output.take().ok_or("missing TypedArray result")?));}
+                    let out=state.output.clone().ok_or("missing Array.from result")?;
+                    state.stage=ArrayForEachStage::ConcatDone;
+                    match self.vm_set_prop_or_accessor(out,Value::String("length".into()),Value::Number(state.cursor as f64))?{
+                        crate::vm::ops_classes::SetOutcome::Done(true)=>continue,
+                        crate::vm::ops_classes::SetOutcome::Done(false)=>return Err("TypeError: Array.from length write rejected".into()),
+                        crate::vm::ops_classes::SetOutcome::Setter(f,recv,v)=>(f,recv,vec![v]),
+                    }
+                }
+                ArrayForEachStage::ConcatItem=>{
+                    if state.concat_item>=state.concat_items.len(){
+                        let out=state.output.clone().ok_or("missing concat result")?;
+                        let len=Value::Number(state.output_pos as f64);
+                        state.stage=ArrayForEachStage::ConcatDone;
+                        match self.vm_set_prop_or_accessor(out,Value::String("length".into()),len)?{
+                            crate::vm::ops_classes::SetOutcome::Done(true)=>continue,
+                            crate::vm::ops_classes::SetOutcome::Done(false)=>return Err("TypeError: concat length write rejected".into()),
+                            crate::vm::ops_classes::SetOutcome::Setter(f,recv,v)=>(f,recv,vec![v]),
+                        }
+                    }else{
+                        let item=state.concat_items[state.concat_item].clone();
+                        state.current=item.clone();
+                        state.stage=ArrayForEachStage::ConcatSpread;
+                        if matches!(item,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&item).is_none(){
+                            if self.vm_is_proxy(&item){return Err("TypeError: concat proxy spreadability requires canonical dispatch".into());}
+                            let key=Value::Symbol(crate::runtime::symbol::well_known_symbol("isConcatSpreadable").unwrap());
+                            match self.vm_get_prop_or_accessor(item,key)?{
+                                PropOutcome::Value(v)=>{value=v;continue;}
+                                PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                            }
+                        }else{value=Value::Bool(false);continue;}
+                    }
+                }
+                ArrayForEachStage::ConcatSpread=>{
+                    let spread=if matches!(value,Value::Undefined){
+                        matches!(&state.current,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o))
+                    }else{crate::vm::helpers::to_boolean_heap(&self.heap,&value)};
+                    if spread{
+                        state.stage=ArrayForEachStage::ConcatLength;
+                        match self.vm_get_prop_or_accessor(state.current.clone(),Value::String("length".into()))?{
+                            PropOutcome::Value(v)=>{value=v;continue;}
+                            PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                        }
+                    }else{
+                        if state.output_pos>=9007199254740991{return Err("TypeError: array length overflow".into());}
+                        self.array_create_data_unbounded(state.output.as_ref().ok_or("missing concat result")?,state.fresh_output,state.output_pos,state.current.clone())?;
+                        state.output_pos+=1;state.concat_item+=1;state.stage=ArrayForEachStage::ConcatItem;
+                        continue;
+                    }
+                }
+                ArrayForEachStage::ConcatLength=>{
+                    state.stage=ArrayForEachStage::Length;continue;
+                }
+                ArrayForEachStage::ConcatVisit=>{
+                    if state.flatten_index>=state.flatten_length{
+                        state.concat_item+=1;state.stage=ArrayForEachStage::ConcatItem;continue;
+                    }
+                    if state.flatten_index>(1<<22){return Err("RangeError: concat iteration exceeds allocation limit".into());}
+                    let key=Value::String(state.flatten_index.to_string().into());
+                    if !self.vm_has_prop(state.current.clone(),key.clone())?{
+                        state.flatten_index+=1;state.output_pos+=1;continue;
+                    }
+                    state.stage=ArrayForEachStage::ConcatElement;
+                    match self.vm_get_prop_or_accessor(state.current.clone(),key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::ConcatElement=>{
+                    self.array_create_data_unbounded(state.output.as_ref().ok_or("missing concat result")?,state.fresh_output,state.output_pos,std::mem::replace(&mut value,Value::Undefined))?;
+                    state.output_pos+=1;state.flatten_index+=1;state.stage=ArrayForEachStage::ConcatVisit;continue;
+                }
+                ArrayForEachStage::ConcatDone=>return Ok(BuiltinOutcome::Direct(state.output.take().ok_or("missing concat result")?)),
+                ArrayForEachStage::Visit=>{
+                    if state.cursor>=state.length{
+                        if state.typed_callback&&state.mode==ArrayPredicate::Filter{
+                            state.stage=ArrayForEachStage::BeginSpecies;continue;
+                        }
+                        let result=if state.mode.reduces(){state.accumulator.take().ok_or("TypeError: reduce of empty array without initial value")?}
+                            else if state.mode.creates_array(){state.output.take().ok_or("missing array species result")?}
+                            else{state.mode.empty_result()};
+                        return Ok(BuiltinOutcome::Direct(result));
+                    }
+                    // Preserve reference implementation's bounded work policy.
+                    if state.cursor>(1<<22){return Err("RangeError: array operation exceeds allocation limit".into());}
+                    let i=if state.mode.reverse(){state.length-1-state.cursor}else{state.cursor};
+                    if state.typed_callback{
+                        let Value::Object(o)=&state.receiver else{return Err("missing TypedArray receiver".into());};
+                        value=self.ta_get_elem(*o,i as usize)?;
+                        state.stage=ArrayForEachStage::Element;continue;
+                    }
+                    // Dense packed own-data fast path: no per-element key
+                    // String allocation and no prototype-chain property walk.
+                    // Semantics are preserved by re-reading every guard on
+                    // each visit — a getter installed, a hole deleted, an
+                    // element appended or popped by an earlier callback visit
+                    // is all observed:
+                    //   * FLAG_ARRAY on the interned shape (a Proxy, an
+                    //     Arguments object, a TypedArray view and every
+                    //     array-like carry a different shape/flags),
+                    //   * no logical-length override (the snapshot length
+                    //     still describes the backing store),
+                    //   * no ARRAY_NAMED_PROPERTIES sidecar (a named entry is
+                    //     an own property that could shadow the element),
+                    //   * no indexed descriptors and no indexed accessor
+                    //     (describeProperty/freeze/seal/preventExtensions all
+                    //     set the descriptor sidecar on arrays),
+                    //   * i inside the backing store and not a hole.
+                    // Under those guards the element is an own data property,
+                    // so HasProperty is trivially true and Get cannot reach
+                    // the prototype chain: the read is exactly fields[i].
+                    if !state.mode.visits_holes() && !state.mode.reverse() {
+                        if let Value::Object(o)=&state.receiver {
+                            let o=*o;
+                            if let Ok(h)=heap_get(&self.heap,o){
+                                if self.heap.get_shape(h.shape_id)
+                                        .is_some_and(|s|s.flags & FLAG_ARRAY != 0)
+                                    && h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE == 0
+                                    && h.flags & crate::runtime::object::ARRAY_NAMED_PROPERTIES == 0
+                                    && !crate::runtime::object::has_indexed_descriptors(h)
+                                    && self.heap.indexed_accessors(o).is_none()
+                                {
+                                    if let Some(slot)=h.fields.get(i as usize){
+                                        if !matches!(slot,Value::TdzSentinel){
+                                            value=slot.clone();
+                                            state.stage=ArrayForEachStage::Element;continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let key=Value::String(i.to_string().into());
+                    if !state.mode.visits_holes() && !self.vm_has_prop(state.receiver.clone(),key.clone())?{
+                        state.cursor+=1;continue;
+                    }
+                    state.stage=ArrayForEachStage::Element;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::Element=>{
+                    let i=if state.mode.reverse(){state.length-1-state.cursor}else{state.cursor};
+                    if state.mode.reduces(){
+                        if let Some(acc)=state.accumulator.take(){
+                            state.stage=ArrayForEachStage::CallbackResult;
+                            (state.callback.clone(),Value::Undefined,vec![acc,value,Value::Number(i as f64),state.receiver.clone()])
+                        }else{
+                            state.accumulator=Some(value);
+                            state.cursor+=1;
+                            state.stage=ArrayForEachStage::Visit;
+                            value=Value::Undefined;
+                            continue;
+                        }
+                    }else{
+                        if matches!(state.mode,ArrayPredicate::Find|ArrayPredicate::FindLast|ArrayPredicate::Filter){state.current=value.clone();}
+                        let args=vec![value,Value::Number(i as f64),state.receiver.clone()];
+                        state.stage=ArrayForEachStage::CallbackResult;
+                        (state.callback.clone(),state.this_arg.clone(),args)
+                    }
+                }
+                // FlattenIntoArray at depth 1: snapshot the returned array's
+                // length and visit only present elements, without recursing
+                // into nested arrays.
+                ArrayForEachStage::FlattenVisit=>{
+                    if state.flatten_index>=state.flatten_length{
+                        state.flatten_source=None;
+                        state.cursor+=1;
+                        state.stage=ArrayForEachStage::Visit;
+                        continue;
+                    }
+                    let src=state.flatten_source.clone().ok_or("missing flatMap source")?;
+                    let key=Value::String(state.flatten_index.to_string().into());
+                    if !self.vm_has_prop(src.clone(),key.clone())?{
+                        state.flatten_index+=1;continue;
+                    }
+                    state.stage=ArrayForEachStage::FlattenElement;
+                    match self.vm_get_prop_or_accessor(src,key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;}
+                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    }
+                }
+                ArrayForEachStage::FlattenElement=>{
+                    self.array_callback_create_data(state.output.as_ref().ok_or("missing flatMap result")?,state.fresh_output,state.output_pos,std::mem::replace(&mut value,Value::Undefined))?;
+                    state.output_pos+=1;
+                    state.flatten_index+=1;
+                    state.stage=ArrayForEachStage::FlattenVisit;
+                    continue;
+                }
+                ArrayForEachStage::CallbackResult=>{
+                    if state.mode.reduces(){
+                        state.accumulator=Some(value);
+                        state.cursor+=1;
+                        state.stage=ArrayForEachStage::Visit;
+                        value=Value::Undefined;
+                        continue;
+                    }
+                    let yes=crate::vm::helpers::to_boolean_heap(&self.heap,&value);
+                    match state.mode{
+                        ArrayPredicate::Map=>{
+                            if state.typed_callback{
+                                state.stage=ArrayForEachStage::TypedMapStore;continue;
+                            }
+                            self.array_callback_create_data(state.output.as_ref().ok_or("missing map result")?,state.fresh_output,state.cursor,std::mem::replace(&mut value,Value::Undefined))?;
+                        }
+                        ArrayPredicate::FlatMap=>{
+                            if self.vm_is_proxy(&value){
+                                return Err("TypeError: flatMap proxy IsArray requires canonical dispatch".into());
+                            }
+                            if let Value::Object(o)=&value{
+                                if crate::vm::helpers::is_array(&self.heap,*o){
+                                    state.flatten_length=self.heap.array_length(*o) as u64;
+                                    if state.flatten_length>(1<<22){return Err("RangeError: array operation exceeds allocation limit".into());}
+                                    state.flatten_index=0;
+                                    state.flatten_source=Some(std::mem::replace(&mut value,Value::Undefined));
+                                    state.stage=ArrayForEachStage::FlattenVisit;
+                                    continue;
+                                }
+                            }
+                            self.array_callback_create_data(state.output.as_ref().ok_or("missing flatMap result")?,state.fresh_output,state.output_pos,std::mem::replace(&mut value,Value::Undefined))?;
+                            state.output_pos+=1;
+                        }
+                        ArrayPredicate::Filter if yes=>{
+                            if state.typed_callback{
+                                state.concat_items.push(state.current.clone());
+                                state.current=Value::Undefined;state.cursor+=1;state.stage=ArrayForEachStage::Visit;continue;
+                            }
+                            self.array_callback_create_data(state.output.as_ref().ok_or("missing filter result")?,state.fresh_output,state.output_pos,state.current.clone())?;
+                            state.output_pos+=1;
+                        }
+                        ArrayPredicate::Some if yes=>return Ok(BuiltinOutcome::Direct(Value::Bool(true))),
+                        ArrayPredicate::Every if !yes=>return Ok(BuiltinOutcome::Direct(Value::Bool(false))),
+                        ArrayPredicate::Find|ArrayPredicate::FindLast if yes=>return Ok(BuiltinOutcome::Direct(state.current)),
+                        ArrayPredicate::FindIndex|ArrayPredicate::FindLastIndex if yes=>{
+                            let i=if state.mode.reverse(){state.length-1-state.cursor}else{state.cursor};
+                            return Ok(BuiltinOutcome::Direct(Value::Number(i as f64)));
+                        }
+                        _=>{}
+                    }
+                    state.current=Value::Undefined;
+                    state.cursor+=1;
+                    state.stage=ArrayForEachStage::Visit;
+                    continue;
+                }
+            };
+            self.frames.last_mut().ok_or("missing array caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
+            match self.call_function_value(module,callee,this_arg,args){
+                Ok(BuiltinOutcome::Direct(v))=>{
+                    let Some(CollectionCallback::ArrayForEach(next))=self.frames.last_mut().and_then(|f|f.pending_collection.pop()) else{
+                        return Err("missing array continuation".into());
+                    };
+                    state=next;value=v;
+                }
+                Ok(outcome)=>return Ok(outcome),
+                Err(e)=>return Err(e),
+            }
+        }
+    }
+
+    // Reference sparse_data_indices algorithm, conservatively restricted
+    // to ordinary shape chains with no indexed getters. The fresh result
+    // cannot alias any input, and no user callback can occur on this path.
+    fn concat_sparse_indices(&self,source:&Value,len:u64)->Result<Option<Vec<u64>>,String>{
+        let Value::Object(o)=source else{return Ok(None);};
+        let mut cur=Some(*o);
+        let mut keys=Vec::new();
+        for _ in 0..256{
+            let Some(r)=cur else{keys.sort_unstable();keys.dedup();return Ok(Some(keys));};
+            if self.vm_is_proxy(&Value::Object(r)){return Ok(None);}
+            let h=heap_get(&self.heap,r)?;
+            let sh=self.heap.get_shape(h.shape_id).ok_or("missing sparse source shape")?;
+            if !matches!(sh.name.as_str(),"Object"|"ObjectPrototype"|"Array"|"ArrayPrototype"){
+                return Ok(None);
+            }
+            let array=obj_flags(&self.heap,r)? & FLAG_ARRAY!=0;
+            if array{
+                // Large dense arrays stay on the ordinary bounded path.
+                if h.fields.len()>16384||crate::runtime::object::has_indexed_descriptors(h){return Ok(None);}
+                for (i,v) in h.fields.iter().enumerate(){
+                    if (i as u64)<len&&!matches!(v,Value::TdzSentinel){keys.push(i as u64);}
+                }
+            }
+            for k in &sh.field_names{
+                if let Some(k)=k.strip_prefix("«get»").or_else(||k.strip_prefix("«set»")){
+                    if crate::runtime::property_key::sparse_sequence_index(k,len).is_some(){return Ok(None);}
+                }
+                if let Some(i)=crate::runtime::property_key::sparse_sequence_index(k,len){keys.push(i);}
+            }
+            if let Some(entries)=self.heap.array_named(r){
+                for (k,d) in entries{
+                    if let Some(i)=crate::runtime::property_key::sparse_sequence_index(k,len){
+                        if d.accessor(){return Ok(None);}
+                        keys.push(i);
+                    }
+                }
+            }
+            if keys.len()>(1<<22){return Ok(None);}
+            cur=crate::vm::helpers::proto_of(h);
+        }
+        Ok(None)
+    }
+
+    fn array_callback_create_data(&mut self,out:&Value,fresh:bool,index:u64,value:Value)->Result<(),String>{
+        if index>(1<<22){return Err("RangeError: array operation exceeds allocation limit".into());}
+        self.array_create_data_unbounded(out,fresh,index,value)
+    }
+
+    fn array_create_data_unbounded(&mut self,out:&Value,fresh:bool,index:u64,value:Value)->Result<(),String>{
+        let Value::Object(o)=out else{return Err("TypeError: unsupported species object representation".into());};
+        // A default result cannot be exposed by a species constructor.
+        // CreateDataProperty ignores inherited setters. Preserve a dense
+        // prefix for small gaps without allocating an enormous sparse tail.
+        if fresh && index < MAX_ARRAY_LENGTH as u64 {
+            let i=index as usize;
+            let h=heap_get(&self.heap,*o)?;
+            let dense=h.fields.len();
+            let logical=self.heap.array_length(*o);
+            if self.heap.get_shape(h.shape_id).is_some_and(|s|s.name=="Array"&&s.field_names.is_empty())
+                && !crate::runtime::object::has_indexed_descriptors(h)
+                && self.heap.array_named(*o).is_none()
+                && i.saturating_sub(dense)<=16384 && i < (1<<22) {
+                let h=heap_get_mut(&mut self.heap,*o)?;
+                if i>=dense{
+                    h.fields.try_reserve(i+1-dense).map_err(|_|"RangeError: array allocation failed".to_string())?;
+                    h.fields.resize(i+1,Value::TdzSentinel);
+                }
+                h.fields[i]=value;
+                self.heap.set_array_logical_length(*o,logical.max(i+1));
+                return Ok(());
+            }
+        }
+        let d=crate::runtime::object::PropertyDesc{value:Some(value),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default()};
+        match self.vm_apply_normalized_descriptor(*o,&index.to_string(),&d)?{
+            Some(true)=>Ok(()),
+            Some(false)=>Err("TypeError: cannot create array result property".into()),
+            None=>Err("TypeError: species result needs exotic DefineOwnProperty dispatch".into()),
+        }
+    }
+
+    /// The shared "Array" shape (created once, cached on the interpreter).
+    pub fn array_shape(&mut self) -> u32 {
+        if let Some(id) = self.array_shape_id {
+            return id;
+        }
+        let id = self.heap.create_shape(
+            "Array".into(),
+            vec![],
+            vec![],
+            FLAG_ARRAY,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        self.array_shape_id = Some(id);
+        id
+    }
+
+    /// `new_array rd, rlen`: Array with `len` holes. RangeError if the length
+    /// is negative or exceeds 2^32-1. Alloc: yes (safepoint).
+    pub fn vm_new_array(&mut self, len: i64) -> Result<Value, String> {
+        if len < 0 || len > MAX_ARRAY_LENGTH {
+            return Err(format!("RangeError: invalid array length {len}"));
+        }
+        let shape = self.array_shape();
+        let dense=if len>16384{0}else{len as usize};
+        let obj = self.heap.try_allocate(shape,dense)?;
+        self.heap.set_array_logical_length(obj,len as usize);
+        // Set prototype to Array.prototype
+        let home=self.vm_current_guest_realm();
+        let proto=if home==0 {self.builtin_proto_for("Array")}
+            else {self.vm_realm_prototype(home,"Array")?};
+        crate::vm::helpers::set_proto_link(crate::vm::helpers::heap_get_mut(&mut self.heap, obj)?, Some(proto));
+        Ok(Value::Object(obj))
+    }
+
+    /// `new_array_holes rd, rlen`: like `new_array`, but every slot is a
+    /// HOLE (the internal hole marker — `Value::TdzSentinel`, which never
+    /// appears in a legitimate array element because every lexical read is
+    /// CheckTDZ-guarded before it can be stored). Reads of a hole yield
+    /// `undefined`, `i in a` is false, for-in/Object.keys skip it.
+    pub fn vm_new_array_holes(&mut self, len: i64) -> Result<Value, String> {
+        if len < 0 || len > MAX_ARRAY_LENGTH {
+            return Err(format!("RangeError: invalid array length {len}"));
+        }
+        let shape = self.array_shape();
+        let dense=if len>16384{0}else{len as usize};
+        let home=self.vm_current_guest_realm();
+        let proto=if home==0 {self.builtin_proto_for("Array")}
+            else {self.vm_realm_prototype(home,"Array")?};
+        let obj = self.heap.try_allocate(shape,dense)?;
+        self.heap.set_array_logical_length(obj,len as usize);
+        {
+            let h = heap_get_mut(&mut self.heap, obj)?;
+            crate::vm::helpers::set_proto_link(h, Some(proto));
+            for f in h.fields.iter_mut() {
+                *f = Value::TdzSentinel;
+            }
+        }
+        Ok(Value::Object(obj))
+    }
+
+    /// `get_elem rd, ra, ri`: element read. Arrays: in-range index → element;
+    /// hole/OOB → undefined (prototype lookup happens in vm_get_prop for
+    /// named keys). Non-array objects fall back to property semantics.
+    // Only absent own dense elements need a prototype lookup.
+    /// True when `key` does NOT name an own element slot: a canonical index
+    /// beyond the dense store, or a stored hole. Called by the interpreter on
+    /// every computed element access, so keep it a single flag-free probe.
+    #[inline]
+    pub(crate) fn vm_array_index_miss(&self,o:ObjectRef,key:&Value)->bool{
+        let index=match key{
+            Value::Int(i) if *i>=0=>Some(*i as usize),
+            _=>crate::vm::helpers::prop_key(key).ok().and_then(|k|
+                crate::runtime::property_key::canonical_index(&crate::vm::helpers::prop_key_name(&k))),
+        };
+        let Some(i)=index else{return false;};
+        self.heap.get(o).fields.get(i).is_none_or(|v|matches!(v,Value::TdzSentinel))
+    }
+
+    pub fn vm_get_elem(&mut self, arr: Value, idx: Value) -> Result<Value, String> {
+        match (&arr, &idx) {
+            (Value::Object(o), Value::Int(i)) => {
+                let o = *o;
+                let i = *i;
+                // Per-shape element-kind facts, read once: FLAG_ARRAY lives on
+                // the interned (immutable) shape, while the object's own flag
+                // word carries the logical-length override and the indexed
+                // descriptor sidecar. One heap resolution therefore answers
+                // every guard this access needs — the previous three separate
+                // lookups (shape flags, length override, object header) are gone.
+                let h = heap_get(&self.heap, o)?;
+                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                if shape_flags & FLAG_ARRAY != 0 && i >= 0 {
+                    let index = i as usize;
+                    // A descriptor-carrying array needs the observable checks
+                    // below; a sparse one must consult the length override.
+                    // Reading both facts here ends the header borrow before any
+                    // &mut self call (getter continuations run guest code).
+                    let desc = crate::runtime::object::has_indexed_descriptors(h);
+                    let slot = h.fields.get(index).cloned();
+                    if h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE == 0 && !desc {
+                        // PACKED: no logical length override and no indexed
+                        // descriptors. One bounds check and one clone, with no
+                        // branch beyond the hole test: a hole and an
+                        // out-of-range index both read as undefined.
+                        return Ok(match slot {
+                            Some(Value::TdzSentinel) | None => Value::Undefined,
+                            Some(f) => f,
+                        });
+                    }
+                    if self.heap.array_length_override(o).is_some() {
+                        return self.vm_get_prop(arr, idx);
+                    }
+                    if desc {
+                        if let Some(pair) = self.heap.indexed_accessor(o, index) {
+                            return if matches!(pair.get, Value::Undefined) { Ok(Value::Undefined) }
+                                else { Err("TypeError: indexed getter requires callback dispatch".into()) };
+                        }
+                    }
+                    return Ok(match slot {
+                        Some(Value::TdzSentinel) | None => Value::Undefined,
+                        Some(f) => f,
+                    });
+                }
+                // Ordinary arrays have no TypedArray capability: the interned
+                // shape is already in hand (`h.shape_id`), so one borrowed name
+                // lookup answers the typed-array question without a String
+                // clone on every dense indexed access.
+                let ta = i >= 0
+                    && self
+                        .heap
+                        .get_shape(h.shape_id)
+                        .is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
+                if ta {
+                    // TypedArray receiver: a canonical view takes the Tier-0
+                    // element reader (one header fetch, one shape fetch, one
+                    // bounded buffer read — same bound check and same decode
+                    // primitive as `ta_get_elem`); anything else declines and
+                    // keeps the canonical reader byte for byte.
+                    if ta_view_is_plain(h) {
+                        return self.ta_fast_get(o, i as usize);
+                    }
+                    return self.ta_get_elem(o, i as usize);
+                }
+                self.vm_get_prop(arr, idx)
+            }
+            (Value::Object(_), _) => self.vm_get_prop(arr, idx),
+            (Value::BuiltinMethod{..}|Value::Closure{..},_)=>self.vm_get_prop(arr,idx),
+            (Value::Null | Value::Undefined, _) => Err(format!(
+                "TypeError: get_elem of {arr:?}"
+            )),
+            _ => Err(format!("TypeError: get_elem of {arr:?}: not an object")),
+        }
+    }
+
+    /// `set_elem ra, ri, rv`: element write; may grow (alloc). Negative or
+    /// non-integer indices degrade to named-property writes.
+    pub fn vm_set_elem(&mut self, arr: Value, idx: Value, val: Value) -> Result<(), String> {
+        match (&arr, &idx) {
+            (Value::Object(o), Value::Int(i)) => {
+                let o = *o;
+                let i = *i;
+                // One heap resolution: the shape flags answer "ordinary
+                // Array?" and "TypedArray view?" from the same interned
+                // shape. `ta_make_view` allocates its shapes with flags 0
+                // and `array_shape` with FLAG_ARRAY, so the two families are
+                // disjoint — the previous code cloned the shape name into a
+                // fresh String on EVERY element write just to test for the
+                // TypedArray family. That allocation now happens only on the
+                // (uncommon) non-Array branch that actually needs the name.
+                let h = heap_get(&self.heap, o)?;
+                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                if i >= 0 {
+                    if shape_flags & FLAG_ARRAY != 0 {
+                        return vm_set_elem_index(self, o, i as i64, val).map(|_| ());
+                    }
+                    // Ordinary arrays have no TypedArray capability: the interned shape is
+                    // already in hand (`h.shape_id`), so one borrowed name
+                    // lookup answers the typed-array question without a String
+                    // clone on every element write.
+                    let ta = self
+                        .heap
+                        .get_shape(h.shape_id)
+                        .is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
+                    if ta {
+                        // TypedArray indexed write (with per-type clamping).
+                        // A canonical view takes the Tier-0 element writer,
+                        // which follows the same ES IntegerIndexedElementSet
+                        // order — observable ToNumber/ToBigInt conversion
+                        // first, then the view re-resolved, then the write.
+                        // Anything else declines to the canonical writer.
+                        if ta_view_is_plain(h) {
+                            return self.ta_fast_set(o, i as usize, val);
+                        }
+                        let sn = crate::vm::helpers::shape_name_of(&self.heap, o)
+                            .unwrap_or_default();
+                        return self.ta_set_elem(&sn, o, i as usize, val);
+                    }
+                }
+                self.vm_set_prop(arr, idx, val).map(|_| ())
+            }
+            (Value::Object(_), _) => self.vm_set_prop(arr, idx, val).map(|_| ()),
+            // A computed write to a native/bound/closure function is still
+            // [[Set]], not an indexed-array store. Preserve canonical native
+            // function descriptors (including Temporal and RegExp statics).
+            (Value::BuiltinMethod{..}|Value::Closure{..},_)=>
+                self.vm_set_prop(arr,idx,val).map(|_|()),
+            (Value::Null | Value::Undefined, _) => Err(format!(
+                "TypeError: set_elem of {arr:?}"
+            )),
+            _ => Err(format!("TypeError: set_elem of {arr:?}: not an object")),
+        }
+    }
+
+    /// `array_length rd, ra`: the length (fields.len(), zero-extended).
+    pub fn vm_array_length(&mut self, arr: Value) -> Result<Value, String> {
+        match &arr {
+            Value::Object(o) => {
+                let o = *o;
+                // ONE object resolution. `Heap::array_length` resolves the
+                // object twice — once for the ARRAY_LENGTH_OVERRIDE bit and
+                // once for the dense prefix length — and `Heap::object_at` is
+                // a two-level indirection (slot enum → handle → native slot).
+                // The bit is the authoritative "logical length differs from
+                // the dense prefix" signal (`set_array_logical_length` /
+                // `clear_array_logical_length` maintain bit and sidecar
+                // together), so a clear bit proves the dense length with the
+                // header already in hand. A set bit still defers to the
+                // canonical reader, which also covers a stale bit.
+                let h = heap_get(&self.heap, o)?;
+                let len = if h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE == 0 {
+                    h.fields.len()
+                } else {
+                    self.heap.array_length(o)
+                };
+                Ok(crate::vm::helpers::int_or_float(len as i64))
+            }
+            Value::String(s) => Ok(Value::Int(s.encode_utf16().count() as i32)),
+            Value::Null | Value::Undefined => {
+                Err(format!("TypeError: array_length of {arr:?}"))
+            }
+            _ => Err(format!("TypeError: array_length of {arr:?}: not an object")),
+        }
+    }
+
+    /// `array_push rd, ra, rv`: append; rd = new length. Alloc: yes.
+    pub fn vm_array_push(&mut self, arr: Value, val: Value) -> Result<Value, String> {
+        match &arr {
+            Value::Object(o) => {
+                let o = *o;
+                // ONE object header serves the array-kind guard, the length
+                // override probe, the indexed-descriptor test and the
+                // extensibility test. The old shape resolved each of them with
+                // its own arena lookup (three extra reads per push).
+                let h = heap_get(&self.heap, o)?;
+                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                if shape_flags & FLAG_ARRAY == 0 {
+                    return Err("TypeError: array_push of non-array object".into());
+                }
+                // The override bit is read off the header already in hand
+                // instead of re-resolving the object through
+                // `array_length_override` (a second `object_at` indirection
+                // per push). A set bit only ever sends the push down the
+                // canonical path below, which re-reads the real value.
+                let has_override = h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0;
+                let desc = crate::runtime::object::has_indexed_descriptors(h);
+                let extensible = crate::runtime::object::is_extensible(h);
+                if !has_override && !desc && extensible {
+                    let h = heap_get_mut(&mut self.heap, o)?;
+                    h.fields.push(val);
+                    return Ok(Value::Int(h.fields.len() as i32));
+                }
+                if !self.array_length_writable(o) {return Err("TypeError: read-only array length".into());}
+                let n=self.heap.array_length(o);
+                if n>=MAX_ARRAY_LENGTH as usize{return Err("RangeError: invalid array length".into());}
+                if !vm_set_elem_index(self,o,n as i64,val)?{return Err("TypeError: array push rejected".into());}
+                return Ok(crate::vm::helpers::int_or_float(self.heap.array_length(o) as i64));
+            }
+            Value::Null | Value::Undefined => {
+                Err(format!("TypeError: array_push of {arr:?}"))
+            }
+            _ => Err(format!("TypeError: array_push of {arr:?}: not an object")),
+        }
+    }
+
+    /// `Array.prototype.push(...items)` — appends items to the array.
+    /// Guard recipe: GuardArrayKind → GuardWritableLength → GrowIfNeeded → StoreElements → UpdateLength.
+
+    // Generic four Array mutators. Only non-array receivers come here:
+    // preserve all existing dense-array fast paths without modification.
+    // Observable property reads/writes use the canonical VM descriptors;
+    // guest getters and setters fail closed until resumable support lands.
+    // Existing entry remains for internal callers. Observable generic
+    // length-getter/ToPrimitive uses the resumable entry in ops_async.rs.
+    pub(crate) fn vm_array_generic_mutation(
+        &mut self,method:&str,receiver:Value,args:&[Value]
+    )->Result<Value,String>{
+        self.vm_array_generic_mutation_impl(method,receiver,args,None)
+    }
+
+    pub(crate) fn vm_array_generic_mutation_preconverted(
+        &mut self,method:&str,receiver:Value,args:&[Value],length:Value
+    )->Result<Value,String>{
+        self.vm_array_generic_mutation_impl(method,receiver,args,Some(length))
+    }
+
+    fn vm_array_generic_mutation_impl(
+        &mut self,method:&str,receiver:Value,args:&[Value],
+        preconverted_length:Option<Value>
+    )->Result<Value,String>{
+        use crate::vm::ops_classes::{PropOutcome,SetOutcome};
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Cannot convert nullish Array receiver".into());
+        }
+        let obj=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+            receiver
+        }else{self.vm_wrap_primitive(receiver)?};
+        if self.vm_is_proxy(&obj){
+            return Err("VM continuation required for array mutation proxy".into());
+        }
+        fn get(vm:&mut Interpreter,obj:&Value,key:Value)->Result<Value,String>{
+            match vm.vm_get_prop_or_accessor(obj.clone(),key)?{
+                PropOutcome::Value(v)=>Ok(v),
+                PropOutcome::Getter(..)=>Err("VM continuation required for array mutation getter".into()),
+            }
+        }
+        fn set(vm:&mut Interpreter,obj:&Value,key:Value,val:Value)->Result<(),String>{
+            // Set(O,P,V,true) throws for a getter-only own/inherited
+            // descriptor. The ordinary sloppy-mode VM adapter reports that
+            // ignored [[Set]] as Done(true), so check the chain explicitly.
+            if let Value::Object(o)=obj{
+                let key_name=match &key{
+                    Value::String(s)=>s.clone(),
+                    Value::Int(n)=>n.to_string().into(),
+                    _=>String::new().into(),
+                };
+                if !key_name.is_empty(){
+                    let mut cur=Some(*o);
+                    for _ in 0..256{
+                        let Some(c)=cur else{break};
+                        let h=heap_get(&vm.heap,c)?;
+                        let shape=vm.heap.get_shape(h.shape_id).ok_or("missing mutation shape")?;
+                        let get=shape.field_names.iter().any(|n|crate::vm::ops_classes::slot_matches(
+                            n,crate::vm::ops_classes::GETTER_PREFIX,&key_name));
+                        let setter=shape.field_names.iter().any(|n|crate::vm::ops_classes::slot_matches(
+                            n,crate::vm::ops_classes::SETTER_PREFIX,&key_name));
+                        if get&&!setter{return Err("TypeError: cannot write getter-only Array property".into());}
+                        if setter||shape.field_names.iter().any(|n|n==&key_name){break;}
+                        cur=crate::vm::helpers::proto_of(h);
+                    }
+                }
+            }
+            match vm.vm_set_prop_or_accessor(obj.clone(),key,val)?{
+                SetOutcome::Done(true)=>Ok(()),
+                SetOutcome::Done(false)=>Err("TypeError: array mutation write rejected".into()),
+                SetOutcome::Setter(..)=>Err("VM continuation required for array mutation setter".into()),
+            }
+        }
+        fn del(vm:&mut Interpreter,obj:&Value,key:Value)->Result<(),String>{
+            if vm.vm_del_prop(obj.clone(),key)?{Ok(())}
+            else{Err("TypeError: array mutation delete rejected".into())}
+        }
+        fn idx(i:u64)->Value{Value::String(i.to_string().into())}
+        fn count(i:u64)->Value{Value::Number(i as f64)}
+        // The VM callback path already did Get(O,"length") and
+        // ToPrimitive(Number), with original object/args GC-rooted.
+        // Do not rerun an observable getter or valueOf.
+        let length=match preconverted_length{
+            Some(v)=>v,
+            None=>get(self,&obj,Value::String("length".into()))?,
+        };
+        if crate::vm::helpers::bigint_digits(&self.heap,&length).is_some(){
+            return Err("TypeError: BigInt array length".into());
+        }
+        let raw=crate::runtime::coercion::primitive_to_number(&length)
+            .ok_or("VM continuation required for array length coercion")??;
+        const MAX:u64=9_007_199_254_740_991;
+        let len=if raw.is_nan()||raw<=0.0{0}else{raw.trunc().min(MAX as f64) as u64};
+        match method{
+            "Array.push"=>{
+                if args.len() as u64>MAX-len{return Err("TypeError: push exceeds MAX_SAFE_INTEGER".into());}
+                for (j,v) in args.iter().enumerate(){set(self,&obj,idx(len+j as u64),v.clone())?;}
+                let n=len+args.len() as u64;
+                set(self,&obj,Value::String("length".into()),count(n))?;
+                Ok(count(n))
+            },
+            "Array.pop"=>{
+                if len==0{
+                    set(self,&obj,Value::String("length".into()),count(0))?;
+                    return Ok(Value::Undefined);
+                }
+                let v=get(self,&obj,idx(len-1))?;
+                del(self,&obj,idx(len-1))?;
+                set(self,&obj,Value::String("length".into()),count(len-1))?;
+                Ok(v)
+            },
+            "Array.shift"=>{
+                if len==0{
+                    set(self,&obj,Value::String("length".into()),count(0))?;
+                    return Ok(Value::Undefined);
+                }
+                if len>1_048_576{return Err("VM continuation required for large shift".into());}
+                let result=get(self,&obj,idx(0))?;
+                for k in 1..len{
+                    let source=idx(k);
+                    if self.vm_has_prop(obj.clone(),source.clone())?{
+                        let v=get(self,&obj,source)?;
+                        set(self,&obj,idx(k-1),v)?;
+                    }else{del(self,&obj,idx(k-1))?;}
+                }
+                del(self,&obj,idx(len-1))?;
+                set(self,&obj,Value::String("length".into()),count(len-1))?;
+                Ok(result)
+            },
+            "Array.unshift"=>{
+                if args.len() as u64>MAX-len{return Err("TypeError: unshift exceeds MAX_SAFE_INTEGER".into());}
+                let add=args.len() as u64;
+                if add>0{
+                    if len>1_048_576{return Err("VM continuation required for large unshift".into());}
+                    for k in (1..=len).rev(){
+                        let source=idx(k-1);
+                        let destination=idx(k+add-1);
+                        if self.vm_has_prop(obj.clone(),source.clone())?{
+                            let v=get(self,&obj,source)?;
+                            set(self,&obj,destination,v)?;
+                        }else{del(self,&obj,destination)?;}
+                    }
+                    for (j,v) in args.iter().enumerate(){set(self,&obj,idx(j as u64),v.clone())?;}
+                }
+                let n=len+add;
+                set(self,&obj,Value::String("length".into()),count(n))?;
+                Ok(count(n))
+            },
+            _=>Err("InternalError: unknown generic mutation".into()),
+        }
+    }
+
+    pub fn vm_array_push_multi(&mut self, arr: Value, items: Vec<Value>) -> Result<Value, String> {
+        match &arr {
+            Value::Object(o) => {
+                let o = *o;
+                // Same single-resolution guard set as vm_array_push.
+                let h = heap_get(&self.heap, o)?;
+                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                if shape_flags & FLAG_ARRAY == 0 {
+                    return Err("TypeError: Array.prototype.push on non-array".into());
+                }
+                let has_override = h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0;
+                let desc = crate::runtime::object::has_indexed_descriptors(h);
+                let extensible = crate::runtime::object::is_extensible(h);
+                if has_override || desc || !extensible {
+                    if !self.array_length_writable(o) {return Err("TypeError: read-only array length".into());}
+                    for item in items {
+                        let n=self.heap.array_length(o);
+                        if n>=MAX_ARRAY_LENGTH as usize{return Err("RangeError: invalid array length".into());}
+                        if !vm_set_elem_index(self,o,n as i64,item)?{return Err("TypeError: array push rejected".into());}
+                    }
+                    return Ok(crate::vm::helpers::int_or_float(self.heap.array_length(o) as i64));
+                }
+                let h = heap_get_mut(&mut self.heap, o)?;
+                let new_len=h.fields.len().checked_add(items.len())
+                    .filter(|len|*len<=MAX_ARRAY_LENGTH as usize)
+                    .ok_or("RangeError: invalid array length")?;
+                h.fields.try_reserve(items.len())
+                    .map_err(|_|"RangeError: array allocation failed".to_string())?;
+                h.fields.extend(items);
+                Ok(crate::vm::helpers::int_or_float(new_len as i64))
+            }
+            Value::Null | Value::Undefined => Err(format!("TypeError: Array.prototype.push on {arr:?}")),
+            _ => Err(format!("TypeError: Array.prototype.push on {arr:?}: not an object")),
+        }
+    }
+
+    /// `Array.prototype.pop()` — removes and returns the last element.
+    /// Guard recipe: GuardArrayKind → CheckLength → LoadElement → UpdateLength.
+    pub fn vm_array_pop(&mut self, arr: Value) -> Result<Value, String> {
+        match &arr {
+            Value::Object(o) => {
+                let o = *o;
+                // One object header serves the array-kind guard, the length
+                // override probe, the indexed-descriptor test and the
+                // extensibility test (previously four arena lookups).
+                let h = heap_get(&self.heap, o)?;
+                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                if shape_flags & FLAG_ARRAY == 0 {
+                    return Err("TypeError: Array.prototype.pop on non-array".into());
+                }
+                let has_override = h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0;
+                let desc = crate::runtime::object::has_indexed_descriptors(h);
+                let extensible = crate::runtime::object::is_extensible(h);
+                if !has_override && !desc && extensible {
+                    let h = heap_get_mut(&mut self.heap, o)?;
+                    if h.fields.is_empty() {
+                        return Ok(Value::Undefined);
+                    }
+                    let val = h.fields.pop().unwrap();
+                    return Ok(if matches!(val, Value::TdzSentinel) { Value::Undefined } else { val });
+                }
+                let override_len = if has_override { self.heap.array_length_override(o) } else { None };
+                if let Some(n) = override_len {
+                    if n==0 {return Ok(Value::Undefined);}
+                    let key=Value::String((n-1).to_string().into());
+                    let v=self.vm_get_prop(Value::Object(o),key.clone())?;
+                    if !self.vm_del_prop(Value::Object(o),key)?{return Err("TypeError: array pop deletion rejected".into());}
+                    if !self.array_length_writable(o){return Err("TypeError: read-only array length".into());}
+                    let dense=heap_get(&self.heap,o)?.fields.len();
+                    if n-1<dense{heap_get_mut(&mut self.heap,o)?.fields.truncate(n-1);}
+                    self.heap.set_array_logical_length(o,n-1);
+                    return Ok(v);
+                }
+                if crate::runtime::object::has_indexed_descriptors(heap_get(&self.heap,o)?) || !crate::runtime::object::is_extensible(heap_get(&self.heap,o)?) {
+                    let n=heap_get(&self.heap,o)?.fields.len();
+                    if n>0 {
+                        if self.heap.indexed_accessor(o,n-1).is_some(){
+                            return Err("TypeError: indexed pop getter continuation required".into());
+                        }
+                        let k=(o.0,(n-1).to_string());
+                        if self.property_attrs.get(&k).is_some_and(|a|!a.2){return Err("TypeError: array pop deletion rejected".into());}
+                        let v=heap_get(&self.heap,o)?.fields[n-1].clone();
+                        self.property_attrs.remove(&k);
+                        if !self.array_length_writable(o){
+                            heap_get_mut(&mut self.heap,o)?.fields[n-1]=Value::TdzSentinel;
+                            return Err("TypeError: read-only array length".into());
+                        }
+                        heap_get_mut(&mut self.heap,o)?.fields.pop();
+                        return Ok(if matches!(v,Value::TdzSentinel){Value::Undefined}else{v});
+                    }
+                    if !self.array_length_writable(o){return Err("TypeError: read-only array length".into());}
+                    return Ok(Value::Undefined);
+                }
+                let h = heap_get_mut(&mut self.heap, o)?;
+                if h.fields.is_empty() {
+                    return Ok(Value::Undefined);
+                }
+                let val = h.fields.pop().unwrap();
+                Ok(if matches!(val, Value::TdzSentinel) { Value::Undefined } else { val })
+            }
+            Value::Null | Value::Undefined => Err(format!("TypeError: Array.prototype.pop on {arr:?}")),
+            _ => Err(format!("TypeError: Array.prototype.pop on {arr:?}: not an object")),
+        }
+    }
+
+    /// `Array.prototype.shift()` — removes and returns the first element.
+    /// Guard recipe: GuardArrayKind → CheckLength → LoadElement → ShiftElements → UpdateLength.
+    pub fn vm_array_shift(&mut self, arr: Value) -> Result<Value, String> {
+        match &arr {
+            Value::Object(o) => {
+                let o = *o;
+                // Single-resolution guard set: array kind, length override,
+                // indexed descriptors, extensibility.
+                let h = heap_get(&self.heap, o)?;
+                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                if shape_flags & FLAG_ARRAY == 0 {
+                    return Err("TypeError: Array.prototype.shift on non-array".into());
+                }
+                let override_len = self.heap.array_length_override(o);
+                let desc = crate::runtime::object::has_indexed_descriptors(h);
+                let extensible = crate::runtime::object::is_extensible(h);
+                if override_len.is_some() || desc || !extensible {
+                    return Err("TypeError: descriptor-aware array mutation continuation required".into());
+                }
+                let h = heap_get_mut(&mut self.heap, o)?;
+                if h.fields.is_empty() {
+                    return Ok(Value::Undefined);
+                }
+                let val = h.fields.remove(0);
+                if matches!(val, Value::TdzSentinel) {
+                    return Ok(Value::Undefined); // hole
+                }
+                Ok(val)
+            }
+            Value::Null | Value::Undefined => Err(format!("TypeError: Array.prototype.shift on {arr:?}")),
+            _ => Err(format!("TypeError: Array.prototype.shift on {arr:?}: not an object")),
+        }
+    }
+
+    /// `Array.prototype.unshift(...items)` — prepends items to the array.
+    /// Guard recipe: GuardArrayKind → GrowIfNeeded → ShiftElements → StoreElements → UpdateLength.
+    pub fn vm_array_unshift(&mut self, arr: Value, items: Vec<Value>) -> Result<Value, String> {
+        match &arr {
+            Value::Object(o) => {
+                let o = *o;
+                // Single-resolution guard set (see vm_array_shift).
+                let h = heap_get(&self.heap, o)?;
+                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                if shape_flags & FLAG_ARRAY == 0 {
+                    return Err("TypeError: Array.prototype.unshift on non-array".into());
+                }
+                let override_len = self.heap.array_length_override(o);
+                let desc = crate::runtime::object::has_indexed_descriptors(h);
+                let extensible = crate::runtime::object::is_extensible(h);
+                if override_len.is_some() || desc || !extensible {
+                    return Err("TypeError: descriptor-aware array mutation continuation required".into());
+                }
+                if !self.array_length_writable(o){return Err("TypeError: read-only array length".into());}
+                let h = heap_get_mut(&mut self.heap, o)?;
+                // Shift the tail once, preserving argument order.
+                h.fields.splice(0..0, items);
+                Ok(Value::Int(h.fields.len() as i32))
+            }
+            Value::Null | Value::Undefined => Err(format!("TypeError: Array.prototype.unshift on {arr:?}")),
+            _ => Err(format!("TypeError: Array.prototype.unshift on {arr:?}: not an object")),
+        }
+    }
+
+    /// Guarded ordinary-array splice fast path. All effectful/exotic
+    /// cases must use a future descriptor-aware guest continuation.
+    pub(crate) fn vm_array_splice_dense(&mut self,arr:Value,args:Vec<Value>)->Result<Value,String>{
+        use crate::vm::ops_classes::PropOutcome;
+        let Value::Object(o)=arr.clone() else{return Err("Array.splice generic receiver requires continuation (clean refusal)".into());};
+        let proto=self.builtin_proto_for("Array");
+        let h=heap_get(&self.heap,o)?;
+        let shape=self.heap.get_shape(h.shape_id).ok_or("Array.splice missing shape")?;
+        if shape.name!="Array"||!shape.field_names.is_empty()||crate::vm::helpers::proto_of(h)!=Some(proto)
+            ||self.heap.array_length_override(o).is_some()||crate::runtime::object::has_indexed_descriptors(h)
+            ||self.heap.array_named(o).is_some()||!crate::runtime::object::is_extensible(h)
+            ||h.fields.iter().any(|v|matches!(v,Value::TdzSentinel))
+            ||self.property_attrs.keys().any(|(id,_)|*id==o.0){
+            return Err("Array.splice descriptor-aware path required (clean refusal)".into());
+        }
+        let len=h.fields.len();
+        // Reject indexed prototype properties before the dense movement;
+        // holes and growth can otherwise invoke observable inherited access.
+        let mut cur=Some(proto);let mut hops=0;
+        while let Some(p)=cur{
+            hops+=1;if hops>256{return Err("Array.splice prototype chain requires continuation".into());}
+            let h=heap_get(&self.heap,p)?;let sh=self.heap.get_shape(h.shape_id).ok_or("Array.splice prototype shape")?;
+            if !matches!(sh.name.as_str(),"ArrayPrototype"|"Object"|"ObjectPrototype")
+                ||crate::runtime::object::has_indexed_descriptors(h)
+                ||sh.field_names.iter().any(|k|crate::runtime::property_key::canonical_index(k.trim_start_matches("«get»").trim_start_matches("«set»")).is_some())
+                ||self.heap.array_named(p).is_some_and(|entries|entries.iter().any(|(k,_)|crate::runtime::property_key::canonical_index(k).is_some())){
+                return Err("Array.splice indexed prototype requires continuation (clean refusal)".into());
+            }
+            cur=crate::vm::helpers::proto_of(h);
+        }
+        let number=|v:&Value|->Result<f64,String>{
+            if crate::vm::helpers::bigint_digits(&self.heap,v).is_some(){return Err("TypeError: BigInt splice argument".into());}
+            if let Value::Utf16String(u)=v{return Ok(String::from_utf16(u).ok().map(|s|crate::runtime::number::string_to_number(&s)).unwrap_or(f64::NAN));}
+            crate::runtime::coercion::primitive_to_number(v).ok_or("Array.splice effectful argument requires continuation (clean refusal)")?
+        };
+        let raw=args.first().map(&number).transpose()?.unwrap_or(0.0);
+        let raw=if raw.is_nan(){0.0}else{raw.trunc()};
+        let start=if raw<0.0{(len as f64+raw).max(0.0)}else{raw.min(len as f64)} as usize;
+        let count=if args.len()>1{number(&args[1])?}else{0.0};
+        let delete=crate::runtime::collections::splice_delete_count(len,start,args.len(),count);
+        let insert=args.len().saturating_sub(2);
+        let total=(len-delete).checked_add(insert).filter(|n|*n<=MAX_ARRAY_LENGTH as usize).ok_or("RangeError: invalid array length")?;
+        let ctor=match self.vm_get_prop_or_accessor(arr,Value::String("constructor".into()))?{
+            PropOutcome::Value(v)=>v,_=>return Err("Array.splice constructor getter requires continuation (clean refusal)".into()),
+        };
+        if !matches!(&ctor,Value::Undefined) && !matches!(&ctor,Value::BuiltinMethod{method,..} if method=="Array"){
+            return Err("Array.splice custom species requires continuation (clean refusal)".into());
+        }
+        if !matches!(ctor,Value::Undefined){
+            let species=Value::Symbol(crate::runtime::symbol::well_known_symbol("species").unwrap());
+            match self.vm_get_prop_or_accessor(ctor,species)?{
+                PropOutcome::Value(Value::Undefined|Value::Null)=>{},
+                PropOutcome::Value(Value::BuiltinMethod{method,..}) if method=="Array"=>{},
+                _=>return Err("Array.splice custom species requires continuation (clean refusal)".into()),
+            }
+        }
+        let removed=heap_get(&self.heap,o)?.fields[start..start+delete].to_vec();
+        let result=self.vm_array_from_values(removed)?;
+        let h=heap_get_mut(&mut self.heap,o)?;
+        h.fields.try_reserve(total.saturating_sub(len)).map_err(|_|"RangeError: splice allocation failed")?;
+        h.fields.splice(start..start+delete,args.into_iter().skip(2));
+        self.heap.set_array_logical_length(o,total);
+        Ok(result)
+    }
+
+    /// `Array.prototype.slice(start, end)` — returns a shallow copy of a portion.
+    /// Guard recipe: GuardArrayKind → BoundsCheck → CopyElements.
+    pub fn vm_array_slice(&mut self, arr: Value, start: Value, end: Value) -> Result<Value, String> {
+        use crate::vm::ops_classes::PropOutcome;
+        let units=arr.string_units();
+        if let Some(u)=units{
+            let a=crate::vm::helpers::to_number(&start)? as i64;
+            let b=if matches!(end,Value::Undefined){u.len() as i64}else{crate::vm::helpers::to_number(&end)? as i64};
+            let range=crate::runtime::string::slice_range(u.len(),a,b,crate::runtime::string::SliceKind::Slice);
+            let values=u[range].iter().map(|&c|Value::from_utf16_units(vec![c])).collect();
+            return self.vm_array_from_values(values);
+        }
+        match &arr {
+            Value::Object(o) => {
+                let o = *o;
+                if obj_flags(&self.heap, o)? & FLAG_ARRAY == 0 {
+                    // ArraySpeciesCreate is ordinary ArrayCreate for a
+                    // non-array receiver. Restrict this migration to ordinary
+                    // objects until proxy/typed-array callbacks are available.
+                    let shape=crate::vm::helpers::shape_name_of(&self.heap,o).unwrap_or_default();
+                    let plain_proto=self.object_prototype();
+                    let proto=crate::vm::helpers::proto_of(heap_get(&self.heap,o)?);
+                    let ordinary=shape=="Object" || ((shape.starts_with("shape+") || shape.starts_with("shape-"))
+                        && (proto==Some(plain_proto) || proto.is_none()));
+                    if !ordinary{
+                        return Err("Array.slice exotic receiver requires continuation".into());
+                    }
+                    let len=match self.vm_get_prop_or_accessor(arr.clone(),Value::String("length".into()))?{
+                        PropOutcome::Value(v)=>crate::vm::helpers::to_number(&v)?,
+                        PropOutcome::Getter(..)=>return Err("Array.slice length getter requires continuation".into()),
+                    };
+                    let len=if len.is_nan()||len<=0. {0}else{len.trunc().min(9007199254740991.) as usize};
+                    let a=crate::vm::helpers::to_number(&start)? as i64;
+                    let b=if matches!(end,Value::Undefined){len as i64}else{crate::vm::helpers::to_number(&end)? as i64};
+                    let range=crate::runtime::string::slice_range(len,a,b,crate::runtime::string::SliceKind::Slice);
+                    if range.len()>16_777_216{return Err("RangeError: Array.slice allocation limit".into());}
+                    let mut values=Vec::with_capacity(range.len());
+                    for i in range{
+                        let key=Value::String(i.to_string().into());
+                        let v=if self.vm_has_prop(arr.clone(),key.clone())?{
+                            match self.vm_get_prop_or_accessor(arr.clone(),key)?{
+                                PropOutcome::Value(v)=>v,
+                                PropOutcome::Getter(..)=>return Err("Array.slice indexed getter requires continuation".into()),
+                            }
+                        }else{Value::TdzSentinel};
+                        values.push(v);
+                    }
+                    return self.vm_array_from_values(values);
+                }
+                if self.heap.array_length_override(o).is_some(){
+                    let len=self.heap.array_length(o);
+                    let a=crate::vm::helpers::to_number(&start)? as i64;
+                    let b=if matches!(end,Value::Undefined){len as i64}else{crate::vm::helpers::to_number(&end)? as i64};
+                    let range=crate::runtime::string::slice_range(len,a,b,crate::runtime::string::SliceKind::Slice);
+                    if range.len()>16384{return Err("RangeError: sparse slice continuation required".into());}
+                    let mut values=Vec::with_capacity(range.len());
+                    for i in range{
+                        let key=Value::String(i.to_string().into());
+                        let v=if self.vm_has_prop(arr.clone(),key.clone())?{
+                            match self.vm_get_prop_or_accessor(arr.clone(),key)?{
+                                PropOutcome::Value(v)=>v,
+                                PropOutcome::Getter(..)=>return Err("Array.slice indexed getter requires continuation".into()),
+                            }
+                        }else{Value::TdzSentinel};
+                        values.push(v);
+                    }
+                    return self.vm_array_from_values(values);
+                }
+                if self.heap.indexed_accessors(o).is_some(){
+                    return Err("TypeError: Array.slice indexed getter continuation required".into());
+                }
+                // A dense slice only needs to clone the requested range.
+                // Previous code cloned the *entire* array first, doubling
+                // Value traffic and making tiny slices of large arrays O(len).
+                // This path accepts only primitive numeric conversions, so
+                // no guest callback can mutate the backing store between the
+                // length snapshot and the indexed copy.
+                let len = heap_get(&self.heap, o)?.fields.len();
+                let start_i = crate::vm::helpers::to_number(&start)? as i64;
+                let end_i = if matches!(end, Value::Undefined) { len as i64 }
+                    else { crate::vm::helpers::to_number(&end)? as i64 };
+                let range = crate::runtime::string::slice_range(len, start_i, end_i,
+                    crate::runtime::string::SliceKind::Slice);
+                let values = heap_get(&self.heap, o)?.fields[range].to_vec();
+                self.vm_array_from_values(values)
+            }
+            Value::Null | Value::Undefined => Err(format!("TypeError: Array.prototype.slice on {arr:?}")),
+            _ => Err(format!("TypeError: Array.prototype.slice on {arr:?}: not an object")),
+        }
+    }
+
+
+    /// Search builtins must suspend when Length/Get or ToIntegerOrInfinity
+    /// invokes user JavaScript. This is the canonical VM continuation path;
+    /// no AST execution and no effect replay.
+    pub(crate) fn start_array_search(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        method:&str,receiver:Value,args:Vec<Value>
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Cannot convert undefined or null to object".into());
+        }
+        // String's indexed own properties are represented as UTF-16 code
+        // units, without allocating an ordinary String wrapper.
+        if matches!(receiver,Value::String(_)|Value::Utf16String(_)){
+            return Ok(BuiltinOutcome::Direct(self.vm_array_search(method,receiver,&args)?));
+        }
+        let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+            receiver
+        }else{self.vm_wrap_primitive(receiver)?};
+        let state=ArraySearchState{receiver,method:method.into(),
+            wanted:args.first().cloned().unwrap_or(Value::Undefined),
+            from:args.get(1).cloned().unwrap_or(Value::Undefined),
+            from_omitted:args.len()<2,
+            len:0,cursor:0,visited:0,stage:ArraySearchStage::Start,
+            coercion_object:None,coercion_target:0};
+        self.resume_array_search(module,state,Value::Undefined)
+    }
+
+    fn array_search_guest_call(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,state:ArraySearchState,
+        callee:Value,this_arg:Value,args:Vec<Value>,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::CollectionCallback;
+        self.frames.last_mut().ok_or("missing array search caller")?
+            .pending_collection.push(CollectionCallback::ArraySearch(state));
+        match self.call_function_value(module,callee,this_arg,args){
+            Ok(BuiltinOutcome::Direct(v))=>{
+                let Some(CollectionCallback::ArraySearch(next))=
+                    self.frames.last_mut().and_then(|f|f.pending_collection.pop())
+                else{return Err("missing array search continuation".into());};
+                self.resume_array_search(module,next,v)
+            },
+            other=>other,
+        }
+    }
+    pub(crate) fn resume_array_search(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        mut state:ArraySearchState,mut value:Value
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::PropOutcome;
+        loop {
+            match state.stage {
+                ArraySearchStage::Start=>{
+                    state.stage=ArraySearchStage::Length;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("length".into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,recv)=>return self.array_search_guest_call(module,state,f,recv,vec![]),
+                    }
+                },
+                ArraySearchStage::Length|ArraySearchStage::From=>{
+                    let is_length=matches!(state.stage,ArraySearchStage::Length);
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        state.coercion_target=if is_length{0}else{1};
+                        state.coercion_object=Some(value.clone());
+                        state.stage=ArraySearchStage::CoerceGet(0);continue;
+                    }
+                    if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
+                        return Err("TypeError: Cannot convert BigInt to number".into());
+                    }
+                    let n=crate::runtime::coercion::primitive_to_number(&value)
+                        .ok_or("TypeError: Cannot convert to number")??;
+                    if is_length{
+                        state.len=if n.is_nan()||n<=0.0{0}
+                            else{n.trunc().min(9_007_199_254_740_991.0) as i64};
+                        if state.len==0{return Ok(BuiltinOutcome::Direct(
+                            if state.method=="Array.includes"{Value::Bool(false)}else{Value::Int(-1)}));}
+                        value=if state.method=="Array.lastIndexOf"&&state.from_omitted{Value::Number((state.len-1) as f64)}
+                            else{state.from.clone()};
+                        // Distinguish omitted lastIndexOf from explicitly passed
+                        // undefined: only omission defaults to len-1.
+                        if state.method=="Array.lastIndexOf" && state.from_omitted{
+                            state.from=Value::Number((state.len-1) as f64);
+                        }
+                        state.stage=ArraySearchStage::From;continue;
+                    }
+                    let from=if n.is_nan(){0.0}else{n.trunc()};
+                    let from=if from<0.0{from+state.len as f64}else{from};
+                    let reverse=state.method=="Array.lastIndexOf";
+                    let not_found=if state.method=="Array.includes"{Value::Bool(false)}else{Value::Int(-1)};
+                    if (reverse&&from<0.0)||(!reverse&&from>=state.len as f64){
+                        return Ok(BuiltinOutcome::Direct(not_found));
+                    }
+                    state.cursor=if reverse{
+                        from.min((state.len-1) as f64) as i64
+                    }else{from.max(0.0) as i64};
+                    // A large length is not itself costly: `indexOf` may find
+                    // the element at zero, or `lastIndexOf` at the final index.
+                    // Charge only indices actually probed. No callbacks or
+                    // observable property checks are skipped.
+                    state.stage=ArraySearchStage::Visit;continue;
+                },
+                ArraySearchStage::CoerceGet(step)=>{
+                    if step>2{return Err("TypeError: Cannot convert object to primitive value".into());}
+                    let object=state.coercion_object.clone().ok_or("missing search number object")?;
+                    let key=match step{
+                        0=>Value::Symbol(crate::runtime::symbol::well_known_symbol("toPrimitive").unwrap()),
+                        1=>Value::String("valueOf".into()),
+                        _=>Value::String("toString".into()),
+                    };
+                    state.stage=ArraySearchStage::CoerceCall(step);
+                    match self.vm_get_prop_or_accessor(object,key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,recv)=>return self.array_search_guest_call(module,state,f,recv,vec![]),
+                    }
+                },
+                ArraySearchStage::CoerceCall(step)=>{
+                    let callable=self.vm_promise_callable(&value);
+                    if !callable{
+                        if step==0&&!matches!(value,Value::Undefined|Value::Null){
+                            return Err("TypeError: @@toPrimitive must be callable".into());
+                        }
+                        state.stage=ArraySearchStage::CoerceGet(step+1);continue;
+                    }
+                    let recv=state.coercion_object.clone().ok_or("missing search number object")?;
+                    state.stage=ArraySearchStage::CoerceResult(step);
+                    return self.array_search_guest_call(module,state,value,recv,
+                        if step==0{vec![Value::String("number".into())]}else{vec![]});
+                },
+                ArraySearchStage::CoerceResult(step)=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if step==0{return Err("TypeError: @@toPrimitive returned an object".into());}
+                        state.stage=ArraySearchStage::CoerceGet(step+1);continue;
+                    }
+                    state.coercion_object=None;
+                    state.stage=if state.coercion_target==0{ArraySearchStage::Length}else{ArraySearchStage::From};
+                    continue;
+                },
+                ArraySearchStage::Visit=>{
+                    // Length and fromIndex coercions are complete. A packed
+                    // own-data Array has no indexed getters or holes, so its
+                    // remaining visit sequence is pure. Fail closed and keep
+                    // the ordinary resumable path for every exotic receiver.
+                    if state.visited==0 {
+                        if let Some(result)=self.vm_packed_array_search_from(
+                            &state.method,&state.receiver,&state.wanted,
+                            state.len,state.cursor
+                        ){
+                            return Ok(BuiltinOutcome::Direct(result?));
+                        }
+                    }
+                    if state.cursor<0||state.cursor>=state.len{
+                        return Ok(BuiltinOutcome::Direct(if state.method=="Array.includes"{
+                            Value::Bool(false)}else{Value::Int(-1)}));
+                    }
+                    if state.visited>=16_777_216 {
+                        return Err("RangeError: array-like search exceeds supported iteration budget".into());
+                    }
+                    state.visited+=1;
+                    let key=if state.cursor<=i32::MAX as i64{
+                        Value::Int(state.cursor as i32)
+                    }else{Value::String(state.cursor.to_string().into())};
+                    if state.method!="Array.includes" && !self.vm_has_prop(state.receiver.clone(),key.clone())?{
+                        state.cursor+=if state.method=="Array.lastIndexOf"{-1}else{1};continue;
+                    }
+                    state.stage=ArraySearchStage::Element;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,recv)=>return self.array_search_guest_call(module,state,f,recv,vec![]),
+                    }
+                },
+                ArraySearchStage::Element=>{
+                    let want=&state.wanted;
+                    let eq=match(crate::vm::helpers::bigint_digits(&self.heap,&value),
+                        crate::vm::helpers::bigint_digits(&self.heap,want)){
+                        (Some(a),Some(b))=>a==b,
+                        (Some(_),None)|(None,Some(_))=>false,
+                        _=>if state.method=="Array.includes"{
+                            crate::runtime::coercion::numeric_same_value(&value,want,true)
+                                .unwrap_or_else(||crate::vm::helpers::strict_eq(&value,want))
+                        }else{crate::vm::helpers::strict_eq(&value,want)}
+                    };
+                    if eq{
+                        return Ok(BuiltinOutcome::Direct(if state.method=="Array.includes"{
+                            Value::Bool(true)}else{crate::vm::helpers::num_value(state.cursor as f64)}));
+                    }
+                    state.cursor+=if state.method=="Array.lastIndexOf"{-1}else{1};
+                    state.stage=ArraySearchStage::Visit;
+                    continue;
+                }
+            }
+        }
+    }
+
+    /// Search the present own-data prefix of an ordinary Array without
+    /// per-index VM property dispatch. Returns None at the first hole or on
+    /// any unproven receiver, so inherited property effects are never skipped.
+    /// indexed descriptors/accessors, shadowed length, Proxy and exotic
+    /// objects. Only read-only comparisons occur after the length and
+    /// fromIndex conversions performed by the caller; no guest code,
+    /// allocation, safepoint, or mutation can interleave with the scan.
+    ///
+    /// Preserves the generic continuation's visit budget, especially when a
+    /// match would occur only beyond the 16M-element safety limit.
+    fn vm_packed_array_search_from(
+        &self, method:&str, receiver:&Value, want:&Value, len:i64, cursor:i64
+    )->Option<Result<Value,String>>{
+        if len<=0 || cursor<0 || cursor>=len{return None;}
+        let Value::Object(o)=receiver else{return None};
+        let h=heap_get(&self.heap,*o).ok()?;
+        // Single-resolution packed-array facts: the interned shape supplies
+        // FLAG_ARRAY and the "no named field" proof, the object's own flag
+        // word supplies the length override / named sidecar / descriptor
+        // sidecar bits. (is_array + get_shape used to resolve the shape a
+        // second time here.)
+        let packed_shape=self.heap.get_shape(h.shape_id)
+            .is_some_and(|s|s.flags & FLAG_ARRAY != 0 && s.field_names.is_empty());
+        if !packed_shape
+            || h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0
+            || h.flags & crate::runtime::object::ARRAY_NAMED_PROPERTIES != 0
+            || crate::runtime::object::has_indexed_descriptors(h)
+            || self.heap.indexed_accessors(*o).is_some()
+            || h.fields.len()!=len as usize
+        {return None;}
+        let fields=h.fields.as_slice();
+        let includes=method=="Array.includes";
+        let reverse=method=="Array.lastIndexOf";
+        let not_found=if includes{Value::Bool(false)}else{Value::Int(-1)};
+        let mut i=cursor;
+        let mut visited=0u64;
+        while i>=0&&i<len {
+            if visited>=16_777_216 {
+                return Some(Err("RangeError: array-like search exceeds supported iteration budget".into()));
+            }
+            visited+=1;
+            let v=&fields[i as usize];
+            // A hole is not an own property. Restart the original rooted
+            // continuation at its initial index before any inherited
+            // getter/Proxy can become observable. Previously scanned own
+            // values required no guest calls or writes, so replay is safe.
+            if matches!(v,Value::TdzSentinel){return None;}
+            // Most packed search elements are plain Int32/Number or primitive
+            // strings. Compare those directly, without two BigInt heap/shape
+            // probes and a generic value-dispatch per element. The shared
+            // fallback still handles BigInt objects, UTF-16 strings, symbols,
+            // closures and all other uncommon value representations.
+            let eq=match(v,want){
+                (Value::Int(a),Value::Int(b))=>a==b,
+                (Value::Int(a),Value::Float(b)|Value::Number(b))
+                    |(Value::Float(b)|Value::Number(b),Value::Int(a))=>(*a as f64)==*b,
+                (Value::Float(a)|Value::Number(a),Value::Float(b)|Value::Number(b))=>
+                    a==b||(includes&&a.is_nan()&&b.is_nan()),
+                (Value::String(a),Value::String(b))=>a==b,
+                (Value::Bool(a),Value::Bool(b))=>a==b,
+                _=>match(crate::vm::helpers::bigint_digits(&self.heap,v),
+                    crate::vm::helpers::bigint_digits(&self.heap,want)){
+                    (Some(a),Some(b))=>a==b,
+                    (Some(_),None)|(None,Some(_))=>false,
+                    _=>if includes {
+                        crate::runtime::coercion::numeric_same_value(v,want,true)
+                            .unwrap_or_else(||crate::vm::helpers::strict_eq(v,want))
+                    }else{crate::vm::helpers::strict_eq(v,want)}
+                }
+            };
+            if eq {
+                return Some(Ok(if includes{Value::Bool(true)}
+                    else{crate::vm::helpers::num_value(i as f64)}));
+            }
+            i+=if reverse{-1}else{1};
+        }
+        Some(Ok(not_found))
+    }
+
+    /// Read-only array-like operations. Use actual property lookup (including
+    /// prototypes and holes), not a snapshot of fields. Accessor calls need
+    /// a continuation and are refused rather than skipped.
+    pub fn vm_array_search(&mut self,method:&str,arr:Value,args:&[Value])->Result<Value,String>{
+        use crate::vm::ops_classes::PropOutcome;
+        // String exotic wrappers have an immutable own length and a
+        // present own property at every in-range UTF-16 code-unit index.
+        // No wrapper allocation is needed for these read-only methods.
+        let string_receiver=matches!(&arr,Value::String(_)|Value::Utf16String(_));
+        if !string_receiver && !matches!(arr,Value::Object(_)){
+            return Err("TypeError: array-like receiver not implemented for primitive (clean refusal)".into());
+        }
+        let arr=match arr{
+            Value::String(s)=>Value::Utf16String(s.encode_utf16().collect()),
+            other=>other,
+        };
+        let string_units=match &arr { Value::Utf16String(u)=>Some(u.as_slice()), _=>None };
+        let len=if let Some(u)=string_units { u.len() as i64 } else {
+            let len_v=match self.vm_get_prop_or_accessor(arr.clone(),Value::String("length".into()))?{
+                PropOutcome::Value(v)=>v,
+                PropOutcome::Getter(..)=>return Err("array length getter continuation unavailable".into()),
+            };
+            let n=crate::vm::helpers::as_f64(&len_v)?;
+            if n.is_nan()||n<=0.0{0}else{n.trunc().min(9007199254740991.0) as i64}
+        };
+        if method=="Array.at"{
+            let raw=crate::vm::helpers::as_f64(args.first().unwrap_or(&Value::Undefined))?;
+            let i=if raw.is_nan(){0.0}else{raw.trunc()};
+            let i=if i<0.0{i+len as f64}else{i};
+            if i<0.0||i>=len as f64{return Ok(Value::Undefined);}
+            if let Some(u)=string_units{
+                return Ok(Value::from_utf16_units(vec![u[i as usize]]));
+            }
+            return match self.vm_get_prop_or_accessor(arr,Value::String((i as i64).to_string().into()))?{
+                PropOutcome::Value(v)=>Ok(v),
+                PropOutcome::Getter(..)=>Err("Array.at getter continuation unavailable".into()),
+            };
+        }
+        let includes=method=="Array.includes";
+        let reverse=method=="Array.lastIndexOf";
+        let not_found=if includes{Value::Bool(false)}else{Value::Int(-1)};
+        if len==0{return Ok(not_found);}
+        let raw=match args.get(1){
+            None=>if reverse{(len-1) as f64}else{0.0},
+            Some(v)=>crate::vm::helpers::as_f64(v)?,
+        };
+        let from=if raw.is_nan(){0.0}else{raw.trunc()};
+        let from=if from<0.0{from+len as f64}else{from};
+        let mut i=if reverse{
+            if from<0.0{return Ok(not_found);}
+            from.min((len-1) as f64) as i64
+        }else{
+            if from>=len as f64{return Ok(not_found);}
+            from.max(0.0) as i64
+        };
+        let remaining=if reverse{i+1}else{len-i};
+        if remaining>16_777_216{return Err("RangeError: array-like search exceeds supported iteration budget".into());}
+        let want=args.first().unwrap_or(&Value::Undefined);
+        while i>=0&&i<len{
+            let key=if i<=i32::MAX as i64{Value::Int(i as i32)}else{Value::String(i.to_string().into())};
+            if includes||string_receiver||self.vm_has_prop(arr.clone(),key.clone())?{
+                let v=if let Some(u)=string_units{
+                    Value::from_utf16_units(vec![u[i as usize]])
+                }else{match self.vm_get_prop_or_accessor(arr.clone(),key)?{
+                    PropOutcome::Value(v)=>v,
+                    PropOutcome::Getter(..)=>return Err("array search getter continuation unavailable".into()),
+                }};
+                let eq=match(crate::vm::helpers::bigint_digits(&self.heap,&v),crate::vm::helpers::bigint_digits(&self.heap,want)){
+                    (Some(a),Some(b))=>a==b,
+                    (Some(_),None)|(None,Some(_))=>false,
+                    _=>if includes {
+                        crate::runtime::coercion::numeric_same_value(&v,want,true)
+                            .unwrap_or_else(||crate::vm::helpers::strict_eq(&v,want))
+                    } else {crate::vm::helpers::strict_eq(&v,want)}
+                };
+                if eq{return Ok(if includes{Value::Bool(true)}else{crate::vm::helpers::num_value(i as f64)});}
+            }
+            if reverse{i-=1;}else{i+=1;}
+        }
+        Ok(not_found)
+    }
+
+
+
+    /// True when `receiver` is an ordinary dense Array whose backing store
+    /// holds a real own slot for every index in `[0, len)`.
+    ///
+    /// Under that condition no property operation the reverse/fill/copyWithin
+    /// fast path performs can walk past the receiver: `HasProperty`,
+    /// `Get`, `Set` and `Delete` all stop at the receiver's own index, so an
+    /// object further up the prototype chain — a Proxy included — is never
+    /// consulted and its traps never run. This is what lets the fast path
+    /// skip the prototype-chain Proxy scan below.
+    ///
+    /// Every exclusion is load-bearing. A hole (stored as the TDZ sentinel)
+    /// is NOT an own property, so `HasProperty` falls through to the chain;
+    /// a length override means the logical length exceeds the backing store,
+    /// so out-of-store indices reach the chain; indexed descriptors, named
+    /// properties and non-empty shapes can carry accessors that observe the
+    /// write. When any of those hold the caller must keep refusing (or take
+    /// the rooted continuation) rather than guessing.
+    fn dense_array_covers_indices(&self,receiver:&Value,len:usize)->bool{
+        let Value::Object(o)=receiver else{return false};
+        let Ok(h)=heap_get(&self.heap,*o) else{return false};
+        // Single-resolution packed facts (see vm_packed_array_search_from).
+        let packed_shape=self.heap.get_shape(h.shape_id)
+            .is_some_and(|s|s.flags & FLAG_ARRAY != 0 && s.field_names.is_empty());
+        if !packed_shape
+            || h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0
+            || h.flags & crate::runtime::object::ARRAY_NAMED_PROPERTIES != 0
+            || crate::runtime::object::has_indexed_descriptors(h)
+            || h.fields.len()!=len
+            || h.fields.iter().any(|v|matches!(v,Value::TdzSentinel))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Array.prototype reverse/fill/copyWithin on any array-like receiver.
+    ///
+    /// The fast path uses the spec's HasProperty/Get/Set/Delete order over
+    /// generic objects; holes and inherited indexed *data* properties are
+    /// not flattened into an Array backing store. A proxy or guest accessor
+    /// requires a parked, rooted guest continuation and is deliberately
+    /// refused rather than being silently ignored or invoked twice.
+    pub(crate) fn vm_array_mutating_method(
+        &mut self,method:&str,receiver:Value,argv:&[Value]
+    )->Result<Value,String>{
+        use crate::vm::ops_classes::{PropOutcome,SetOutcome};
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Array method called on nullish receiver".into());
+        }
+        let object=match receiver{
+            Value::Object(_)=>receiver,
+            scalar=>self.vm_wrap_primitive(scalar)?,
+        };
+        if self.vm_is_proxy(&object){
+            return Err("VM continuation required for Array method proxy".into());
+        }
+        let len_value=match self.vm_get_prop_or_accessor(
+            object.clone(),Value::String("length".into())
+        )?{
+            PropOutcome::Value(v)=>v,
+            PropOutcome::Getter(..)=>
+                return Err("VM continuation required for Array length getter".into())
+        };
+        if crate::vm::helpers::bigint_digits(&self.heap,&len_value).is_some(){
+            return Err("TypeError: Cannot convert BigInt to number".into());
+        }
+        let n=crate::runtime::coercion::primitive_to_number(&len_value)
+            .ok_or("VM continuation required for Array length ToNumber")??;
+        let len=if n.is_nan()||n<=0.0{0usize}else{
+            n.trunc().min(9_007_199_254_740_991.0) as usize
+        };
+        fn relative(len:usize,n:f64)->usize{
+            if n.is_nan(){return 0;}
+            if n.is_sign_negative(){
+                // -Infinity is before index zero; sign -0 returns 0.
+                if n.is_infinite(){return 0;}
+                (len as f64+n.trunc()).max(0.0) as usize
+            }else{
+                if n.is_infinite(){return len;}
+                n.trunc().min(len as f64) as usize
+            }
+        }
+        let to_number=|value:&Value|->Result<f64,String>{
+            if crate::vm::helpers::bigint_digits(&self.heap,value).is_some(){
+                return Err("TypeError: Cannot convert BigInt to number".into());
+            }
+            crate::runtime::coercion::primitive_to_number(value)
+                .ok_or("VM continuation required for Array index ToNumber")?
+        };
+        let mut target=0usize;
+        let mut from=0usize;
+        let mut end=len;
+        if method=="Array.fill" {
+            if let Some(v)=argv.get(1){target=relative(len,to_number(v)?);}
+            if let Some(v)=argv.get(2){end=relative(len,to_number(v)?);}
+        }else if method=="Array.copyWithin"{
+            target=relative(len,to_number(argv.first().unwrap_or(&Value::Undefined))?);
+            from=relative(len,to_number(argv.get(1).unwrap_or(&Value::Undefined))?);
+            if let Some(v)=argv.get(2){end=relative(len,to_number(v)?);}
+        }
+        // The limit applies to executed mutations, never to a logical
+        // length that can be sparse or near 2^53-1.
+        let iterations=match method{
+            "Array.reverse"=>len/2,
+            "Array.fill"=>end.saturating_sub(target),
+            "Array.copyWithin"=>end.saturating_sub(from).min(len.saturating_sub(target)),
+            _=>return Err("InternalError: invalid Array mutator".into()),
+        };
+        if iterations>1<<22 {
+            return Err("VM continuation required for large generic Array mutation".into());
+        }
+        // All length and index conversions are complete. Apply the same
+        // guarded bulk store used by the resumable path before entering
+        // generic per-index property dispatch. On refusal retain the old
+        // behavior without repeating coercions or partially replaying writes.
+        if method=="Array.fill" {
+            let value=argv.first().unwrap_or(&Value::Undefined);
+            if self.vm_array_fill_coerced_bulk(&object,value,len,target,end)?{
+                return Ok(object);
+            }
+        }
+        // A packed ordinary Array already owns every affected index, so
+        // reverse/copyWithin need neither HasProperty nor per-index
+        // Get/Set dispatch. This uses the same dense-own-data proof as the
+        // copying methods, but mutation is additionally limited to
+        // extensible receivers with writable length and no indexed accessor
+        // sidecars. Non-extensible, frozen/sealed, descriptor-bearing, holey
+        // and exotic arrays retain the existing ordered property path.
+        //
+        // The full argument/length coercion has already happened above; the
+        // bulk operation invokes no guest code and does not allocate GC
+        // objects. Clone values in the spec's copyWithin direction to handle
+        // overlapping source and destination without a second buffer.
+        if matches!(method, "Array.reverse" | "Array.copyWithin")
+            && self.dense_array_covers_indices(&object,len)
+        {
+            let Value::Object(o)=&object else { unreachable!("dense Array guard") };
+            let can_bulk={
+                let h=heap_get(&self.heap,*o)?;
+                crate::runtime::object::is_extensible(h)
+                    &&self.heap.indexed_accessors(*o).is_none()
+                    &&self.array_length_writable(*o)
+            };
+            if can_bulk {
+                let h=heap_get_mut(&mut self.heap,*o)?;
+                if method=="Array.reverse" {
+                    h.fields.reverse();
+                }else{
+                    let backwards=from<target&&target<from.saturating_add(iterations);
+                    for j in 0..iterations {
+                        let offset=if backwards {iterations-1-j}else{j};
+                        let value=h.fields[from+offset].clone();
+                        h.fields[target+offset]=value;
+                    }
+                }
+                return Ok(object);
+            }
+        }
+        // A Proxy on the receiver's prototype chain is observable only
+        // through an *inherited* HasProperty/Get/Set/Delete. Every key this
+        // fast path touches is an own index of the receiver, so when the
+        // receiver is an ordinary dense Array whose backing store holds a
+        // real (non-hole, non-TDZ) slot for every index in `[0, len)`, each
+        // property operation stops at the receiver and the chain — proxy
+        // included — is never walked. node confirms this: with a trapping
+        // Proxy installed on a dense array's chain, fill/reverse/copyWithin
+        // fire no trap at all (only the `a.fill` method lookup itself does,
+        // and that happens at the call site before this code runs).
+        //
+        // Prove that here instead of refusing. A sparse array (holes are the
+        // TDZ sentinel), a length-overridden array, an array carrying indexed
+        // descriptors or named properties, and any array-like object really
+        // can reach the chain on an absent index — node's `has`/`set` traps
+        // fire for those — so they keep taking the rooted continuation.
+        if !self.dense_array_covers_indices(&object,len) {
+            let mut own=match &object{Value::Object(o)=>Some(*o),_=>None};
+            for _ in 0..256{
+                let Some(o)=own else{break};
+                if self.vm_is_proxy(&Value::Object(o)){
+                    return Err("VM continuation required for Array prototype proxy".into());
+                }
+                own=crate::vm::helpers::proto_of(crate::vm::helpers::heap_get(&self.heap,o)?);
+            }
+        }
+        if method=="Array.reverse"{
+            for low in 0..iterations{
+                let high=len-1-low;
+                let lo_key=Value::String(low.to_string().into());
+                let hi_key=Value::String(high.to_string().into());
+                let lo_has=self.vm_has_prop(object.clone(),lo_key.clone())?;
+                let hi_has=self.vm_has_prop(object.clone(),hi_key.clone())?;
+                // Spec order: Has lower, Has upper, Get lower, Get upper.
+                let low_value=if lo_has{
+                    match self.vm_get_prop_or_accessor(object.clone(),lo_key.clone())?{
+                        PropOutcome::Value(v)=>Some(v),
+                        PropOutcome::Getter(..)=>
+                            return Err("VM continuation required for Array reverse getter".into())
+                    }
+                }else{None};
+                let high_value=if hi_has{
+                    match self.vm_get_prop_or_accessor(object.clone(),hi_key.clone())?{
+                        PropOutcome::Value(v)=>Some(v),
+                        PropOutcome::Getter(..)=>
+                            return Err("VM continuation required for Array reverse getter".into())
+                    }
+                }else{None};
+                match (low_value,high_value){
+                    (Some(low_v),Some(high_v))=>{
+                        match self.vm_set_prop_or_accessor(object.clone(),lo_key,high_v)?{
+                            SetOutcome::Done(true)=>{},
+                            SetOutcome::Done(false)=>return Err("TypeError: Array reverse lower write rejected".into()),
+                            SetOutcome::Setter(..)=>return Err("VM continuation required for Array reverse setter".into())
+                        }
+                        match self.vm_set_prop_or_accessor(object.clone(),hi_key,low_v)?{
+                            SetOutcome::Done(true)=>{},
+                            SetOutcome::Done(false)=>return Err("TypeError: Array reverse upper write rejected".into()),
+                            SetOutcome::Setter(..)=>return Err("VM continuation required for Array reverse setter".into())
+                        }
+                    }
+                    (None,Some(high_v))=>{
+                        match self.vm_set_prop_or_accessor(object.clone(),lo_key,high_v)?{
+                            SetOutcome::Done(true)=>{},
+                            SetOutcome::Done(false)=>return Err("TypeError: Array reverse lower write rejected".into()),
+                            SetOutcome::Setter(..)=>return Err("VM continuation required for Array reverse setter".into())
+                        }
+                        if !self.vm_del_prop(object.clone(),hi_key)?{
+                            return Err("TypeError: Array reverse cannot delete upper index".into());
+                        }
+                    }
+                    (Some(low_v),None)=>{
+                        if !self.vm_del_prop(object.clone(),lo_key)?{
+                            return Err("TypeError: Array reverse cannot delete lower index".into());
+                        }
+                        match self.vm_set_prop_or_accessor(object.clone(),hi_key,low_v)?{
+                            SetOutcome::Done(true)=>{},
+                            SetOutcome::Done(false)=>return Err("TypeError: Array reverse upper write rejected".into()),
+                            SetOutcome::Setter(..)=>return Err("VM continuation required for Array reverse setter".into())
+                        }
+                    }
+                    (None,None)=>{}
+                }
+            }
+            return Ok(object);
+        }
+        if method=="Array.fill"{
+            let value=argv.first().cloned().unwrap_or(Value::Undefined);
+            for i in target..end{
+                match self.vm_set_prop_or_accessor(
+                    object.clone(),Value::String(i.to_string().into()),value.clone()
+                )?{
+                    SetOutcome::Done(true)=>{},
+                    SetOutcome::Done(false)=>return Err("TypeError: Array fill write rejected".into()),
+                    SetOutcome::Setter(..)=>return Err("VM continuation required for Array fill setter".into())
+                }
+            }
+            return Ok(object);
+        }
+        // CopyWithin chooses a backwards direction when the destination
+        // overlaps the source range. Absence is propagated with DeleteProperty.
+        let backwards=from<target&&target<from.saturating_add(iterations);
+        for j in 0..iterations{
+            let offset=if backwards{iterations-1-j}else{j};
+            let src=Value::String((from+offset).to_string().into());
+            let dst=Value::String((target+offset).to_string().into());
+            if self.vm_has_prop(object.clone(),src.clone())? {
+                let value=match self.vm_get_prop_or_accessor(object.clone(),src)?{
+                    PropOutcome::Value(v)=>v,
+                    PropOutcome::Getter(..)=>
+                        return Err("VM continuation required for Array copyWithin getter".into())
+                };
+                match self.vm_set_prop_or_accessor(object.clone(),dst,value)?{
+                    SetOutcome::Done(true)=>{},
+                    SetOutcome::Done(false)=>return Err("TypeError: Array copyWithin write rejected".into()),
+                    SetOutcome::Setter(..)=>return Err("VM continuation required for Array copyWithin setter".into())
+                }
+            }else if !self.vm_del_prop(object.clone(),dst)?{
+                return Err("TypeError: Array copyWithin cannot delete index".into());
+            }
+        }
+        Ok(object)
+    }
+
+    /// ES2023 non-mutating Array methods, generic over array-like receivers.
+    /// All indexed reads are observable through the VM property model. Guest
+    /// accessors and proxies are refused until their continuation is wired.
+    pub(crate) fn vm_array_copying_method(
+        &mut self, method: &str, receiver: Value, argv: &[Value],
+    ) -> Result<Value, String> {
+        use crate::vm::ops_classes::PropOutcome;
+        if matches!(receiver, Value::Null | Value::Undefined) {
+            return Err("TypeError: nullish Array copying receiver".into());
+        }
+        if self.vm_is_proxy(&receiver) {
+            return Err("VM continuation required for Array proxy".into());
+        }
+        // IsCallable(compareFn) is checked before LengthOfArrayLike, including
+        // observable length getters and proxies.
+        if method=="Array.toSorted" {
+            if let Some(v)=argv.first().filter(|v|!matches!(v,Value::Undefined)){
+                if !self.reflect_callable(v){
+                    return Err("TypeError: Array sort comparator must be callable".into());
+                }
+                return Err("VM continuation required for Array comparator".into());
+            }
+        }
+        let length_value = match self.vm_get_prop_or_accessor(
+            receiver.clone(), Value::String("length".into()),
+        )? {
+            PropOutcome::Value(v) => v,
+            PropOutcome::Getter(..) => {
+                return Err("VM continuation required for Array length getter".into());
+            }
+        };
+        if crate::vm::helpers::bigint_digits(&self.heap, &length_value).is_some() {
+            return Err("TypeError: Cannot convert BigInt to number".into());
+        }
+        let raw = crate::runtime::coercion::primitive_to_number(&length_value)
+            .ok_or("VM continuation required for Array length ToNumber")??;
+        let len = if raw.is_nan() || raw < 0.0 {
+            0_usize
+        } else {
+            raw.trunc().min(9007199254740991.0) as usize
+        };
+        // Limit only the amount of work and allocation in this fast path.
+        // Huge lengths require a sparse/streaming continuation; never
+        // truncate the observable length.
+        const MAX_COPY: usize = 1 << 24;
+        if len > MAX_COPY {
+            return Err("VM continuation required for large Array copying".into());
+        }
+        let to_integer = |v: &Value| -> Result<f64, String> {
+            if crate::vm::helpers::bigint_digits(&self.heap, v).is_some() {
+                return Err("TypeError: Cannot convert BigInt to number".into());
+            }
+            let num = crate::runtime::coercion::primitive_to_number(v)
+                .ok_or("VM continuation required for Array index ToNumber")??;
+            Ok(if num.is_nan() { 0.0 } else { num.trunc() })
+        };
+        let relative = |raw: f64| -> usize {
+            if raw < 0.0 {
+                (len as f64 + raw).max(0.0) as usize
+            } else {
+                raw.min(len as f64) as usize
+            }
+        };
+        let mut with_index = None;
+        let mut spliced = None;
+        match method {
+            "Array.with" => {
+                let raw = to_integer(argv.first().unwrap_or(&Value::Undefined))?;
+                let index = if raw < 0.0 { raw + len as f64 } else { raw };
+                if index < 0.0 || index >= len as f64 {
+                    return Err("RangeError: Array.with index out of bounds".into());
+                }
+                with_index = Some(index as usize);
+            }
+            "Array.toSpliced" => {
+                let start = relative(to_integer(argv.first().unwrap_or(&Value::Undefined))?);
+                // A missing start means no deletions; a PRESENT start
+                // with missing deleteCount deletes the full remaining tail.
+                // Explicit undefined deleteCount is present and converts
+                // to zero. Preserve the dense fast path without callbacks.
+                let delete = if argv.is_empty() {
+                    0
+                } else if argv.len() == 1 {
+                    len - start
+                } else {
+                    to_integer(&argv[1])?.max(0.0).min((len - start) as f64) as usize
+                };
+                let insert = argv.len().saturating_sub(2);
+                let new_len = len.saturating_sub(delete).checked_add(insert)
+                    .ok_or("RangeError: Array length overflow")?;
+                if new_len > MAX_COPY {
+                    return Err("VM continuation required for large Array copying".into());
+                }
+                spliced = Some((start, delete));
+            }
+            "Array.toSorted" => {}
+            "Array.toReversed" => {}
+            _ => return Err("InternalError: unknown Array copying method".into()),
+        }
+        // Array.toSorted without a comparator is pure for an ordinary
+        // packed Array containing only own ASCII strings or undefined.
+        // UTF-16 lexicographic order agrees with UTF-8 byte order for ASCII,
+        // and undefined must sort after all defined strings. No ToString,
+        // prototype trap, species constructor or guest callback occurs on
+        // these slots. Skip the generic indexed Get and per-element
+        // allocated UTF-16 sort keys entirely.
+        //
+        // Keep the minimum length to avoid guard/scan overhead for very
+        // small arrays; all unproven cases retain the canonical path.
+        if method=="Array.toSorted" && len>=16
+            && self.dense_array_covers_indices(&receiver,len)
+        {
+            let Value::Object(o)=&receiver else { unreachable!("packed array proof") };
+            let fields=&heap_get(&self.heap,*o)?.fields;
+            if fields.iter().all(|v|match v{
+                Value::String(s)=>s.is_ascii(),
+                Value::Undefined=>true,
+                _=>false,
+            }) {
+                let mut sorted=fields.clone();
+                // Rust slice::sort_by is stable; unlike sort_unstable_by it
+                // preserves the ordering of identical string elements.
+                sorted.sort_by(|a,b|match (a,b){
+                    (Value::Undefined,Value::Undefined)=>std::cmp::Ordering::Equal,
+                    (Value::Undefined,_)=>std::cmp::Ordering::Greater,
+                    (_,Value::Undefined)=>std::cmp::Ordering::Less,
+                    (Value::String(a),Value::String(b))=>a.cmp(b),
+                    _=>unreachable!("ASCII sort proof"),
+                });
+                return self.vm_array_from_values(sorted);
+            }
+        }
+        let capacity = spliced.map_or(len, |(_, d)| len - d + argv.len().saturating_sub(2));
+        // These ES2023 copying methods always create a fresh ordinary Array:
+        // unlike slice they never consult @@species. When all source indices
+        // are own dense data slots, Get(O, index) cannot invoke an inherited
+        // accessor or Proxy, so the property-by-property loop is redundant.
+        // All observable argument conversions are complete above. Holey,
+        // sparse, indexed-descriptor and exotic receivers retain the generic
+        // path, including its exact Get ordering.
+        if matches!(method, "Array.toReversed" | "Array.with" | "Array.toSpliced")
+            && self.dense_array_covers_indices(&receiver, len)
+        {
+            let Value::Object(object_ref) = &receiver else { unreachable!("dense array guard") };
+            let fields = &heap_get(&self.heap, *object_ref)?.fields;
+            let values = match method {
+                "Array.toReversed" => fields.iter().rev().cloned().collect(),
+                "Array.with" => {
+                    let mut values = fields.clone();
+                    values[with_index.expect("Array.with index validated")] =
+                        argv.get(1).cloned().unwrap_or(Value::Undefined);
+                    values
+                }
+                "Array.toSpliced" => {
+                    let (start, delete) = spliced.expect("Array.toSpliced plan validated");
+                    let mut values = Vec::with_capacity(capacity);
+                    values.extend_from_slice(&fields[..start]);
+                    values.extend(argv.iter().skip(2).cloned());
+                    values.extend_from_slice(&fields[start + delete..]);
+                    values
+                }
+                _ => unreachable!(),
+            };
+            return self.vm_array_from_values(values);
+        }
+        let mut output = Vec::with_capacity(capacity);
+        let mut get = |index: usize, values: &mut Vec<Value>| -> Result<(), String> {
+            let value = match self.vm_get_prop_or_accessor(
+                receiver.clone(), Value::String(index.to_string().into()),
+            )? {
+                PropOutcome::Value(v) => v,
+                PropOutcome::Getter(..) => {
+                    return Err("VM continuation required for Array indexed getter".into());
+                }
+            };
+            values.push(value);
+            Ok(())
+        };
+        match method {
+            "Array.toReversed" => {
+                for i in (0..len).rev() { get(i, &mut output)?; }
+            }
+            "Array.with" => {
+                for i in 0..len {
+                    if with_index == Some(i) {
+                        output.push(argv.get(1).cloned().unwrap_or(Value::Undefined));
+                    } else {
+                        get(i, &mut output)?;
+                    }
+                }
+            }
+            "Array.toSpliced" => {
+                let (start, delete) = spliced.expect("splice plan initialized");
+                for i in 0..start { get(i, &mut output)?; }
+                output.extend(argv.iter().skip(2).cloned());
+                for i in (start + delete)..len { get(i, &mut output)?; }
+            }
+            "Array.toSorted" => {
+                for i in 0..len { get(i, &mut output)?; }
+            }
+            _ => unreachable!(),
+        }
+        if method == "Array.toSorted" && output.len() > 1 {
+            // Stable UTF-16 lexicographic comparison; undefined is always
+            // sorted after all defined values. A Symbol and an object are
+            // converted only when comparison actually occurs.
+            let mut sortable = Vec::with_capacity(output.len());
+            for v in output {
+                let key = match &v {
+                    Value::Undefined => None,
+                    Value::String(s) => Some(s.encode_utf16().collect::<Vec<_>>()),
+                    Value::Utf16String(u) => Some(u.to_vec()),
+                    Value::Int(_) | Value::Float(_) | Value::Number(_)
+                    | Value::Bool(_) | Value::Null =>
+                        Some(crate::vm::helpers::render(&v).encode_utf16().collect()),
+                    Value::Symbol(_) =>
+                        return Err("TypeError: Cannot convert Symbol to string".into()),
+                    _ => return Err("VM continuation required for Array sort ToString".into()),
+                };
+                sortable.push((key, v));
+            }
+            sortable.sort_by(|(a, _), (b, _)| match (a, b) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            });
+            output = sortable.into_iter().map(|(_, v)| v).collect();
+        }
+        self.vm_array_from_values(output)
+    }
+
+    /// Bounded, genuine Array.prototype.flat(depth) for ordinary arrays and
+    /// array-likes. FlattenIntoArray reads live indexed properties and skips
+    /// holes; nested arrays recurse only while depth is positive. Guest
+    /// accessors and species constructors require a resumable VM path and
+    /// cleanly refuse instead of treating effects as absent.
+    pub(crate) fn vm_array_flat(&mut self, receiver:Value, args:&[Value])->Result<Value,String>{
+        use crate::vm::ops_classes::PropOutcome;
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Array.flat requires object-coercible receiver".into());
+        }
+        let object=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+            receiver
+        }else{self.vm_wrap_primitive(receiver)?};
+        if self.vm_is_proxy(&object){
+            return Err("TypeError: Array.flat proxy IsArray requires continuation".into());
+        }
+        let depth=match args.first(){
+            None|Some(Value::Undefined)=>1i64,
+            Some(arg)=>{
+                if crate::vm::helpers::bigint_digits(&self.heap,arg).is_some(){
+                    return Err("TypeError: BigInt flat depth".into());
+                }
+                let raw=crate::runtime::coercion::primitive_to_number(arg)
+                    .ok_or("VM continuation required for Array.flat depth coercion")??;
+                if raw.is_nan(){0}else if raw.is_infinite(){if raw.is_sign_positive(){i64::MAX}else{0}}
+                else{raw.trunc().max(0.0).min(i64::MAX as f64) as i64}
+            }
+        };
+        // ArraySpeciesCreate requires a custom constructor invocation for
+        // nonstandard species. Even when that constructor only throws, do
+        // not fabricate an output or lose the constructor's guest effects.
+        if matches!(&object,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o)){
+            let ctor=match self.vm_get_prop_or_accessor(object.clone(),Value::String("constructor".into()))?{
+                PropOutcome::Value(v)=>v,
+                PropOutcome::Getter(..)=>return Err("VM continuation required for Array.flat species getter".into()),
+            };
+            if !matches!(ctor,Value::Undefined|Value::Null)
+                && !matches!(&ctor,Value::BuiltinMethod{method,..} if method=="Array"){
+                return Err("TypeError: Array.flat custom species requires continuation".into());
+            }
+        }
+        fn read(vm:&mut Interpreter,obj:Value,key:Value)->Result<Value,String>{
+            match vm.vm_get_prop_or_accessor(obj,key)?{
+                PropOutcome::Value(v)=>Ok(v),
+                PropOutcome::Getter(..)=>Err("VM continuation required for Array.flat getter".into()),
+            }
+        }
+        fn walk(vm:&mut Interpreter,source:Value,depth:i64,limit:usize,
+                out:&mut Vec<Value>,nest:usize)->Result<(),String>{
+            if nest>256{return Err("RangeError: Array.flat nesting limit".into());}
+            let lenval=read(vm,source.clone(),Value::String("length".into()))?;
+            if crate::vm::helpers::bigint_digits(&vm.heap,&lenval).is_some(){
+                return Err("TypeError: BigInt flat length".into());
+            }
+            let raw=crate::runtime::coercion::primitive_to_number(&lenval)
+                .ok_or("VM continuation required for Array.flat length coercion")??;
+            let len=if raw.is_nan()||raw<=0.0{0}else{
+                raw.trunc().min(9_007_199_254_740_991.0) as u64
+            };
+            if len>limit as u64{return Err("RangeError: Array.flat source exceeds bounded iteration budget".into());}
+            for i in 0..len{
+                let key=Value::String(i.to_string().into());
+                if !vm.vm_has_prop(source.clone(),key.clone())?{continue;}
+                let v=read(vm,source.clone(),key)?;
+                if depth>0 {
+                    if vm.vm_is_proxy(&v){return Err("TypeError: Array.flat proxy IsArray requires continuation".into());}
+                    if let Value::Object(o)=&v{
+                        if crate::vm::helpers::is_array(&vm.heap,*o){
+                            walk(vm,v,depth-1,limit,out,nest+1)?;
+                            continue;
+                        }
+                    }
+                }
+                if out.len()>=limit{return Err("RangeError: Array.flat output allocation limit".into());}
+                out.push(v);
+            }
+            Ok(())
+        }
+        const MAX_FLATTEN:usize=1<<18;
+        let mut result=Vec::new();
+        walk(self,object,depth,MAX_FLATTEN,&mut result,0)?;
+        self.vm_array_from_values(result)
+    }
+
+    pub(crate) fn start_array_sort(
+        &mut self, module:&crate::vm::bytecode::BytecodeModule,
+        receiver:Value, argv:Vec<Value>,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        let comparator=argv.first().filter(|v|!matches!(v,Value::Undefined)).cloned();
+        // The comparefn is checked before reading length: even an empty
+        // array throws for a present non-callable comparator.
+        if let Some(f)=&comparator{
+            if !self.reflect_callable(f){
+                return Err("TypeError: Array.sort comparator must be callable".into());
+            }
+        }
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Cannot convert null or undefined to object".into());
+        }
+        if comparator.is_none(){
+            // Proven dense primitive fast path is left byte-for-byte intact.
+            // It performs no guest effects before signalling its limitations.
+            match self.vm_array_sort_default(receiver.clone(),&argv){
+                Ok(v)=>return Ok(BuiltinOutcome::Direct(v)),
+                Err(e) if e.contains("clean refusal")=>{},
+                Err(e)=>return Err(e),
+            }
+        }
+        let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+            receiver
+        }else{self.vm_wrap_primitive(receiver)?};
+        if self.vm_is_proxy(&receiver){
+            return Err("Array.sort Proxy traps require VM continuation".into());
+        }
+        let state=ArraySortState{
+            receiver,comparator,elements:Vec::new(),sorted:Vec::new(),incoming:None,
+            conversion_object:None,copying:false,conversion_target:0,left_key:None,
+            len:0,visit:0,next_item:0,lo:0,hi:0,midpoint:0,write:0,
+            stage:ArraySortStage::Start,
+        };
+        self.resume_array_sort(module,state,Value::Undefined)
+    }
+
+    /// Array.prototype.toSorted: share the established stable, observable
+    /// comparator continuation with sort, but read each indexed property
+    /// (holes -> undefined) and write only to a fresh Array, never the input.
+    pub(crate) fn start_array_to_sorted(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        receiver:Value,args:Vec<Value>,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Array.toSorted on nullish receiver".into());
+        }
+        let compare=args.first().filter(|v|!matches!(v,Value::Undefined)).cloned();
+        if let Some(f)=&compare{
+            if !self.reflect_callable(f){
+                return Err("TypeError: Array.toSorted comparator must be callable".into());
+            }
+        }
+        let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+            receiver
+        }else{self.vm_wrap_primitive(receiver)?};
+        if self.vm_is_proxy(&receiver){
+            return Err("Array.toSorted proxy trap requires VM continuation".into());
+        }
+        let state=ArraySortState{
+            receiver,comparator:compare,elements:Vec::new(),sorted:Vec::new(),
+            incoming:None,conversion_object:None,copying:true,conversion_target:0,
+            left_key:None,len:0,visit:0,next_item:0,lo:0,hi:0,midpoint:0,
+            write:0,stage:ArraySortStage::Start,
+        };
+        self.resume_array_sort(module,state,Value::Undefined)
+    }
+
+    fn array_sort_call_guest(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        state:ArraySortState,callee:Value,this_arg:Value,argv:Vec<Value>
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::CollectionCallback;
+        self.frames.last_mut().ok_or("Array.sort missing VM caller frame")?
+            .pending_collection.push(CollectionCallback::ArraySort(state));
+        match self.call_function_value(module,callee,this_arg,argv){
+            Ok(BuiltinOutcome::Direct(v))=>{
+                let Some(CollectionCallback::ArraySort(next))=
+                    self.frames.last_mut().and_then(|f|f.pending_collection.pop())
+                else{return Err("Array.sort callback continuation missing".into());};
+                self.resume_array_sort(module,next,v)
+            },
+            other=>other,
+        }
+    }
+
+    pub(crate) fn resume_array_sort(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        mut state:ArraySortState,mut value:Value
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::{PropOutcome,SetOutcome};
+        loop{
+            match state.stage{
+                ArraySortStage::Start=>{
+                    state.stage=ArraySortStage::Length;
+                    match self.vm_get_prop_or_accessor(
+                        state.receiver.clone(),Value::String("length".into())
+                    )?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_sort_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArraySortStage::Length=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        state.conversion_target=3;
+                        state.conversion_object=Some(value.clone());
+                        state.stage=ArraySortStage::CoerceGet(0);
+                        continue;
+                    }
+                    if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
+                        return Err("TypeError: Cannot convert BigInt length to number".into());
+                    }
+                    let n=crate::runtime::coercion::primitive_to_number(&value)
+                        .ok_or("Array.sort effectful length coercion requires continuation")??;
+                    let len=if n.is_nan()||n<=0.0{0usize}
+                            else{n.trunc().min(9_007_199_254_740_991.0) as usize};
+                    // JavaScript engines can pick any stable sorting algorithm;
+                    // guard large sparse arrays from unbounded scan/storage.
+                    if len>16384{
+                        return Err("Array.sort huge receiver requires sparse continuation".into());
+                    }
+                    state.len=len;
+                    state.elements.reserve(len.min(1024));
+                    state.stage=ArraySortStage::Collect;continue;
+                },
+                ArraySortStage::Collect=>{
+                    if state.visit>=state.len{
+                        state.stage=ArraySortStage::Sort;continue;
+                    }
+                    let key=Value::String(state.visit.to_string().into());
+                    if !state.copying&&!self.vm_has_prop(state.receiver.clone(),key.clone())?{
+                        state.visit+=1;continue;
+                    }
+                    state.stage=ArraySortStage::GotElement;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_sort_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArraySortStage::GotElement=>{
+                    state.elements.push(value.clone());
+                    state.visit+=1;
+                    state.stage=ArraySortStage::Collect;continue;
+                },
+                ArraySortStage::Sort=>{
+                    if state.incoming.is_none(){
+                        if state.next_item==state.elements.len(){
+                            state.stage=ArraySortStage::Write;continue;
+                        }
+                        state.incoming=Some(state.elements[state.next_item].clone());
+                        state.lo=0;
+                        state.hi=state.sorted.len();
+                    }
+                    if state.lo>=state.hi{
+                        let incoming=state.incoming.take().ok_or("sort incoming missing")?;
+                        state.sorted.insert(state.lo,incoming);
+                        state.next_item+=1;continue;
+                    }
+                    state.midpoint=state.lo+(state.hi-state.lo)/2;
+                    let incoming=state.incoming.as_ref().ok_or("sort incoming missing")?;
+                    let existing=&state.sorted[state.midpoint];
+                    let order=if matches!(incoming,Value::Undefined) {
+                        Some(if matches!(existing,Value::Undefined){0.0}else{1.0})
+                    } else if matches!(existing,Value::Undefined) {
+                        Some(-1.0)
+                    } else {None};
+                    if let Some(sign)=order{
+                        value=Value::Number(sign);
+                        state.stage=ArraySortStage::CompareResult;continue;
+                    }
+                    if let Some(cmp)=state.comparator.clone(){
+                        let a=incoming.clone();
+                        let b=existing.clone();
+                        state.stage=ArraySortStage::CompareResult;
+                        return self.array_sort_call_guest(module,state,cmp,Value::Undefined,vec![a,b]);
+                    }
+                    state.stage=ArraySortStage::DefaultLeft;continue;
+                },
+                ArraySortStage::DefaultLeft=>{
+                    let v=state.incoming.clone().ok_or("Array.sort comparison missing left value")?;
+                    state.conversion_target=0;
+                    if matches!(v,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                        state.conversion_object=Some(v);
+                        state.stage=ArraySortStage::CoerceGet(0);
+                    }else{
+                        value=v;
+                        state.stage=ArraySortStage::AfterPrimitive;
+                    }
+                    continue;
+                },
+                ArraySortStage::DefaultRight=>{
+                    let v=state.sorted[state.midpoint].clone();
+                    state.conversion_target=1;
+                    if matches!(v,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                        state.conversion_object=Some(v);
+                        state.stage=ArraySortStage::CoerceGet(0);
+                    }else{
+                        value=v;
+                        state.stage=ArraySortStage::AfterPrimitive;
+                    }
+                    continue;
+                },
+                ArraySortStage::CoerceGet(step)=>{
+                    if step>2{
+                        return Err("TypeError: Cannot convert object to primitive value".into());
+                    }
+                    let object=state.conversion_object.clone().ok_or("Array.sort conversion object missing")?;
+                    let key=match step{
+                        0=>Value::Symbol(crate::runtime::symbol::well_known_symbol("toPrimitive").unwrap()),
+                        1=>Value::String(if state.conversion_target>=2{"valueOf"}else{"toString"}.into()),
+                        _=>Value::String(if state.conversion_target>=2{"toString"}else{"valueOf"}.into()),
+                    };
+                    state.stage=ArraySortStage::CoerceCall(step);
+                    match self.vm_get_prop_or_accessor(object,key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_sort_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArraySortStage::CoerceCall(step)=>{
+                    if !self.vm_promise_callable(&value){
+                        if step==0&&!matches!(value,Value::Undefined|Value::Null){
+                            return Err("TypeError: @@toPrimitive must be callable".into());
+                        }
+                        state.stage=ArraySortStage::CoerceGet(step+1);continue;
+                    }
+                    let object=state.conversion_object.clone().ok_or("Array.sort conversion object missing")?;
+                    let args=if step==0{
+                        vec![Value::String(if state.conversion_target>=2{"number"}else{"string"}.into())]
+                    }else{vec![]};
+                    state.stage=ArraySortStage::CoerceResult(step);
+                    return self.array_sort_call_guest(module,state,value,object,args);
+                },
+                ArraySortStage::CoerceResult(step)=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                        if step==0{
+                            return Err("TypeError: @@toPrimitive returned an object".into());
+                        }
+                        state.stage=ArraySortStage::CoerceGet(step+1);continue;
+                    }
+                    state.conversion_object=None;
+                    state.stage=ArraySortStage::AfterPrimitive;continue;
+                },
+                ArraySortStage::AfterPrimitive=>{
+                    if state.conversion_target==3{
+                        state.stage=ArraySortStage::Length;continue;
+                    }
+                    if state.conversion_target==2{
+                        // The user comparator returned an object. ToNumber
+                        // occurs AFTER its ordered @@toPrimitive/valueOf/
+                        // toString lookups, and the comparison is then applied.
+                        if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
+                            return Err("TypeError: Cannot convert BigInt comparator result".into());
+                        }
+                        let n=crate::runtime::coercion::primitive_to_number(&value)
+                            .ok_or("TypeError: Array.sort comparison is not numeric")??;
+                        if n<0.0{state.hi=state.midpoint;}
+                        else{state.lo=state.midpoint+1;}
+                        state.stage=ArraySortStage::Sort;continue;
+                    }
+                    let key=match &value{
+                        Value::String(s)=>s.encode_utf16().collect::<Vec<_>>(),
+                        Value::Utf16String(u)=>u.to_vec(),
+                        Value::Int(_)|Value::Float(_)|Value::Number(_)|Value::Null|Value::Bool(_)=>
+                            crate::vm::helpers::render(&value).encode_utf16().collect::<Vec<_>>(),
+                        Value::Symbol(_)=>return Err("TypeError: Cannot convert Symbol to string".into()),
+                        _=>return Err("TypeError: Array.sort ToString needs primitive".into()),
+                    };
+                    if state.conversion_target==0{
+                        state.left_key=Some(key);
+                        state.stage=ArraySortStage::DefaultRight;continue;
+                    }
+                    let left=state.left_key.take().ok_or("Array.sort left key missing")?;
+                    value=Value::Number(if left<key{-1.0}else if left>key{1.0}else{0.0});
+                    state.stage=ArraySortStage::CompareResult;continue;
+                },
+                ArraySortStage::CompareResult=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                        state.conversion_target=2;
+                        state.conversion_object=Some(value.clone());
+                        state.stage=ArraySortStage::CoerceGet(0);continue;
+                    }
+                    if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
+                        return Err("TypeError: Cannot convert BigInt comparator result".into());
+                    }
+                    let n=crate::runtime::coercion::primitive_to_number(&value)
+                        .ok_or("Array.sort comparator result coercion requires continuation")??;
+                    if n<0.0{state.hi=state.midpoint;}
+                    else{state.lo=state.midpoint+1;}
+                    state.stage=ArraySortStage::Sort;continue;
+                },
+                ArraySortStage::Write=>{
+                    if state.copying{
+                        // toSorted never calls Set on O. All indexed Get and
+                        // comparator effects happened before fresh allocation.
+                        return Ok(BuiltinOutcome::Direct(
+                            self.vm_array_from_values(std::mem::take(&mut state.sorted))?
+                        ));
+                    }
+                    if state.write>=state.sorted.len(){
+                        state.stage=ArraySortStage::Delete;continue;
+                    }
+                    let key=Value::String(state.write.to_string().into());
+                    let item=state.sorted[state.write].clone();
+                    match self.vm_set_prop_or_accessor(state.receiver.clone(),key,item)?{
+                        SetOutcome::Done(true)=>{state.write+=1;continue;},
+                        SetOutcome::Done(false)=>return Err("TypeError: Array.sort cannot write indexed property".into()),
+                        SetOutcome::Setter(f,this,arg)=>{
+                            state.stage=ArraySortStage::AfterSetter;
+                            return self.array_sort_call_guest(module,state,f,this,vec![arg]);
+                        }
+                    }
+                },
+                ArraySortStage::AfterSetter=>{
+                    state.write+=1;
+                    state.stage=ArraySortStage::Write;continue;
+                },
+                ArraySortStage::Delete=>{
+                    if state.write>=state.len{return Ok(BuiltinOutcome::Direct(state.receiver));}
+                    if !self.vm_del_prop(state.receiver.clone(),Value::String(state.write.to_string().into()))?{
+                        return Err("TypeError: Array.sort cannot delete indexed property".into());
+                    }
+                    state.write+=1;continue;
+                }
+            }
+        }
+    }
+
+    /// Join a proven ordinary own-data Array of primitive elements without
+    /// a resumable indexed Get/ToString transition for every slot. This runs
+    /// only after the caller has proved the ordinary Array's own length
+    /// and converted a primitive separator without guest callbacks. Any hole,
+    /// object requiring guest ToPrimitive, Symbol or
+    /// other unsupported value returns None to replay the original ordered
+    /// continuation. The prefix work is pure and does not invoke guest code.
+    ///
+    /// A non-null result owns its UTF-16 buffer; no heap reference is kept
+    /// while the Value is constructed. This helper is invoked by the
+    /// pre-existing direct primitive dispatch, which historically accepted
+    /// outputs beyond the resumable path's 8Mi UTF-16-unit safety bound.
+    /// Preserve that behavior up to the platform allocation limit.
+    pub(crate) fn vm_join_packed_primitive(
+        &self,receiver:&Value,len:usize,separator:&[u16],
+    )->Option<Result<Value,String>>{
+        const MAX_OUTPUT:usize=isize::MAX as usize;
+        let Value::Object(o)=receiver else{return None};
+        let h=heap_get(&self.heap,*o).ok()?;
+        if !crate::vm::helpers::is_array(&self.heap,*o)
+            || self.heap.array_length_override(*o).is_some()
+            || crate::runtime::object::has_indexed_descriptors(h)
+            || self.heap.array_named(*o).is_some()
+            || self.heap.indexed_accessors(*o).is_some()
+            || h.fields.len()!=len
+            || !self.heap.get_shape(h.shape_id).is_some_and(|s|s.field_names.is_empty())
+        {return None;}
+        let mut out=Vec::<u16>::new();
+        for (index,value) in h.fields.iter().enumerate(){
+            if index!=0{
+                if separator.len()>MAX_OUTPUT-out.len(){
+                    return Some(Err("RangeError: Array.join output allocation bound".into()));
+                }
+                out.extend_from_slice(separator);
+            }
+            match value{
+                Value::Null|Value::Undefined=>{},
+                Value::String(s)=>{
+                    // Every valid UTF-8 scalar uses at least as many bytes as
+                    // UTF-16 code units (ASCII 1:1; astral 4:2). For ordinary
+                    // output budgets, s.len() proves the final bound without
+                    // decoding the string twice. Only near the max allocation
+                    // bound do we count the exact UTF-16 units.
+                    let remaining=MAX_OUTPUT-out.len();
+                    if s.len()>remaining && s.encode_utf16().count()>remaining{
+                        return Some(Err("RangeError: Array.join output allocation bound".into()));
+                    }
+                    if s.is_ascii(){
+                        // ASCII bytes equal UTF-16 code units; bypass the
+                        // UTF-8 char decoder and emit directly.
+                        out.extend(s.as_bytes().iter().map(|byte|u16::from(*byte)));
+                    }else{
+                        // UTF-16's surrogate pairs and combining marks remain
+                        // exactly preserved by a single encoding pass.
+                        out.extend(s.encode_utf16());
+                    }
+                },
+                Value::Utf16String(units)=>{
+                    if units.len()>MAX_OUTPUT-out.len(){
+                        return Some(Err("RangeError: Array.join output allocation bound".into()));
+                    }
+                    out.extend_from_slice(units);
+                },
+                Value::Int(integer)=>{
+                    // Signed Int32 -> ASCII decimal UTF-16 without allocating
+                    // a temporary Rust String or a temporary digits vector.
+                    // Using unsigned_abs() also handles i32::MIN exactly.
+                    let mut n=integer.unsigned_abs();
+                    let negative=*integer<0;
+                    let mut reversed=[0u16;10];
+                    let mut count=0;
+                    loop {
+                        reversed[count]=b'0' as u16+(n%10) as u16;
+                        count+=1;
+                        n/=10;
+                        if n==0{break;}
+                    }
+                    let needed=count+usize::from(negative);
+                    if needed>MAX_OUTPUT-out.len(){
+                        return Some(Err("RangeError: Array.join output allocation bound".into()));
+                    }
+                    if negative{out.push(b'-' as u16);}
+                    out.extend(reversed[..count].iter().rev().copied());
+                },
+                Value::Bool(value)=>{
+                    let units:&[u16]=if *value {
+                        &[116,114,117,101] // true
+                    }else{
+                        &[102,97,108,115,101] // false
+                    };
+                    if units.len()>MAX_OUTPUT-out.len(){
+                        return Some(Err("RangeError: Array.join output allocation bound".into()));
+                    }
+                    out.extend_from_slice(units);
+                },
+                Value::Number(_)|Value::Float(_)=>{
+                    let rendered=crate::vm::helpers::render(value);
+                    let needed=rendered.encode_utf16().count();
+                    if needed>MAX_OUTPUT-out.len(){
+                        return Some(Err("RangeError: Array.join output allocation bound".into()));
+                    }
+                    out.extend(rendered.encode_utf16());
+                },
+                _=>return None,
+            }
+        }
+        Some(Ok(Value::from_utf16_units(out)))
+    }
+
+    pub(crate) fn start_array_join(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        receiver:Value,argv:Vec<Value>
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Cannot convert null or undefined to object".into());
+        }
+        let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+            receiver
+        }else{self.vm_wrap_primitive(receiver)?};
+        if self.vm_is_proxy(&receiver){
+            return Err("Array.join proxy receiver requires VM trap continuation".into());
+        }
+        self.resume_array_join(module,ArrayJoinState{
+            receiver,
+            separator_arg:argv.first().cloned().unwrap_or(Value::Undefined),
+            conversion_object:None,
+            out:Vec::new(),separator:Vec::new(),len:0,idx:0,
+            conversion_target:0,stage:ArrayJoinStage::Start,
+        },Value::Undefined)
+    }
+
+    fn array_join_call_guest(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,state:ArrayJoinState,
+        callee:Value,this_arg:Value,args:Vec<Value>,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::CollectionCallback;
+        self.frames.last_mut().ok_or("Array.join missing VM caller")?
+            .pending_collection.push(CollectionCallback::ArrayJoin(state));
+        match self.call_function_value(module,callee,this_arg,args){
+            Ok(BuiltinOutcome::Direct(v))=>{
+                let Some(CollectionCallback::ArrayJoin(next))=
+                    self.frames.last_mut().and_then(|f|f.pending_collection.pop())
+                else{return Err("Array.join callback state missing".into());};
+                self.resume_array_join(module,next,v)
+            },
+            other=>other,
+        }
+    }
+    pub(crate) fn resume_array_join(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        mut state:ArrayJoinState,mut value:Value,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::PropOutcome;
+        const MAX_ITER:usize=1<<18;
+        const MAX_OUTPUT:usize=1<<23;
+        loop{
+            match state.stage{
+                ArrayJoinStage::Start=>{
+                    state.stage=ArrayJoinStage::Length;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("length".into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_join_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArrayJoinStage::Length=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                        state.conversion_target=2;
+                        state.conversion_object=Some(value.clone());
+                        state.stage=ArrayJoinStage::CoerceGet(0);continue;
+                    }
+                    if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
+                        return Err("TypeError: Cannot convert BigInt Array.join length".into());
+                    }
+                    let n=crate::runtime::coercion::primitive_to_number(&value)
+                        .ok_or("TypeError: Cannot convert Array.join length to number")??;
+                    let len=if n.is_nan()||n<=0.0{0}else{n.trunc().min(9_007_199_254_740_991.0) as usize};
+                    // Even length=0 still performs ToString(separator) when
+                    // a separator was supplied. Only the indexed Get loop
+                    // is skipped. (ES Array.prototype.join, steps 3-7.)
+                    if len>MAX_ITER{return Err("Array.join large array-like requires streaming VM continuation".into());}
+                    state.len=len;
+                    state.stage=ArrayJoinStage::Separator;continue;
+                },
+                ArrayJoinStage::Separator=>{
+                    let v=state.separator_arg.clone();
+                    if matches!(v,Value::Undefined){
+                        state.separator=vec![44];
+                        state.stage=ArrayJoinStage::Visit;continue;
+                    }
+                    state.conversion_target=0;
+                    if matches!(v,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                        state.conversion_object=Some(v);
+                        state.stage=ArrayJoinStage::CoerceGet(0);
+                    }else{
+                        value=v;state.stage=ArrayJoinStage::AfterPrimitive;
+                    }
+                    continue;
+                },
+                ArrayJoinStage::Visit=>{
+                    if state.idx>=state.len{
+                        return Ok(BuiltinOutcome::Direct(Value::from_utf16_units(state.out)));
+                    }
+                    if state.idx>0{
+                        if state.out.len()+state.separator.len()>MAX_OUTPUT{
+                            return Err("RangeError: Array.join output allocation bound".into());
+                        }
+                        state.out.extend_from_slice(&state.separator);
+                    }
+                    let key=Value::String(state.idx.to_string().into());
+                    state.stage=ArrayJoinStage::GotElement;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_join_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArrayJoinStage::GotElement=>{
+                    if matches!(value,Value::Undefined|Value::Null|Value::TdzSentinel){
+                        state.idx+=1;state.stage=ArrayJoinStage::Visit;continue;
+                    }
+                    state.conversion_target=1;
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                        state.conversion_object=Some(value.clone());
+                        state.stage=ArrayJoinStage::CoerceGet(0);
+                    }else{state.stage=ArrayJoinStage::AfterPrimitive;}
+                    continue;
+                },
+                ArrayJoinStage::CoerceGet(step)=>{
+                    if step>2{return Err("TypeError: Cannot convert object to primitive value".into());}
+                    let object=state.conversion_object.clone().ok_or("Array.join conversion object missing")?;
+                    let key=match step{
+                        0=>Value::Symbol(crate::runtime::symbol::well_known_symbol("toPrimitive").unwrap()),
+                        1=>Value::String(if state.conversion_target==2{"valueOf"}else{"toString"}.into()),
+                        _=>Value::String(if state.conversion_target==2{"toString"}else{"valueOf"}.into()),
+                    };
+                    state.stage=ArrayJoinStage::CoerceCall(step);
+                    match self.vm_get_prop_or_accessor(object,key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_join_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArrayJoinStage::CoerceCall(step)=>{
+                    if !self.vm_promise_callable(&value){
+                        if step==0&&!matches!(value,Value::Undefined|Value::Null){
+                            return Err("TypeError: @@toPrimitive is not callable".into());
+                        }
+                        state.stage=ArrayJoinStage::CoerceGet(step+1);continue;
+                    }
+                    let object=state.conversion_object.clone().ok_or("Array.join conversion object missing")?;
+                    let args=if step==0{vec![Value::String(if state.conversion_target==2{"number"}else{"string"}.into())]}else{vec![]};
+                    state.stage=ArrayJoinStage::CoerceResult(step);
+                    return self.array_join_call_guest(module,state,value,object,args);
+                },
+                ArrayJoinStage::CoerceResult(step)=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+                        if step==0{return Err("TypeError: @@toPrimitive must return a primitive".into());}
+                        state.stage=ArrayJoinStage::CoerceGet(step+1);continue;
+                    }
+                    state.conversion_object=None;
+                    state.stage=ArrayJoinStage::AfterPrimitive;continue;
+                },
+                ArrayJoinStage::AfterPrimitive=>{
+                    if state.conversion_target==2{
+                        state.stage=ArrayJoinStage::Length;continue;
+                    }
+                    let units=match &value{
+                        Value::String(s)=>s.encode_utf16().collect::<Vec<_>>(),
+                        Value::Utf16String(u)=>u.to_vec(),
+                        Value::Int(_)|Value::Number(_)|Value::Float(_)|Value::Bool(_)|Value::Null=>
+                            crate::vm::helpers::render(&value).encode_utf16().collect(),
+                        Value::Symbol(_)=>return Err("TypeError: Cannot convert Symbol to string".into()),
+                        _=>return Err("TypeError: Array.join ToString requires primitive".into()),
+                    };
+                    if state.conversion_target==0{
+                        state.separator=units;
+                        state.stage=ArrayJoinStage::Visit;
+                    }else{
+                        if state.out.len()+units.len()>MAX_OUTPUT{
+                            return Err("RangeError: Array.join output allocation bound".into());
+                        }
+                        state.out.extend_from_slice(&units);
+                        state.idx+=1;
+                        state.stage=ArrayJoinStage::Visit;
+                    }
+                    continue;
+                }
+            }
+        }
+    }
+
+    /// Slow path for Array.prototype.slice. Existing proven dense-array
+    /// copying fast paths are selected at dispatch and remain unchanged.
+    pub(crate) fn start_array_slice(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        receiver:Value,args:Vec<Value>,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Cannot convert null or undefined to object".into());
+        }
+        let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+            receiver
+        }else{self.vm_wrap_primitive(receiver)?};
+        if self.vm_is_proxy(&receiver){
+            return Err("Array.slice Proxy IsArray and traps require continuation".into());
+        }
+        let state=ArraySliceState{
+            receiver,start_arg:args.first().cloned().unwrap_or(Value::Undefined),
+            end_arg:args.get(1).cloned().unwrap_or(Value::Undefined),
+            conversion_object:None,output:None,
+            len:0.0,start:0.0,end:0.0,count:0,cursor:0,output_index:0,
+            fresh_output:false,conversion_target:0,stage:ArraySliceStage::Start,
+        };
+        self.resume_array_slice(module,state,Value::Undefined)
+    }
+
+    fn array_slice_call_guest(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        state:ArraySliceState,callee:Value,this_arg:Value,args:Vec<Value>,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::CollectionCallback;
+        self.frames.last_mut().ok_or("Array.slice VM caller missing")?
+            .pending_collection.push(CollectionCallback::ArraySlice(state));
+        match self.call_function_value(module,callee,this_arg,args){
+            Ok(BuiltinOutcome::Direct(v))=>{
+                let Some(CollectionCallback::ArraySlice(next))=
+                    self.frames.last_mut().and_then(|f|f.pending_collection.pop())
+                else{return Err("Array.slice callback state missing".into());};
+                self.resume_array_slice(module,next,v)
+            },
+            other=>other,
+        }
+    }
+
+    pub(crate) fn resume_array_slice(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        mut state:ArraySliceState,mut value:Value,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::{PropOutcome,SetOutcome};
+        fn to_number(vm:&Interpreter,value:&Value)->Result<f64,String>{
+            if crate::vm::helpers::bigint_digits(&vm.heap,value).is_some(){
+                return Err("TypeError: Cannot convert BigInt to number".into());
+            }
+            crate::runtime::coercion::primitive_to_number(value)
+                .ok_or("TypeError: slice argument requires primitive")?
+        }
+        fn relative(n:f64,len:f64)->f64{
+            let n=if n.is_nan(){0.0}else{n.trunc()};
+            if n<0.0{(len+n).max(0.0)}else{n.min(len)}
+        }
+        const MAX_RESULT:usize=1<<18;
+        loop{
+            match state.stage{
+                ArraySliceStage::Start=>{
+                    state.stage=ArraySliceStage::Length;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("length".into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_slice_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArraySliceStage::Length=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        state.conversion_target=0;
+                        state.conversion_object=Some(value.clone());
+                        state.stage=ArraySliceStage::CoerceGet(0);continue;
+                    }
+                    let n=to_number(self,&value)?;
+                    state.len=if n.is_nan()||n<=0.0{0.0}else{n.trunc().min(9_007_199_254_740_991.0)};
+                    state.stage=ArraySliceStage::StartArg;value=state.start_arg.clone();continue;
+                },
+                ArraySliceStage::StartArg=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        state.conversion_target=1;
+                        state.conversion_object=Some(value.clone());
+                        state.stage=ArraySliceStage::CoerceGet(0);continue;
+                    }
+                    let n=to_number(self,&value)?;
+                    state.start=relative(n,state.len);
+                    state.stage=ArraySliceStage::EndArg;value=state.end_arg.clone();continue;
+                },
+                ArraySliceStage::EndArg=>{
+                    if matches!(value,Value::Undefined){
+                        state.end=state.len;
+                    }else{
+                        if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                            && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                            state.conversion_target=2;
+                            state.conversion_object=Some(value.clone());
+                            state.stage=ArraySliceStage::CoerceGet(0);continue;
+                        }
+                        state.end=relative(to_number(self,&value)?,state.len);
+                    }
+                    let count=(state.end-state.start).max(0.0);
+                    if count>MAX_RESULT as f64{return Err("RangeError: Array.slice large result requires sparse continuation".into());}
+                    state.count=count as usize;
+                    state.stage=ArraySliceStage::BeginSpecies;continue;
+                },
+                ArraySliceStage::BeginSpecies=>{
+                    if !matches!(&state.receiver,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o)){
+                        state.output=Some(self.vm_new_array_holes(state.count as i64)?);
+                        state.fresh_output=true;
+                        state.cursor=0;state.stage=ArraySliceStage::Visit;continue;
+                    }
+                    state.stage=ArraySliceStage::SpeciesCtor;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("constructor".into()))?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_slice_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArraySliceStage::SpeciesCtor=>{
+                    if matches!(value,Value::Undefined){
+                        state.stage=ArraySliceStage::SpeciesValue;continue;
+                    }
+                    if !matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        ||crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
+                        return Err("TypeError: Array.slice constructor is not an object".into());
+                    }
+                    state.stage=ArraySliceStage::SpeciesValue;
+                    let key=Value::Symbol(crate::runtime::symbol::well_known_symbol("species").unwrap());
+                    match self.vm_get_prop_or_accessor(value,key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_slice_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArraySliceStage::SpeciesValue=>{
+                    if matches!(value,Value::Undefined|Value::Null)
+                       || matches!(&value,Value::BuiltinMethod{method,..} if method=="Array"){
+                        state.output=Some(self.vm_new_array_holes(state.count as i64)?);
+                        state.fresh_output=true;
+                        state.cursor=0;state.stage=ArraySliceStage::Visit;continue;
+                    }
+                    if !crate::vm::ops_classes::is_constructor_value(&self.heap,&value){
+                        return Err("TypeError: Array.slice species is not constructor".into());
+                    }
+                    state.stage=ArraySliceStage::SpeciesResult;
+                    let count=state.count as f64;
+                    self.frames.last_mut().ok_or("Array.slice species caller missing")?
+                        .pending_collection.push(crate::vm::ops_classes::CollectionCallback::ArraySlice(state));
+                    match self.vm_construct_value(module,value.clone(),value,vec![Value::Number(count)])?{
+                        BuiltinOutcome::Direct(v)=>{
+                            let Some(crate::vm::ops_classes::CollectionCallback::ArraySlice(next))=
+                                self.frames.last_mut().and_then(|f|f.pending_collection.pop())
+                            else{return Err("Array.slice species resume missing".into());};
+                            state=next;value=v;continue;
+                        },
+                        other=>return Ok(other),
+                    }
+                },
+                ArraySliceStage::SpeciesResult=>{
+                    if !matches!(value,Value::Object(_)){
+                        return Err("TypeError: Array.slice species did not produce object".into());
+                    }
+                    state.output=Some(value.clone());
+                    state.fresh_output=false;
+                    state.cursor=0;state.stage=ArraySliceStage::Visit;continue;
+                },
+                ArraySliceStage::Visit=>{
+                    if state.cursor>=state.count{
+                        state.stage=ArraySliceStage::Finish;continue;
+                    }
+                    let index=state.start+state.cursor as f64;
+                    let key=Value::String(format!("{index:.0}").into());
+                    if !self.vm_has_prop(state.receiver.clone(),key.clone())?{
+                        state.cursor+=1;state.output_index+=1;continue;
+                    }
+                    state.stage=ArraySliceStage::Element;
+                    match self.vm_get_prop_or_accessor(state.receiver.clone(),key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_slice_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArraySliceStage::Element=>{
+                    let output=state.output.as_ref().ok_or("Array.slice result missing")?.clone();
+                    self.array_create_data_unbounded(&output,state.fresh_output,state.output_index as u64,value.clone())?;
+                    state.cursor+=1;state.output_index+=1;
+                    state.stage=ArraySliceStage::Visit;continue;
+                },
+                ArraySliceStage::Finish=>{
+                    let output=state.output.as_ref().ok_or("Array.slice result missing")?.clone();
+                    state.stage=ArraySliceStage::AfterLengthSetter;
+                    match self.vm_set_prop_or_accessor(output,Value::String("length".into()),Value::Number(state.count as f64))?{
+                        SetOutcome::Done(true)=>continue,
+                        SetOutcome::Done(false)=>return Err("TypeError: Array.slice cannot set result length".into()),
+                        SetOutcome::Setter(f,this,arg)=>return self.array_slice_call_guest(module,state,f,this,vec![arg]),
+                    }
+                },
+                ArraySliceStage::AfterLengthSetter=>{
+                    return Ok(BuiltinOutcome::Direct(state.output.ok_or("Array.slice result missing")?));
+                },
+                ArraySliceStage::CoerceGet(step)=>{
+                    if step>=3{return Err("TypeError: Cannot convert object to primitive".into());}
+                    let obj=state.conversion_object.clone().ok_or("slice conversion receiver missing")?;
+                    let key=match step{
+                        0=>Value::Symbol(crate::runtime::symbol::well_known_symbol("toPrimitive").unwrap()),
+                        1=>Value::String("valueOf".into()),
+                        _=>Value::String("toString".into()),
+                    };
+                    state.stage=ArraySliceStage::CoerceCall(step);
+                    match self.vm_get_prop_or_accessor(obj,key)?{
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>return self.array_slice_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArraySliceStage::CoerceCall(step)=>{
+                    if !self.vm_promise_callable(&value){
+                        if step==0&&!matches!(value,Value::Undefined|Value::Null){
+                            return Err("TypeError: @@toPrimitive is not callable".into());
+                        }
+                        state.stage=ArraySliceStage::CoerceGet(step+1);continue;
+                    }
+                    let obj=state.conversion_object.clone().ok_or("slice conversion receiver missing")?;
+                    state.stage=ArraySliceStage::CoerceResult(step);
+                    let argv=if step==0{vec![Value::String("number".into())]}else{vec![]};
+                    return self.array_slice_call_guest(module,state,value,obj,argv);
+                },
+                ArraySliceStage::CoerceResult(step)=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if step==0{return Err("TypeError: @@toPrimitive returned object".into());}
+                        state.stage=ArraySliceStage::CoerceGet(step+1);continue;
+                    }
+                    state.conversion_object=None;state.stage=ArraySliceStage::AfterPrimitive;continue;
+                },
+                ArraySliceStage::AfterPrimitive=>{
+                    state.stage=match state.conversion_target{
+                        0=>ArraySliceStage::Length,
+                        1=>ArraySliceStage::StartArg,
+                        _=>ArraySliceStage::EndArg,
+                    };
+                    continue;
+                },
+            }
+        }
+    }
+
+    pub(crate) fn start_array_copywithin(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        receiver:Value,args:Vec<Value>,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        if matches!(receiver,Value::Null|Value::Undefined){
+            return Err("TypeError: Array.copyWithin on nullish receiver".into());
+        }
+        let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
+            receiver
+        }else{self.vm_wrap_primitive(receiver)?};
+        if self.vm_is_proxy(&receiver){
+            // Proxy Has/Get/Set/Delete must use the rooted proxy continuation.
+            return Err("Array.copyWithin proxy traps require VM continuation".into());
+        }
+        self.resume_array_copywithin(module,ArrayCopyWithinState{
+            receiver,
+            target_arg:args.first().cloned().unwrap_or(Value::Undefined),
+            start_arg:args.get(1).cloned().unwrap_or(Value::Undefined),
+            end_arg:args.get(2).cloned().unwrap_or(Value::Undefined),
+            conversion_object:None,len:0,target:0,start:0,end:0,count:0,
+            cursor:0,backward:false,conversion_target:0,stage:ArrayCopyWithinStage::Start,
+        },Value::Undefined)
+    }
+
+    fn array_copywithin_call_guest(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        state:ArrayCopyWithinState,callee:Value,this_arg:Value,args:Vec<Value>,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::CollectionCallback;
+        self.frames.last_mut().ok_or("Array.copyWithin VM caller missing")?
+            .pending_collection.push(CollectionCallback::ArrayCopyWithin(state));
+        match self.call_function_value(module,callee,this_arg,args){
+            Ok(BuiltinOutcome::Direct(v))=>{
+                let Some(CollectionCallback::ArrayCopyWithin(next))=
+                    self.frames.last_mut().and_then(|f|f.pending_collection.pop())
+                else{return Err("Array.copyWithin callback state missing".into());};
+                self.resume_array_copywithin(module,next,v)
+            },
+            other=>other,
+        }
+    }
+
+    pub(crate) fn resume_array_copywithin(
+        &mut self,module:&crate::vm::bytecode::BytecodeModule,
+        mut state:ArrayCopyWithinState,mut value:Value,
+    )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::{PropOutcome,SetOutcome};
+        const MAX_SAFE:u64=9_007_199_254_740_991;
+        const MAX_MUTATION:u64=1<<22;
+        fn number(vm:&Interpreter,v:&Value)->Result<f64,String>{
+            if crate::vm::helpers::bigint_digits(&vm.heap,v).is_some(){
+                return Err("TypeError: Cannot convert BigInt to number".into());
+            }
+            crate::runtime::coercion::primitive_to_number(v)
+                .ok_or("TypeError: Array.copyWithin numeric coercion requires primitive")?
+        }
+        fn relative(len:u64,n:f64)->u64{
+            let lenf=len as f64;
+            let n=if n.is_nan(){0.0}else{n.trunc()};
+            if n<0.0{(lenf+n).max(0.0) as u64}
+            else{n.min(lenf) as u64}
+        }
+        loop{
+            match state.stage{
+                ArrayCopyWithinStage::Start=>{
+                    state.stage=ArrayCopyWithinStage::Length;
+                    // LengthOfArrayLike is a Get on the receiver, so a Proxy
+                    // on its chain owns the `length` lookup too. Decline
+                    // rather than reading `undefined` and silently doing
+                    // nothing.
+                    match self.vm_get_until_proxy(state.receiver.clone(),
+                            &Value::String("length".into()),state.receiver.clone())?{
+                        Ok(PropOutcome::Value(v))=>{value=v;continue;},
+                        Ok(PropOutcome::Getter(f,this))=>
+                            return self.array_copywithin_call_guest(module,state,f,this,vec![]),
+                        Err(_)=>return Err("VM continuation required for Array copyWithin prototype proxy".into()),
+                    }
+                },
+                ArrayCopyWithinStage::Length=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        state.conversion_object=Some(value.clone());
+                        state.conversion_target=0;
+                        state.stage=ArrayCopyWithinStage::CoerceGet(0);
+                        continue;
+                    }
+                    let n=number(self,&value)?;
+                    state.len=if n.is_nan()||n<=0.0{0}
+                        else{n.trunc().min(MAX_SAFE as f64) as u64};
+                    state.stage=ArrayCopyWithinStage::Target;
+                    value=state.target_arg.clone();continue;
+                },
+                ArrayCopyWithinStage::Target=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        state.conversion_object=Some(value.clone());
+                        state.conversion_target=1;
+                        state.stage=ArrayCopyWithinStage::CoerceGet(0);
+                        continue;
+                    }
+                    state.target=relative(state.len,number(self,&value)?);
+                    state.stage=ArrayCopyWithinStage::From;
+                    value=state.start_arg.clone();continue;
+                },
+                ArrayCopyWithinStage::From=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        state.conversion_object=Some(value.clone());
+                        state.conversion_target=2;
+                        state.stage=ArrayCopyWithinStage::CoerceGet(0);
+                        continue;
+                    }
+                    state.start=relative(state.len,number(self,&value)?);
+                    state.stage=ArrayCopyWithinStage::End;
+                    value=state.end_arg.clone();continue;
+                },
+                ArrayCopyWithinStage::End=>{
+                    if matches!(value,Value::Undefined){
+                        state.end=state.len;
+                    }else{
+                        if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                            && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                            state.conversion_object=Some(value.clone());
+                            state.conversion_target=3;
+                            state.stage=ArrayCopyWithinStage::CoerceGet(0);
+                            continue;
+                        }
+                        state.end=relative(state.len,number(self,&value)?);
+                    }
+                    // Compute once, after all observable index coercions.
+                    // Subsequent guest mutations of length cannot affect count.
+                    state.count=state.end.saturating_sub(state.start)
+                        .min(state.len.saturating_sub(state.target));
+                    state.backward=state.start<state.target
+                        && state.target<state.start.saturating_add(state.count);
+                    state.cursor=0;
+                    if state.count>MAX_MUTATION {
+                        return Err("Array.copyWithin huge mutation requires streaming VM continuation".into());
+                    }
+                    state.stage=ArrayCopyWithinStage::Visit;continue;
+                },
+                ArrayCopyWithinStage::Visit=>{
+                    if state.cursor>=state.count {
+                        return Ok(BuiltinOutcome::Direct(state.receiver));
+                    }
+                    let offset=if state.backward {state.count-1-state.cursor} else {state.cursor};
+                    let from=Value::String((state.start+offset).to_string().into());
+                    let to=Value::String((state.target+offset).to_string().into());
+                    // HasProperty / Get / Set are only exact while they stop
+                    // at the receiver. The `*_until_proxy` walkers report the
+                    // Proxy they reached, so decline there instead of
+                    // answering as though its traps had returned "absent" —
+                    // which silently dropped the element and produced a wrong
+                    // array (node throws a proxy invariant TypeError there).
+                    let present=match self.vm_has_prop_until_proxy(state.receiver.clone(),&from)?{
+                        Ok(b)=>b,
+                        Err(_)=>return Err("VM continuation required for Array copyWithin prototype proxy".into()),
+                    };
+                    if !present {
+                        // [[Delete]] on an absent own property never consults
+                        // the prototype chain (node fires no deleteProperty
+                        // trap), so vm_del_prop is exact on this branch.
+                        if !self.vm_del_prop(state.receiver.clone(),to)?{
+                            return Err("TypeError: Array.copyWithin cannot delete destination".into());
+                        }
+                        state.cursor+=1;continue;
+                    }
+                    state.stage=ArrayCopyWithinStage::GotElement;
+                    match self.vm_get_until_proxy(state.receiver.clone(),&from,state.receiver.clone())?{
+                        Ok(PropOutcome::Value(v))=>{value=v;continue;},
+                        Ok(PropOutcome::Getter(f,this))=>
+                            return self.array_copywithin_call_guest(module,state,f,this,vec![]),
+                        Err(_)=>return Err("VM continuation required for Array copyWithin prototype proxy".into()),
+                    }
+                },
+                ArrayCopyWithinStage::GotElement=>{
+                    let offset=if state.backward {state.count-1-state.cursor} else {state.cursor};
+                    let key=Value::String((state.target+offset).to_string().into());
+                    // Set(O,P,V,true): getter-only properties MUST reject a
+                    // write, even though the ordinary sloppy-mode VM adapter
+                    // may report an ignored [[Set]] as successful.
+                    if let Value::Object(o)=&state.receiver{
+                        let name=(state.target+offset).to_string();
+                        let mut cur=Some(*o);
+                        for _ in 0..256{
+                            let Some(c)=cur else{break;};
+                            let h=crate::vm::helpers::heap_get(&self.heap,c)?;
+                            let shape=self.heap.get_shape(h.shape_id).ok_or("missing copyWithin shape")?;
+                            let getter=shape.field_names.iter().any(|n|
+                                crate::vm::ops_classes::slot_matches(n,crate::vm::ops_classes::GETTER_PREFIX,&name));
+                            let setter=shape.field_names.iter().any(|n|
+                                crate::vm::ops_classes::slot_matches(n,crate::vm::ops_classes::SETTER_PREFIX,&name));
+                            if getter&&!setter{
+                                return Err("TypeError: Array.copyWithin destination getter-only".into());
+                            }
+                            if setter||shape.field_names.iter().any(|n|n==&name){break;}
+                            cur=crate::vm::helpers::proto_of(h);
+                        }
+                    }
+                    match self.vm_set_until_proxy(state.receiver.clone(),&key,value.clone())?{
+                        Ok(SetOutcome::Done(true))=>{state.cursor+=1;state.stage=ArrayCopyWithinStage::Visit;continue;},
+                        Ok(SetOutcome::Done(false))=>return Err("TypeError: Array.copyWithin indexed write rejected".into()),
+                        Ok(SetOutcome::Setter(f,this,arg))=>{
+                            state.stage=ArrayCopyWithinStage::AfterSetter;
+                            return self.array_copywithin_call_guest(module,state,f,this,vec![arg]);
+                        }
+                        Err(_)=>return Err("VM continuation required for Array copyWithin prototype proxy".into()),
+                    }
+                },
+                ArrayCopyWithinStage::AfterSetter=>{
+                    state.cursor+=1;state.stage=ArrayCopyWithinStage::Visit;continue;
+                },
+                ArrayCopyWithinStage::CoerceGet(step)=>{
+                    if step>=3{
+                        return Err("TypeError: Cannot convert object to primitive".into());
+                    }
+                    let obj=state.conversion_object.clone().ok_or("copyWithin conversion object missing")?;
+                    let key=match step{
+                        0=>Value::Symbol(crate::runtime::symbol::well_known_symbol("toPrimitive").unwrap()),
+                        1=>Value::String("valueOf".into()),
+                        _=>Value::String("toString".into()),
+                    };
+                    state.stage=ArrayCopyWithinStage::CoerceCall(step);
+                    match self.vm_get_prop_or_accessor(obj,key)? {
+                        PropOutcome::Value(v)=>{value=v;continue;},
+                        PropOutcome::Getter(f,this)=>
+                            return self.array_copywithin_call_guest(module,state,f,this,vec![]),
+                    }
+                },
+                ArrayCopyWithinStage::CoerceCall(step)=>{
+                    if !self.vm_promise_callable(&value){
+                        if step==0&&!matches!(value,Value::Undefined|Value::Null){
+                            return Err("TypeError: @@toPrimitive is not callable".into());
+                        }
+                        state.stage=ArrayCopyWithinStage::CoerceGet(step+1);continue;
+                    }
+                    let obj=state.conversion_object.clone().ok_or("copyWithin conversion object missing")?;
+                    state.stage=ArrayCopyWithinStage::CoerceResult(step);
+                    return self.array_copywithin_call_guest(
+                        module,state,value,obj,
+                        if step==0{vec![Value::String("number".into())]}else{vec![]}
+                    );
+                },
+                ArrayCopyWithinStage::CoerceResult(step)=>{
+                    if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                        && crate::vm::helpers::bigint_digits(&self.heap,&value).is_none(){
+                        if step==0{return Err("TypeError: @@toPrimitive returned object".into());}
+                        state.stage=ArrayCopyWithinStage::CoerceGet(step+1);continue;
+                    }
+                    state.conversion_object=None;
+                    state.stage=ArrayCopyWithinStage::AfterPrimitive;continue;
+                },
+                ArrayCopyWithinStage::AfterPrimitive=>{
+                    state.stage=match state.conversion_target{
+                        0=>ArrayCopyWithinStage::Length,
+                        1=>ArrayCopyWithinStage::Target,
+                        2=>ArrayCopyWithinStage::From,
+                        _=>ArrayCopyWithinStage::End,
+                    };
+                    continue;
+                },
+            }
+        }
+    }
+
+    /// Default Array.sort fast path: only dense own primitive elements with
+    /// no indexed descriptors. String conversion cannot execute guest code
+    /// here. Anything requiring callback/accessor/prototype behavior must
+    /// use the future generic continuation implementation, never a stub.
+    pub fn vm_array_sort_default(&mut self,arr:Value,args:&[Value])->Result<Value,String>{
+        if args.first().is_some_and(|v|!matches!(v,Value::Undefined)){
+            return Err("Array.sort comparator continuation unavailable (clean refusal)".into());
+        }
+        let Value::Object(o)=arr else{return Err("TypeError: Array.sort on non-array (clean refusal)".into());};
+        if obj_flags(&self.heap,o)?&FLAG_ARRAY==0{
+            return Err("Array.sort generic receiver unavailable (clean refusal)".into());
+        }
+        let h=heap_get(&self.heap,o)?;
+        let shape=self.heap.get_shape(h.shape_id).ok_or("Array.sort missing shape")?;
+        if self.heap.array_length_override(o).is_some() || !shape.field_names.is_empty()||!crate::runtime::object::is_extensible(h)||self.property_attrs.keys().any(|(id,_)|*id==o.0){
+            return Err("Array.sort custom descriptors unavailable (clean refusal)".into());
+        }
+        let mut items=Vec::with_capacity(h.fields.len());
+        for v in &h.fields{
+            // Sort strings by UTF-16 code units, not UTF-8 bytes. Undefined
+            // sorts last; holes and objects require the generic path.
+            let key=match v{
+                Value::String(s)=>Some(s.encode_utf16().collect::<Vec<_>>()),
+                Value::Utf16String(u)=>Some(u.to_vec()),
+                Value::Undefined=>None,
+                Value::Int(_)|Value::Float(_)|Value::Number(_)|Value::Bool(_)|Value::Null=>
+                    Some(crate::vm::helpers::render(v).encode_utf16().collect()),
+                _=>return Err("Array.sort effectful or hole element unavailable (clean refusal)".into()),
+            };
+            items.push((key,v.clone()));
+        }
+        items.sort_by(|(a,_),(b,_)|match(a,b){
+            (Some(x),Some(y))=>x.cmp(y),
+            (None,Some(_))=>std::cmp::Ordering::Greater,
+            (Some(_),None)=>std::cmp::Ordering::Less,
+            (None,None)=>std::cmp::Ordering::Equal,
+        });
+        heap_get_mut(&mut self.heap,o)?.fields=items.into_iter().map(|(_,v)|v).collect();
+        Ok(Value::Object(o))
+    }
+
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reference::interpreter::Value;
+    use crate::vm::interpreter::Interpreter;
+
+    fn make_interpreter() -> Interpreter {
+        Interpreter::new()
+    }
+
+    fn make_array(vm: &mut Interpreter, elements: Vec<Value>) -> Value {
+        let array_shape = vm.array_shape();
+        let arr = vm.heap.allocate(array_shape, elements.len());
+        {
+            let h = vm.heap.get_mut(arr);
+            for (i, elem) in elements.into_iter().enumerate() {
+                h.fields[i] = elem;
+            }
+        }
+        Value::Object(arr)
+    }
+
+    #[test]
+    fn test_array_push_pop() {
+        let mut vm = make_interpreter();
+        let arr = make_array(&mut vm, vec![Value::Int(1), Value::Int(2)]);
+        
+        // Push
+        let new_len = vm.vm_array_push_multi(arr.clone(), vec![Value::Int(3), Value::Int(4)]).unwrap();
+        assert_eq!(new_len, Value::Int(4));
+        
+        // Pop
+        let popped = vm.vm_array_pop(arr.clone()).unwrap();
+        assert_eq!(popped, Value::Int(4));
+        
+        let popped = vm.vm_array_pop(arr.clone()).unwrap();
+        assert_eq!(popped, Value::Int(3));
+        
+        let popped = vm.vm_array_pop(arr.clone()).unwrap();
+        assert_eq!(popped, Value::Int(2));
+        
+        let popped = vm.vm_array_pop(arr.clone()).unwrap();
+        assert_eq!(popped, Value::Int(1));
+        
+        // Pop from empty
+        let popped = vm.vm_array_pop(arr).unwrap();
+        assert_eq!(popped, Value::Undefined);
+    }
+
+    #[test]
+    fn agent2_dense_elements_read_and_bulk_append() {
+        let mut vm = make_interpreter();
+        let arr = make_array(&mut vm, vec![Value::Int(1), Value::Int(2)]);
+        assert_eq!(
+            vm.vm_array_push_multi(arr.clone(), vec![]).unwrap(),
+            Value::Int(2)
+        );
+        assert_eq!(
+            vm.vm_array_push_multi(
+                arr.clone(),
+                vec![Value::Int(3), Value::Int(4), Value::Int(5)]
+            ).unwrap(),
+            Value::Int(5)
+        );
+        for (index, expected) in [1, 2, 3, 4, 5].iter().enumerate() {
+            assert_eq!(
+                vm.vm_get_elem(arr.clone(), Value::Int(index as i32)).unwrap(),
+                Value::Int(*expected)
+            );
+        }
+        assert_eq!(vm.vm_get_elem(arr, Value::Int(5)).unwrap(), Value::Undefined);
+        // Indexed lookup on an ordinary object must still fall through to
+        // canonical property semantics rather than reading Array storage.
+        let plain = vm.vm_new_object().unwrap();
+        vm.vm_set_prop(plain.clone(), Value::Int(1), Value::Int(71)).unwrap();
+        assert_eq!(vm.vm_get_elem(plain, Value::Int(1)).unwrap(), Value::Int(71));
+    }
+
+    #[test]
+    fn test_array_shift_unshift() {
+        let mut vm = make_interpreter();
+        let arr = make_array(&mut vm, vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        
+        // Shift
+        let shifted = vm.vm_array_shift(arr.clone()).unwrap();
+        assert_eq!(shifted, Value::Int(1));
+        
+        let shifted = vm.vm_array_shift(arr.clone()).unwrap();
+        assert_eq!(shifted, Value::Int(2));
+        
+        // Unshift
+        let new_len = vm.vm_array_unshift(arr.clone(), vec![Value::Int(0), Value::Int(-1)]).unwrap();
+        assert_eq!(new_len, Value::Int(3));
+        
+        // Check order: 0, -1, 3
+        let elem0 = vm.vm_get_elem(arr.clone(), Value::Int(0)).unwrap();
+        let elem1 = vm.vm_get_elem(arr.clone(), Value::Int(1)).unwrap();
+        let elem2 = vm.vm_get_elem(arr.clone(), Value::Int(2)).unwrap();
+        assert_eq!(elem0, Value::Int(0));
+        assert_eq!(elem1, Value::Int(-1));
+        assert_eq!(elem2, Value::Int(3));
+    }
+
+    #[test]
+    fn test_array_slice() {
+        let mut vm = make_interpreter();
+        let arr = make_array(&mut vm, vec![
+            Value::Int(0), Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)
+        ]);
+        
+        // Slice 1..4
+        let sliced = vm.vm_array_slice(arr.clone(), Value::Int(1), Value::Int(4)).unwrap();
+        match sliced {
+            Value::Object(o) => {
+                let h = vm.heap.get(o);
+                assert_eq!(h.fields.len(), 3);
+                assert_eq!(h.fields[0], Value::Int(1));
+                assert_eq!(h.fields[1], Value::Int(2));
+                assert_eq!(h.fields[2], Value::Int(3));
+            }
+            _ => panic!("Expected array"),
+        }
+        
+        // Slice with negative indices
+        let sliced = vm.vm_array_slice(arr.clone(), Value::Int(-3), Value::Int(-1)).unwrap();
+        match sliced {
+            Value::Object(o) => {
+                let h = vm.heap.get(o);
+                assert_eq!(h.fields.len(), 2);
+                assert_eq!(h.fields[0], Value::Int(2));
+                assert_eq!(h.fields[1], Value::Int(3));
+            }
+            _ => panic!("Expected array"),
+        }
+    }
+
+    #[test]
+    fn agent2_packed_join_primitive_utf16_and_fallback() {
+        let mut vm=make_interpreter();
+        let arr=make_array(&mut vm,vec![
+            Value::String("A".into()),Value::Int(2),
+            Value::Null,Value::Undefined,Value::Bool(true),
+            Value::Number(2.5),Value::Utf16String(vec![0xd800]),
+        ]);
+        let result=vm.vm_join_packed_primitive(&arr,7,&[b'|' as u16])
+            .expect("primitive packed array").expect("join succeeds");
+        let expected="A|2|||true|2.5|";
+        let mut units:Vec<u16>=expected.encode_utf16().collect();
+        units.push(0xd800);
+        assert_eq!(result,Value::from_utf16_units(units));
+        let ascii=make_array(&mut vm,vec![
+            Value::String("ASCII-0123456789-".into()),
+            Value::String("".into()),
+            Value::String("quick brown fox".into()),
+            Value::String("a\nb".into()),
+        ]);
+        assert_eq!(vm.vm_join_packed_primitive(&ascii,4,&[b'|' as u16])
+            .unwrap().unwrap(),
+            Value::String("ASCII-0123456789-||quick brown fox|a\nb".into()));
+        let nonascii=make_array(&mut vm,vec![
+            Value::String("é".into()),Value::String("😀".into()),
+            Value::String("日本語".into())]);
+        assert_eq!(vm.vm_join_packed_primitive(&nonascii,3,&[b'/' as u16])
+            .unwrap().unwrap(),
+            Value::String("é/😀/日本語".into()));
+        let extremes=make_array(&mut vm,vec![
+            Value::Int(i32::MIN),Value::Int(i32::MAX),
+            Value::Int(-1),Value::Int(0),Value::Bool(false),
+        ]);
+        assert_eq!(vm.vm_join_packed_primitive(&extremes,5,&[44])
+            .unwrap().unwrap(),
+            Value::String("-2147483648,2147483647,-1,0,false".into()));
+        let empty=make_array(&mut vm,vec![]);
+        assert_eq!(vm.vm_join_packed_primitive(&empty,0,&[45])
+            .unwrap().unwrap(),Value::String(String::new().into()));
+        let holes=make_array(&mut vm,vec![
+            Value::String("x".into()),Value::TdzSentinel]);
+        assert!(vm.vm_join_packed_primitive(&holes,2,&[45]).is_none());
+        let obj=vm.vm_new_object().unwrap();
+        let mixed=make_array(&mut vm,vec![Value::Int(1),obj]);
+        assert!(vm.vm_join_packed_primitive(&mixed,2,&[44]).is_none());
+    }
+
+    #[test]
+    fn agent2_packed_search_respects_indices_and_holes() {
+        let mut vm=make_interpreter();
+        let arr=make_array(&mut vm,vec![
+            Value::Int(1),Value::Int(2),Value::Int(3),Value::Int(2)]);
+        let search=|vm:&Interpreter,method:&str,want:Value,cursor:i64|{
+            vm.vm_packed_array_search_from(method,&arr,&want,4,cursor)
+                .expect("packed array eligible").expect("search succeeds")
+        };
+        assert_eq!(search(&vm,"Array.indexOf",Value::Int(2),0),Value::Int(1));
+        assert_eq!(search(&vm,"Array.indexOf",Value::Int(2),2),Value::Int(3));
+        assert_eq!(search(&vm,"Array.lastIndexOf",Value::Int(2),3),Value::Int(3));
+        assert_eq!(search(&vm,"Array.lastIndexOf",Value::Int(2),2),Value::Int(1));
+        assert_eq!(search(&vm,"Array.includes",Value::Int(99),0),Value::Bool(false));
+        assert_eq!(search(&vm,"Array.includes",Value::Int(3),2),Value::Bool(true));
+        let nan=make_array(&mut vm,vec![Value::Number(f64::NAN)]);
+        assert_eq!(vm.vm_packed_array_search_from("Array.includes",
+            &nan,&Value::Number(f64::NAN),1,0).unwrap().unwrap(),Value::Bool(true));
+        assert_eq!(vm.vm_packed_array_search_from("Array.indexOf",
+            &nan,&Value::Number(f64::NAN),1,0).unwrap().unwrap(),Value::Int(-1));
+        let mixed=make_array(&mut vm,vec![Value::Int(7),
+            Value::Number(-0.0),Value::Float(2.5),Value::Number(f64::NAN)]);
+        assert_eq!(vm.vm_packed_array_search_from("Array.indexOf",
+            &mixed,&Value::Number(7.0),4,0).unwrap().unwrap(),Value::Int(0));
+        assert_eq!(vm.vm_packed_array_search_from("Array.includes",
+            &mixed,&Value::Int(0),4,0).unwrap().unwrap(),Value::Bool(true));
+        assert_eq!(vm.vm_packed_array_search_from("Array.indexOf",
+            &mixed,&Value::Number(2.5),4,0).unwrap().unwrap(),Value::Int(2));
+        assert_eq!(vm.vm_packed_array_search_from("Array.includes",
+            &mixed,&Value::Float(f64::NAN),4,0).unwrap().unwrap(),Value::Bool(true));
+        assert_eq!(vm.vm_packed_array_search_from("Array.lastIndexOf",
+            &mixed,&Value::Number(f64::NAN),4,3).unwrap().unwrap(),Value::Int(-1));
+        let holey=make_array(&mut vm,vec![Value::Int(1),Value::TdzSentinel,Value::Int(3)]);
+        assert!(vm.vm_packed_array_search_from("Array.includes",
+            &holey,&Value::Undefined,3,0).is_none());
+        // A hit before a later hole is pure and must not scan the tail.
+        assert_eq!(vm.vm_packed_array_search_from("Array.indexOf",
+            &holey,&Value::Int(1),3,0).unwrap().unwrap(),Value::Int(0));
+    }
+
+    #[test]
+    fn agent2_packed_mutating_reverse_copywithin() {
+        let mut vm=make_interpreter();
+        let src=make_array(&mut vm,
+            vec![Value::Int(1),Value::Int(2),Value::Int(3),
+                 Value::Int(4),Value::Int(5)]);
+        let reversed=vm.vm_array_mutating_method("Array.reverse",src.clone(),&[]).unwrap();
+        assert_eq!(reversed,src);
+        let Value::Object(o)=src.clone() else {panic!("expected Array")};
+        assert_eq!(vm.heap.get(o).fields,
+            vec![Value::Int(5),Value::Int(4),Value::Int(3),
+                 Value::Int(2),Value::Int(1)]);
+        vm.vm_array_mutating_method("Array.copyWithin",src.clone(),
+            &[Value::Int(1),Value::Int(0),Value::Int(4)]).unwrap();
+        assert_eq!(vm.heap.get(o).fields,
+            vec![Value::Int(5),Value::Int(5),Value::Int(4),
+                 Value::Int(3),Value::Int(2)]);
+        vm.vm_array_mutating_method("Array.copyWithin",src,
+            &[Value::Int(0),Value::Int(2),Value::Int(5)]).unwrap();
+        assert_eq!(vm.heap.get(o).fields,
+            vec![Value::Int(4),Value::Int(3),Value::Int(2),
+                 Value::Int(3),Value::Int(2)]);
+    }
+
+    #[test]
+    fn agent2_to_sorted_ascii_packed_undefined_and_fallback() {
+        let mut vm=make_interpreter();
+        let mut fields=(0..96).map(|i|Value::String(
+            format!("key{:03}",(i*71)%89)
+        )).collect::<Vec<_>>();
+        fields[4]=Value::Undefined;
+        fields[44]=Value::Undefined;
+        let input=make_array(&mut vm,fields.clone());
+        let sorted=vm.vm_array_copying_method("Array.toSorted",input.clone(),&[]).unwrap();
+        let Value::Object(sorted_o)=sorted else{panic!("expected Array")};
+        let Value::Object(source_o)=input else{panic!("expected source Array")};
+        let data=&vm.heap.get(sorted_o).fields;
+        assert_eq!(data.len(),96);
+        assert!(data[..94].windows(2).all(|pair|match (&pair[0],&pair[1]){
+            (Value::String(a),Value::String(b))=>a<=b,
+            _=>false,
+        }));
+        assert_eq!(&data[94..],[Value::Undefined,Value::Undefined]);
+        assert_eq!(vm.heap.get(source_o).fields,fields);
+
+        let unicode=make_array(&mut vm,vec![
+            Value::String("é".into()),Value::String("z".into()),
+            Value::String("😀".into())]);
+        let result=vm.vm_array_copying_method("Array.toSorted",unicode,&[]).unwrap();
+        let Value::Object(o)=result else{panic!("expected Unicode Array")};
+        assert_eq!(vm.heap.get(o).fields,vec![
+            Value::String("z".into()),Value::String("é".into()),
+            Value::String("😀".into()),
+        ]);
+    }
+
+    #[test]
+    fn agent2_es2023_packed_copy_methods_keep_source_and_holes() {
+        let mut vm = make_interpreter();
+        let src = make_array(&mut vm, vec![
+            Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)
+        ]);
+        let check = |vm: &Interpreter, value: Value, expected: &[Value]| {
+            let Value::Object(o) = value else { panic!("expected array") };
+            assert_eq!(vm.heap.get(o).fields.as_slice(), expected);
+        };
+        let reversed = vm.vm_array_copying_method("Array.toReversed", src.clone(), &[]).unwrap();
+        check(&vm, reversed, &[Value::Int(4), Value::Int(3), Value::Int(2), Value::Int(1)]);
+        let replaced = vm.vm_array_copying_method("Array.with", src.clone(),
+            &[Value::Int(-2), Value::Int(99)]).unwrap();
+        check(&vm, replaced, &[Value::Int(1), Value::Int(2), Value::Int(99), Value::Int(4)]);
+        let spliced = vm.vm_array_copying_method("Array.toSpliced", src.clone(),
+            &[Value::Int(1), Value::Int(2), Value::Int(8), Value::Int(9), Value::Int(10)]).unwrap();
+        check(&vm, spliced, &[Value::Int(1), Value::Int(8), Value::Int(9), Value::Int(10), Value::Int(4)]);
+        check(&vm, src, &[Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)]);
+        let hole = make_array(&mut vm, vec![Value::Int(1), Value::TdzSentinel, Value::Int(3)]);
+        let reversed_hole = vm.vm_array_copying_method("Array.toReversed", hole, &[]).unwrap();
+        check(&vm, reversed_hole, &[Value::Int(3), Value::Undefined, Value::Int(1)]);
+    }
+
+    #[test]
+    fn agent2_dense_slice_copies_only_selected_range() {
+        let mut vm = make_interpreter();
+        let arr = make_array(&mut vm, (0..20000).map(Value::Int).collect());
+        let sliced = vm.vm_array_slice(arr.clone(), Value::Int(19990), Value::Int(19995)).unwrap();
+        let Value::Object(o) = sliced else { panic!("expected array") };
+        assert_eq!(vm.heap.get(o).fields, vec![
+            Value::Int(19990), Value::Int(19991), Value::Int(19992),
+            Value::Int(19993), Value::Int(19994)
+        ]);
+        let Value::Object(source) = arr else { panic!("expected source array") };
+        assert_eq!(vm.heap.get(source).fields.len(), 20000);
+    }
+
+    #[test]
+    fn slice_string_and_ordinary_array_like() {
+        let mut vm=make_interpreter();
+        let v=vm.vm_array_slice(Value::String("A😀".into()),Value::Int(1),Value::Undefined).unwrap();
+        let Value::Object(o)=v else{panic!("expected array")};
+        assert_eq!(vm.heap.get(o).fields,vec![Value::Utf16String(vec![0xd83d]),Value::Utf16String(vec![0xde00])]);
+        let obj=vm.vm_new_object().unwrap();
+        vm.vm_set_prop(obj.clone(),Value::String("length".into()),Value::Int(3)).unwrap();
+        vm.vm_set_prop(obj.clone(),Value::String("1".into()),Value::Int(7)).unwrap();
+        let v=vm.vm_array_slice(obj,Value::Int(0),Value::Undefined).unwrap();
+        let Value::Object(o)=v else{panic!("expected array")};
+        assert_eq!(vm.heap.get(o).fields,vec![Value::TdzSentinel,Value::Int(7),Value::TdzSentinel]);
+    }
+
+    #[test]
+    fn array_search_string_exotic_receiver() {
+        let mut vm=make_interpreter();
+        let s=Value::String("A😀A".into());
+        assert_eq!(vm.vm_array_search("Array.at",s.clone(),&[Value::Int(1)]).unwrap(),Value::Utf16String(vec![0xd83d]));
+        assert_eq!(vm.vm_array_search("Array.at",s.clone(),&[Value::Int(-2)]).unwrap(),Value::Utf16String(vec![0xde00]));
+        assert_eq!(vm.vm_array_search("Array.includes",s.clone(),&[Value::Utf16String(vec![0xde00])]).unwrap(),Value::Bool(true));
+        assert_eq!(vm.vm_array_search("Array.indexOf",s.clone(),&[Value::String("A".into()),Value::Int(1)]).unwrap(),Value::Int(3));
+        assert_eq!(vm.vm_array_search("Array.lastIndexOf",s.clone(),&[Value::String("A".into())]).unwrap(),Value::Int(3));
+        assert_eq!(vm.vm_array_search("Array.lastIndexOf",s,&[Value::String("A".into()),Value::Undefined]).unwrap(),Value::Int(0));
+    }
+
+    #[test]
+    fn array_primitive_slice_bounds_and_hole_pop() {
+        let mut vm = make_interpreter();
+        let arr = make_array(&mut vm, vec![Value::Int(0), Value::Int(1), Value::Int(2), Value::TdzSentinel]);
+        let sliced = vm.vm_array_slice(arr.clone(), Value::String("1".into()), Value::Number(3.)).unwrap();
+        let Value::Object(o) = sliced else { panic!("expected array") };
+        assert_eq!(vm.heap.get(o).fields, vec![Value::Int(1), Value::Int(2)]);
+        let empty = vm.vm_array_slice(arr.clone(), Value::Int(1), Value::Null).unwrap();
+        let Value::Object(o) = empty else { panic!("expected array") };
+        assert!(vm.heap.get(o).fields.is_empty());
+        assert!(vm.vm_array_slice(arr.clone(), Value::Symbol(1), Value::Undefined).is_err());
+        assert_eq!(vm.vm_array_pop(arr).unwrap(), Value::Undefined);
+    }
+
+
+}
+
+/// Shared element-write helper (also used by SetProp on arrays): in-range →
+/// store; idx == len → append; idx > len → grow with holes; negative handled
+/// by the caller as a named property.
+pub fn vm_set_elem_index(vm: &mut Interpreter, o: ObjectRef, i: i64, val: Value) -> Result<bool, String> {
+    if !(0..4_294_967_295).contains(&i) {
+        return vm.vm_set_prop(Value::Object(o), Value::String(i.to_string().into()), val);
+    }
+    let h=heap_get(&vm.heap,o)?;
+    let n=h.fields.len();
+    let idx=i as usize;
+    // The ARRAY_LENGTH_OVERRIDE bit on the header already in hand is the
+    // authoritative sparse signal: `set_array_logical_length` /
+    // `clear_array_logical_length` maintain the bit and the sidecar map
+    // together, so a clear bit proves the dense prefix. Reading it here
+    // removes a second `object_at` indirection from EVERY element store
+    // (`vm.heap.array_length_override` re-resolved the object).
+    let sparse=h.flags&crate::runtime::object::ARRAY_LENGTH_OVERRIDE!=0;
+    if idx>=n && (sparse || idx-n>16384){
+        let len=vm.heap.array_length(o);
+        let key=i.to_string();
+        let old=vm.heap.array_named_property(o,&key);
+        if old.is_some_and(|d|d.accessor()){
+            return Err("TypeError: indexed setter requires callback dispatch".into());
+        }
+        if old.is_some_and(|d|d.writable==Some(false)) || (idx>=len && !vm.array_length_writable(o)){
+            if vm.cur_strict(){return Err("TypeError: array element write rejected".into());}
+            return Ok(false);
+        }
+        let d=if old.is_some(){
+            crate::runtime::object::PropertyDesc{value:Some(val),..Default::default()}
+        }else{
+            crate::runtime::object::PropertyDesc{value:Some(val),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default()}
+        };
+        if !vm.apply_array_named_descriptor(o,&key,&d)?{
+            if vm.cur_strict(){return Err("TypeError: array element write rejected".into());}
+            return Ok(false);
+        }
+        vm.heap.set_array_logical_length(o,len.max(idx+1));
+        return Ok(true);
+    }
+    if crate::runtime::object::has_indexed_descriptors(h) || !crate::runtime::object::is_extensible(h) {
+        if vm.heap.indexed_accessor(o,idx).is_some(){
+            return Err("TypeError: indexed setter requires callback dispatch".into());
+        }
+        let exists=idx<n && !matches!(h.fields[idx],Value::TdzSentinel);
+        let denied=if exists {
+            vm.property_attrs.get(&(o.0,i.to_string())).is_some_and(|a|!a.0)
+        }else{
+            !crate::runtime::object::is_extensible(h) || (idx>=n && !vm.array_length_writable(o))
+        };
+        if denied {
+            if vm.cur_strict(){return Err("TypeError: array element write rejected".into());}
+            return Ok(false);
+        }
+    }
+    let h=heap_get_mut(&mut vm.heap,o)?;
+    if idx>=n {
+        h.fields.try_reserve(idx+1-n).map_err(|_|"RangeError: array allocation failed".to_string())?;
+        h.fields.resize(idx+1,Value::TdzSentinel);
+    }
+    h.fields[idx]=val;
+    Ok(true)
+}

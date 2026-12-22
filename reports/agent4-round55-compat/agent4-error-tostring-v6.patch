@@ -1,0 +1,39 @@
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4631,11 +4631,32 @@
+             "Error.toString" => {
+                 let o = match &receiver {
+                     Value::Object(o) => *o,
+-                    other => return Err(format!("Error.toString on non-object: {other:?}")),
++                    other => return Err(format!("TypeError: Error.toString requires Object receiver: {other:?}")),
+                 };
+-                // `name`/`message` resolve through the prototype chain (an
+-                // instance has no own `name`, and no own `message` at all
+-                // when the constructor was called without one).
++                // Get the properties through the semantic object path, not a
++                // raw shape-field guess. ES §20.5.3.4 performs ToString on
++                // both values; Symbol conversion throws, as does an object
++                // without callable @@toPrimitive/toString/valueOf hooks.
++                // A generic guest ToPrimitive callback currently requires
++                // Agent2/3's resumable invocation contract, so fail closed
++                // rather than silently formatting a debug representation.
++                for key in ["name","message"] {
++                    let value=self.vm_get_prop(Value::Object(o),Value::String(key.into()))?;
++                    if matches!(value,Value::Symbol(_)) {
++                        return Err("TypeError: Cannot convert Symbol to string".into());
++                    }
++                    if let Value::Object(v)=value {
++                        if crate::vm::helpers::bigint_digits(&self.heap,&Value::Object(v)).is_some(){continue;}
++                        let method=self.vm_get_prop(Value::Object(v),Value::String("toString".into()))?;
++                        let fallback=self.vm_get_prop(Value::Object(v),Value::String("valueOf".into()))?;
++                        let maybe_callable=|x:&Value| matches!(x,Value::Closure{..}|Value::BuiltinMethod{..})
++                            || matches!(x,Value::Object(f) if crate::vm::helpers::is_closure(&self.heap,*f));
++                        if !maybe_callable(&method) && !maybe_callable(&fallback) {
++                            return Err("TypeError: Cannot convert object to primitive value".into());
++                        }
++                        return Err("Error: Error.toString observable ToPrimitive continuation required".into());
++                    }
++                }
+                 let sn = crate::vm::helpers::shape_name_of(&self.heap, o)
+                     .unwrap_or_else(|| "Error".to_string());
+                 let text = self.error_to_string(o, &sn)?;

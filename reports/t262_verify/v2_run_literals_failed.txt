@@ -1,0 +1,160 @@
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-bil-bd-nsl-bd.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-bil-bd-nsl-bds.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-bil-bds-nsl-bd.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-bil-bds-nsl-bds.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-dd-nsl-dd-one-of.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-dds-nsl-dd.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-hil-hd-nsl-hd.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-hil-hd-nsl-hds.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-hil-hds-nsl-hd.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-hil-hds-nsl-hds.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-hil-od-nsl-od-one-of.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-nzd-nsl-dd-one-of.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-nzd-nsl-dd.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-nzd-nsl-dds.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-oil-od-nsl-od-one-of.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-oil-od-nsl-od.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-oil-od-nsl-ods.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-oil-ods-nsl-od.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-oil-ods-nsl-ods.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: TypeError: Cannot mix BigInt and other types
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/bigint/numeric-separators/numeric-separator-literal-sign-minus-dds-nsl-dd.js	fallback	jx: ssa: fallback: `BigInt(...)` is not supported by the SSA path | interpreter: type error: expected number
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/null/S7.8.1_A1_T2.js	fallback	jx: ssa: fallback: `RegExp(...)` is not supported by the SSA path | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/7.8.3-3gs.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A3.3_T1.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #0: 0.e1 === 0")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A3.3_T2.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #0: 0.E1 === 0")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A3.3_T3.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #0: 0.e-1 === 0")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A3.3_T4.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #0: 0.E-1 === 0")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A3.3_T5.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #0: 0.e+1 === 0")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A3.3_T6.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #0: 0.E+1 === 0")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A3.3_T7.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #0: 0.e0 === 0")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A3.3_T8.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #0: 0.E0 === 0")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A4.1_T1.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A4.1_T2.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A4.1_T3.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A4.1_T4.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A4.1_T5.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A4.1_T6.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A4.1_T7.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/numeric/S7.8.3_A4.1_T8.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/7.8.5-1.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A1.1_T1.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #5: /\\u0041/")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A1.1_T2.js	fallback	jx: ssa: fallback: `String.fromCharCode(...)` is not supported by the SSA path | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A1.4_T2.js	fallback	jx: ssa: fallback: `String.fromCharCode(...)` is not supported by the SSA path | interpreter: ReferenceError: pattern is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A1.5_T2.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: RegularExpressionFirstChar :: BackslashSequence 
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A1.5_T4.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: RegularExpressionFirstChar :: BackslashSequence 
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A1.5_T5.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: RegularExpressionFirstChar :: BackslashSequence 
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A1.5_T6.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: RegularExpressionFirstChar :: BackslashSequence 
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A2.1_T1.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #5: /a\\u0041/")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A2.1_T2.js	fallback	jx: ssa: fallback: `String.fromCharCode(...)` is not supported by the SSA path | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A2.4_T2.js	fallback	jx: ssa: fallback: `String.fromCharCode(...)` is not supported by the SSA path | interpreter: ReferenceError: pattern is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A2.5_T2.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: RegularExpressionChar :: BackslashSequence :: \\
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A2.5_T4.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: RegularExpressionChar :: BackslashSequence :: \\
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A2.5_T5.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: RegularExpressionChar :: BackslashSequence :: \\
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A2.5_T6.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: RegularExpressionChar :: BackslashSequence :: \\
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A3.1_T1.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #1: var regexp = /(?:)/g; regexp.global === true. Actual: undefined")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A3.1_T2.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #1: var regexp = /(?:)/g; regexp.global === false. Actual: undefined")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A3.1_T3.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #1: var regexp = /(?:)/g; regexp.global === false. Actual: undefined")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A3.1_T4.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #1: var regexp = /(?:)/g; regexp.global === true. Actual: undefined")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A3.1_T5.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #1: var regexp = /(?:)/g; regexp.global === true. Actual: undefined")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A3.1_T6.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #1: var regexp = /(?:)/g; regexp.global === true. Actual: undefined")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/S7.8.5_A4.1.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: uncaught exception: String("Test262Error: #1: (/(?:)/ instanceof RegExp) === true. Actual: false")
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/named-groups/forward-reference.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/named-groups/invalid-lone-surrogate-groupname.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-astral-char-class-invert.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-astral.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-case-mapping.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-null-character-escape.js	fallback	jx: ssa: fallback: `String.fromCharCode(...)` is not supported by the SSA path | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-surrogate-pairs-atom-char-class.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-surrogate-pairs-atom-dot.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-surrogate-pairs-atom-escape-char-class.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-surrogate-pairs-atom-escape-decimal.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-surrogate-pairs.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/u-unicode-esc.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/regexp/y-assertion-start.js	runtime	jx: ssa: `new` is only supported on a class declared in this scope | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/S7.8.4_A4.2_T1.js	parse	jx: L:C: invalid escape sequence `\A`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/S7.8.4_A4.2_T2.js	parse	jx: L:C: invalid escape sequence `\A`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/S7.8.4_A4.2_T3.js	parse	jx: L:C: invalid escape sequence `\a`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/S7.8.4_A4.2_T4.js	parse	jx: L:C: invalid escape sequence `\a`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/S7.8.4_A4.2_T5.js	parse	jx: L:C: invalid escape sequence `\А`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/S7.8.4_A4.2_T6.js	parse	jx: L:C: invalid escape sequence `\А`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/S7.8.4_A4.2_T7.js	parse	jx: L:C: invalid escape sequence `\а`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/S7.8.4_A4.2_T8.js	parse	jx: L:C: invalid escape sequence `\а`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/legacy-non-octal-escape-sequence-8-non-strict.js	parse	jx: L:C: invalid escape sequence `\8`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/legacy-non-octal-escape-sequence-9-non-strict.js	parse	jx: L:C: invalid escape sequence `\9`
+
+/home/kumarr/extraction/dataset/test262/test/language/literals/string/legacy-octal-escape-sequence.js	parse	jx: L:C: invalid escape sequence `\1`
+

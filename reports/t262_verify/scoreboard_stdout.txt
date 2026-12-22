@@ -1,0 +1,44 @@
+=== verification scoreboard ===
+jx: /mnt/sharedata/cargo-target/release/jx
+sha256: 203d1e0c8c1edb4df933b977990cd26b64631dbc80af2703e5cbc7516e06b311  /mnt/sharedata/cargo-target/release/jx
+expected: 0455d3494dc86368e3e8a044e695374be1a7a889d34f878e16071bcd34f364c5
+test262: /home/kumarr/extraction/dataset/test262
+started: 2026-11-17 13:44:51
+language dirs: 28
+arguments-object             total=263    run=203    passed=184    overall=90.64% pos=90.59% (183/202) neg=100.00% (0.5s)
+asi                          total=102    run=102    passed=90     overall=88.24% pos=82.09% (55/67) neg=100.00% (0.2s)
+block-scope                  total=145    run=145    passed=137    overall=94.48% pos=81.40% (35/43) neg=100.00% (0.3s)
+comments                     total=52     run=29     passed=21     overall=72.41% pos=61.90% (13/21) neg=100.00% (0.2s)
+computed-property-names      total=48     run=48     passed=37     overall=77.08% pos=77.08% (37/48) neg=0.00% (0.1s)
+destructuring                total=19     run=19     passed=16     overall=84.21% pos=84.21% (16/19) neg=0.00% (0.1s)
+directive-prologue           total=62     run=57     passed=38     overall=66.67% pos=62.75% (32/51) neg=100.00% (0.2s)
+eval-code                    total=347    run=295    passed=84     overall=28.47% pos=28.77% (84/292) neg=0.00% (0.5s)
+export                       total=3      run=0      passed=0      overall=0.00% pos=0.00% (0/0) neg=0.00% (0.1s)
+expressions                  total=11218  run=8973   passed=6178   overall=68.85% pos=59.78% (4155/6950) neg=100.00% (19.8s)
+function-code                total=217    run=217    passed=157    overall=72.35% pos=72.35% (157/217) neg=0.00% (0.3s)
+future-reserved-words        total=55     run=55     passed=55     overall=100.00% pos=100.00% (29/29) neg=100.00% (0.1s)
+global-code                  total=42     run=42     passed=22     overall=52.38% pos=29.63% (8/27) neg=93.33% (0.1s)
+identifier-resolution        total=14     run=14     passed=12     overall=85.71% pos=91.67% (11/12) neg=50.00% (0.1s)
+identifiers                  total=268    run=268    passed=204    overall=76.12% pos=57.89% (88/152) neg=100.00% (0.5s)
+import                       total=191    run=68     passed=30     overall=44.12% pos=38.71% (24/62) neg=100.00% (0.3s)
+keywords                     total=25     run=25     passed=25     overall=100.00% pos=0.00% (0/0) neg=100.00% (0.1s)
+line-terminators             total=41     run=41     passed=39     overall=95.12% pos=100.00% (17/17) neg=91.67% (0.1s)
+literals                     total=536    run=536    passed=452    overall=84.33% pos=60.93% (131/215) neg=100.00% (0.9s)
+module-code                  total=755    run=157    passed=125    overall=79.62% pos=79.62% (125/157) neg=0.00% (0.9s)
+punctuators                  total=11     run=11     passed=11     overall=100.00% pos=100.00% (1/1) neg=100.00% (0.1s)
+reserved-words               total=27     run=26     passed=26     overall=100.00% pos=100.00% (14/14) neg=100.00% (0.1s)
+rest-parameters              total=11     run=11     passed=10     overall=90.91% pos=90.00% (9/10) neg=100.00% (0.1s)
+source-text                  total=1      run=1      passed=0      overall=0.00% pos=0.00% (0/1) neg=0.00% (0.1s)
+statementList                total=80     run=80     passed=56     overall=70.00% pos=70.00% (56/80) neg=0.00% (0.2s)
+statements                   total=9402   run=6882   passed=4300   overall=62.48% pos=51.93% (2784/5361) neg=99.67% (28.3s)
+types                        total=113    run=113    passed=82     overall=72.57% pos=69.61% (71/102) neg=100.00% (0.2s)
+white-space                  total=67     run=67     passed=65     overall=97.01% pos=96.72% (59/61) neg=100.00% (0.2s)
+LANGUAGE TOTAL: {"total": 24115, "skipped": 5630, "run": 18485, "passed": 12456, "overall_pct": 67.38, "positive": {"run": 14211, "passed": 8194, "pct": 57.66}, "negative": {"run": 4274, "passed": 4262, "pct": 99.72}}
+--check expressions: passed=6178/11218 = 55.07%
+Traceback (most recent call last):
+  File "/root/extraction/dataset/data/ky-jit/ir/reports/t262_verify/run_scoreboard.py", line 167, in <module>
+    main()
+  File "/root/extraction/dataset/data/ky-jit/ir/reports/t262_verify/run_scoreboard.py", line 102, in main
+    t = subprocess.run(["bash", "-c", "TIMEFORMAT=%R; time %s %s >/dev/null 2>&1" % (JX, f)],
+                                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~
+ValueError: unsupported format character 'R' (0x52) at index 12

@@ -1,0 +1,37 @@
+--- a/src/runtime/temporal.rs
++++ b/src/runtime/temporal.rs
+@@ -488,7 +488,7 @@
+         "PlainYearMonth" => matches!(operation,"with" | "add" | "subtract" | "toPlainDate"),
+         "PlainMonthDay" => matches!(operation,"with" | "equals" | "toPlainDate"),
+         "Duration" => matches!(operation,"abs" | "negated" | "round" | "total"),
+-        "Instant" => matches!(operation,"add" | "subtract" | "round" | "until" | "since" | "equals" | "toString" | "toJSON"),
++        "Instant" => matches!(operation,"add" | "subtract" | "round" | "until" | "since" | "equals" | "toString" | "toJSON" | "toZonedDateTimeISO"),
+         "Now" => matches!(operation,"instant" | "timeZoneId" | "zonedDateTimeISO" | "plainDateISO" | "plainDateTimeISO" | "plainTimeISO"),
+         "ZonedDateTime" => matches!(operation,"with" | "from" | "toString" | "toJSON" | "toInstant" | "toPlainDate" | "toPlainTime" | "toPlainDateTime" | "startOfDay" | "withTimeZone" | "withCalendar" | "withPlainTime" | "add" | "subtract" | "round" | "until" | "since" | "compare" | "equals"),
+         _ => false,
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -2324,6 +2324,23 @@
+                     .map_err(|e|format!("RangeError: {e}"))?.as_inner()));
+         }
+         let native=self.temporal_ext_value(name,receiver,false)?;
++        if op=="toZonedDateTimeISO" {
++            let NativeTemporal::Instant(i)=native else{return Err("TypeError: Instant receiver required".into());};
++            let arg=first()?;
++            let tz=match &arg{
++                Value::String(s)=>temporal_rs::TimeZone::try_from_str(s).map_err(|e|format!("RangeError: {e}"))?,
++                Value::Utf16String(u)=>{
++                    let s=String::from_utf16(u).map_err(|_|"RangeError: invalid time zone string")?;
++                    temporal_rs::TimeZone::try_from_str(&s).map_err(|e|format!("RangeError: {e}"))?
++                },
++                Value::Object(o) if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime")=>{
++                    let NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",arg,false)? else{return Err("TypeError: invalid ZonedDateTime".into());};
++                    z.time_zone().clone()
++                },
++                _=>return Err("TypeError: timeZone must be a string or ZonedDateTime".into()),
++            };
++            return self.temporal_wrap_native(NativeTemporal::ZonedDateTime(i.to_zoned_date_time_iso(tz).map_err(|e|format!("RangeError: {e}"))?));
++        }
+         if op=="toZonedDateTime" {
+             use temporal_rs::options::Disambiguation;
+             let arg=first()?;

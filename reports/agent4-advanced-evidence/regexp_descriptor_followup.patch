@@ -1,0 +1,22 @@
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -2289,7 +2289,7 @@
+             return Ok(Some(self.apply_array_named_descriptor(*o,&key,d)?));
+         }
+         if sh.flags!=0 || h.fields.len()!=sh.field_names.len() ||
+-            !(sh.name=="Object"||sh.name=="Arguments"||sh.name=="StringObj"||sh.name.starts_with("shape+")||sh.name.starts_with("shape-")||sh.name=="PropertyDescriptor")
++            !(sh.name=="Object"||sh.name=="RegExp"||sh.name=="Arguments"||sh.name=="StringObj"||sh.name.starts_with("shape+")||sh.name.starts_with("shape-")||sh.name=="PropertyDescriptor")
+             || key.starts_with('«') || key.starts_with('#') {return Ok(None);}
+         if self.builtin_protos.values().any(|p|p==o) && builtin_method_for(&sh.name,&key,obj.clone()).is_some(){return Ok(None);}
+ 
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4161,7 +4161,7 @@
+                 let shared=native_static||self.vm_is_proxy(&obj)||matches!(&obj,Value::Object(o) if
+                     !self.builtin_protos.values().any(|p|p==o) &&
+                     heap_get(&self.heap,*o).ok().and_then(|h|self.heap.get_shape(h.shape_id)).is_some_and(|sh|
+-                        sh.name=="Array"||sh.name=="Object"||sh.name=="StringObj"||sh.name=="PropertyDescriptor"||
++                        sh.name=="Array"||sh.name=="Object"||sh.name=="RegExp"||sh.name=="StringObj"||sh.name=="PropertyDescriptor"||
+                         sh.name.starts_with("shape+")||sh.name.starts_with("shape-")||
+                         crate::vm::helpers::is_typed_array_name(&sh.name)));
+                 if shared{

@@ -1,0 +1,14 @@
+{
+  "binary_sha256": "e96e53eb2367f585318b24dacbe8eb314cc70d94bff1ec2f34517b93bc989948",
+  "prior_expected": 257,
+  "prior_pass": 257,
+  "prior_missing": [],
+  "new_expected": 4,
+  "new_pass": 4,
+  "status_counts": {
+    "ok": 261
+  },
+  "failed": [],
+  "not_run": [],
+  "exit": 0
+}

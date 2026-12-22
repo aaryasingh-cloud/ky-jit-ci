@@ -1,0 +1,222 @@
+{
+  "owner": "Agent 3 VM execution and realms",
+  "observed_agent2_binary_sha256": "0f9666ab345f745df71ab618afce9076977dd1b1a41ec1ee2158d43c090b16db",
+  "temporal_integration": {
+    "verified": 1296,
+    "failed": 18,
+    "unverified": 0,
+    "failed_scenarios": [
+      {
+        "file": "test/built-ins/Temporal/Instant/from/subclassing-ignored.js",
+        "mode": "default",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: Undefined is not a function\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/from/subclassing-ignored.js",
+        "mode": "strict mode",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: Undefined is not a function\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/fromEpochMilliseconds/subclassing-ignored.js",
+        "mode": "default",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: Undefined is not a function\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/fromEpochMilliseconds/subclassing-ignored.js",
+        "mode": "strict mode",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: Undefined is not a function\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/fromEpochNanoseconds/subclassing-ignored.js",
+        "mode": "default",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: Undefined is not a function\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/fromEpochNanoseconds/subclassing-ignored.js",
+        "mode": "strict mode",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: Undefined is not a function\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/get-prototype-from-constructor-throws.js",
+        "mode": "default",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: Error: uncaught exception\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/get-prototype-from-constructor-throws.js",
+        "mode": "strict mode",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: Error: uncaught exception\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/prototype/add/subclassing-ignored.js",
+        "mode": "default",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: incompatible Temporal receiver\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/prototype/add/subclassing-ignored.js",
+        "mode": "strict mode",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: incompatible Temporal receiver\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/prototype/round/subclassing-ignored.js",
+        "mode": "default",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: incompatible Temporal receiver\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/prototype/round/subclassing-ignored.js",
+        "mode": "strict mode",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: incompatible Temporal receiver\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/prototype/subtract/subclassing-ignored.js",
+        "mode": "default",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: incompatible Temporal receiver\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/prototype/subtract/subclassing-ignored.js",
+        "mode": "strict mode",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: incompatible Temporal receiver\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/prototype/valueOf/basic.js",
+        "mode": "default",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: ToNumber of Object(ObjectRef(137)) unsupported in Phase 2 skeleton\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/prototype/valueOf/basic.js",
+        "mode": "strict mode",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: ToNumber of Object(ObjectRef(137)) unsupported in Phase 2 skeleton\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/subclass.js",
+        "mode": "default",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: superclass builtin Temporal.Instant construction is not supported (clean refusal)\n"
+      },
+      {
+        "file": "test/built-ins/Temporal/Instant/subclass.js",
+        "mode": "strict mode",
+        "reason": "nonzero_exit",
+        "stderr_tail": "JX-TIER-ENTER: vm\njx: vm: TypeError: superclass builtin Temporal.Instant construction is not supported (clean refusal)\n"
+      }
+    ]
+  },
+  "regexp_cross_realm": {
+    "verified_vm_execution": 198,
+    "frontend_parse_negative": 58,
+    "unverified": 18,
+    "failed": 0,
+    "unverified_scenarios": [
+      {
+        "file": "test/built-ins/RegExp/prototype/source/cross-realm.js",
+        "mode": "default",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/source/cross-realm.js",
+        "mode": "strict mode",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/dotAll/cross-realm.js",
+        "mode": "default",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/dotAll/cross-realm.js",
+        "mode": "strict mode",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/global/cross-realm.js",
+        "mode": "default",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/global/cross-realm.js",
+        "mode": "strict mode",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/hasIndices/cross-realm.js",
+        "mode": "default",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/hasIndices/cross-realm.js",
+        "mode": "strict mode",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/ignoreCase/cross-realm.js",
+        "mode": "default",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/ignoreCase/cross-realm.js",
+        "mode": "strict mode",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/multiline/cross-realm.js",
+        "mode": "default",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/multiline/cross-realm.js",
+        "mode": "strict mode",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/sticky/cross-realm.js",
+        "mode": "default",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/sticky/cross-realm.js",
+        "mode": "strict mode",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/unicode/cross-realm.js",
+        "mode": "default",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/unicode/cross-realm.js",
+        "mode": "strict mode",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/unicodeSets/cross-realm.js",
+        "mode": "default",
+        "reason": "unsupported_host_api"
+      },
+      {
+        "file": "test/built-ins/RegExp/prototype/unicodeSets/cross-realm.js",
+        "mode": "strict mode",
+        "reason": "unsupported_host_api"
+      }
+    ]
+  },
+  "ownership_dependency": {
+    "class_super_new_target": "existing VM verified superclass construction, subclass-ignored static factory inheritance, observable derived prototype getter",
+    "relational_to_primitive": "catchable guest @@toPrimitive/valueOf/toString completion for operators, no AST fallback",
+    "cross_realm_host": "$262.createRealm authentic isolated realm, intrinsic identities and realm-provenance; no host shim"
+  }
+}

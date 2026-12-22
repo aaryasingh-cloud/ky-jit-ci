@@ -1,0 +1,30 @@
+{
+  "direct-optimized": {
+    "exit": 0,
+    "sha256": "459dbc2c94e48e0afdb45fbb30a31f6cd2398d116f81953904c58698b32af220",
+    "expected_markers": 31,
+    "missing_markers": [],
+    "asan_leak_detection": false
+  },
+  "direct-asan": {
+    "exit": 0,
+    "sha256": "813f08e36995adc38cbe1b67c3f9230365418f48b86667e05ed3c4aefc310227",
+    "expected_markers": 31,
+    "missing_markers": [],
+    "asan_leak_detection": true
+  },
+  "stress128-optimized": {
+    "exit": 0,
+    "sha256": "70dac09369997307b60a9a48a80393bf3e77e37426ec71eaaab10a27d9d1b6c3",
+    "expected_markers": 28,
+    "missing_markers": [],
+    "asan_leak_detection": false
+  },
+  "stress128-asan": {
+    "exit": 0,
+    "sha256": "d11814efd23cbdeb409ebc30995e7885058fd8eadd27df9b4527fe8e6999500d",
+    "expected_markers": 28,
+    "missing_markers": [],
+    "asan_leak_detection": true
+  }
+}

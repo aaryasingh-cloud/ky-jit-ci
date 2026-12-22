@@ -1,0 +1,8 @@
+
+running 3 tests
+test callback_write_then_forced_native_move_keeps_exact_object_identity ... ok
+test ordinary_out_of_line_and_sidecar_edges_survive_two_moving_collectors ... ok
+test physical_to_semantic_receipts_reject_foreign_and_released_handles ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,30 @@
+function eq(actual,expected,label){
+ if(actual!==expected)throw new Error(label+" actual="+JSON.stringify(actual)+" expected="+JSON.stringify(expected));
+}
+eq("a-b-a".replaceAll("a","X"),"X-b-X","literal replaceAll");
+eq("αβ😀café😀".replaceAll("😀","Ω"),"αβΩcaféΩ","Unicode search and replacement");
+eq("aaaa".replaceAll("aa","x"),"xx","non-overlapping matches");
+eq("aaaa".replace("aa","x"),"xaa","replace first only");
+eq("abc".replaceAll("z","q"),"abc","nonmatch");
+eq("abc".replace("z","q"),"abc","nonmatch replace");
+eq("abc".replaceAll("b",""),"ac","empty replacement");
+eq("ab".replaceAll("","-"),"-a-b-","empty search UTF16 positions");
+eq("😀".replaceAll("","-"),"-\uD83D-\uDE00-","empty search splits surrogate pair");
+eq("abc".replace("b","$&$&"),"abbc","dollar substitution");
+eq("abc".replaceAll("b","$$"),"a$c","escaped dollar");
+eq("abc".replaceAll("b","$"+String.fromCharCode(96)),"aac","prefix substitution");
+eq("abc".replaceAll("b","$'"),"acc","suffix substitution");
+eq("abc".replaceAll("b","$9"),"a$9c","no capture substitution");
+eq("abc".replaceAll("b","$<x>"),"a$<x>c","no named capture substitution");
+eq("\uD800x".replaceAll("x","Q"),"\uD800Q","illformed receiver");
+eq("😀".replace("\uD83D","X"),"X\uDE00","surrogate half search high");
+eq("😀".replaceAll("\uDE00","X"),"\uD83DX","surrogate half search low");
+eq("e\u0301".replaceAll("\u0301","X"),"eX","combining mark match");
+var trace=[];
+var replacement={toString:function(){trace.push("toString");return "X";}};
+eq("aba".replaceAll("a",replacement),"XbX","replacement object coerces");
+eq(trace.join(","),"toString","coercion exactly once");
+var calls=[];
+eq("aba".replaceAll("a",function(match,index){calls.push(index);return String(index);}),"0b2","functional replacement");
+eq(calls.join(","),"0,2","function called twice");
+print("AGENT3_LITERAL_REPLACE_REGRESSION_OK");

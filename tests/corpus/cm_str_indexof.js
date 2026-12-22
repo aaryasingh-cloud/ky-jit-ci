@@ -1,0 +1,1 @@
+print("hello".indexOf("l"));

@@ -1,0 +1,6 @@
+/home/kumarr/extraction/dataset/test262/test/language/destructuring/binding/initialization-requires-object-coercible-null.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/destructuring/binding/initialization-requires-object-coercible-undefined.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/destructuring/binding/typedarray-backed-by-resizable-buffer.js	runtime	jx: ssa: undefined variable `Uint8Array` | interpreter: ReferenceError: Uint8Array is not defined
+

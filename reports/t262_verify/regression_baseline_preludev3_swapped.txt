@@ -1,0 +1,1112 @@
+/home/azureuser/dataset/test262/test/language/expressions/addition/S11.6.1_A2.3_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/addition/S11.6.1_A2.4_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/addition/S11.6.1_A4_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/addition/bigint-arithmetic.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/addition/bigint-wrapped-values.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/array/S11.1.4_A1.1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/array/spread-err-mult-err-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/array/spread-err-sngl-err-itr-step.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/arrow/binding-tests-3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dflt-params-abrupt.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dstr/ary-init-iter-no-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dstr/ary-ptrn-elem-id-init-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dstr/ary-ptrn-elem-id-iter-complete.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dstr/ary-ptrn-rest-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dstr/dflt-ary-name-iter-val.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dstr/dflt-ary-ptrn-elem-obj-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dstr/obj-ptrn-id-get-value-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dstr/syntax-error-ident-ref-finally-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/dstr/syntax-error-ident-ref-import-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/lexical-new.target.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/syntax/arrowparameters-cover-lineterminator-concisebody-assignmentexpression.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/syntax/arrowparameters-cover-rest-concisebody-functionbody.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/syntax/arrowparameters-cover-rest-lineterminator-concisebody-functionbody.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/arrow-function/syntax/early-errors/asi-restriction-invalid-parenless-parameters-expression-body.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/11.13.1-4-1.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/expressions/assignment/S11.13.1_A4_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/S11.13.1_A5_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/assignment/S11.13.1_A6_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-elem-iter-rtrn-close-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-elem-nested-obj-yield-expr.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-elem-target-simple-no-strict.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-elem-target-yield-expr.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-elem-trlg-iter-elision-iter-nrml-close-skip.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-elem-trlg-iter-list-nrml-close-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-elem-trlg-iter-list-thrw-close-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-elem-trlg-iter-rest-thrw-close.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-iteration.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-rest-after-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-rest-iter-rtrn-close-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-rest-iteration.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-rest-nested-array-iter-thrw-close-skip.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/array-rest-nested-obj-undefined-hole.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/ident-name-prop-name-literal-default.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/ident-name-prop-name-literal-implements-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/ident-name-prop-name-literal-void-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/obj-empty-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/obj-id-identifier-resolution-lone.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/obj-id-init-assignment-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/obj-id-put-unresolvable-no-strict.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/obj-prop-elem-target-obj-literal-optchain-prop-ref-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/obj-rest-getter-abrupt-get-error.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/dstr/syntax-error-ident-ref-if-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/member-expr-ident-name-default-escaped-ext.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/member-expr-ident-name-extends-escaped-ext.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/member-expr-ident-name-public-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/member-expr-ident-name-static-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignment/member-expr-ident-name-typeof-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignmenttargettype/direct-additiveexpression-plus-multiplicativeexpression-2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignmenttargettype/direct-equalityexpression-strict-equal-relationalexpression-0.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignmenttargettype/direct-primaryexpression-literal-numeric.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignmenttargettype/direct-relationalexpression-less-than-shiftexpression-1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignmenttargettype/direct-unaryexpression-plus-unaryexpression-0.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignmenttargettype/parenthesized-callexpression-in-logical-assignment.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignmenttargettype/parenthesized-lefthandsideexpression-logical-or-assignment-assignmentexpression-0.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignmenttargettype/parenthesized-logicalorexpression-logical-or-logicalandexpression-0.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/assignmenttargettype/parenthesized-primaryexpression-regularexpressionliteral.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-function/expression-returns-promise.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/dflt-ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/dflt-ary-ptrn-rest-id-iter-val-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/dflt-obj-ptrn-prop-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/named-ary-ptrn-elem-ary-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/named-dflt-ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/named-dflt-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/named-dflt-ary-ptrn-rest-init-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/named-dflt-obj-ptrn-list-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/named-dflt-obj-ptrn-prop-obj-value-undef.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/dstr/obj-init-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/early-errors-expression-body-contains-super-property.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/async-generator/eval-body-proto-realm.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/bitwise-and/bigint-errors.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/bitwise-and/order-of-evaluation.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/bitwise-not/S11.4.8_A1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/bitwise-not/S11.4.8_A2.2_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/bitwise-not/S11.4.8_A3_T4.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/bitwise-or/S11.10.3_A1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/bitwise-or/S11.10.3_A2.2_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/bitwise-or/order-of-evaluation.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/bitwise-xor/bigint-toprimitive.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/call/11.2.3-3_8.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/call/S11.2.3_A4_T4.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/call/eval-realm-indirect.js	FAIL	runtime
+/home/azureuser/dataset/test262/test/language/expressions/call/scope-var-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/call/spread-err-sngl-err-itr-value.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/call/spread-mult-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/call/spread-obj-skip-non-enumerable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/call/spread-sngl-obj-ident.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/call/trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/accessor-name-inst/computed-err-to-prop-key.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/accessor-name-static/literal-numeric-leading-decimal.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/accessor-name-static/literal-string-default-escaped-ext.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/async-gen-method-static/array-destructuring-param-strict-body.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/async-gen-method/yield-as-identifier-reference-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/async-method-static/object-destructuring-param-strict-body.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-accessors-computed-property-name-from-assignment-expression-coalesce.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-accessors-computed-property-name-from-multiplicative-expression-mult.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-computed-property-name-from-assignment-expression-bitwise-or.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-computed-property-name-from-assignment-expression-logical-or.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-computed-property-name-from-yield-expression.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-fields-computed-property-name-from-exponetiation-expression.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-assignment-expression-assignment.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-decimal-e-notational-literal.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-exponetiation-expression.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-math.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-multiplicative-expression-mult.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/decorator/syntax/class-valid/decorator-member-expr-private-identifier.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/decorator/syntax/valid/decorator-parenthesized-expr-identifier-reference-yield.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-ary-ptrn-elem-ary-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-ary-ptrn-elem-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-ary-ptrn-rest-init-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-dflt-ary-init-iter-get-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-dflt-obj-ptrn-list-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-dflt-obj-ptrn-prop-id-get-value-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-obj-init-undefined.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-static-ary-ptrn-elem-obj-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-static-ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-static-dflt-ary-ptrn-elem-ary-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-static-dflt-ary-ptrn-rest-id-iter-val-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/async-gen-meth-static-dflt-ary-ptrn-rest-init-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-ary-ptrn-elem-ary-elem-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-ary-ptrn-elem-ary-elision-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-ary-ptrn-rest-ary-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-dflt-ary-ptrn-elem-ary-rest-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-dflt-ary-ptrn-elem-ary-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-dflt-ary-ptrn-elem-id-iter-val-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-dflt-ary-ptrn-elem-obj-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-dflt-ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-dflt-ary-ptrn-rest-ary-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-dflt-obj-ptrn-id-trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-dflt-obj-ptrn-prop-ary-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-obj-ptrn-list-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-obj-ptrn-prop-obj-value-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-ary-ptrn-elem-ary-elision-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-ary-ptrn-elem-id-iter-val-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-dflt-ary-ptrn-rest-ary-rest.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-dflt-obj-ptrn-prop-ary-trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-dflt-obj-ptrn-prop-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-dflt-obj-ptrn-rest-skip-non-enumerable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-obj-init-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-obj-ptrn-id-init-fn-name-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/gen-meth-static-obj-ptrn-prop-ary-trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-ary-ptrn-elem-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-ary-ptrn-elem-id-iter-complete.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-ary-ptrn-rest-ary-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-ary-ptrn-rest-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-dflt-ary-ptrn-elem-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-dflt-ary-ptrn-rest-ary-elem.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-dflt-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-dflt-obj-ptrn-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-dflt-obj-ptrn-prop-ary-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-dflt-obj-ptrn-prop-id-get-value-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-dflt-obj-ptrn-rest-val-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-ary-ptrn-elem-ary-rest-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-ary-ptrn-elem-id-init-fn-name-arrow.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-ary-ptrn-elem-id-init-throws.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-ary-ptrn-rest-ary-elem.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-ary-ptrn-rest-id-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-dflt-ary-ptrn-elem-ary-elision-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-dflt-ary-ptrn-elem-id-init-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-dflt-ary-ptrn-rest-ary-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-dflt-ary-ptrn-rest-id-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-dflt-ary-ptrn-rest-obj-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-obj-ptrn-id-init-throws.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-obj-ptrn-prop-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-obj-ptrn-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/meth-static-obj-ptrn-prop-obj-value-undef.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-ary-ptrn-rest-init-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-dflt-ary-ptrn-elem-obj-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-dflt-obj-ptrn-id-init-fn-name-arrow.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-dflt-obj-ptrn-id-trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-static-ary-ptrn-elem-id-iter-complete.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-static-ary-ptrn-elem-obj-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-static-ary-ptrn-rest-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-static-dflt-ary-ptrn-elem-id-iter-val.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-static-dflt-ary-ptrn-elem-obj-prop-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-static-dflt-ary-ptrn-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-gen-meth-static-dflt-obj-ptrn-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-ary-init-iter-no-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-ary-ptrn-elem-obj-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-ary-ptrn-elem-obj-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-dflt-ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-dflt-ary-ptrn-elem-id-init-fn-name-gen.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-dflt-ary-ptrn-rest-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-static-ary-init-iter-no-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-static-ary-name-iter-val.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-static-ary-ptrn-elem-id-iter-done.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-static-ary-ptrn-elem-id-iter-val-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-static-ary-ptrn-rest-ary-elem.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/dstr/private-meth-static-dflt-ary-ptrn-rest-ary-rest.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/after-same-line-gen-rs-static-privatename-identifier-by-classname.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/after-same-line-gen-rs-static-privatename-identifier-initializer.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/after-same-line-method-literal-names-asi.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/after-same-line-method-rs-privatename-identifier-initializer.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/after-same-line-static-gen-rs-private-getter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/after-same-line-static-method-private-names.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/after-same-line-static-method-rs-field-identifier-initializer.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/arrow-body-derived-cls-direct-eval-contains-superproperty-2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/arrow-body-derived-cls-indirect-eval-contains-superproperty-1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/arrow-body-private-derived-cls-direct-eval-err-contains-supercall-2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/arrow-body-private-derived-cls-direct-eval-err-contains-supercall.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/arrow-body-private-direct-eval-err-contains-newtarget.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/derived-cls-direct-eval-contains-superproperty-2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/escaped-async-field-asi-before-computed-field.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/escaped-async-field-asi-end.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/escaped-get-field-asi-end.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/escaped-static-static-field-asi-end.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/evaluation-error/computed-name-referenceerror.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/field-definition-accessor-no-line-terminator.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/fields-multiple-definitions-static-private-methods-proxy.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/gen-private-method-static/yield-as-label-identifier.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/gen-private-method-static/yield-spread-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/gen-private-method/yield-spread-arr-multiple.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/gen-private-method/yield-spread-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/multiple-definitions-rs-privatename-identifier-alt.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/multiple-definitions-rs-privatename-identifier-initializer-alt.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/multiple-definitions-static-private-methods-with-fields.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/multiple-definitions-string-literal-names.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/multiple-stacked-definitions-rs-private-getter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/multiple-stacked-definitions-static-private-fields.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/nested-derived-cls-direct-eval-contains-superproperty-2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/nested-derived-cls-indirect-eval-contains-superproperty-1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/nested-derived-cls-indirect-eval-contains-superproperty-2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/nested-literal-name-init-err-contains-super.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/nested-static-comp-name-init-err-contains-super.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/nested-ternary-init-err-contains-super.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/new-no-sc-line-method-computed-symbol-names.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/new-sc-line-gen-rs-static-generator-method-privatename-identifier-alt.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/new-sc-line-method-private-names.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/private-async-generator-method-name.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/private-derived-cls-direct-eval-contains-superproperty-2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/private-direct-eval-err-contains-newtarget.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/private-method-get-and-call.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/private-setter-shadowed-by-setter-on-nested-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/regular-definitions-computed-symbol-names.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/regular-definitions-literal-names-asi.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/regular-definitions-rs-private-method.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/same-line-gen-rs-privatename-identifier-alt.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/same-line-method-rs-field-identifier.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/static-field-redeclaration.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/static-private-getter-access-on-inner-function.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/static-private-init-err-contains-arguments.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/delete/field-delete-covered-err-delete-call-expression-private-no-reference.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/delete/field-delete-err-delete-member-expression-private-no-reference.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/delete/field-delete-twice-covered-err-delete-member-expression-private-no-reference.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/delete/method-delete-covered-err-delete-call-expression-private-method-async.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/grammar-privatename-whitespace-error-accessor-set-meth.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/grammar-static-set-meth-super.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/invalid-names/field-init-call-expression-bad-reference.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/invalid-names/method-member-expression-this.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/private-field-cannot-escape-token.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/syntax/early-errors/private-member-exp-cannot-escape-token.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/wrapped-in-sc-rs-static-privatename-identifier-initializer-alt-by-classname.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/wrapped-in-sc-rs-static-privatename-identifier.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/elements/wrapped-in-sc-static-private-methods-with-fields.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/gen-method-length-dflt.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/gen-method-static/yield-as-binding-identifier-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/gen-method-static/yield-as-binding-identifier.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/gen-method/dflt-params-ref-self.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/gen-method/forbidden-ext/b2/cls-expr-gen-meth-forbidden-ext-indirect-access-own-prop-caller-get.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/gen-method/rest-param-strict-body.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/ident-name-method-def-break-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/ident-name-method-def-export-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/ident-name-method-def-super-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/params-dflt-gen-meth-static-ref-arguments.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/private-setter-brand-check-multiple-evaluations-of-class-realm-function-ctor.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/private-setter-brand-check-multiple-evaluations-of-class-realm.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/private-static-field-multiple-evaluations-of-class-realm.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/private-static-method-brand-check-multiple-evaluations-of-class-function-ctor.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/private-static-setter-multiple-evaluations-of-class-direct-eval.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/private-static-setter-multiple-evaluations-of-class-realm.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/class/restricted-properties.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/scope-meth-paramsbody-var-open.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/scope-name-lex-open-no-heritage.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/subclass-builtins/subclass-DataView.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/class/subclass-builtins/subclass-Map.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/coalesce/tco-pos-undefined.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/comma/S11.14_A3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/11.13.2-18-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/11.13.2-8-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A3.1_T8.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A3.2_T6.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A3.2_T8.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.10_T2.2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.10_T2.8.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.11_T2.6.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.11_T2.9.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.1_T2.9.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.2_T2.5.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.3_T2.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.3_T2.2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.3_T2.5.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.4_T1.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.5_T2.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.8_T2.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.9_T2.4.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A4.9_T2.7.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.10_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.1_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.4_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.5_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.5_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.5_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.6_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.7_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.8_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.8_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A5.9_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A6.10_T1.js	FAIL	runtime
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A6.5_T1.js	FAIL	runtime
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A6.9_T1.js	FAIL	runtime
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A7.11_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A7.1_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A7.2_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A7.5_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A7.6_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/S11.13.2_A7.7_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/compound-assignment-operator-calls-putvalue-lref--v-.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/left-hand-side-private-reference-accessor-property-lshift.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/left-hand-side-private-reference-accessor-property-sub.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/left-hand-side-private-reference-method-bitxor.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/left-hand-side-private-reference-method-srshift.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/left-hand-side-private-reference-method-sub.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/compound-assignment/u-right-shift-non-simple.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/concatenation/S9.8_A1_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/conditional/S11.12_A4_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/conditional/in-branch-1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/delete/11.4.1-4.a-14.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/delete/11.4.1-4.a-17.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/delete/S11.4.1_A2.2_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/delete/member-computed-reference-undefined.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/division/S11.5.2_A3_T1.5.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/division/S11.5.2_A3_T2.3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/division/S11.5.2_A4_T10.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/does-not-equals/S11.9.2_A2.1_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/does-not-equals/S11.9.2_A3.2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/does-not-equals/S11.9.2_A4.3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/does-not-equals/bigint-and-number-extremes.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/await-import-evaluation_FIXTURE.js	PASS	
+# HARNESS ARTIFACT (2026-11-26): the two entries below are test262 *fixtures*, not	-	-
+# standalone tests. regress_gate.py copies each listed file to a fresh tmpdir as	-	-
+# t%05d.js, so a relative FIXTURE import (`./instn-iee-err-circular-2_FIXTURE.js`)	-	-
+# and a self-import (`export … from './module-code_FIXTURE.js'`) cannot resolve.	-	-
+# jx correctly throws on the unresolvable specifier (module_runtime.rs forbids the	-	-
+# old lenient empty-namespace fallback), so both are recorded as FAIL/runtime.	-	-
+# They were PASS in the 11-21 baseline only because of that unsound leniency.	-	-
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/catch/instn-iee-err-circular-1_FIXTURE.js	FAIL	runtime	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/import-defer/sync-dependency-of-deferred-async-module/imports-tla-with-dep_FIXTURE.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/import-errored-module_FIXTURE.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/import-fulfilled-member-of-errored-cycle-b_FIXTURE.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/module-code_FIXTURE.js	FAIL	runtime	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/namespace/own-keys-sort_FIXTURE.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-arrow-assignment-expression-import-defer-assignment-expr-not-optional.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-async-function-import-defer-no-rest-param.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-block-import-source-no-new-call-expression-prop-access.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-block-import-source-no-rest-param.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-else-import-source-assignment-expr-not-optional.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-function-no-new-call-expression-prop-access.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-function-return-import-defer-assignment-expr-not-optional.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-function-return-import-source-assignment-expr-not-optional.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-function-return-typeof-import-source.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/invalid/nested-while-import-source-no-new-call-expression-prop-access.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-arrow-empty-str-is-valid-assign-expr.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-arrow-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-arrow-import-source-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-arrow-script-code-valid.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-arrow-function-await-import-source-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-arrow-function-return-await-import-defer-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-arrow-function-return-await-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-arrow-function-return-await-import-source-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-function-await-import-defer-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-function-await-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-function-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-function-import-source-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-function-return-await-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-function-return-await-nested-imports.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-async-gen-await-import-source-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-block-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-block-labeled-import-attributes-trailing-comma-first.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-block-labeled-import-source-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-do-while-import-source-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-else-braceless-empty-str-is-valid-assign-expr.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-else-braceless-import-attributes-trailing-comma-second.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-else-empty-str-is-valid-assign-expr.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-else-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-else-import-source-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-function-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-function-import-source-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-if-braceless-empty-str-is-valid-assign-expr.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-if-braceless-import-attributes-trailing-comma-second.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-if-braceless-import-source-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-if-braceless-nested-imports.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-if-braceless-script-code-valid.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-if-import-attributes-trailing-comma-first.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-if-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-while-import-defer-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-while-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-with-expression-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/nested-with-import-source-empty-str-is-valid-assign-expr.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/top-level-import-attributes-trailing-comma-second.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/dynamic-import/syntax/valid/top-level-import-defer-script-code-valid.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/expressions/equals/S11.9.1_A4.1_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/equals/S11.9.1_A7.5.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/equals/S11.9.1_A7.8.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/equals/bigint-and-object.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/equals/get-symbol-to-prim-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/exponentiation/applying-the-exp-operator_A13.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/exponentiation/applying-the-exp-operator_A14.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/exponentiation/applying-the-exp-operator_A15.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/exponentiation/exp-assignment-operator.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/exponentiation/exp-operator-precedence-unary-expression-semantics.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/exponentiation/exp-operator-syntax-error-typeof-unary-expression-base.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/arguments-with-arguments-fn.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/ary-init-iter-get-err-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/ary-init-iter-get-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/ary-ptrn-elem-ary-rest-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/ary-ptrn-elem-id-init-fn-name-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/ary-ptrn-elem-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/ary-ptrn-elem-obj-prop-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/ary-ptrn-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/ary-ptrn-rest-ary-rest.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/dflt-ary-ptrn-elem-id-init-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/dflt-ary-ptrn-elem-id-init-fn-name-gen.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/dflt-ary-ptrn-elem-obj-prop-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/dstr/dflt-obj-ptrn-prop-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/named-no-strict-reassign-fn-name-in-body-in-arrow.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/function/scope-name-var-open-strict.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/function/scope-param-rest-elem-var-open.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/expressions/generators/dflt-params-ref-prior.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/ary-ptrn-elem-ary-elision-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/ary-ptrn-elem-id-init-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/ary-ptrn-elem-id-iter-done.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/ary-ptrn-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/ary-ptrn-rest-obj-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-ary-ptrn-elem-ary-empty-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-ary-ptrn-elem-id-init-fn-name-cover.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-ary-ptrn-elem-id-init-undef.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-ary-ptrn-elem-id-iter-done.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-ary-ptrn-elem-id-iter-val-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-ary-ptrn-elem-obj-prop-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-ary-ptrn-elem-obj-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-ary-ptrn-rest-init-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-obj-ptrn-id-init-fn-name-arrow.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-obj-ptrn-id-init-fn-name-fn.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/dflt-obj-ptrn-prop-id-get-value-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/dstr/obj-ptrn-prop-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/named-yield-identifier-non-strict.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/named-yield-spread-arr-multiple.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/generators/named-yield-spread-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/prototype-uniqueness.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/scope-paramsbody-var-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/yield-as-parameter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/generators/yield-spread-arr-multiple.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/greater-than-or-equal/S11.8.4_A3.1_T2.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than-or-equal/S11.8.4_A3.1_T2.8.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than/S11.8.2_A2.1_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than/S11.8.2_A3.1_T2.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than/S11.8.2_A3.2_T1.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than/S11.8.2_A4.10.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than/S11.8.2_A4.2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than/S11.8.2_A4.3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than/S11.8.2_A4.7.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than/S11.8.2_A4.8.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/greater-than/S11.8.2_A4.9.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/grouping/S11.1.6_A2_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/in/S11.8.7_A4.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/in/private-field-rhs-yield-absent.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/in/private-field-rhs-yield-present.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/in/rhs-yield-present.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/instanceof/S11.8.6_A3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/instanceof/S11.8.6_A4_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/instanceof/S11.8.6_A6_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/instanceof/S11.8.6_A7_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/instanceof/S15.3.5.3_A2_T6.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/instanceof/symbol-hasinstance-invocation.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/instanceof/symbol-hasinstance-to-boolean.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/left-shift/S11.7.1_A2.4_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/left-shift/S11.7.1_A4_T4.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/left-shift/S9.5_A2.1_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/left-shift/bigint-errors.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/left-shift/bigint-wrapped-values.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/less-than-or-equal/S11.8.3_A3.1_T2.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/less-than/S11.8.1_A3.1_T2.2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/less-than/S11.8.1_A4.12_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/logical-assignment/left-hand-side-private-reference-accessor-property-short-circuit-nullish.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/logical-assignment/left-hand-side-private-reference-data-property-short-circuit-and.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/logical-assignment/left-hand-side-private-reference-data-property-short-circuit-or.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/logical-assignment/left-hand-side-private-reference-method-short-circuit-nullish.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/logical-assignment/lgcl-and-assignment-operator-non-extensible.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/logical-assignment/lgcl-and-assignment-operator-unresolved-rhs-put.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/logical-assignment/lgcl-or-assignment-operator-unresolved-rhs.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/logical-not/S11.4.9_A2.2_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/logical-or/S11.11.2_A2.1_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/modulus/S11.5.3_A3_T1.3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/modulus/S11.5.3_A3_T2.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/modulus/S11.5.3_A4_T4.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/modulus/bigint-wrapped-values.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/multiplication/S11.5.1_A2.1_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/multiplication/S11.5.1_A2.4_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/multiplication/S11.5.1_A3_T2.2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/new.target/value-via-reflect-construct.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/new.target/value-via-super-call.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/new.target/value-via-tagged-template.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/new/S11.2.2_A1.2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/new/S11.2.2_A3_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/new/S11.2.2_A3_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/new/S11.2.2_A3_T5.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/new/S11.2.2_A4_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/new/S11.2.2_A4_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/new/non-ctor-err-realm.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/new/spread-err-mult-err-iter-get-value.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/new/spread-obj-getter-descriptor.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/11.1.5_4-4-a-3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/accessor-name-literal-numeric-zero.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/computed-property-evaluation-order.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/covered-ident-name-prop-name-literal-export-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/covered-ident-name-prop-name-literal-public-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/cpn-obj-lit-computed-property-name-from-condition-expression-false.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/async-gen-meth-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/async-gen-meth-dflt-ary-init-iter-get-err-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/async-gen-meth-dflt-ary-init-iter-get-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/async-gen-meth-dflt-ary-ptrn-elem-id-iter-step-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/async-gen-meth-dflt-ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/async-gen-meth-dflt-ary-ptrn-rest-id-iter-val-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/async-gen-meth-dflt-obj-ptrn-prop-eval-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/async-gen-meth-obj-ptrn-prop-eval-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-ary-ptrn-elem-ary-elem-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-ary-ptrn-elem-ary-empty-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-ary-ptrn-elem-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-ary-ptrn-rest-init-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-dflt-ary-ptrn-elem-ary-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-dflt-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-dflt-ary-ptrn-rest-not-final-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-dflt-obj-ptrn-id-get-value-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-obj-init-undefined.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/gen-meth-obj-ptrn-id-init-fn-name-arrow.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-ary-init-iter-get-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-ary-ptrn-elem-ary-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-ary-ptrn-elem-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-ary-ptrn-elem-obj-val-undef.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-dflt-ary-ptrn-elem-id-init-fn-name-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-dflt-ary-ptrn-elem-id-init-hole.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-dflt-ary-ptrn-elem-id-iter-val-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-dflt-ary-ptrn-elem-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-dflt-ary-ptrn-rest-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-dflt-obj-ptrn-prop-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-obj-ptrn-prop-ary-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-obj-ptrn-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/dstr/meth-obj-ptrn-rest-getter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/fn-name-arrow.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/ident-name-method-def-default.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/ident-name-method-def-for-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/ident-name-method-def-try-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/ident-name-prop-name-literal-default-escaped-ext.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/ident-name-prop-name-literal-default-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/method-definition/async-gen-meth-dflt-params-ref-later.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/method-definition/async-gen-yield-as-label-identifier.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/method-definition/early-errors-object-method-NSPL-with-USD.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/method-definition/early-errors-object-method-duplicate-parameters.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/method-definition/gen-meth-dflt-params-arg-val-undefined.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/method-definition/gen-meth-rest-params-trailing-comma-early-error.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/method-definition/gen-yield-spread-arr-multiple.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/object/method-definition/meth-dflt-params-arg-val-not-undefined.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/method-definition/yield-as-expression-without-rhs.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/prop-def-id-eval-error.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/prop-dup-set-set.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/object/scope-gen-meth-param-elem-var-open.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/optional-chaining/iteration-statement-for.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/optional-chaining/iteration-statement-while.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/optional-chaining/member-expression.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/expressions/optional-chaining/new-target-optional-call.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/postfix-decrement/11.3.2-2-3-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/postfix-decrement/S11.3.2_A4_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/postfix-decrement/S11.3.2_A4_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/postfix-decrement/S11.3.2_A4_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/postfix-decrement/S11.3.2_A5_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/postfix-increment/S11.3.1_A4_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/postfix-increment/S11.3.1_A4_T4.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/postfix-increment/S11.3.1_A5_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/postfix-increment/arguments.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/postfix-increment/eval-nostrict.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/prefix-decrement/S11.4.5_A3_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/prefix-decrement/whitespace.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/prefix-increment/S11.4.4_A3_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/prefix-increment/S11.4.4_A5_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/prefix-increment/target-cover-newtarget.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/property-accessors/S11.2.1_A4_T5.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/right-shift/S11.7.2_A2.1_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/right-shift/S11.7.2_A3_T2.6.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/right-shift/bigint-non-primitive.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/right-shift/bigint-wrapped-values.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/strict-does-not-equals/S11.9.5_A6.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/strict-equals/S11.9.4_A2.1_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/strict-equals/S11.9.4_A3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/strict-equals/bigint-and-number.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/subtraction/S11.6.2_A3_T2.3.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/subtraction/S11.6.2_A4_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/subtraction/S11.6.2_A4_T4.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/super/call-construct-invocation.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/super/call-proto-not-ctor.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/super/call-spread-mult-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/super/call-spread-sngl-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/super/prop-dot-cls-null-proto.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/super/prop-expr-cls-null-proto.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/super/prop-expr-obj-ref-non-strict.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/super/prop-expr-uninitialized-this-getvalue.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/super/realm.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/super/super-reference-resolution.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/tagged-template/cache-realm.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/tagged-template/cache-same-site-top-level.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/tagged-template/invalid-escape-sequences.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/expressions/tagged-template/template-object-frozen-non-strict.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/template-literal/tv-no-substitution.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/template-literal/tv-template-characters.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/template-literal/tv-template-middle.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/template-literal/tv-utf16-escape-sequence.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/template-literal/tv-zwnbsp.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/expressions/typeof/string.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/unary-minus/11.4.7-4-1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/unary-minus/S11.4.7_A3_T5.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/unary-minus/S11.4.7_A4.1.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/unary-plus/S11.4.6_A3_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/unary-plus/S9.3_A1_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/unary-plus/S9.3_A2_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/unary-plus/S9.3_A3_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/yield/rhs-primitive.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/yield/star-rhs-iter-get-call-non-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/yield/star-rhs-iter-nrml-next-call-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/yield/star-rhs-iter-nrml-next-call-non-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/yield/star-rhs-iter-nrml-res-value-final.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/yield/star-rhs-iter-rtrn-no-rtrn.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/yield/star-rhs-iter-thrw-res-value-final.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/yield/star-rhs-iter-thrw-thrw-call-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/yield/star-rhs-iter-thrw-violation-rtrn-invoke.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/expressions/yield/star-rhs-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/expressions/yield/within-for.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/async-function/early-errors-declaration-body-contains-super-call.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/async-function/syntax-declaration-no-line-terminator.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/async-generator/dstr/dflt-ary-ptrn-elem-id-iter-val-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/async-generator/dstr/dflt-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/async-generator/dstr/dflt-obj-ptrn-prop-obj-value-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/async-generator/dstr/obj-ptrn-prop-ary-value-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/break/12.8-1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/accessor-name-inst/computed.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/accessor-name-inst/literal-numeric-zero.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/async-meth-escaped-async.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/cpn-class-decl-accessors-computed-property-name-from-function-expression.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/cpn-class-decl-accessors-computed-property-name-from-string-literal.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/cpn-class-decl-computed-property-name-from-assignment-expression-logical-and.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/cpn-class-decl-computed-property-name-from-expression-coalesce.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-function-declaration.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-function-expression.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-yield-expression.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/definition/constructor-property.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/definition/constructor.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/definition/methods-gen-yield-as-function-expression-binding-identifier.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-ary-ptrn-elem-id-iter-step-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-dflt-ary-ptrn-elem-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-dflt-obj-init-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-dflt-obj-ptrn-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-dflt-obj-ptrn-list-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-static-ary-init-iter-get-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-static-ary-ptrn-elem-id-init-throws.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-static-ary-ptrn-rest-not-final-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-static-dflt-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-static-dflt-obj-ptrn-id-init-throws.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/async-gen-meth-static-dflt-obj-ptrn-prop-eval-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-ary-ptrn-elem-ary-empty-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-ary-ptrn-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-ary-ptrn-rest-ary-rest.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-dflt-ary-init-iter-no-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-dflt-ary-ptrn-elem-ary-rest-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-dflt-ary-ptrn-elem-id-iter-complete.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-dflt-obj-ptrn-prop-eval-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-dflt-obj-ptrn-prop-obj-value-undef.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-obj-ptrn-id-init-fn-name-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-ary-ptrn-elem-ary-elision-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-ary-ptrn-elem-id-init-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-ary-ptrn-elem-id-iter-val-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-dflt-ary-ptrn-elem-obj-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-dflt-ary-ptrn-elem-obj-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-dflt-ary-ptrn-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-dflt-ary-ptrn-rest-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-dflt-obj-ptrn-id-get-value-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-dflt-obj-ptrn-prop-id-init-throws.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-dflt-obj-ptrn-prop-obj-value-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-dflt-obj-ptrn-rest-skip-non-enumerable.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-obj-ptrn-id-init-fn-name-cover.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-obj-ptrn-id-trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-obj-ptrn-prop-ary-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/gen-meth-static-obj-ptrn-prop-id-init-throws.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-ary-ptrn-elem-id-init-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-ary-ptrn-rest-ary-elem.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-dflt-ary-ptrn-elem-ary-elem-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-dflt-ary-ptrn-elem-id-init-fn-name-cover.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-dflt-ary-ptrn-elem-id-init-hole.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-dflt-ary-ptrn-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-dflt-ary-ptrn-rest-ary-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-dflt-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-dflt-obj-ptrn-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-dflt-obj-ptrn-list-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-ary-name-iter-val.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-ary-ptrn-elem-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-ary-ptrn-elem-id-iter-complete.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-ary-ptrn-elem-id-iter-val.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-dflt-ary-ptrn-elem-ary-elision-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-dflt-ary-ptrn-elem-ary-empty-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-dflt-ary-ptrn-elem-obj-val-undef.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-dflt-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-dflt-obj-ptrn-prop-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-dflt-obj-ptrn-prop-eval-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-dflt-obj-ptrn-prop-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-dflt-obj-ptrn-rest-getter.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/meth-static-obj-ptrn-id-init-fn-name-cover.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-ary-ptrn-elem-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-ary-ptrn-rest-init-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-dflt-ary-ptrn-elem-id-iter-val-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-dflt-ary-ptrn-rest-ary-elem.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-dflt-obj-ptrn-id-init-fn-name-fn.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-obj-ptrn-prop-ary-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-ary-ptrn-elem-id-init-undef.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-ary-ptrn-elem-obj-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-ary-ptrn-rest-obj-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-dflt-ary-ptrn-elem-ary-elem-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-dflt-ary-ptrn-elem-id-init-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-dflt-ary-ptrn-elision-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-dflt-obj-ptrn-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-dflt-obj-ptrn-rest-getter.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-obj-ptrn-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-gen-meth-static-obj-ptrn-prop-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-ary-ptrn-elem-ary-rest-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-ary-ptrn-rest-ary-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-ary-ptrn-rest-init-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-dflt-ary-init-iter-no-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-dflt-ary-ptrn-elem-ary-empty-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-dflt-ary-ptrn-rest-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-dflt-ary-ptrn-rest-obj-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-dflt-obj-ptrn-id-init-fn-name-gen.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-obj-ptrn-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-obj-ptrn-rest-skip-non-enumerable.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-static-ary-ptrn-elem-ary-elem-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-static-ary-ptrn-elem-id-init-fn-name-fn.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-static-ary-ptrn-rest-init-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-static-dflt-ary-ptrn-elem-id-init-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-static-dflt-ary-ptrn-elem-id-init-hole.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-static-dflt-obj-ptrn-prop-ary-trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-static-dflt-obj-ptrn-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/dstr/private-meth-static-dflt-obj-ptrn-rest-getter.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/after-same-line-gen-computed-symbol-names.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/after-same-line-gen-private-names.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/after-same-line-gen-rs-private-getter-alt.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/after-same-line-gen-string-literal-names.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/after-same-line-method-grammar-privatename-identifier-semantics-stringvalue.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/after-same-line-static-method-grammar-privatename-identifier-semantics-stringvalue.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/arrow-body-direct-eval-err-contains-newtarget.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/arrow-body-private-derived-cls-indirect-eval-contains-superproperty-2.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/async-gen-private-method/yield-as-binding-identifier-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/async-private-method/await-as-label-identifier-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/derived-cls-direct-eval-err-contains-supercall.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/derived-cls-indirect-eval-err-contains-supercall-1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/direct-eval-err-contains-newtarget.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/escaped-accessor-field-asi-before-field.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/escaped-async-field-asi-before-private-field.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/escaped-get-field-asi-before-method.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/statements/class/elements/evaluation-error/computed-name-toprimitive-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/field-declaration.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/field-definition-accessor-no-line-terminator.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/gen-private-method-static/yield-spread-arr-single.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/statements/class/elements/multiple-stacked-definitions-rs-static-method-privatename-identifier-alt.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/nested-derived-cls-direct-eval-err-contains-supercall-2.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/new-sc-line-gen-rs-static-method-privatename-identifier-alt.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/new-sc-line-method-rs-field-identifier-initializer.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-accessor-name/inst-private-name-underscore.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-field-with-initialized-id-is-visible-in-computed-properties.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-getter-on-nested-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-getter-shadowed-by-field-on-nested-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-method-access-on-inner-function.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-method-shadowed-on-nested-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-setter-brand-check-super-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-setter-is-not-clobbered-by-computed-property.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-static-method-usage-inside-nested-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/private-static-setter-abrupt-completition.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/privatefieldset-typeerror-7.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/privatemethods-on-proxy.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/regular-definitions-rs-static-method-privatename-identifier.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/same-line-gen-rs-field-identifier.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/same-line-method-private-names.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/same-line-method-rs-private-setter-alt.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/static-comp-name-init-err-contains-super.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/static-field-declaration.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/early-errors/delete/field-delete-err-delete-call-expression-private-no-reference.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/early-errors/delete/field-delete-err-delete-member-expression-privatename.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/early-errors/delete/method-delete-covered-err-delete-member-expression-private-method-gen.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/early-errors/delete/method-delete-err-delete-member-expression-private-no-reference.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/early-errors/delete/method-delete-twice-covered-err-delete-member-expression-private-method-accessor-get.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/early-errors/grammar-private-environment-on-class-heritage-obj-literal.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/early-errors/grammar-privatemeth-duplicate-async-gen.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/early-errors/invalid-names/field-init-fn-member-expression-this.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/valid/grammar-class-body-ctor-no-heritage.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/elements/syntax/valid/grammar-static-ctor-meth-valid.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/gen-method-param-dflt-yield.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/gen-method-static/yield-spread-arr-single.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/gen-method/yield-spread-arr-multiple.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/ident-name-method-def-delete-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/ident-name-method-def-protected-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/ident-name-method-def-static-escaped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/method-static/forbidden-ext/b1/cls-decl-meth-static-forbidden-ext-direct-access-prop-caller.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/method/dflt-params-trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/method/forbidden-ext/b1/cls-decl-meth-forbidden-ext-direct-access-prop-arguments.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/private-non-static-setter-static-getter-early-error.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/scope-meth-paramsbody-var-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/static-init-scope-lex-derived.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/static-init-scope-var-open.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass-builtins/subclass-DataView.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass-builtins/subclass-Uint32Array.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass-builtins/subclass-Uint8Array.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/binding.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/ArrayBuffer/regular-subclassing.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/Date/regular-subclassing.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/Function/regular-subclassing.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/GeneratorFunction/instance-prototype.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/GeneratorFunction/regular-subclassing.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/NativeError/EvalError-name.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/NativeError/SyntaxError-super.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/NativeError/TypeError-super.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/Promise/regular-subclassing.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/RegExp/regular-subclassing.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/RegExp/super-must-be-called.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtin-objects/Set/super-must-be-called.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/builtins.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/class-definition-evaluation-empty-constructor-heritage-present.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/default-constructor-spread-override.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/derived-class-return-override-for-of-arrow.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/subclass/superclass-static-method-override.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/super/in-getter.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/class/super/in-static-setter.js	FAIL	assert-fail
+/home/azureuser/dataset/test262/test/language/statements/class/syntax/class-declaration-computed-method-generator-definition.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/class/syntax/early-errors/class-definition-evaluation-block-duplicate-binding.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/ary-init-iter-get-err-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/ary-ptrn-elem-id-iter-val-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/ary-ptrn-elem-obj-val-undef.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/ary-ptrn-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/ary-ptrn-rest-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/ary-ptrn-rest-not-final-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/obj-ptrn-prop-obj-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/const/dstr/obj-ptrn-prop-obj-value-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/const/redeclaration-error-from-within-strict-mode-function-const.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/continue/S12.7_A5_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/continue/nested-let-bound-for-loops-labeled-continue.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/do-while/S12.6.1_A14_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/do-while/S12.6.1_A5.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/do-while/S12.6.1_A6_T5.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-await-of/async-func-dstr-const-ary-ptrn-rest-not-final-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-await-of/async-func-dstr-let-async-ary-ptrn-rest-not-final-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-await-of/head-using-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-in/S12.6.4_A1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-in/S12.6.4_A4.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-in/cptn-decl-itr.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-in/head-let-destructuring.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-in/let-identifier-with-newline.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-in/return-from-finally.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-in/scope-body-lex-boundary.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/array.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/break-label-from-finally.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elem-init-fn-name-arrow.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elem-init-order.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elem-nested-array-yield-expr.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elem-put-obj-literal-prop-ref-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elem-put-unresolvable-no-strict.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elem-trlg-iter-list-rtrn-close-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elem-trlg-iter-list-rtrn-close.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elem-trlg-iter-list-thrw-close-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elision-iter-nrml-close-skip.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-elision-val-string.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-empty-iter-get-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-empty-val-symbol.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-rest-after-element.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-rest-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-rest-iter-rtrn-close-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-rest-nested-array-yield-expr.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-rest-put-prop-ref-user-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/array-rest-put-unresolvable-no-strict.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/const-ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/const-ary-ptrn-elem-id-init-fn-name-gen.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/const-ary-ptrn-elem-obj-prop-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/const-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/const-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/const-obj-ptrn-id-trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/const-obj-ptrn-prop-ary-trailing-comma.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/let-ary-ptrn-elem-ary-rest-iter.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/let-ary-ptrn-elem-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/let-ary-ptrn-rest-ary-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/let-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/let-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-id-init-fn-name-fn.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-id-init-simple-no-strict.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-prop-elem-init-let.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-prop-elem-init-yield-ident-valid.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-prop-identifier-resolution-middle.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-prop-nested-array-invalid.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-prop-nested-array-undefined.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-prop-put-prop-ref-user-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-prop-put-unresolvable-no-strict.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/obj-rest-val-undefined.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/var-ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/var-ary-init-iter-no-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/var-ary-ptrn-elem-id-init-fn-name-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/var-ary-ptrn-elem-id-iter-done.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/var-obj-ptrn-id-init-fn-name-arrow.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/var-obj-ptrn-prop-id-init-throws.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/var-obj-ptrn-prop-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/var-obj-ptrn-rest-getter.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/dstr/var-obj-ptrn-rest-val-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/generator-close-via-return.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/generator-next-error.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/generic-iterable.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/head-using-bound-names-fordecl-tdz.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/for-of/iterator-close-non-throw-get-method-is-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for-of/return-from-catch.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/scope-head-var-none.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/throw-from-catch.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/typedarray-backed-by-resizable-buffer-shrink-mid-iteration.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/typedarray-backed-by-resizable-buffer-shrink-to-zero-mid-iteration.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/uint8clampedarray-mutate.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for-of/yield-from-finally.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/12.6.3_2-3-a-ii-15.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/S12.6.3_A11.1_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/S12.6.3_A7_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/S12.6.3_A8.1_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/const-ary-name-iter-val.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/const-ary-ptrn-rest-id-exhausted.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/const-obj-ptrn-id-get-value-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/const-obj-ptrn-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/const-obj-ptrn-prop-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/const-obj-ptrn-prop-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/const-obj-ptrn-prop-obj-value-undef.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/let-ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/let-ary-ptrn-elem-obj-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/let-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/let-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/let-obj-ptrn-rest-val-obj.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/var-ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/var-ary-ptrn-elem-id-init-hole.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/var-ary-ptrn-elem-id-iter-val-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/var-ary-ptrn-rest-id-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/var-obj-ptrn-prop-ary-value-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/var-obj-ptrn-prop-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/for/dstr/var-obj-ptrn-prop-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/13.0-7-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/13.1-19-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/13.2-26-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/13.2-5-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13.2.1_A5_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/function/S13.2.1_A7_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13.2.1_A7_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13.2.2_A17_T3.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/function/S13.2.2_A19_T7.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13.2.2_A3_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13.2.2_A8_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13.2_A8_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13_A12_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13_A13_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13_A13_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/S13_A19_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/ary-ptrn-elem-ary-elem-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/ary-ptrn-elem-id-init-fn-name-cover.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/ary-ptrn-elem-id-init-fn-name-gen.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/ary-ptrn-rest-ary-elem.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/ary-ptrn-rest-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/dflt-ary-ptrn-elem-id-init-fn-name-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/dflt-ary-ptrn-elem-id-iter-val.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/dflt-ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/dflt-obj-ptrn-prop-ary-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/obj-ptrn-id-init-fn-name-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/dstr/obj-ptrn-prop-ary.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/forbidden-ext/b2/func-decl-forbidden-ext-indirect-access-own-prop-caller-get.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/params-trailing-comma-single.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/function/scope-param-rest-elem-var-close.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/ary-ptrn-elem-obj-id-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/dflt-ary-init-iter-get-err-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/dflt-ary-init-iter-get-err.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/dflt-ary-ptrn-elem-ary-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/dflt-ary-ptrn-elem-id-iter-complete.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/dflt-ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/dflt-ary-ptrn-rest-id-iter-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/dflt-ary-ptrn-rest-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/dflt-obj-ptrn-id-init-fn-name-cover.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/dflt-obj-ptrn-prop-obj-value-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/obj-ptrn-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/obj-ptrn-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/dstr/obj-ptrn-prop-obj-value-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/forbidden-ext/b2/gen-func-decl-forbidden-ext-indirect-access-own-prop-caller-get.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/restricted-properties.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/scope-body-lex-distinct.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/generators/yield-spread-arr-multiple.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/generators/yield-spread-arr-single.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/if/if-async-fun-else-async-fun.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/if/if-fun-else-fun-strict.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/if/let-identifier-with-newline.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/labeled/value-yield-non-strict.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/let/dstr/ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/let/dstr/ary-ptrn-elem-id-iter-complete.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/let/dstr/ary-ptrn-rest-init-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/let/dstr/obj-ptrn-id-init-fn-name-arrow.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/let/dstr/obj-ptrn-id-init-fn-name-gen.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/let/fn-name-cover.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/let/function-local-use-before-initialization-in-prior-statement.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/switch/S12.11_A1_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/switch/cptn-abrupt-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/switch/cptn-dflt-final.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/switch/syntax/redeclaration/var-name-redeclaration-attempt-with-const.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/switch/syntax/redeclaration/var-name-redeclaration-attempt-with-var.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/throw/S12.13_A2_T6.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/S12.14_A10_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/S12.14_A18_T6.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/S12.14_A19_T1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/S12.14_A9_T4.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/completion-values-fn-finally-abrupt.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/dstr/ary-ptrn-elem-ary-elision-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/dstr/ary-ptrn-elem-id-init-fn-name-cover.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/dstr/ary-ptrn-elem-obj-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/dstr/ary-ptrn-elision-step-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/try/dstr/ary-ptrn-rest-ary-elision.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/dstr/ary-ptrn-rest-obj-id.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/dstr/obj-ptrn-id-init-fn-name-arrow.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/try/dstr/obj-ptrn-prop-ary-value-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/using/Symbol.dispose-method-called-with-correct-this.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/using/cptn-value.js	FAIL	runtime
+/home/azureuser/dataset/test262/test/language/statements/using/function-local-use-before-initialization-in-prior-statement.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/using/initializer-disposed-at-end-of-block.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/using/initializer-disposed-at-end-of-forstatement.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/using/initializer-disposed-at-end-of-generatorbody.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/using/syntax/using-for-using-of-of.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/using/syntax/using-invalid-arraybindingpattern-does-not-break-element-access.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/using/syntax/using-invalid-assignment-next-expression-for.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/using/throws-if-initializer-Symbol.dispose-property-is-undefined.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/using/throws-if-initializer-not-object.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/using/throws-suppressederror-if-multiple-errors-during-disposal.js	FAIL	parse
+/home/azureuser/dataset/test262/test/language/statements/variable/12.2.1-21-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/12.2.1-6-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/S12.2_A8_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/binding-resolution.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/ary-init-iter-close.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/ary-init-iter-get-err-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/ary-ptrn-elem-ary-val-null.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/ary-ptrn-elem-id-init-fn-name-class.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/ary-ptrn-elem-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/ary-ptrn-elem-id-iter-val-array-prototype.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/ary-ptrn-rest-id-direct.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/ary-ptrn-rest-id-elision-next-err.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/obj-ptrn-id-init-unresolvable.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/dstr/obj-ptrn-prop-id-init-skipped.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/variable/eval-strict-list-final-init.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/while/S12.6.2_A4_T4.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/while/let-block-with-newline.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/12.10-2-1.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/12.10.1-5-s.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.10_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.1_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.2_T5.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.3_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.3_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.3_T4.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.4_T4.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.6_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.7_T1.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.7_T4.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A1.9_T2.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A3.2_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A3.3_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A3.3_T4.js	FAIL	fallback
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A3.6_T2.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A3.7_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/S12.10_A5_T3.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/cptn-abrupt-empty.js	PASS	
+/home/azureuser/dataset/test262/test/language/statements/with/get-mutable-binding-binding-deleted-in-get-unscopables.js	PASS	
+KERNEL	fannkuch	-29539
+KERNEL	fib	832040
+KERNEL	mandelbrot	97350000
+KERNEL	nbody	-5902
+KERNEL	spectral	0

@@ -1,0 +1,46 @@
+// Oracle for Agent4 Atomics candidate — no shared agent workers or waits.
+function check(label, ok) {
+  if (!ok) throw new Error('ROUND55_ATOMICS_FAIL:' + label);
+  print('ROUND55_ATOMICS_PASS:' + label);
+}
+check('namespace-type', typeof Atomics === 'object');
+check('not-callable', (function(){try{Atomics();return false}catch(e){return e instanceof TypeError}})());
+check('native-tag', Object.prototype.toString.call(Atomics) === '[object Atomics]');
+check('lockfree-1', Atomics.isLockFree(1));
+check('lockfree-2', Atomics.isLockFree(2));
+check('lockfree-4', Atomics.isLockFree(4));
+check('lockfree-8', Atomics.isLockFree(8));
+check('not-lockfree-3', !Atomics.isLockFree(3));
+var a=new Int8Array(2);
+check('store-value', Atomics.store(a,0,129)===129);
+check('read-signed', Atomics.load(a,0)===-127);
+check('add-old', Atomics.add(a,0,5)===-127);
+check('add-new', a[0]===-122);
+check('sub-old', Atomics.sub(a,0,7)===-122);
+check('sub-new', Atomics.load(a,0)===127);
+check('exchange-old', Atomics.exchange(a,0,21)===127);
+check('exchange-new', a[0]===21);
+check('compare-miss-old', Atomics.compareExchange(a,0,99,42)===21);
+check('compare-miss-unchanged', a[0]===21);
+check('compare-hit-old', Atomics.compareExchange(a,0,21,42)===21);
+check('compare-hit-new', a[0]===42);
+check('and-old', Atomics.and(a,0,15)===42);
+check('and-new', a[0]===10);
+check('or-old', Atomics.or(a,0,64)===10);
+check('or-new', a[0]===74);
+check('xor-old', Atomics.xor(a,0,2)===74);
+check('xor-new', a[0]===72);
+check('range-throws', (function(){try{Atomics.load(a,99);return false}catch(e){return e instanceof RangeError}})());
+check('invalid-type', (function(){try{Atomics.load(new Float64Array(1),0);return false}catch(e){return e instanceof TypeError}})());
+var shared=new SharedArrayBuffer(8);
+var i32=new Int32Array(shared);
+check('wait-not-equal', Atomics.wait(i32,0,12,0)==='not-equal');
+check('wait-timed-out', Atomics.wait(i32,0,0,0)==='timed-out');
+check('notify-zero', Atomics.notify(i32,0)===0);
+check('nonshared-notify', Atomics.notify(new Int32Array(2),0)===0);
+check('waitasync-immediate', (function(){var r=Atomics.waitAsync(i32,0,12,0);return r.async===false && r.value==='not-equal';})());
+var big = new BigInt64Array(new SharedArrayBuffer(8));
+check('big-store', Atomics.store(big,0,5n)===5n);
+check('big-load', Atomics.load(big,0)===5n);
+check('big-add', Atomics.add(big,0,7n)===5n && Atomics.load(big,0)===12n);
+print('ROUND55_ATOMICS_DONE');

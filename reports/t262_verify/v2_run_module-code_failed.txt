@@ -1,0 +1,64 @@
+/home/kumarr/extraction/dataset/test262/test/language/module-code/eval-rqstd-abrupt-err-type_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: Object(ObjectRef(13))
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/eval-rqstd-abrupt-err-uri_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: Object(ObjectRef(13))
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-iee-bndng-cls_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: A is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-iee-bndng-const_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: A is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-iee-bndng-fun_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: A is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-iee-bndng-gen_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: A is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-iee-bndng-let_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: A is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-iee-bndng-var_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: A is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-resolve-empty-export_FIXTURE.js	parse	jx: L:C: invalid assignment target: expected a variable or a property
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-resolve-empty-import_FIXTURE.js	parse	jx: L:C: invalid assignment target: expected a variable or a property
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-resolve-err-syntax-1_FIXTURE.js	runtime	jx: ssa: `break` outside of a loop or `switch` | interpreter: break outside loop
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-resolve-err-syntax-2_FIXTURE.js	parse	jx: L:C: invalid assignment target: expected a variable or a property
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-resolve-order-depth-reference_FIXTURE.js	parse	jx: L:C: invalid assignment target: expected a variable or a property
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-resolve-order-depth-syntax_FIXTURE.js	runtime	jx: ssa: `break` outside of a loop or `switch` | interpreter: break outside loop
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-resolve-order-src-reference_FIXTURE.js	parse	jx: L:C: invalid assignment target: expected a variable or a property
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/instn-resolve-order-src-syntax_FIXTURE.js	runtime	jx: ssa: `break` outside of a loop or `switch` | interpreter: break outside loop
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/dynamic-import-of-waiting-module_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/fulfillment-order_a-sentinel_FIXTURE.js	runtime	jx: ssa: undefined variable `pA_start` | interpreter: ReferenceError: pA_start is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/fulfillment-order_b-sentinel_FIXTURE.js	runtime	jx: ssa: undefined variable `pB_start` | interpreter: ReferenceError: pB_start is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/fulfillment-order_b_FIXTURE.js	runtime	jx: ssa: undefined variable `p1` | interpreter: ReferenceError: p1 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/pending-async-dep-from-cycle_cycle-leaf_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/pending-async-dep-from-cycle_cycle-root_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/pending-async-dep-from-cycle_import-cycle-leaf_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/rejection-order_a-sentinel_FIXTURE.js	runtime	jx: ssa: undefined variable `pA_start` | interpreter: ReferenceError: pA_start is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/rejection-order_b-sentinel_FIXTURE.js	runtime	jx: ssa: undefined variable `pB_start` | interpreter: ReferenceError: pB_start is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/rejection-order_b_FIXTURE.js	runtime	jx: ssa: undefined variable `p1` | interpreter: ReferenceError: p1 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/unobservable-global-async-evaluation-count-reset-a_FIXTURE.js	runtime	jx: ssa: undefined variable `logs` | interpreter: ReferenceError: logs is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/unobservable-global-async-evaluation-count-reset-b_FIXTURE.js	runtime	jx: ssa: undefined variable `pB_start` | interpreter: ReferenceError: pB_start is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/unobservable-global-async-evaluation-count-reset-d_FIXTURE.js	runtime	jx: ssa: undefined variable `logs` | interpreter: ReferenceError: logs is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/top-level-await/unobservable-global-async-evaluation-count-reset-e_FIXTURE.js	runtime	jx: ssa: undefined variable `pE_start` | interpreter: ReferenceError: pE_start is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/verify-dfs-a_FIXTURE.js	runtime	jx: ssa: undefined variable `check` | interpreter: ReferenceError: check is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/module-code/verify-dfs-b_FIXTURE.js	runtime	jx: ssa: undefined variable `evaluated` | interpreter: ReferenceError: evaluated is not defined
+

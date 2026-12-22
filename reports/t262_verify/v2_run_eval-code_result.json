@@ -1,0 +1,28 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/eval-code",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 347,
+ "skipped": 52,
+ "run": 295,
+ "passed": 84,
+ "failed": 211,
+ "overall_pct": 28.47,
+ "overall_incl_skips_pct": 24.21,
+ "positive": {
+  "run": 292,
+  "passed": 84,
+  "pct": 28.77
+ },
+ "negative": {
+  "run": 3,
+  "passed": 0,
+  "pct": 0.0
+ },
+ "time_s": 0.4,
+ "categories": {
+  "runtime": 163,
+  "fallback": 45,
+  "negative-no-error": 3
+ }
+}

@@ -1,0 +1,32 @@
+{
+  "counts": {
+    "Object/defineProperty": 2250,
+    "Object/setPrototypeOf": 24,
+    "Object/keys": 118,
+    "Object/preventExtensions": 78,
+    "Object/isExtensible": 76,
+    "Object/freeze": 104,
+    "Object/isFrozen": 118,
+    "Object/seal": 186,
+    "Object/isSealed": 66,
+    "Object/getOwnPropertyNames": 90,
+    "Array/length": 60,
+    "Reflect/defineProperty": 24,
+    "Reflect/deleteProperty": 22,
+    "Reflect/get": 22,
+    "Reflect/getOwnPropertyDescriptor": 26,
+    "Reflect/getPrototypeOf": 20,
+    "Reflect/has": 20,
+    "Reflect/isExtensible": 16,
+    "Reflect/ownKeys": 26,
+    "Reflect/preventExtensions": 20,
+    "Reflect/set": 36,
+    "Reflect/setPrototypeOf": 28,
+    "Reflect/apply": 18,
+    "Reflect/construct": 20,
+    "Proxy": 606
+  },
+  "suite_sha256": "bb01876ed1cb0ff805afac16eec67ffec34236fb3a18f565240778bcb469043c",
+  "assessor_sha256": "020f277261ec826c68df06eb74d5121cbc2e10286a5077194646b36cff3d5984",
+  "tasks_sha256": "e9c8b2e223ae0b1326ac77e7c4f97b75738fd8e4d81849860f34abb95f185f7e"
+}

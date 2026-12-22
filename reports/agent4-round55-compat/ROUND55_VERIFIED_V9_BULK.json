@@ -1,0 +1,274 @@
+{
+  "kind": "Agent4_isolated_strict_VM_only_candidate_not_production",
+  "utc": "2026-11-29T12:43:29.548375+00:00",
+  "candidate_executable": "/mnt/sharedata/cargo-target/agent4-round55-compat-20261129/jx-legacy-object-v9",
+  "binary_sha256": "746c48036313a1c63068a306ab8606c57cd2bbf93f3b802d33ed0079db624f67",
+  "baseline_executable_sha256": "296a82f0003e6189b4af6ec788b34a32bca8ce56239ba814239162733f5002be",
+  "uniform_baseline": "V7 pinned JX VM (same binary for every scenario)",
+  "selected_distinct_official_scenarios": 4718,
+  "selected_verified_before": 2138,
+  "selected_verified_after": 3498,
+  "new_strict_vm_verified_passes": 1360,
+  "previously_passing_scenarios_lost": 0,
+  "families": [
+    {
+      "family": "Atomics",
+      "total_exact_scenarios": 778,
+      "before_verified_vm": 342,
+      "after_verified_vm": 342,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "pass": 342,
+        "fail": 398,
+        "unverified": 38
+      }
+    },
+    {
+      "family": "Number",
+      "total_exact_scenarios": 680,
+      "before_verified_vm": 536,
+      "after_verified_vm": 536,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "pass": 536,
+        "fail": 142,
+        "unverified": 2
+      }
+    },
+    {
+      "family": "Error",
+      "total_exact_scenarios": 186,
+      "before_verified_vm": 62,
+      "after_verified_vm": 62,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "fail": 118,
+        "pass": 62,
+        "unverified": 6
+      }
+    },
+    {
+      "family": "Object-getOwnPropertyDescriptor",
+      "total_exact_scenarios": 620,
+      "before_verified_vm": 496,
+      "after_verified_vm": 498,
+      "new_verified_vm_gains": 2,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "pass": 498,
+        "fail": 122
+      }
+    },
+    {
+      "family": "String.at",
+      "total_exact_scenarios": 22,
+      "before_verified_vm": 14,
+      "after_verified_vm": 14,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "fail": 8,
+        "pass": 14
+      }
+    },
+    {
+      "family": "String.charat",
+      "total_exact_scenarios": 60,
+      "before_verified_vm": 30,
+      "after_verified_vm": 30,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "fail": 30,
+        "pass": 30
+      }
+    },
+    {
+      "family": "String.charcodeat",
+      "total_exact_scenarios": 50,
+      "before_verified_vm": 20,
+      "after_verified_vm": 20,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "fail": 30,
+        "pass": 20
+      }
+    },
+    {
+      "family": "String.codepointat",
+      "total_exact_scenarios": 32,
+      "before_verified_vm": 22,
+      "after_verified_vm": 22,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "pass": 22,
+        "fail": 10
+      }
+    },
+    {
+      "family": "String.indexof",
+      "total_exact_scenarios": 94,
+      "before_verified_vm": 32,
+      "after_verified_vm": 32,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "fail": 62,
+        "pass": 32
+      }
+    },
+    {
+      "family": "String.lastindexof",
+      "total_exact_scenarios": 50,
+      "before_verified_vm": 20,
+      "after_verified_vm": 20,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "fail": 30,
+        "pass": 20
+      }
+    },
+    {
+      "family": "String.iswellformed",
+      "total_exact_scenarios": 16,
+      "before_verified_vm": 6,
+      "after_verified_vm": 6,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "fail": 10,
+        "pass": 6
+      }
+    },
+    {
+      "family": "String.towellformed",
+      "total_exact_scenarios": 16,
+      "before_verified_vm": 6,
+      "after_verified_vm": 6,
+      "new_verified_vm_gains": 0,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "fail": 10,
+        "pass": 6
+      }
+    },
+    {
+      "family": "Object.defineProperties",
+      "total_exact_scenarios": 1264,
+      "before_verified_vm": 296,
+      "after_verified_vm": 1166,
+      "new_verified_vm_gains": 870,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "pass": 1166,
+        "fail": 98
+      }
+    },
+    {
+      "family": "Object.create",
+      "total_exact_scenarios": 640,
+      "before_verified_vm": 248,
+      "after_verified_vm": 566,
+      "new_verified_vm_gains": 318,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "pass": 566,
+        "fail": 74
+      }
+    },
+    {
+      "family": "Object.hasOwn",
+      "total_exact_scenarios": 124,
+      "before_verified_vm": 6,
+      "after_verified_vm": 118,
+      "new_verified_vm_gains": 112,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "pass": 118,
+        "fail": 6
+      }
+    },
+    {
+      "family": "Object.fromEntries",
+      "total_exact_scenarios": 50,
+      "before_verified_vm": 0,
+      "after_verified_vm": 30,
+      "new_verified_vm_gains": 30,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "pass": 30,
+        "fail": 20
+      }
+    },
+    {
+      "family": "Object.getOwnPropertyDescriptors",
+      "total_exact_scenarios": 36,
+      "before_verified_vm": 2,
+      "after_verified_vm": 30,
+      "new_verified_vm_gains": 28,
+      "prior_verified_vm_losses": 0,
+      "after_remaining_counts": {
+        "pass": 30,
+        "fail": 6
+      }
+    }
+  ],
+  "additional_legacy_object_gains": 1358,
+  "strict_frozen_test262": {
+    "counts": {
+      "pass": 1314
+    },
+    "transitions": {
+      "pass -> pass": 1314
+    },
+    "reasons": {
+      "verified_vm_execution": 1314
+    },
+    "scenarios": 1314,
+    "binary_sha256": "746c48036313a1c63068a306ab8606c57cd2bbf93f3b802d33ed0079db624f67",
+    "complete": true
+  },
+  "owner_accepted_cohorts": {
+    "relational364": {
+      "pass": 364
+    },
+    "temporal18": {
+      "pass": 18
+    },
+    "pad52": {
+      "pass": 52
+    },
+    "trim350": {
+      "pass": 350
+    },
+    "reflect20": {
+      "pass": 20
+    },
+    "regexp274": {
+      "pass": 256,
+      "unverified": 18
+    }
+  },
+  "independent_42_check_vm_oracle_passed": true,
+  "migration_source": "src/reference/interpreter/property_ops.rs",
+  "migrated_vm_source": "src/vm/ops_legacy_object.rs (isolated shadow)",
+  "source_migration_patches": [
+    {
+      "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent4-round55-compat/agent4-legacy-object-bulk-v9-combined.patch",
+      "sha256": "8e520294cec1b3282cbbe7ef0a031804120745dba4dd57d8ef00038ea14bd6df"
+    }
+  ],
+  "known_limitations": [
+    "Object.create descriptor getter executes bounded earlier-VM compatibility path; real guest-call continuation still required",
+    "Unverified/failed Test262 scenarios are not counted as passes",
+    "No AST interpreter fallback was used for Test262 execution",
+    "No live production integration/Metal compiled tier/real multi-agent host certification",
+    "The separate full 104193 original pinned baseline remains incomplete"
+  ]
+}

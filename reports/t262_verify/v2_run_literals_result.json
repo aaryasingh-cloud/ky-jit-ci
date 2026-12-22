@@ -1,0 +1,28 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/literals",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 536,
+ "skipped": 0,
+ "run": 536,
+ "passed": 452,
+ "failed": 84,
+ "overall_pct": 84.33,
+ "overall_incl_skips_pct": 84.33,
+ "positive": {
+  "run": 215,
+  "passed": 131,
+  "pct": 60.93
+ },
+ "negative": {
+  "run": 321,
+  "passed": 321,
+  "pct": 100.0
+ },
+ "time_s": 0.8,
+ "categories": {
+  "fallback": 53,
+  "runtime": 20,
+  "parse": 11
+ }
+}

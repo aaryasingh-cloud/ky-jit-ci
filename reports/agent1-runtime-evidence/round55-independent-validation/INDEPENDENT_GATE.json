@@ -1,0 +1,68 @@
+{
+  "date_utc": "2026-11-29T10:57:02.451238+00:00",
+  "scope": "Independent Agent1 artifact-only review; no Agent2/Agent3/Metal production source edited",
+  "production_physical_source_sha256": "526ee79dc2c21f2b5e94d3543188ad8d3bae011a9bc25e9a65dce1ff12a46998",
+  "round54_vm_sha256": "f7480a12848868f934d9fddae8dcefd92429b562287553904f64d3d4e739dd04",
+  "round55_vm_sha256": "682f2dc5b4eeee296385ff1f95754129222e9a18975be1b0253240a6b9374029",
+  "strict_test262": {
+    "total": 1314,
+    "passed": 850,
+    "failed": 464,
+    "unverified": 0,
+    "losses_against_round54": 462,
+    "buckets": {
+      "test/built-ins/Temporal/Instant": 408,
+      "test/built-ins/Temporal/Now": 48,
+      "test/built-ins/RegExp/prototype": 8
+    },
+    "attribution": "UNPROVEN: requires physical-on/off A/B using byte-identical Round55 sources, then Agent2/3 semantic bisect"
+  },
+  "ordinary_vm_probes": {
+    "ordinary-callback-exception": {
+      "pass": true,
+      "output_tail": "42\n"
+    },
+    "ordinary-closure-keep": {
+      "pass": true,
+      "output_tail": "42\n"
+    },
+    "ordinary-descriptor-identity": {
+      "pass": true,
+      "output_tail": "42\n"
+    },
+    "ordinary-prototype-getter": {
+      "pass": true,
+      "output_tail": "42\n"
+    },
+    "ordinary-symbol-identity": {
+      "pass": true,
+      "output_tail": "42\n"
+    }
+  },
+  "performance": {
+    "input_sha256": "4ee1983252845bb1033e1fdacb2a147c0355df46b8efb450dde7a9713fd17dd1",
+    "summary": {
+      "round54": {
+        "wall_os_sec": 3.435,
+        "max_rss_kb": 41198.0
+      },
+      "round55": {
+        "wall_os_sec": 3.865,
+        "max_rss_kb": 82596.0
+      }
+    },
+    "ratio_round55_over_round54": 1.1251819505094616,
+    "constraint": "debug CLI cold run on busy shared VPS; new input; not original Round54 workload"
+  },
+  "remaining_gate": [
+    "strict VM-only Test262 regression",
+    "actual compiled Metal AllocObject and property native ABI",
+    "dynamic Value native GC pointer tracing",
+    "moving native frame/exception/async/generator continuation root maps",
+    "array/exotic typed storage",
+    "performance and steady-state memory parity"
+  ],
+  "attribution_evidence": "Independent six-probe ErrorPrototype constructor/toString differential in round55-physical-vm-ordinary/semantic-failure-isolation/constructor-isolation.json; 6/6 old=42 new=-1",
+  "physical_toggle_control": "cancelled while waiting for shared Cargo target lock; no production file modified",
+  "metal_probes": "VM-only executable compiled without LLVM Metal; 0 compiled tests claimable"
+}

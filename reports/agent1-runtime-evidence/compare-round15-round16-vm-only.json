@@ -1,0 +1,434 @@
+{
+  "old": {
+    "counts": {
+      "pass": 3393,
+      "fail": 606,
+      "unverified": 75
+    },
+    "binary_sha256": "c4f0803c77748627aa65eaac53bb40af972ea2f00e073bd9d67295646d1a3acc",
+    "complete": true
+  },
+  "new": {
+    "counts": {
+      "pass": 3471,
+      "fail": 528,
+      "unverified": 75
+    },
+    "binary_sha256": "d4314d83ef4b50804d251158ac57b9195f2232aae99400ceb327a63561905764",
+    "complete": true
+  },
+  "transitions": {
+    "pass -> pass": 3393,
+    "fail -> fail": 528,
+    "unverified -> unverified": 75,
+    "fail -> pass": 78
+  },
+  "groups": {
+    "Array/length": {
+      "pass -> pass": 48,
+      "fail -> fail": 10,
+      "unverified -> unverified": 2
+    },
+    "Object/defineProperty": {
+      "pass -> pass": 2040,
+      "fail -> fail": 210
+    },
+    "Object/freeze": {
+      "pass -> pass": 76,
+      "fail -> fail": 28
+    },
+    "Object/getOwnPropertyNames": {
+      "pass -> pass": 84,
+      "fail -> fail": 6
+    },
+    "Object/isExtensible": {
+      "pass -> pass": 72,
+      "fail -> fail": 4
+    },
+    "Object/isFrozen": {
+      "pass -> pass": 112,
+      "fail -> fail": 6
+    },
+    "Object/isSealed": {
+      "pass -> pass": 62,
+      "fail -> fail": 4
+    },
+    "Object/keys": {
+      "pass -> pass": 111,
+      "fail -> fail": 7
+    },
+    "Object/preventExtensions": {
+      "pass -> pass": 46,
+      "fail -> fail": 32
+    },
+    "Object/seal": {
+      "fail -> fail": 108,
+      "pass -> pass": 78
+    },
+    "Object/setPrototypeOf": {
+      "pass -> pass": 18,
+      "fail -> fail": 6
+    },
+    "Proxy": {
+      "unverified -> unverified": 73,
+      "fail -> pass": 78,
+      "pass -> pass": 350,
+      "fail -> fail": 105
+    },
+    "Reflect/apply": {
+      "pass -> pass": 18
+    },
+    "Reflect/construct": {
+      "pass -> pass": 20
+    },
+    "Reflect/defineProperty": {
+      "pass -> pass": 24
+    },
+    "Reflect/deleteProperty": {
+      "pass -> pass": 22
+    },
+    "Reflect/get": {
+      "pass -> pass": 22
+    },
+    "Reflect/getOwnPropertyDescriptor": {
+      "pass -> pass": 26
+    },
+    "Reflect/getPrototypeOf": {
+      "pass -> pass": 20
+    },
+    "Reflect/has": {
+      "pass -> pass": 20
+    },
+    "Reflect/isExtensible": {
+      "pass -> pass": 16
+    },
+    "Reflect/ownKeys": {
+      "pass -> pass": 26
+    },
+    "Reflect/preventExtensions": {
+      "pass -> pass": 20
+    },
+    "Reflect/set": {
+      "pass -> pass": 34,
+      "fail -> fail": 2
+    },
+    "Reflect/setPrototypeOf": {
+      "pass -> pass": 28
+    }
+  },
+  "losses": [],
+  "gains": [
+    [
+      "test/built-ins/Proxy/apply/call-parameters.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/call-parameters.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/apply/call-result.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/call-result.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/apply/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/apply/return-abrupt.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/return-abrupt.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-missing-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-missing-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-null-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-null-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-null.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-null.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-undefined-no-property.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-undefined-no-property.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-undefined.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-undefined.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/construct/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/construct/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/create-handler-is-revoked-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/create-handler-is-revoked-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/create-target-is-not-a-constructor.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/create-target-is-not-a-constructor.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/create-target-is-revoked-function-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/create-target-is-revoked-function-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/create-target-is-revoked-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/create-target-is-revoked-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/defineProperty/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/defineProperty/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/deleteProperty/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/deleteProperty/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/get/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/get/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/getOwnPropertyDescriptor/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/getOwnPropertyDescriptor/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/getPrototypeOf/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/getPrototypeOf/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/has/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/has/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/isExtensible/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/isExtensible/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/preventExtensions/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/preventExtensions/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/handler-is-revoked-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/handler-is-revoked-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/not-a-constructor.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/not-a-constructor.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-extensible.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-extensible.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-length.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-length.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-name.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-name.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-not-a-constructor.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-not-a-constructor.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-property-order.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-property-order.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-prototype.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revocation-function-prototype.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revoke-consecutive-call-returns-undefined.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revoke-consecutive-call-returns-undefined.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revoke-returns-undefined.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revoke-returns-undefined.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revoke.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/revoke.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/target-is-revoked-function-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/target-is-revoked-function-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/target-is-revoked-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/revocable/target-is-revoked-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/set/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/set/null-handler.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/setPrototypeOf/null-handler.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/setPrototypeOf/null-handler.js",
+      "strict mode"
+    ]
+  ]
+}

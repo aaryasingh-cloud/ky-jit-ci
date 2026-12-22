@@ -1,0 +1,13 @@
+seed: 42
+generated_utc: 2026-11-19T12:12:42Z
+jx: /mnt/temp/cargo-target/debug/jx
+jx_sha256: 73543177ec3816f01aa7f8fe5f5e902bd9dcf95dabd4ac92e621d9b50d089950
+test262_root: /home/azureuser/dataset/test262
+source_dirs: test/language/expressions, test/language/statements
+failed_lists: /tmp/t262_gate/expr_failed.txt, /tmp/t262_gate/stmt_failed.txt
+failed_list_note: fresh t262_verify_run.py run-mode sweep of expressions+statements on 2026-11-19 (sha256 73543177ec3816f01aa7f8fe5f5e902bd9dcf95dabd4ac92e621d9b50d089950)
+all_files: 20620  skipped(module/async/raw): 4765
+passing_positives: 11191  failing_positives: 1120  negatives: 3544 (passing: 3539)
+composition: 700 passing positives + 300 failing positives + 100 negatives = 1100 lines
+list: /root/extraction/dataset/data/ky-jit/ir/reports/t262_verify/regression_list.txt
+build_seconds: 23.2

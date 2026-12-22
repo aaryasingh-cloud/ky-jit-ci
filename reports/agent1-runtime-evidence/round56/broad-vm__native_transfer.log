@@ -1,0 +1,34 @@
+
+running 29 tests
+test vm::native_transfer::round53_tests::bytecode_entry_receiver_executes_from_its_exact_pc ... ok
+test vm::native_transfer::round53_tests::exception_object_identity_survives_forced_compaction_before_handler ... ok
+test vm::native_transfer::round53_tests::forced_moving_gc_preserves_callback_constructor_and_closure_identity ... ok
+test vm::native_transfer::round53_tests::invalid_native_exit_is_never_license_to_restart_at_entry ... ok
+test vm::native_transfer::round53_tests::native_exception_reaches_existing_handler_with_original_identity ... ok
+test vm::native_transfer::round53_tests::parked_generic_coercion_getter_roots_survive_moving_gc ... ok
+test vm::native_transfer::round53_tests::post_call_state_returns_without_repeating_callback ... ok
+test vm::native_transfer::round53_tests::reject_missing_live_value_and_native_root_map ... ok
+test vm::native_transfer::round53_tests::reject_missing_roots_and_mismatched_virtual_object_identity ... ok
+test vm::native_transfer::round53_tests::reject_stale_epoch_wrong_code_unsafe_phase_and_missing_machine_location ... ok
+test vm::native_transfer::round53_tests::rejected_foreign_heap_receipt_cannot_release_other_realms_root ... ok
+test vm::native_transfer::round53_tests::rejected_native_record_releases_its_owned_canonical_root_receipts ... ok
+test vm::native_transfer::round53_tests::rejected_transfer_releases_distinct_tokens_once_and_ignores_stale_duplicates ... ok
+test vm::native_transfer::round53_tests::round55_v2_exactly_once_callback_phase_uses_existing_vm ... ok
+test vm::native_transfer::round53_tests::round55_v2_exception_object_requires_shared_canonical_owner ... ok
+test vm::native_transfer::round53_tests::round55_v2_exception_phase_nan_payload_matches_without_f64_partial_eq ... ok
+test vm::native_transfer::round53_tests::round55_v2_fails_closed_on_physical_register_and_stack_mismatch ... ok
+test vm::native_transfer::round53_tests::round55_v2_final_fpr_dwarf_register_is_bank_checked_and_keeps_float_bits ... ok
+test vm::native_transfer::round53_tests::round55_v2_foreign_or_stale_native_handles_never_release_producer_roots ... ok
+test vm::native_transfer::round53_tests::round55_v2_preserves_nan_payload_and_negative_zero_in_live_scalar_registers ... ok
+test vm::native_transfer::round53_tests::round55_v2_rejected_object_with_valid_vm_receipt_releases_vm_root ... ok
+test vm::native_transfer::round53_tests::round55_v2_rejects_native_physical_object_without_casting_to_vm_index ... ok
+test vm::native_transfer::round53_tests::round55_v2_rejects_reserved_machine_registers ... ok
+test vm::native_transfer::round53_tests::round55_v2_rejects_signed_zero_mismatch_or_different_nan_payload ... ok
+test vm::native_transfer::round53_tests::round55_v2_rejects_unattested_scalar_caller_and_hidden_states ... ok
+test vm::native_transfer::round53_tests::round55_v2_rejects_unverified_artifact_wrong_version_and_realm ... ok
+test vm::native_transfer::round53_tests::round55_v2_scalar_state_uses_existing_receiver_and_exact_bytecode_pc ... ok
+test vm::native_transfer::round53_tests::uncaught_native_exception_cannot_reenter_program_entry ... ok
+test vm::native_transfer::round53_tests::undefined_callback_result_requires_explicit_machine_state ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 2290 filtered out; finished in 0.02s
+

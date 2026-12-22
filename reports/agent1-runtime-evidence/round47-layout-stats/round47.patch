@@ -1,0 +1,238 @@
+diff --git a/src/runtime/heap.rs b/src/runtime/heap.rs
+index 050f752..02d17ad 100644
+--- a/src/runtime/heap.rs
++++ b/src/runtime/heap.rs
+@@ -110,8 +110,10 @@ impl Heap {
+ 
+     /// Define a new object shape and return its ShapeId.
+     pub fn define_shape(&mut self, name: &str, fields: &[(&str, bool)]) -> LayoutShapeId {
+-        let shape_id = LayoutShapeId(self.layout_table.next_shape_id);
+-        self.layout_table.next_shape_id += 1;
++        let next = self.layout_table.next_shape_id;
++        assert!((1..=u16::MAX as u32).contains(&next), "GC shape ID exceeds u16 limit");
++        let shape_id = LayoutShapeId(next);
++        self.layout_table.next_shape_id = next + 1;
+ 
+         let field_layouts: Vec<FieldLayout> = fields
+             .iter()
+@@ -126,6 +128,11 @@ impl Heap {
+     /// Allocate an object with the given shape and field values.
+     /// Returns an ObjectRef to the allocated object.
+     pub fn allocate_object(&mut self, shape_id: LayoutShapeId, fields: &[crate::reference::interpreter::Value]) -> ObjectRef {
++        // The GC header stores only 16 bits; rejecting invalid IDs here avoids
++        // aliasing a different shape when tracing the resulting object.
++        assert_ne!(shape_id.0, 0, "GC object shape 0 is reserved");
++        let shape_id_u16 = u16::try_from(shape_id.0).expect("GC shape ID exceeds u16 limit");
++
+         // Get or create layout
+         let layout = self.layout_table.get_or_create(shape_id, &[]).clone();
+ 
+@@ -133,7 +140,6 @@ impl Heap {
+         let size = layout.size;
+ 
+         // Allocate in GC heap
+-        let shape_id_u16 = shape_id.0 as u16;
+         let flags = 0u16;
+         let obj_ptr = self.gc.allocate(size, shape_id_u16, flags);
+ 
+@@ -242,12 +248,9 @@ impl Heap {
+         self.gc.mark_slice()
+     }
+ 
+-    /// Get GC pause statistics.
++    /// Get the actual collection pause statistics from this heap's collector.
+     pub fn pause_stats(&self) -> &crate::gc::generational::PauseStats {
+-        // Access via a method since pauses is private
+-        // For now, return a reference to a default - in reality we'd add a getter to GcHeap
+-        static DEFAULT: std::sync::OnceLock<crate::gc::generational::PauseStats> = std::sync::OnceLock::new();
+-        DEFAULT.get_or_init(crate::gc::generational::PauseStats::default)
++        self.gc.pause_stats()
+     }
+ }
+ 
+@@ -268,12 +271,48 @@ mod tests {
+         assert_eq!(heap.layout_table().len(), 0);
+     }
+ 
++    #[test]
++    fn pause_stats_reflect_the_underlying_collector() {
++        let mut heap = Heap::new();
++        assert!(std::ptr::eq(heap.pause_stats(), heap.gc().pause_stats()));
++        let before = heap.pause_stats().samples;
++        heap.collect_nursery();
++        assert_eq!(heap.pause_stats().samples, before + 1);
++        assert_eq!(heap.pause_stats().samples, heap.gc().pause_stats().samples);
++        assert!(std::ptr::eq(heap.pause_stats(), heap.gc().pause_stats()));
++    }
++
++    #[test]
++    fn shape_ids_reserve_zero_for_array_and_string_layouts() {
++        let mut heap = Heap::new();
++        let first = heap.define_shape("One", &[("value", false)]);
++        let second = heap.define_shape("Two", &[("next", true)]);
++        assert_eq!(first, LayoutShapeId(1));
++        assert_eq!(second, LayoutShapeId(2));
++        assert!(heap.get_layout(LayoutShapeId(0)).is_none());
++    }
++
++    #[test]
++    #[should_panic(expected = "GC shape ID exceeds u16 limit")]
++    fn reject_shape_id_that_would_alias_gc_header() {
++        let mut heap = Heap::new();
++        heap.layout_table.next_shape_id = (u16::MAX as u32) + 1;
++        heap.define_shape("Invalid", &[]);
++    }
++
++    #[test]
++    #[should_panic(expected = "GC shape ID exceeds u16 limit")]
++    fn reject_oversized_shape_at_allocation() {
++        let mut heap = Heap::new();
++        heap.allocate_object(LayoutShapeId(65536), &[]);
++    }
++
+     #[test]
+     fn test_define_shape() {
+         let mut heap = Heap::new();
+         let shape_id = heap.define_shape("Point", &[("x", false), ("y", false), ("next", true)]);
+ 
+-        assert_eq!(shape_id.0, 0);
++        assert_eq!(shape_id.0, 1); // zero is reserved for arrays/strings
+         let layout = heap.get_layout(shape_id).unwrap();
+         assert_eq!(layout.fields.len(), 3);
+         assert_eq!(layout.gc_ref_offsets.len(), 1); // Only "next" is a GC ref
+diff --git a/src/runtime/layout.rs b/src/runtime/layout.rs
+index 2d093cc..1756e9b 100644
+--- a/src/runtime/layout.rs
++++ b/src/runtime/layout.rs
+@@ -100,11 +100,14 @@ impl ObjectLayout {
+         let gc_ref_offsets: Vec<usize> = fields
+             .iter()
+             .filter(|f| f.is_gc_ref && f.is_fixed_offset)
+-            .map(|f| header_size + f.offset)
++            .map(|f| header_size.checked_add(f.offset).expect("object GC offset overflow"))
+             .collect();
+ 
+-        let field_bytes = fields.iter().map(|f| f.size).sum::<usize>();
+-        let size = align_up(header_size + field_bytes, 8);
++        let field_bytes = fields.iter().try_fold(0usize, |total, f| total.checked_add(f.size))
++            .expect("object layout size overflow");
++        let size = align_up(
++            header_size.checked_add(field_bytes).expect("object layout size overflow"), 8,
++        );
+ 
+         ObjectLayout {
+             shape_id,
+@@ -124,8 +127,11 @@ impl ObjectLayout {
+         length: usize,
+     ) -> Self {
+         let is_gc_ref = elem_kind_holds_references(element_kind);
+-        let element_size = length * FIELD_SLOT_SIZE;
+-        let size = align_up(header_size + element_size, 8);
++        let element_size = length.checked_mul(FIELD_SLOT_SIZE)
++            .expect("array layout size overflow");
++        let size = align_up(
++            header_size.checked_add(element_size).expect("array layout size overflow"), 8,
++        );
+ 
+         let gc_ref_offsets = if is_gc_ref {
+             (0..length).map(|i| header_size + i * FIELD_SLOT_SIZE).collect()
+@@ -146,8 +152,10 @@ impl ObjectLayout {
+     /// Create a new object layout for a string.
+     pub fn new_string(header_size: usize, length: usize, is_latin1: bool) -> Self {
+         let char_size = if is_latin1 { 1 } else { 2 };
+-        let data_size = length * char_size;
+-        let size = align_up(header_size + data_size, 8);
++        let data_size = length.checked_mul(char_size).expect("string layout size overflow");
++        let size = align_up(
++            header_size.checked_add(data_size).expect("string layout size overflow"), 8,
++        );
+ 
+         ObjectLayout {
+             shape_id: LayoutShapeId(0), // Strings use shape_id 0 (special)
+@@ -176,7 +184,7 @@ impl ObjectLayout {
+ }
+ 
+ /// Layout table mapping shape IDs to object layouts, with shape transitions.
+-#[derive(Debug, Clone, Default)]
++#[derive(Debug, Clone)]
+ pub struct LayoutTable {
+     /// Shape ID → ObjectLayout
+     pub shapes: HashMap<LayoutShapeId, ObjectLayout>,
+@@ -186,6 +194,17 @@ pub struct LayoutTable {
+     pub next_shape_id: u32,
+ }
+ 
++impl Default for LayoutTable {
++    fn default() -> Self {
++        // Shape 0 is reserved for arrays and strings; ordinary shapes start at 1.
++        Self {
++            shapes: HashMap::new(),
++            transitions: HashMap::new(),
++            next_shape_id: 1,
++        }
++    }
++}
++
+ impl LayoutTable {
+     /// Create a new empty layout table.
+     pub fn new() -> Self {
+@@ -199,6 +218,13 @@ impl LayoutTable {
+             let layout = ObjectLayout::new_shaped(shape_id, OBJECT_HEADER_SIZE, fields.to_vec());
+             self.shapes.insert(shape_id, layout);
+         }
++        // Explicit/imported shape IDs must not be reissued by a transition.
++        // ID 0 is the reserved array/string tag, never an ordinary allocation.
++        if shape_id.0 != 0 {
++            self.next_shape_id = self.next_shape_id.max(
++                shape_id.0.checked_add(1).expect("shape identifier overflow"),
++            );
++        }
+         self.shapes.get(&shape_id).unwrap()
+     }
+ 
+@@ -283,7 +309,8 @@ pub const OBJECT_HEADER_SIZE: usize = 24;
+ 
+ /// Align `n` up to the given alignment.
+ fn align_up(n: usize, align: usize) -> usize {
+-    (n + align - 1) & !(align - 1)
++    assert!(align.is_power_of_two(), "layout alignment must be a power of two");
++    n.checked_add(align - 1).expect("layout alignment overflow") & !(align - 1)
+ }
+ 
+ /// Check if an element kind holds GC references.
+@@ -354,6 +381,35 @@ mod tests {
+         assert_eq!(new_layout.field_offset("z"), Some(OBJECT_HEADER_SIZE + 16));
+     }
+ 
++    #[test]
++    fn ordinary_shapes_do_not_reuse_reserved_or_imported_ids() {
++        let mut table = LayoutTable::new();
++        assert_eq!(table.next_shape_id, 1, "shape zero is reserved");
++        let imported = LayoutShapeId(7);
++        table.get_or_create(imported, &[FieldLayout::new_inline("old".into(), 0, false)]);
++        let next = table.transition(
++            imported,
++            PropertyKey::String("extra".into()),
++            FieldLayout::new_inline("extra".into(), 0, true),
++        );
++        assert_eq!(next, LayoutShapeId(8));
++        assert_eq!(table.get(imported).unwrap().fields.len(), 1);
++        assert_eq!(table.get(next).unwrap().fields.len(), 2);
++        assert!(table.get(LayoutShapeId(0)).is_none());
++    }
++
++    #[test]
++    #[should_panic(expected = "array layout size overflow")]
++    fn huge_array_layout_rejects_length_overflow() {
++        ObjectLayout::new_array(LayoutShapeId(0), OBJECT_HEADER_SIZE, ElemKind::PackedSmi, usize::MAX);
++    }
++
++    #[test]
++    #[should_panic(expected = "string layout size overflow")]
++    fn huge_utf16_layout_rejects_length_overflow() {
++        ObjectLayout::new_string(OBJECT_HEADER_SIZE, usize::MAX, false);
++    }
++
+     #[test]
+     fn test_array_layout_element_kinds() {
+         let mut table = LayoutTable::new();

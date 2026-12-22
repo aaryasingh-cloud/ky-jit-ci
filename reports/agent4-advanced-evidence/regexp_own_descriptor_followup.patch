@@ -1,0 +1,11 @@
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4278,7 +4278,7 @@
+                     !matches!(&obj,Value::BuiltinMethod{method,..} if
+                         crate::runtime::temporal::function_metadata(method).is_some() ||
+                         crate::vm::ops_objects::collection_function_metadata(method).is_some() ||
+-                        matches!(method.as_str(),"Reflect"|"Proxy"|"Proxy.revocable") ||
++                        matches!(method.as_str(),"Reflect"|"Proxy"|"Proxy.revocable"|"RegExp.exec"|"RegExp.test") ||
+                         ((method.starts_with("Object.") || method=="Object" || method.starts_with("Reflect.")) &&
+                          crate::vm::ops_objects::builtin_fn_length(method).is_some()))
+                 {

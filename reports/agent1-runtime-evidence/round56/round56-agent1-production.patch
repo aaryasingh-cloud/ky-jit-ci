@@ -1,0 +1,218 @@
+--- a/src/gc/generational.rs
++++ b/src/gc/generational.rs
+@@ -118,7 +118,7 @@
+ };
+ pub use crate::ir::shapes::elem_kind_holds_references as elem_kind_holds_references_pub;
+ use crate::ir::{ElemKind, GcMap, Module, Shape, ShapeId};
+-use std::alloc::{alloc, Layout};
++use std::alloc::{alloc, dealloc, Layout};
+ use std::collections::{HashMap, HashSet};
+ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+@@ -1589,6 +1589,19 @@
+     pub fn pin_handle(&mut self, object: *mut ObjectHeader) -> GcHandle {
+         assert!(self.is_active_object_start(object),
+             "GC handle requires a live object start in this heap");
++        self.pin_validated_handle(object)
++    }
++
++    /// Alias a checked, live root without walking the physical heap.
++    /// The original handle already proves the exact allocation boundary.
++    /// Both roots receive independent generations and the same insertion
++    /// barrier as the raw-pointer registration path.
++    pub fn alias_handle(&mut self, root: GcHandle) -> Option<GcHandle> {
++        let object = self.resolve_handle(root)?;
++        Some(self.pin_validated_handle(object))
++    }
++
++    fn pin_validated_handle(&mut self, object: *mut ObjectHeader) -> GcHandle {
+         if self.phase() == MarkPhase::Marking {
+             // A new mutator root is an incremental-marking insertion barrier.
+             self.barrier_push(object);
+@@ -3033,6 +3046,23 @@
+         if let Some(handle) = self.marker_thread.take() {
+             let _ = handle.join();
+         }
++
++        // The collector owns all three raw allocations. Semispace swapping
++        // changes their roles, not their allocation addresses or layouts.
++        // Only release them after the marker is joined: roots/forwarding
++        // pointers and old-gen free-list entries are non-owning addresses.
++        // Any externally retained raw pointer is invalid once this owner
++        // is dropped. VM-owned Rust payloads are dropped by value::Heap
++        // before its nested physical collector is destroyed.
++        unsafe {
++            let nursery = Layout::from_size_align(self.nursery.size, 16)
++                .expect("original nursery layout");
++            let old = Layout::from_size_align(self.old_gen.size, 16)
++                .expect("original old generation layout");
++            dealloc(self.nursery.from, nursery);
++            dealloc(self.nursery.to, nursery);
++            dealloc(self.old_gen.base, old);
++        }
+     }
+ }
+ 
+@@ -4409,6 +4439,47 @@
+             allocation_threshold: 0, major_threshold: 0,
+             compaction_threshold: 0.0, ..Default::default()
+         })
++    }
++
++    #[test]
++    fn checked_aliases_survive_relocation_and_reject_foreign_or_released_roots() {
++        let mut gc = collector();
++        let mut foreign = collector();
++        let raw = gc.allocate(8, 7, 0);
++        let root = gc.pin_handle(raw);
++        let other_raw = foreign.allocate(8, 7, 0);
++        let other = foreign.pin_handle(other_raw);
++        assert!(gc.alias_handle(other).is_none());
++        gc.collect_nursery();
++        let alias = gc.alias_handle(root).expect("checked alias");
++        assert_ne!(root, alias);
++        assert_eq!(gc.resolve_handle(root), gc.resolve_handle(alias));
++        gc.collect_nursery();
++        gc.start_major_cycle();
++        let late = gc.alias_handle(alias).expect("alias during marking");
++        assert!(gc.release_handle(root));
++        assert!(gc.alias_handle(root).is_none());
++        gc.finish_major_cycle();
++        assert_eq!(gc.resolve_handle(alias), gc.resolve_handle(late));
++        assert!(gc.resolve_handle(alias).is_some());
++        assert!(gc.release_handle(alias));
++        assert!(gc.release_handle(late));
++    }
++
++    #[test]
++    fn repeated_heap_drop_after_evacuating_and_background_marking() {
++        // Repeatedly destroy both swapped semispaces and the old generation
++        // after a started concurrent marker. ASan/LSan exercises destructor
++        // ownership and the marker join on this path.
++        for _ in 0..16 {
++            let mut gc = Box::new(collector());
++            let node = gc.allocate(8, 7, 0);
++            let root = gc.pin_handle(node);
++            gc.collect_nursery();
++            gc.collect_nursery();
++            gc.start_major_cycle_background();
++            assert!(gc.resolve_handle(root).is_some());
++        }
+     }
+ 
+     #[test]
+--- a/src/runtime/value.rs
++++ b/src/runtime/value.rs
+@@ -283,8 +283,38 @@
+         };
+         let handle = *handle;
+         let native = self.native.as_mut()?;
+-        let object = native.resolve_native_handle(handle)?;
+-        Some(native.pin_native_object(object))
++        native.gc_mut().alias_handle(handle)
++    }
++
++    /// Root a physically owned ordinary object for both semantic and native
++    /// collection. The returned CanonicalRoot is the durable receipt; the
++    /// table's private physical handle remains the sole allocation owner.
++    /// Raw ObjectRef arguments are local, epoch-scoped VM values only.
++    pub fn pin_migrated_root(&mut self, object: ObjectRef) -> Option<CanonicalRoot> {
++        let PhysicalObjectSlot::Gc(handle) = self.objects.get(object.0)? else {
++            return None;
++        };
++        self.native.as_ref()?.resolve_native_handle(*handle)?;
++        self.pin_root(object)
++    }
++
++    /// Resolve an independently rooted native alias back to the SAME VM
++    /// object. Reject foreign/stale handles and unrelated typed native
++    /// objects. This is an explicit bridge slow path, never a raw cast.
++    /// Pin the returned semantic receipt before any VM collection and
++    /// reacquire a native alias after a semantic heap replacement.
++    pub fn pin_canonical_from_physical_root(
++        &mut self,
++        physical: crate::gc::generational::GcHandle,
++    ) -> Option<CanonicalRoot> {
++        let native = self.native.as_ref()?;
++        let target = native.resolve_native_handle(physical)?;
++        let index = self.objects.iter().position(|slot| match slot {
++            PhysicalObjectSlot::Gc(owner) =>
++                native.resolve_native_handle(*owner) == Some(target),
++            PhysicalObjectSlot::Legacy(_) => false,
++        })?;
++        self.pin_migrated_root(ObjectRef(index))
+     }
+ 
+     /// Turn a stable, generation-checked cross-VM CanonicalRoot into a NEW
+@@ -1323,6 +1353,71 @@
+     }
+ 
+     #[test]
++    fn migrated_physical_alias_roots_the_transitive_semantic_graph() {
++        let mut vm = Interpreter::new();
++        let shape = vm.object_shape();
++        for _ in 0..330 { vm.heap.allocate(shape, 0); }
++        let parent = fresh_obj(&mut vm);
++        let child = fresh_obj(&mut vm);
++        let proto = fresh_obj(&mut vm);
++        let legacy_shape = vm.heap.create_shape("Round56Legacy".into(),
++            vec![], vec![], 0, ElemKind::PackedObject);
++        let legacy = vm.heap.allocate(legacy_shape, 1);
++        vm.vm_set_prop(Value::Object(parent), Value::String("child".into()),
++            Value::Object(child)).unwrap();
++        vm.vm_set_prop(Value::Object(child), Value::String("legacy".into()),
++            Value::Object(legacy)).unwrap();
++        vm.heap.get_mut(legacy).fields[0] = Value::BuiltinMethod {
++            receiver: Box::new(Value::Object(parent)), method: "test".into(),
++        };
++        set_proto_link(vm.heap.get_mut(parent), Some(proto));
++        vm.vm_set_prop(Value::Object(proto), Value::String("inherited".into()),
++            Value::Int(42)).unwrap();
++        let physical = vm.heap.pin_physical_root(parent).unwrap();
++        let receipt = vm.heap.pin_canonical_from_physical_root(physical)
++            .expect("native alias must resolve to the same VM object");
++        assert_eq!(vm.heap.resolve_root(receipt), Some(parent));
++        assert!(native_heap(&mut vm).release_native_handle(physical));
++        assert!(vm.heap.pin_canonical_from_physical_root(physical).is_none());
++        // The semantic receipt roots the full graph (including legacy edges
++        // and prototype) while the native owner can move its payloads.
++        native_heap(&mut vm).collect_nursery();
++        native_heap(&mut vm).gc_mut().collect_old_gen();
++        let stats = vm.collect_garbage(&[]);
++        assert!(stats.compacted);
++        let current = vm.heap.resolve_root(receipt).unwrap();
++        let current_alias = vm.heap.pin_physical_from_canonical_root(receipt).unwrap();
++        let again = vm.heap.pin_canonical_from_physical_root(current_alias).unwrap();
++        assert_eq!(vm.heap.same_root_object(receipt, again), Some(true));
++        assert_eq!(vm.vm_get_prop(Value::Object(current), Value::String("inherited".into())).unwrap(), Value::Int(42));
++        let child = vm.vm_get_prop(Value::Object(current), Value::String("child".into())).unwrap().as_object().unwrap();
++        let legacy = vm.vm_get_prop(Value::Object(child), Value::String("legacy".into())).unwrap().as_object().unwrap();
++        assert_eq!(vm.heap.get(legacy).fields[0], Value::BuiltinMethod {
++            receiver: Box::new(Value::Object(current)), method: "test".into(),
++        });
++        assert!(native_heap(&mut vm).release_native_handle(current_alias));
++        assert!(vm.heap.release_root(again));
++        assert!(vm.heap.release_root(receipt));
++        assert!(vm.heap.pin_physical_from_canonical_root(receipt).is_none());
++    }
++
++    #[test]
++    fn migrated_root_bridge_rejects_foreign_native_handle() {
++        let mut a = Interpreter::new();
++        let mut b = Interpreter::new();
++        let a_obj = fresh_obj(&mut a);
++        let b_obj = fresh_obj(&mut b);
++        let foreign = b.heap.pin_physical_root(b_obj).unwrap();
++        assert!(a.heap.pin_canonical_from_physical_root(foreign).is_none());
++        let local = a.heap.pin_physical_root(a_obj).unwrap();
++        let root = a.heap.pin_canonical_from_physical_root(local).unwrap();
++        assert_eq!(a.heap.resolve_root(root), Some(a_obj));
++        assert!(a.heap.release_root(root));
++        assert!(native_heap(&mut a).release_native_handle(local));
++        assert!(native_heap(&mut b).release_native_handle(foreign));
++    }
++
++    #[test]
+     fn normal_vm_ordinary_allocation_is_only_in_generational_heap() {
+         let mut vm=Interpreter::new();
+         assert_eq!(vm.heap.physically_owned_ordinary_count(),0);

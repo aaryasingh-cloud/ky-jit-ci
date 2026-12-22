@@ -1,0 +1,17 @@
+let total=0;
+let a={foo:2};
+if(typeof a.toString==="function")total++;
+let p={toString:function(){return "overridden";}};
+let c=Object.create(p);
+if(c.toString()==="overridden")total+=2;
+c.toString=function(){return "own";};
+if(c.toString()==="own")total+=4;
+delete c.toString;
+if(c.toString()==="overridden")total+=8;
+let nullProto=Object.create(null);
+if(nullProto.absent===undefined)total+=16;
+if(nullProto.toString===undefined)total+=32;
+let x={};x.foo=9;
+if("foo" in x)total+=64;
+if(!("missing" in x))total+=128;
+print(total);

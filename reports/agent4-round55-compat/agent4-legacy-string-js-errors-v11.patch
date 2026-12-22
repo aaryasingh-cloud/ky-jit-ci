@@ -1,0 +1,49 @@
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4607,7 +4607,18 @@
+             "String.toLocaleLowerCase" | "String.toLocaleUpperCase" |
+             "String.split" | "String.replace" | "String.replaceAll" => {
+                 let name=method.strip_prefix("String.").expect("dispatched String method");
+-                Ok(BuiltinOutcome::Direct(self.vm_legacy_string_builtin(name,receiver,&argv)?))
++                // Intrinsic TypeError/RangeError are real JavaScript throw
++                // completions that guest try/catch must observe. Unsupported
++                // guest coercion/@@symbol callbacks remain clean refusals,
++                // not fabricated exceptions or AST fallbacks.
++                match self.vm_legacy_string_builtin(name,receiver,&argv) {
++                    Ok(value)=>Ok(BuiltinOutcome::Direct(value)),
++                    Err(error) if error.starts_with("TypeError:")=>Ok(BuiltinOutcome::Raise(
++                        self.vm_make_error("TypeError",error.trim_start_matches("TypeError:").trim())?)),
++                    Err(error) if error.starts_with("RangeError:")=>Ok(BuiltinOutcome::Raise(
++                        self.vm_make_error("RangeError",error.trim_start_matches("RangeError:").trim())?)),
++                    Err(error)=>Err(error),
++                }
+             }
+             "String.charAt" => {
+                 let idx = argv.first().cloned().unwrap_or(Value::Int(0));
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -306,6 +306,15 @@
+         "RegExp.escape"|"RegExp.test"|"RegExp.exec"|"RegExp.compile"|"RegExp.toString"|
+         "String.fromCodePoint"|"String.fromCharCode")
+         || method.starts_with("Number.")
++        // These methods now execute the reference UTF-16 algorithms in the
++        // canonical JX-VM. Their function name/length descriptors are real
++        // own, non-writable/non-enumerable/configurable native metadata.
++        || matches!(method,
++            "String.includes"|"String.startsWith"|"String.endsWith"|
++            "String.repeat"|"String.concat"|"String.normalize"|
++            "String.toLowerCase"|"String.toUpperCase"|
++            "String.toLocaleLowerCase"|"String.toLocaleUpperCase"|
++            "String.split"|"String.replace"|"String.replaceAll")
+         || matches!(method,"Promise.resolve"|"Promise.reject"|"Promise.all"|
+                   "Promise.race"|"Promise.allSettled"|"Promise.any"|
+                   "Promise.withResolvers"|"Promise.then"|"Promise.catch"|
+@@ -423,7 +432,7 @@
+     | "String.padStart" | "String.padEnd"
+     | "String.charCodeAt" | "String.codePointAt" | "String.at"
+     | "String.indexOf" | "String.lastIndexOf" => 1,
+-    "String.split" => 2,
++    "String.split" | "String.replace" | "String.replaceAll" => 2,
+     "Symbol.toPrimitive" => 1,
+     // JSON.
+     "JSON.parse" => 2,

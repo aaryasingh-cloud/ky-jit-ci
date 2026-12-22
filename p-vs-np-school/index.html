@@ -1,0 +1,1070 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Million-Dollar Question — Hands-On Maths Exhibition</title>
+<style>
+:root{
+  --bg:#070b1a; --ink:#f4f7ff; --muted:#a9b6d8; --card:rgba(255,255,255,.06);
+  --line:rgba(255,255,255,.14); --coral:#ff6b6b; --sky:#4d9fff; --gold:#ffd166;
+  --mint:#5eead4; --vio:#b28dff; --radius:20px;
+  --font-body:"Trebuchet MS","Segoe UI",system-ui,-apple-system,sans-serif;
+  --font-head:"Arial Black","Segoe UI Black","Helvetica Neue",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;color:var(--ink);font-family:var(--font-body);overflow:hidden;
+  background:
+    radial-gradient(900px 520px at 12% 8%,rgba(178,141,255,.20),transparent 62%),
+    radial-gradient(820px 560px at 92% 14%,rgba(77,159,255,.17),transparent 62%),
+    radial-gradient(760px 520px at 50% 104%,rgba(255,107,107,.14),transparent 62%),
+    var(--bg);
+  -webkit-tap-highlight-color:transparent}
+button{font-family:inherit;color:inherit}
+h1,h2,h3{margin:0;line-height:1.04;letter-spacing:-.02em;font-family:var(--font-head);font-weight:900}
+h1{font-size:clamp(2.4rem,6.6vw,5.2rem)}
+h2{font-size:clamp(1.6rem,3.9vw,2.9rem)}
+h3{font-size:1.12rem;letter-spacing:-.01em}
+p{margin:0}
+[hidden]{display:none !important}
+#app{position:relative;height:100dvh;width:100%;overflow:hidden}
+
+/* top bar */
+#topbar{position:absolute;top:0;left:0;right:0;z-index:30;display:flex;align-items:center;
+  justify-content:space-between;gap:10px;padding:10px 16px;pointer-events:none}
+#topbar>*{pointer-events:auto}
+.brand{font-size:.7rem;font-weight:800;letter-spacing:.14em;color:var(--muted);white-space:nowrap}
+.dots{display:flex;gap:7px;align-items:center}
+.dot{width:11px;height:11px;border-radius:50%;border:0;padding:0;cursor:pointer;
+  background:rgba(255,255,255,.22);transition:transform .15s,background .15s}
+.dot:hover{background:rgba(255,255,255,.5)}
+.dot.active{background:var(--gold);transform:scale(1.3)}
+.curious-top{border:1px solid var(--line);background:rgba(255,255,255,.07);color:var(--ink);
+  border-radius:99px;padding:8px 14px;font-size:.82rem;font-weight:800;cursor:pointer;white-space:nowrap}
+.curious-top:hover{background:rgba(255,255,255,.14)}
+
+/* bottom nav */
+#nav{position:absolute;bottom:0;left:0;right:0;z-index:30;display:flex;align-items:center;gap:12px;
+  padding:14px 16px 16px;background:linear-gradient(to top,rgba(7,11,26,.96) 30%,rgba(7,11,26,0))}
+.nav-btn{border:0;border-radius:99px;padding:11px 20px;font-weight:800;font-size:.95rem;cursor:pointer;
+  min-height:46px;transition:transform .12s,filter .12s,opacity .15s}
+.nav-btn:active{transform:scale(.95)}
+.nav-btn:disabled{opacity:.3;cursor:default}
+.nav-btn.primary{background:linear-gradient(135deg,var(--gold),#ff9f5a);color:#201400}
+.nav-btn.ghost{background:rgba(255,255,255,.09);color:var(--ink);border:1px solid var(--line)}
+#progress{flex:1;height:6px;background:rgba(255,255,255,.12);border-radius:99px;overflow:hidden}
+#bar{height:100%;width:0;background:linear-gradient(90deg,var(--coral),var(--gold));transition:width .3s ease}
+#step{font-size:.82rem;color:var(--muted);min-width:46px;text-align:center;font-weight:700}
+/* slides + shared pieces */
+.slide{position:absolute;inset:0;display:none;overflow-y:auto;padding:66px 18px 88px;
+  scrollbar-width:thin}
+.slide.active{display:flex;flex-direction:column;animation:fadeUp .38s ease both}
+.wrap{width:min(1040px,100%);margin:auto}
+@keyframes fadeUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+.kicker{display:inline-flex;align-items:center;gap:8px;font-size:.74rem;letter-spacing:.14em;
+  font-weight:800;text-transform:uppercase;color:var(--gold);background:rgba(255,209,102,.1);
+  border:1px solid rgba(255,209,102,.28);padding:6px 12px;border-radius:99px;margin-bottom:10px}
+.lead{font-size:clamp(1rem,1.7vw,1.25rem);color:#dfe6fb;max-width:60ch;margin:8px 0 14px;line-height:1.45}
+.small{font-size:.86rem;color:var(--muted);line-height:1.5}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  padding:clamp(13px,2vw,20px);backdrop-filter:blur(8px)}
+.legend{display:flex;gap:14px;flex-wrap:wrap;justify-content:center;font-size:.82rem;color:var(--muted);margin-top:6px}
+.swatch{display:inline-flex;align-items:center;gap:6px}
+.swatch i{width:12px;height:12px;border-radius:50%;display:inline-block;font-style:normal}
+.btn{appearance:none;border:0;border-radius:99px;padding:12px 20px;font-size:.98rem;font-weight:800;
+  cursor:pointer;min-height:46px;transition:transform .12s,filter .15s,opacity .15s}
+.btn:active{transform:scale(.96)}
+.btn.primary{background:linear-gradient(135deg,var(--gold),#ff9f5a);color:#201400;
+  box-shadow:0 8px 26px rgba(255,180,80,.25)}
+.btn.ghost{background:rgba(255,255,255,.08);color:var(--ink);border:1px solid var(--line)}
+.btn.mint{background:linear-gradient(135deg,var(--mint),#3ec9b0);color:#052019}
+.btn.coral{background:linear-gradient(135deg,var(--coral),#e0475a);color:#2a0509}
+.btn.small{padding:9px 15px;font-size:.88rem;min-height:40px}
+.btn:disabled{opacity:.4;cursor:default}
+.btn-row{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;align-items:center}
+.pill{border:1px solid var(--line);background:rgba(255,255,255,.05);border-radius:99px;
+  padding:8px 14px;font-size:.86rem;font-weight:700;cursor:pointer;min-height:40px}
+.pill.active{background:rgba(255,209,102,.18);border-color:rgba(255,209,102,.6);color:var(--gold)}
+.feedback{min-height:1.5em;margin-top:10px;font-weight:700;font-size:.96rem;line-height:1.4;text-align:center}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:820px){.grid2{grid-template-columns:1fr}}
+
+/* cover */
+.cover-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:28px;align-items:center}
+@media(max-width:860px){.cover-grid{grid-template-columns:1fr}}
+.cover h1 .hl{background:linear-gradient(120deg,var(--gold),var(--coral));-webkit-background-clip:text;
+  background-clip:text;color:transparent}
+.cover-badge{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line);
+  border-radius:99px;padding:7px 14px;font-size:.8rem;font-weight:700;color:var(--muted);margin-bottom:14px}
+.cover-badge b{color:var(--gold)}
+.cover-sub{font-size:clamp(1.05rem,1.9vw,1.35rem);color:#e3e9fc;max-width:46ch;line-height:1.45;margin:10px 0 18px}
+.prize-card{position:relative;border-radius:26px;padding:26px 22px;text-align:center;
+  background:linear-gradient(145deg,rgba(255,209,102,.16),rgba(178,141,255,.12));
+  border:1px solid rgba(255,209,102,.35);overflow:hidden}
+.prize-card:before{content:"";position:absolute;inset:-40%;background:conic-gradient(from 0deg,
+  transparent,rgba(255,209,102,.22),transparent 30%);animation:spin 9s linear infinite;pointer-events:none}
+@keyframes spin{to{transform:rotate(360deg)}}
+.prize-card>*{position:relative}
+.prize-q{font-family:var(--font-head);font-size:clamp(2.2rem,4.5vw,3.4rem);letter-spacing:-.02em}
+.prize-amt{font-family:var(--font-head);font-size:clamp(2rem,4vw,3rem);color:var(--gold);
+  text-shadow:0 6px 30px rgba(255,209,102,.35);margin-top:4px}
+.prize-tag{font-size:.82rem;color:var(--muted);margin-top:6px}
+.float-chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:16px}
+.float-chips span{background:rgba(255,255,255,.08);border:1px solid var(--line);border-radius:99px;
+  padding:6px 12px;font-size:.8rem;font-weight:700}
+/* checker */
+.board{display:flex;flex-direction:column;align-items:center;gap:8px}
+.board svg{width:min(340px,100%);height:auto;display:block}
+.qlabel{text-align:center;color:var(--muted);font-size:.86rem;font-weight:700;margin-bottom:6px}
+.yesno{display:flex;gap:12px;justify-content:center;margin-top:10px}
+.yesno .btn{min-width:140px}
+.yesno.locked{opacity:.45;pointer-events:none}
+.big-result{font-family:var(--font-head);font-size:clamp(1.5rem,3.4vw,2.2rem);text-align:center;
+  color:var(--gold);margin:8px 0}
+.center{text-align:center}
+
+/* colouring game */
+#game-board{display:flex;justify-content:center}
+#game-board svg{width:min(560px,100%);height:auto;display:block;touch-action:manipulation}
+.v-edge{stroke:rgba(255,255,255,.3);stroke-width:4;stroke-linecap:round}
+.v-edge.conflict{stroke:#ff3b5c;stroke-width:6;filter:drop-shadow(0 0 6px rgba(255,59,92,.85))}
+.v-node{cursor:pointer;outline:none}
+.v-node circle{stroke:rgba(255,255,255,.35);stroke-width:2;transition:fill .15s}
+.v-node:focus-visible circle{stroke:#fff;stroke-width:4}
+.v-node text{font-family:var(--font-body);font-weight:900;font-size:24px;
+  text-anchor:middle;dominant-baseline:central;pointer-events:none;user-select:none}
+.diff-row{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:6px}
+
+/* explosion */
+.exp-top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
+#exp-slider{width:100%;accent-color:var(--gold);height:34px;cursor:pointer;touch-action:pan-y}
+.exp-stats{display:grid;grid-template-columns:1.15fr .85fr;gap:12px;margin:10px 0}
+@media(max-width:680px){.exp-stats{grid-template-columns:1fr}}
+.stat-card{background:rgba(255,255,255,.05);border:1px solid var(--line);border-radius:16px;padding:12px 14px}
+.stat-label{font-size:.76rem;color:var(--muted);font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+.stat-big{font-family:var(--font-head);font-size:clamp(1.35rem,2.6vw,2rem);color:var(--gold);
+  word-break:break-word;line-height:1.15;margin-top:4px}
+.stat-time{font-family:var(--font-head);font-size:clamp(1.15rem,2.2vw,1.6rem);color:var(--mint);margin-top:4px}
+#exp-canvas{width:100%;height:150px;display:block;background:rgba(0,0,0,.25);
+  border:1px solid var(--line);border-radius:14px}
+.exp-note{text-align:center;font-size:.8rem;color:var(--muted);margin-top:6px;line-height:1.4}
+.exp-compare{text-align:center;font-size:.9rem;margin-top:8px;color:#dfe6fb;font-weight:700}
+
+/* lamp puzzle */
+.switches{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:12px}
+.switch{border:1px solid var(--line);background:rgba(255,255,255,.05);border-radius:14px;
+  padding:8px 12px;min-width:62px;cursor:pointer;display:flex;flex-direction:column;
+  align-items:center;gap:2px;transition:background .15s,border-color .15s,transform .1s}
+.switch:active{transform:scale(.95)}
+.switch .sw-letter{font-family:var(--font-head);font-size:1.05rem}
+.switch .sw-state{font-size:.66rem;letter-spacing:.08em;color:var(--muted);font-weight:800}
+.switch.on{background:rgba(94,234,212,.2);border-color:rgba(94,234,212,.75);
+  box-shadow:0 0 18px rgba(94,234,212,.22)}
+.switch.on .sw-state{color:var(--mint)}
+.clauses{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:8px}
+.clause{display:flex;align-items:center;gap:6px;flex-wrap:wrap;background:rgba(255,255,255,.045);
+  border:1px solid var(--line);border-radius:12px;padding:7px 10px;font-size:.85rem;font-weight:700;
+  transition:background .15s,border-color .15s}
+.clause .mark{font-weight:900;width:16px;text-align:center}
+.clause.sat{border-color:rgba(94,234,212,.55);background:rgba(94,234,212,.1)}
+.clause.sat .mark{color:var(--mint)}
+.clause.unsat{border-color:rgba(255,107,107,.4);background:rgba(255,107,107,.07)}
+.clause.unsat .mark{color:var(--coral)}
+.lit{padding:2px 6px;border-radius:7px;background:rgba(255,255,255,.08)}
+.lit.true{background:rgba(94,234,212,.25);color:#eafffb}
+.lit.false{color:#9aa6c4;text-decoration:line-through;text-decoration-color:rgba(255,107,107,.7)}
+.or{font-size:.72rem;color:var(--muted);font-weight:800;text-transform:uppercase}
+/* vote + quiz + prize */
+.vote-card{display:block;width:100%;text-align:left;border:1px solid var(--line);
+  background:rgba(255,255,255,.05);border-radius:16px;padding:14px 16px;cursor:pointer;
+  margin-top:10px;transition:border-color .15s,background .15s,transform .1s}
+.vote-card:active{transform:scale(.98)}
+.vote-card .vote-title{font-family:var(--font-head);font-size:1.15rem;display:block}
+.vote-card .vote-desc{font-size:.85rem;color:var(--muted);display:block;margin-top:3px}
+.vote-card.picked{border-color:var(--gold);background:rgba(255,209,102,.13);
+  box-shadow:0 0 0 1px rgba(255,209,102,.4)}
+.quiz-opt{display:block;width:100%;text-align:left;border:1px solid var(--line);
+  background:rgba(255,255,255,.05);border-radius:14px;padding:11px 14px;cursor:pointer;
+  margin-top:8px;font-size:.92rem;font-weight:700;line-height:1.35;transition:border-color .15s,background .15s}
+.quiz-opt:hover{background:rgba(255,255,255,.09)}
+.quiz-opt.correct{border-color:var(--mint);background:rgba(94,234,212,.16)}
+.quiz-opt.wrong{border-color:var(--coral);background:rgba(255,107,107,.14)}
+.prize-banner{display:flex;align-items:center;gap:18px;flex-wrap:wrap;justify-content:space-between;
+  margin-top:14px;border:1px solid rgba(255,209,102,.4);border-radius:20px;padding:14px 18px;
+  background:linear-gradient(120deg,rgba(255,209,102,.14),rgba(178,141,255,.1))}
+.prize-banner .amt{font-family:var(--font-head);font-size:clamp(1.7rem,3.6vw,2.6rem);color:var(--gold);
+  white-space:nowrap}
+.prize-banner p{font-size:.88rem;max-width:44ch;line-height:1.45}
+a.link{color:var(--gold);font-weight:800;text-decoration:none;border-bottom:1px dashed rgba(255,209,102,.6)}
+
+/* take home */
+.recap{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
+@media(max-width:640px){.recap{grid-template-columns:1fr}}
+.recap div{background:rgba(255,255,255,.06);border:1px solid var(--line);border-radius:14px;
+  padding:10px 12px;text-align:center;font-weight:800;font-size:.92rem}
+.flip-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px}
+.flip{position:relative;min-height:150px;perspective:900px;border:0;background:none;padding:0;
+  cursor:pointer;font:inherit;color:inherit;text-align:center}
+.flip-inner{position:absolute;inset:0;transition:transform .5s;transform-style:preserve-3d}
+.flip.open .flip-inner{transform:rotateY(180deg)}
+.flip-face{position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden;
+  border-radius:18px;border:1px solid var(--line);background:var(--card);display:flex;
+  flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:14px}
+.flip-back{transform:rotateY(180deg);background:linear-gradient(135deg,rgba(94,234,212,.2),rgba(77,159,255,.16))}
+.flip-face .big{font-family:var(--font-head);font-size:1.4rem;color:var(--gold)}
+.flip-face .sub{font-size:.78rem;color:var(--muted);line-height:1.35}
+.flip-face .tap{font-size:.7rem;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);font-weight:800}
+
+/* modal */
+.modal{position:fixed;inset:0;z-index:60;background:rgba(3,6,16,.72);backdrop-filter:blur(6px);
+  display:flex;align-items:center;justify-content:center;padding:18px}
+.modal[hidden]{display:none}
+.modal-card{position:relative;width:min(620px,100%);max-height:82dvh;overflow-y:auto;
+  background:#101733;border:1px solid var(--line);border-radius:22px;padding:24px 22px;
+  box-shadow:0 30px 80px rgba(0,0,0,.5);animation:pop .22s ease both}
+@keyframes pop{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
+.modal-card .x{position:absolute;top:10px;right:12px;border:0;background:rgba(255,255,255,.1);
+  color:var(--ink);width:36px;height:36px;border-radius:50%;font-size:1.2rem;cursor:pointer;font-weight:800}
+.modal-body{font-size:.95rem;line-height:1.55;color:#e3e9fc;margin-top:10px}
+.modal-body p{margin-bottom:10px}
+.modal-body ul{margin:8px 0 10px 18px;padding:0}
+.modal-body li{margin-bottom:5px}
+.modal-body b{color:var(--gold)}
+.math{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;background:rgba(255,255,255,.09);
+  padding:1px 6px;border-radius:6px;font-size:.9em}
+/* tiny helpers */
+.stack{display:flex;flex-direction:column;gap:8px}
+.spacer{height:6px}
+@media(max-width:560px){
+  .brand{display:none}
+  .slide{padding-top:60px}
+  h2{font-size:clamp(1.45rem,6.5vw,2.2rem)}
+  .curious-top{padding:7px 11px;font-size:.76rem}
+  .nav-btn{padding:10px 14px}
+}
+@media(prefers-reduced-motion:reduce){
+  *{animation-duration:.01ms !important;transition-duration:.01ms !important}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand">THE MILLION-DOLLAR QUESTION</div>
+    <div class="dots" id="dots" role="group" aria-label="Stations"></div>
+    <button class="curious-top" id="curious-top" type="button">🔎 For the curious</button>
+  </header>
+
+  <main id="deck">
+    <!-- 0 · COVER -->
+    <section class="slide cover" id="s0" aria-label="Welcome">
+      <div class="wrap cover-grid">
+        <div>
+          <div class="cover-badge">🧩 Hands-on maths exhibition</div>
+          <h1>The <span class="hl">million-dollar</span> question.</h1>
+          <p class="cover-sub">If a computer can <b>check</b> an answer in a blink, can it always <b>find</b> one just as fast?</p>
+          <div class="btn-row">
+            <button class="btn primary" id="start-btn" type="button">Start the tour →</button>
+            <button class="btn ghost" id="jump-game" type="button">Skip to the puzzle 🧩</button>
+          </div>
+          <p class="small" style="margin-top:12px">Nobody knows the answer. There is a $1,000,000 prize for whoever settles it.</p>
+        </div>
+        <div class="prize-card" aria-hidden="true">
+          <div class="prize-q">P = NP?</div>
+          <div class="prize-amt">$1,000,000</div>
+          <div class="prize-tag">Still unsolved · open since 1971</div>
+          <div class="float-chips"><span>✓ Easy to check</span><span>⌛ Hard to find?</span><span>🧠 Your turn</span></div>
+        </div>
+      </div>
+      <template class="curious-note">
+        <p><b>About this exhibition.</b> Six short stations explore <b>P vs NP</b>, one of the Millennium Prize Problems. Everything runs offline in your browser — no data is collected.</p>
+        <p>Sources: the Clay Mathematics Institute and Arora &amp; Barak, <i>Computational Complexity: A Modern Approach</i>.</p>
+      </template>
+    </section>
+
+    <!-- 1 · CHECK IT -->
+    <section class="slide" id="s1" aria-label="Check it">
+      <div class="wrap">
+        <div class="kicker">01 · Check it</div>
+        <h2>Anyone can check an answer.</h2>
+        <p class="lead">You're the checker. Is this colouring valid? Rule: joined dots must have different colours.</p>
+        <div class="panel">
+          <div class="qlabel" id="check-qlabel">Question 1 of 4</div>
+          <div class="board" id="check-board"></div>
+          <div class="legend" aria-hidden="true">
+            <span class="swatch"><i style="background:#ff6b6b"></i>● Coral</span>
+            <span class="swatch"><i style="background:#4d9fff"></i>▲ Blue</span>
+            <span class="swatch"><i style="background:#ffd166"></i>■ Gold</span>
+          </div>
+          <div class="yesno" id="check-choices">
+            <button class="btn mint" id="check-yes" type="button">✓ Valid</button>
+            <button class="btn coral" id="check-no" type="button">✗ Not valid</button>
+          </div>
+          <div class="feedback" id="check-feedback" aria-live="polite">Tap Valid or Not valid.</div>
+          <div class="btn-row" id="check-after" hidden style="justify-content:center">
+            <button class="btn primary" id="check-next" type="button">Next question →</button>
+          </div>
+          <div id="check-result" hidden></div>
+        </div>
+      </div>
+      <template class="curious-note">
+        <p>Problems whose answers can be checked quickly belong to a group called <b>NP</b> (Nondeterministic Polynomial time). “Quickly” means in <b>polynomial time</b>: the work grows like n² or n⁵, not like 2ⁿ.</p>
+        <p>For a YES answer, the extra information you check is called a <b>certificate</b>. Here, the certificate is the colour of every dot.</p>
+      </template>
+    </section>
+    <!-- 2 · FIND IT -->
+    <section class="slide" id="s2" aria-label="Find it">
+      <div class="wrap">
+        <div class="kicker">02 · Find it</div>
+        <h2>Finding is another story.</h2>
+        <p class="lead">Tap the dots to colour them. Joined dots can't share a colour. Can you finish the map?</p>
+        <div class="panel">
+          <div class="diff-row">
+            <button class="pill active" id="game-warm" type="button">Warm-up · 6 dots</button>
+            <button class="pill" id="game-hard" type="button">Challenge · 12 dots</button>
+          </div>
+          <div id="game-board"></div>
+          <div class="legend" aria-hidden="true">
+            <span class="swatch"><i style="background:#ff6b6b"></i>● Coral</span>
+            <span class="swatch"><i style="background:#4d9fff"></i>▲ Blue</span>
+            <span class="swatch"><i style="background:#ffd166"></i>■ Gold</span>
+          </div>
+          <div class="btn-row" style="justify-content:center">
+            <button class="btn primary" id="game-check" type="button">Check my colouring</button>
+            <button class="btn ghost small" id="game-solve" type="button">Show a solution</button>
+            <button class="btn ghost small" id="game-reset" type="button">Reset</button>
+          </div>
+          <div class="feedback" id="game-message" aria-live="polite">Tap a dot to add a colour.</div>
+        </div>
+      </div>
+      <template class="curious-note">
+        <p><b>Graph 3-colouring</b> is in NP: given a colouring, checking every edge is fast. It is also <b>NP-complete</b>: a fast method that found a 3-colouring for every graph would give a fast method for every problem in NP.</p>
+        <p>That is why the map game matters: if P = NP, then even large colouring puzzles could always be solved quickly.</p>
+      </template>
+    </section>
+
+    <!-- 3 · WHY IT EXPLODES -->
+    <section class="slide" id="s3" aria-label="Why it explodes">
+      <div class="wrap">
+        <div class="kicker">03 · Why it explodes</div>
+        <h2>Add a switch. Double the answers.</h2>
+        <p class="lead">Each on/off switch doubles the number of possible answers. Drag the slider and watch the search space grow.</p>
+        <div class="panel">
+          <div class="exp-top">
+            <strong id="exp-n-label">10 switches</strong>
+            <div class="btn-row" style="margin-top:0">
+              <button class="pill" data-exp="4" type="button">4</button>
+              <button class="pill" data-exp="10" type="button">10</button>
+              <button class="pill" data-exp="20" type="button">20</button>
+              <button class="pill" data-exp="40" type="button">40</button>
+              <button class="pill" data-exp="100" type="button">100</button>
+            </div>
+          </div>
+          <input id="exp-slider" type="range" min="1" max="100" step="1" value="10" aria-label="Number of switches">
+          <div class="exp-stats">
+            <div class="stat-card">
+              <div class="stat-label">Possible answers (2ⁿ)</div>
+              <div class="stat-big" id="exp-count">1,024</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Time to try them all (1 million tries per second)</div>
+              <div class="stat-time" id="exp-time">1 millisecond</div>
+            </div>
+          </div>
+          <canvas id="exp-canvas" aria-label="Each dot is one possible answer"></canvas>
+          <div class="exp-note" id="exp-canvas-note"></div>
+          <div class="exp-compare" id="exp-compare"></div>
+          <p class="small center" style="margin-top:8px">If work grew gently like n², it would be only <b id="exp-square">100</b> steps. Checking ONE answer is always quick. Hunting through ALL of them is the problem.</p>
+        </div>
+      </div>
+      <template class="curious-note">
+        <p>An algorithm runs in <b>polynomial time</b> if its work is at most a polynomial in the input length n — for example n² or n⁵. Trying every answer to a puzzle with n on/off choices grows like <b>2ⁿ</b>, which is <b>exponential</b>.</p>
+        <p>Complexity theory compares how algorithms grow as n becomes large, not how fast they run on one particular computer. Polynomial growth is “polite”; exponential growth explodes.</p>
+      </template>
+    </section>
+    <!-- 4 · LAMP PUZZLE -->
+    <section class="slide" id="s4" aria-label="The lamp puzzle">
+      <div class="wrap">
+        <div class="kicker">04 · The lamp puzzle</div>
+        <h2>Flip the switches. Make every row glow.</h2>
+        <p class="lead">Each row has three clues joined by <b>or</b>. A row glows if at least one clue is true. Get every row glowing!</p>
+        <div class="panel">
+          <div class="diff-row">
+            <button class="pill active" data-sat-diff="4" type="button">Warm-up · 4 switches</button>
+            <button class="pill" data-sat-diff="8" type="button">Tricky · 8</button>
+            <button class="pill" data-sat-diff="12" type="button">Big · 12</button>
+            <button class="pill" id="sat-new" type="button">🎲 New puzzle</button>
+          </div>
+          <div class="switches" id="sat-switches" role="group" aria-label="Switches"></div>
+          <div class="clauses" id="sat-clauses" aria-live="off"></div>
+          <div class="btn-row" style="justify-content:center">
+            <button class="btn primary" id="sat-verify" type="button">Verify this answer</button>
+            <button class="btn ghost" id="sat-solve" type="button">Find an answer for me</button>
+            <button class="btn ghost small" id="sat-reset" type="button">Reset switches</button>
+          </div>
+          <div class="feedback" id="sat-feedback" aria-live="polite">Flip switches or let the computer search.</div>
+        </div>
+      </div>
+      <template class="curious-note">
+        <p>This puzzle is <b>3-SAT</b>. A formula is a list of clauses joined by AND; each clause has three literals joined by OR. Given an assignment, checking every clause takes linear time.</p>
+        <p>3-SAT is <b>NP-complete</b> (the Cook–Levin theorem). So a polynomial-time algorithm for every 3-SAT instance would prove <span class="math">P = NP</span>. We know <span class="math">P ⊆ NP</span>; the open question is whether <span class="math">P = NP</span>.</p>
+      </template>
+    </section>
+
+    <!-- 5 · THE QUESTION -->
+    <section class="slide" id="s5" aria-label="The million-dollar question">
+      <div class="wrap">
+        <div class="kicker">05 · The million-dollar question</div>
+        <h2>So… can finding always be fast?</h2>
+        <p class="lead">Experts guess <b>no</b> — but nobody has proved it either way. What do you think?</p>
+        <div class="grid2">
+          <div class="panel">
+            <h3>Which side are you on?</h3>
+            <button class="vote-card" id="vote-eq" type="button" data-vote="eq">
+              <span class="vote-title">P = NP</span>
+              <span class="vote-desc">Yes — finding is always as fast as checking.</span>
+            </button>
+            <button class="vote-card" id="vote-neq" type="button" data-vote="neq">
+              <span class="vote-title">P ≠ NP</span>
+              <span class="vote-desc">No — some answers are easy to check but hard to find.</span>
+            </button>
+            <p class="small" id="vote-feedback" aria-live="polite" style="margin-top:10px">Tap one to vote.</p>
+          </div>
+          <div class="panel">
+            <h3>What would settle it?</h3>
+            <p class="small" style="margin:4px 0 8px">What would <b>prove</b> P = NP?</p>
+            <button class="quiz-opt" type="button" data-correct="false"
+              data-why="One puzzle is just one test. A proof has to cover every possible puzzle.">
+              A computer solves one giant lamp puzzle in a second.
+            </button>
+            <button class="quiz-opt" type="button" data-correct="true"
+              data-why="Yes! A proven fast recipe for every 3-SAT puzzle would give a fast recipe for every easy-to-check problem — that proves P = NP.">
+              A proven recipe that solves every lamp puzzle quickly.
+            </button>
+            <button class="quiz-opt" type="button" data-correct="false"
+              data-why="Testing many examples can suggest an idea, but it never proves a statement about all inputs.">
+              Trying a billion puzzles and none of them were hard.
+            </button>
+            <p class="small" id="quiz-feedback" aria-live="polite" style="margin-top:10px">Pick the answer you think is right.</p>
+          </div>
+        </div>
+        <div class="prize-banner">
+          <div class="amt">$1,000,000</div>
+          <p>The Clay Mathematics Institute offers the prize for a correct proof. The question has been open since 1971.</p>
+          <a class="link" href="https://www.claymath.org/millennium/p-vs-np/" target="_blank" rel="noopener">Official page ↗</a>
+        </div>
+      </div>
+      <template class="curious-note">
+        <p><b>P = NP</b> would mean every efficiently checkable problem is efficiently solvable. <b>P ≠ NP</b> would mean some are not.</p>
+        <p>To prove P = NP you need a correct polynomial-time algorithm for one NP-complete problem (such as 3-SAT). To prove P ≠ NP you need to show that no such algorithm can exist — a much stronger kind of proof. Both remain open. If P = NP with a practical algorithm, many password systems could be at risk; P ≠ NP alone would not prove any particular system is safe.</p>
+      </template>
+    </section>
+
+    <!-- 6 · TAKE IT HOME -->
+    <section class="slide" id="s6" aria-label="Take it home">
+      <div class="wrap">
+        <div class="kicker">06 · Take it home</div>
+        <h2>One idea. One open question.</h2>
+        <p class="lead">Easy to check. Not always easy to find. And a million dollars says nobody has cracked it yet.</p>
+        <div class="recap">
+          <div>Check: easy ✓</div>
+          <div>Find: not always 🧩</div>
+          <div>Prize: still waiting 🏆</div>
+        </div>
+        <p class="small" style="margin-bottom:8px">Tap a card to reveal its grown-up maths word:</p>
+        <div class="flip-grid">
+          <button class="flip" type="button">
+            <div class="flip-inner">
+              <div class="flip-face"><span class="tap">Tap to flip</span><span class="big" style="font-size:1.05rem;color:var(--ink)">Easy to check</span></div>
+              <div class="flip-face flip-back"><span class="big">NP</span><span class="sub">A proposed answer can be checked quickly.</span></div>
+            </div>
+          </button>
+          <button class="flip" type="button">
+            <div class="flip-inner">
+              <div class="flip-face"><span class="tap">Tap to flip</span><span class="big" style="font-size:1.05rem;color:var(--ink)">Easy to solve</span></div>
+              <div class="flip-face flip-back"><span class="big">P</span><span class="sub">An algorithm can find the answer quickly.</span></div>
+            </div>
+          </button>
+          <button class="flip" type="button">
+            <div class="flip-inner">
+              <div class="flip-face"><span class="tap">Tap to flip</span><span class="big" style="font-size:1.05rem;color:var(--ink)">Hardest easy-to-check puzzles</span></div>
+              <div class="flip-face flip-back"><span class="big">NP-complete</span><span class="sub">A fast solver for one solves all of NP.</span></div>
+            </div>
+          </button>
+          <button class="flip" type="button">
+            <div class="flip-inner">
+              <div class="flip-face"><span class="tap">Tap to flip</span><span class="big" style="font-size:1.05rem;color:var(--ink)">The big question</span></div>
+              <div class="flip-face flip-back"><span class="big">P = NP?</span><span class="sub">Open since 1971. Worth $1,000,000.</span></div>
+            </div>
+          </button>
+        </div>
+        <div class="btn-row" style="margin-top:16px;justify-content:space-between">
+          <a class="link" href="https://www.claymath.org/millennium/p-vs-np/" target="_blank" rel="noopener">Read the official problem ↗</a>
+          <button class="btn primary" id="restart-btn" type="button">Visit again ↺</button>
+        </div>
+        <p class="small center" style="margin-top:10px">Built for a school exhibition · works offline · no data collected</p>
+      </div>
+      <template class="curious-note">
+        <p><b>P</b> — problems solvable in polynomial time. <b>NP</b> — problems whose YES answers can be checked in polynomial time; P ⊆ NP. <b>NP-complete</b> — the hardest problems in NP: a fast solver for any one of them would solve all of NP.</p>
+        <p><b>Reduction</b> — an efficient translation from one problem to another that preserves the answer. P vs NP is one of the biggest open questions in mathematics and computer science.</p>
+      </template>
+    </section>
+  </main>
+
+  <footer id="nav">
+    <button class="nav-btn ghost" id="prev" type="button" aria-label="Previous station">← Back</button>
+    <div id="progress"><div id="bar"></div></div>
+    <span id="step">1 / 7</span>
+    <button class="nav-btn primary" id="next" type="button" aria-label="Next station">Next →</button>
+  </footer>
+</div>
+
+<div class="modal" id="modal" hidden role="dialog" aria-modal="true" aria-label="For the curious">
+  <div class="modal-card">
+    <button class="x" id="modal-close" type="button" aria-label="Close">×</button>
+    <div class="kicker">🔎 For the curious</div>
+    <div class="modal-body" id="modal-body"></div>
+  </div>
+</div>
+<script>
+(() => {
+'use strict';
+const $ = (id) => document.getElementById(id);
+const NS = 'http://www.w3.org/2000/svg';
+const COLORS = [
+  {name:'Coral', fill:'#ff6b6b', ink:'#2a0707', sym:'●'},
+  {name:'Blue',  fill:'#4d9fff', ink:'#ffffff', sym:'▲'},
+  {name:'Gold',  fill:'#ffd166', ink:'#3a2600', sym:'■'}
+];
+const LETTERS = 'ABCDEFGHIJKL';
+const fmt = (n) => Number(n).toLocaleString('en-US');
+function svgEl(tag, attrs){
+  const e = document.createElementNS(NS, tag);
+  for(const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+
+/* ---------- navigation ---------- */
+const slides = [...document.querySelectorAll('.slide')];
+const dotsBox = $('dots'), seen = new Set();
+let cur = -1;
+slides.forEach((_, i) => {
+  const b = document.createElement('button');
+  b.className = 'dot'; b.type = 'button';
+  b.setAttribute('aria-label', 'Go to station ' + (i + 1));
+  b.addEventListener('click', () => show(i));
+  dotsBox.appendChild(b);
+});
+const dots = [...dotsBox.children];
+function show(i){
+  i = Math.max(0, Math.min(slides.length - 1, i));
+  slides.forEach((s, k) => s.classList.toggle('active', k === i));
+  dots.forEach((d, k) => d.classList.toggle('active', k === i));
+  cur = i;
+  $('bar').style.width = (i / (slides.length - 1) * 100) + '%';
+  $('step').textContent = (i + 1) + ' / ' + slides.length;
+  $('prev').disabled = i === 0;
+  $('next').disabled = i === slides.length - 1;
+  try { history.replaceState(null, '', '#s' + i); } catch(e) { /* file:// quirks */ }
+  slides[i].scrollTop = 0;
+  const first = !seen.has(i);
+  seen.add(i);
+  window.dispatchEvent(new CustomEvent('slide-enter', {detail: {index: i, first}}));
+}
+$('prev').addEventListener('click', () => show(cur - 1));
+$('next').addEventListener('click', () => show(cur + 1));
+$('start-btn').addEventListener('click', () => show(1));
+$('jump-game').addEventListener('click', () => show(4));
+window.addEventListener('keydown', (e) => {
+  if(!$('modal').hidden){ if(e.key === 'Escape') closeCurious(); return; }
+  const t = e.target;
+  if(t && t.closest && t.closest('input, textarea, select, .flip')) return;
+  if(e.key === 'ArrowRight') show(cur + 1);
+  else if(e.key === 'ArrowLeft') show(cur - 1);
+});
+
+/* ---------- curious modal ---------- */
+const modal = $('modal');
+function openCurious(){
+  const tpl = slides[cur] ? slides[cur].querySelector('template.curious-note') : null;
+  $('modal-body').innerHTML = tpl ? tpl.innerHTML : '<p>Nothing to see here.</p>';
+  modal.hidden = false;
+  $('modal-close').focus();
+}
+function closeCurious(){ modal.hidden = true; }
+$('curious-top').addEventListener('click', openCurious);
+$('modal-close').addEventListener('click', closeCurious);
+modal.addEventListener('click', (e) => { if(e.target === modal) closeCurious(); });
+
+/* ---------- station 1 · the checker ---------- */
+const CHECK_ROUNDS = [
+  {verts:[[160,52],[68,182],[252,182]], edges:[[0,1],[1,2],[2,0]], colors:[0,1,2], valid:true,
+   note:'All three joined pairs have different colours.'},
+  {verts:[[90,50],[250,50],[250,190],[90,190]], edges:[[0,1],[1,2],[2,3],[3,0]], colors:[0,1,0,1], valid:true,
+   note:'Coral repeats, but those dots are not joined — so the colouring is valid.'},
+  {verts:[[62,66],[155,36],[255,96],[205,196]], edges:[[0,1],[1,2],[2,3]], colors:[2,2,1,0], valid:false,
+   note:'Two joined dots are both gold. That breaks the rule.'},
+  {verts:[[160,44],[268,124],[226,214],[94,214],[52,124]], edges:[[0,1],[1,2],[2,3],[3,4],[4,0]], colors:[0,1,0,2,1], valid:true,
+   note:'Every joined pair has different colours — valid!'}
+];
+const checker = {idx:0, correct:0, t0:0, acc:0, timing:false, answered:false, started:false};
+function startChecker(){ checker.started = true; startCheckClock(); renderCheck(); }
+function startCheckClock(){ if(!checker.timing){ checker.timing = true; checker.t0 = performance.now(); } }
+function pauseCheckClock(){ if(checker.timing){ checker.acc += performance.now() - checker.t0; checker.timing = false; } }
+function checkElapsed(){ return (checker.acc + (checker.timing ? performance.now() - checker.t0 : 0)) / 1000; }
+function renderCheck(){
+  const r = CHECK_ROUNDS[checker.idx];
+  checker.answered = false;
+  $('check-qlabel').textContent = 'Question ' + (checker.idx + 1) + ' of ' + CHECK_ROUNDS.length;
+  $('check-choices').classList.remove('locked');
+  $('check-after').hidden = true;
+  $('check-feedback').textContent = 'Tap Valid or Not valid.';
+  const p = $('check-board'); p.innerHTML = '';
+  const svg = svgEl('svg', {viewBox:'0 0 320 250', role:'img', 'aria-label':'A small graph with coloured dots'});
+  r.edges.forEach(([a, b], ei) => {
+    const [x1, y1] = r.verts[a], [x2, y2] = r.verts[b];
+    svg.appendChild(svgEl('line', {x1, y1, x2, y2, stroke:'rgba(255,255,255,.45)', 'stroke-width':4,
+      'stroke-linecap':'round', 'data-edge':ei}));
+  });
+  r.verts.forEach(([x, y], vi) => {
+    const c = COLORS[r.colors[vi]];
+    svg.appendChild(svgEl('circle', {cx:x, cy:y, r:30, fill:c.fill, stroke:'rgba(255,255,255,.35)', 'stroke-width':2}));
+    const t = svgEl('text', {x, y, fill:c.ink, 'font-size':24, 'font-weight':900,
+      'text-anchor':'middle', 'dominant-baseline':'central'});
+    t.textContent = c.sym;
+    svg.appendChild(t);
+  });
+  p.appendChild(svg);
+}
+function answerCheck(userValid){
+  if(checker.answered) return;
+  checker.answered = true;
+  const r = CHECK_ROUNDS[checker.idx];
+  const ok = userValid === r.valid;
+  if(ok) checker.correct++;
+  const svg = $('check-board').querySelector('svg');
+  r.edges.forEach(([a, b], ei) => {
+    if(r.colors[a] === r.colors[b]){
+      const line = svg.querySelector('[data-edge="' + ei + '"]');
+      line.setAttribute('stroke', '#ff3355');
+      line.setAttribute('stroke-width', 7);
+    }
+  });
+  $('check-feedback').textContent = (ok ? '✅ Correct! ' : '❌ Not quite. ') + r.note;
+  $('check-choices').classList.add('locked');
+  $('check-after').hidden = false;
+  $('check-next').textContent = checker.idx === CHECK_ROUNDS.length - 1 ? 'See your score →' : 'Next question →';
+}
+$('check-yes').addEventListener('click', () => answerCheck(true));
+$('check-no').addEventListener('click', () => answerCheck(false));
+$('check-next').addEventListener('click', () => {
+  if(checker.idx < CHECK_ROUNDS.length - 1){ checker.idx++; renderCheck(); return; }
+  pauseCheckClock();
+  const secs = checkElapsed().toFixed(1);
+  $('check-board').hidden = true;
+  $('s1').querySelector('.legend').hidden = true;
+  $('check-choices').hidden = true;
+  $('check-after').hidden = true;
+  $('check-feedback').textContent = '';
+  $('check-qlabel').textContent = 'Checked!';
+  const box = $('check-result');
+  box.hidden = false;
+  box.innerHTML = '<div class="big-result">⚡ ' + checker.correct + ' of ' + CHECK_ROUNDS.length +
+    ' right in ' + secs + ' s</div><p class="small center">A computer can check millions of answers like these every second. Checking is the easy half!</p>' +
+    '<div class="btn-row" style="justify-content:center"><button class="btn primary" id="check-to-find" type="button">Now try finding →</button></div>';
+  $('check-to-find').addEventListener('click', () => show(2));
+});
+/* ---------- station 2 · colouring game ---------- */
+const GAME_DEFS = {
+  warm: {
+    n: 6,
+    edges: [[0,1],[1,2],[2,0],[3,4],[4,5],[5,3],[0,3],[1,4],[2,5]],
+    planted: [0,1,2,1,2,0]
+  },
+  hard: {
+    n: 12,
+    edges: (() => {
+      const e = [];
+      for(let i = 0; i < 12; i++) e.push([i, (i + 1) % 12]);
+      for(let i = 0; i < 12; i += 2) e.push([i, (i + 2) % 12]);
+      e.push([0,4],[2,7],[5,9],[8,1]);
+      return e;
+    })(),
+    planted: [0,1,2,0,1,2,0,1,2,0,1,2]
+  }
+};
+const game = {diff:'warm', n:6, edges:[], planted:[], colors:[], conflicts:new Set(), taps:0, solved:false, revealed:false};
+function msgGame(t){ $('game-message').textContent = t; }
+function newGame(diff){
+  game.diff = diff;
+  const def = GAME_DEFS[diff];
+  game.n = def.n; game.edges = def.edges; game.planted = def.planted;
+  game.colors = Array(def.n).fill(-1);
+  game.conflicts = new Set(); game.taps = 0; game.solved = false; game.revealed = false;
+  $('game-warm').classList.toggle('active', diff === 'warm');
+  $('game-hard').classList.toggle('active', diff === 'hard');
+  msgGame('Tap a dot to add a colour.');
+  renderGame();
+}
+function renderGame(){
+  const n = game.n;
+  const box = $('game-board'); box.innerHTML = '';
+  const W = 640, H = 380, cx = 320, cy = 190;
+  const rx = n <= 6 ? 180 : 252, ry = n <= 6 ? 128 : 142;
+  const pos = Array.from({length: n}, (_, i) => {
+    const a = -Math.PI / 2 + i * 2 * Math.PI / n;
+    return [Math.round(cx + rx * Math.cos(a)), Math.round(cy + ry * Math.sin(a))];
+  });
+  const svg = svgEl('svg', {viewBox:'0 0 ' + W + ' ' + H, role:'group', 'aria-label':'Graph colouring puzzle'});
+  game.edges.forEach(([a, b], ei) => {
+    svg.appendChild(svgEl('line', {x1:pos[a][0], y1:pos[a][1], x2:pos[b][0], y2:pos[b][1],
+      class:'v-edge' + (game.conflicts.has(ei) ? ' conflict' : '')}));
+  });
+  const r = n <= 6 ? 32 : 24;
+  pos.forEach(([x, y], i) => {
+    const c = game.colors[i];
+    const g = svgEl('g', {class:'v-node', tabindex:0, role:'button',
+      'aria-label':'Dot ' + (i + 1) + (c < 0 ? ', not coloured' : ', ' + COLORS[c].name)});
+    g.appendChild(svgEl('circle', {cx:x, cy:y, r, fill:c < 0 ? 'rgba(255,255,255,.09)' : COLORS[c].fill}));
+    const t = svgEl('text', {x, y, fill:c < 0 ? 'rgba(255,255,255,.6)' : COLORS[c].ink});
+    t.textContent = c < 0 ? '?' : COLORS[c].sym;
+    g.appendChild(t);
+    g.addEventListener('click', () => cycleVertex(i));
+    g.addEventListener('keydown', (e) => {
+      if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); cycleVertex(i); }
+    });
+    svg.appendChild(g);
+  });
+  box.appendChild(svg);
+}
+function cycleVertex(i){
+  if(game.solved) return;
+  game.colors[i] = game.colors[i] < 0 ? 0 : (game.colors[i] + 1) % 3;
+  game.taps++;
+  game.conflicts.clear();
+  renderGame();
+}
+function checkGame(){
+  if(game.colors.some(c => c < 0)){ msgGame('Colour all the dots first.'); return; }
+  const conf = new Set();
+  game.edges.forEach(([a, b], ei) => { if(game.colors[a] === game.colors[b]) conf.add(ei); });
+  game.conflicts = conf;
+  if(conf.size){
+    renderGame();
+    msgGame('Not yet: ' + conf.size + ' joined pair' + (conf.size === 1 ? '' : 's') + ' share a colour. They are glowing red.');
+    return;
+  }
+  game.solved = true;
+  renderGame();
+  if(game.revealed){
+    msgGame('✅ Valid colouring! Checking it takes a blink. Finding it yourself is the hard part!');
+  } else {
+    msgGame('🎉 Solved! You found a valid colouring in ' + game.taps + ' taps. Now imagine 100 dots…');
+  }
+}
+function showSolution(){
+  game.colors = game.planted.slice();
+  game.conflicts = new Set();
+  game.solved = true; game.revealed = true;
+  renderGame();
+  msgGame('Here is one valid answer. ✅ Checking it takes a blink. Finding it yourself is the hard part!');
+}
+function resetGame(){
+  game.colors.fill(-1);
+  game.conflicts.clear(); game.taps = 0; game.solved = false; game.revealed = false;
+  msgGame('Tap a dot to add a colour.');
+  renderGame();
+}
+$('game-warm').addEventListener('click', () => newGame('warm'));
+$('game-hard').addEventListener('click', () => newGame('hard'));
+$('game-check').addEventListener('click', checkGame);
+$('game-solve').addEventListener('click', showSolution);
+$('game-reset').addEventListener('click', resetGame);
+newGame('warm');
+/* ---------- station 3 · search explosion ---------- */
+const expState = {inited:false, n:10};
+function formatDuration(s){
+  if(!isFinite(s)) return 'forever';
+  if(s < 0.001) return 'under a millisecond';
+  if(s < 1){ const ms = s * 1000; return (ms < 10 ? ms.toFixed(1) : Math.round(ms)) + ' milliseconds'; }
+  if(s < 60) return (s < 10 ? s.toFixed(1) : Math.round(s)) + ' seconds';
+  const m = s / 60; if(m < 60) return Math.round(m) + ' minutes';
+  const h = m / 60; if(h < 24) return Math.round(h) + ' hours';
+  const d = h / 24; if(d < 365.25) return Math.round(d) + ' days';
+  const y = d / 365.25;
+  if(y < 1e6) return Math.round(y).toLocaleString('en-US') + ' years';
+  if(y < 1e9) return Math.round(y / 1e6).toLocaleString('en-US') + ' million years';
+  if(y < 1e12) return (y / 1e9).toFixed(1) + ' billion years';
+  return Math.round(y / 1e12).toLocaleString('en-US') + ' trillion years';
+}
+function drawSpace(n){
+  const canvas = $('exp-canvas');
+  if(!canvas || !canvas.clientWidth) return;
+  const cssW = canvas.clientWidth, cssH = canvas.clientHeight || 150;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+  const total = 1n << BigInt(n);
+  const shown = total > 4096n ? 4096 : Number(total);
+  const pad = 8, w = cssW - pad * 2, h = cssH - pad * 2;
+  const cols = Math.max(1, Math.ceil(Math.sqrt(shown * (w / h))));
+  const rows = Math.ceil(shown / cols);
+  const cellW = w / cols, cellH = h / rows;
+  const rad = Math.max(0.8, Math.min(cellW, cellH) * 0.36);
+  ctx.fillStyle = '#ffd166';
+  for(let i = 0; i < shown; i++){
+    const c = i % cols, r = Math.floor(i / cols);
+    ctx.globalAlpha = 0.55 + 0.45 * ((i % 7) / 6);
+    ctx.beginPath();
+    ctx.arc(pad + (c + 0.5) * cellW, pad + (r + 0.5) * cellH, rad, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function updateExplosion(n){
+  n = Math.max(1, Math.min(100, Math.round(n)));
+  expState.n = n;
+  const total = 1n << BigInt(n);
+  const shown = total > 4096n ? 4096 : Number(total);
+  $('exp-n-label').textContent = n + (n === 1 ? ' switch' : ' switches');
+  $('exp-count').textContent = total.toLocaleString('en-US');
+  const seconds = Number(total) / 1e6;
+  $('exp-time').textContent = formatDuration(seconds);
+  $('exp-square').textContent = fmt(n * n);
+  const note = $('exp-canvas-note');
+  if(total <= 4096n){
+    note.textContent = 'Each dot is one possible answer — ' + fmt(shown) + ' in total.';
+  } else {
+    note.textContent = 'Only the first 4,096 dots fit here — there are ' + total.toLocaleString('en-US') + ' in total!';
+  }
+  const years = seconds / (365.25 * 24 * 3600);
+  const cmp = $('exp-compare');
+  if(years > 1.38e10) cmp.textContent = 'The universe is only about 14 billion years old.';
+  else if(n >= 20) cmp.textContent = 'That assumes 1 million guesses every second, with no breaks.';
+  else cmp.textContent = '';
+  document.querySelectorAll('[data-exp]').forEach(b => b.classList.toggle('active', Number(b.dataset.exp) === n));
+  if(expState.inited) drawSpace(n);
+}
+function initExplosion(){
+  expState.inited = true;
+  updateExplosion(Number($('exp-slider').value));
+}
+$('exp-slider').addEventListener('input', (e) => updateExplosion(Number(e.target.value)));
+document.querySelectorAll('[data-exp]').forEach(b => b.addEventListener('click', () => {
+  $('exp-slider').value = b.dataset.exp;
+  updateExplosion(Number(b.dataset.exp));
+}));
+window.addEventListener('resize', () => {
+  if(expState.inited && cur >= 0 && slides[cur].id === 's3') drawSpace(expState.n);
+});
+updateExplosion(10);
+/* ---------- station 4 · lamp puzzle (3-SAT) ---------- */
+const sat = {n:4, clauses:[], hidden:[], assign:[], solver:null, running:false};
+function clauseSat(clause, assign){
+  return clause.some(lit => {
+    const v = Math.abs(lit) - 1;
+    return lit > 0 ? assign[v] : !assign[v];
+  });
+}
+function randomSAT(n){
+  const hidden = Array.from({length:n}, () => Math.random() < 0.5);
+  const count = Math.max(4, Math.round(n * 1.25));
+  const clauses = [];
+  for(let k = 0; k < count; k++){
+    const idxs = [];
+    while(idxs.length < 3){
+      const v = Math.floor(Math.random() * n);
+      if(!idxs.includes(v)) idxs.push(v);
+    }
+    const clause = idxs.map(v => (Math.random() < 0.5 ? 1 : -1) * (v + 1));
+    if(!clauseSat(clause, hidden)){
+      clause[Math.floor(Math.random() * 3)] *= -1;
+    }
+    clauses.push(clause);
+  }
+  return {hidden, clauses};
+}
+function stopSolver(){
+  if(sat.solver){ clearTimeout(sat.solver); sat.solver = null; }
+  sat.running = false;
+}
+function newSat(n){
+  stopSolver();
+  sat.n = n;
+  const p = randomSAT(n);
+  sat.hidden = p.hidden; sat.clauses = p.clauses;
+  sat.assign = Array(n).fill(false);
+  document.querySelectorAll('[data-sat-diff]').forEach(b => {
+    b.classList.toggle('active', Number(b.dataset.satDiff) === n);
+  });
+  buildSwitches();
+  updateSat();
+  $('sat-feedback').textContent = 'Flip switches or let the computer search.';
+}
+function buildSwitches(){
+  const box = $('sat-switches'); box.innerHTML = '';
+  for(let i = 0; i < sat.n; i++){
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'switch'; b.dataset.i = i;
+    b.setAttribute('aria-pressed', 'false');
+    b.innerHTML = '<span class="sw-letter">' + LETTERS[i] + '</span><span class="sw-state">OFF</span>';
+    b.addEventListener('click', () => toggleVar(i));
+    box.appendChild(b);
+  }
+}
+function allSat(){
+  return sat.clauses.every(c => clauseSat(c, sat.assign));
+}
+function updateSat(){
+  [...$('sat-switches').children].forEach((b, i) => {
+    const on = sat.assign[i];
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+    b.querySelector('.sw-state').textContent = on ? 'ON' : 'OFF';
+  });
+  let html = '';
+  sat.clauses.forEach((clause) => {
+    const vals = clause.map(lit => {
+      const v = Math.abs(lit) - 1;
+      return lit > 0 ? sat.assign[v] : !sat.assign[v];
+    });
+    const ok = vals.some(Boolean);
+    html += '<div class="clause ' + (ok ? 'sat' : 'unsat') + '"><span class="mark">' + (ok ? '✓' : '✗') + '</span>';
+    clause.forEach((lit, k) => {
+      if(k) html += '<span class="or">or</span>';
+      const name = LETTERS[Math.abs(lit) - 1];
+      html += '<span class="lit ' + (vals[k] ? 'true' : 'false') + '">' + (lit < 0 ? 'not ' : '') + name + '</span>';
+    });
+    html += '</div>';
+  });
+  $('sat-clauses').innerHTML = html;
+}
+function toggleVar(i){
+  if(sat.running) return;
+  sat.assign[i] = !sat.assign[i];
+  updateSat();
+  if(allSat()){
+    $('sat-feedback').textContent = '🎉 All rows are glowing! Tap “Verify this answer” to check it.';
+  }
+}
+function verifySat(){
+  stopSolver();
+  const t0 = performance.now();
+  let happy = 0, checks = 0;
+  sat.clauses.forEach(c => {
+    let ok = false;
+    for(const lit of c){
+      checks++;
+      const v = Math.abs(lit) - 1;
+      if(lit > 0 ? sat.assign[v] : !sat.assign[v]){ ok = true; break; }
+    }
+    if(ok) happy++;
+  });
+  const ms = (performance.now() - t0).toFixed(2);
+  const total = sat.clauses.length;
+  if(happy === total){
+    $('sat-feedback').textContent = '✅ Checked ' + total + ' rows (' + checks + ' clues) in ' + ms +
+      ' ms. Every row is true — that was the easy half!';
+  } else {
+    $('sat-feedback').textContent = '❌ ' + (total - happy) + ' row' + (total - happy === 1 ? ' is' : 's are') +
+      ' still unhappy. Flip more switches!';
+  }
+}
+function findAnswer(){
+  stopSolver();
+  const n = sat.n, clauses = sat.clauses, total = 1 << n;
+  let mask = 0, tried = 0;
+  sat.running = true;
+  const perTick = n <= 4 ? 1 : n <= 8 ? 8 : 256;
+  const delay = n <= 4 ? 120 : 16;
+  $('sat-feedback').textContent = 'Trying switch settings one by one… 0 of ' + fmt(total) + ' tried.';
+  function tick(){
+    const end = Math.min(total, mask + perTick);
+    for(; mask < end; mask++){
+      const bits = Array.from({length:n}, (_, i) => Boolean(mask & (1 << i)));
+      tried++;
+      if(clauses.every(c => clauseSat(c, bits))){
+        sat.assign = bits.slice();
+        sat.running = false; sat.solver = null;
+        updateSat();
+        $('sat-feedback').textContent = '💡 Found one! The computer tried ' + fmt(tried) + ' of ' + fmt(total) +
+          ' settings. Checking each answer was instant — finding one is the hard part, and it grows fast with more switches.';
+        return;
+      }
+    }
+    sat.assign = Array.from({length:n}, (_, i) => Boolean((end - 1) & (1 << i)));
+    updateSat();
+    $('sat-feedback').textContent = 'Trying switch settings one by one… ' + fmt(tried) + ' of ' + fmt(total) + ' tried.';
+    if(tried >= total){
+      sat.running = false; sat.solver = null;
+      $('sat-feedback').textContent = 'Checked every setting — none worked? (That should never happen!)';
+      return;
+    }
+    sat.solver = setTimeout(tick, delay);
+  }
+  tick();
+}
+function resetSat(){
+  stopSolver();
+  sat.assign = Array(sat.n).fill(false);
+  updateSat();
+  $('sat-feedback').textContent = 'Switches reset. Try again!';
+}
+$('sat-verify').addEventListener('click', verifySat);
+$('sat-solve').addEventListener('click', findAnswer);
+$('sat-reset').addEventListener('click', resetSat);
+$('sat-new').addEventListener('click', () => newSat(sat.n));
+document.querySelectorAll('[data-sat-diff]').forEach(b => {
+  b.addEventListener('click', () => newSat(Number(b.dataset.satDiff)));
+});
+newSat(4);
+/* ---------- station 5 · vote + quiz ---------- */
+document.querySelectorAll('.vote-card').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.vote-card').forEach(b => b.classList.remove('picked'));
+    btn.classList.add('picked');
+    $('vote-feedback').textContent = btn.dataset.vote === 'eq'
+      ? 'You voted P = NP: every fast-to-check puzzle would also be fast to solve — a huge surprise!'
+      : 'You voted P ≠ NP: some puzzles are easy to check but truly hard to find. Most mathematicians guess this too — but a guess is not a proof.';
+  });
+});
+document.querySelectorAll('.quiz-opt').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.quiz-opt').forEach(b => b.classList.remove('correct', 'wrong'));
+    const ok = btn.dataset.correct === 'true';
+    btn.classList.add(ok ? 'correct' : 'wrong');
+    $('quiz-feedback').textContent = (ok ? '✅ ' : '❌ ') + btn.dataset.why;
+  });
+});
+
+/* ---------- station 6 · flip cards + restart ---------- */
+document.querySelectorAll('.flip').forEach(f => {
+  f.addEventListener('click', () => f.classList.toggle('open'));
+});
+$('restart-btn').addEventListener('click', () => {
+  show(0);
+  location.reload();
+});
+
+/* ---------- lifecycle ---------- */
+window.addEventListener('slide-enter', (e) => {
+  const i = e.detail.index;
+  if(i !== 4){
+    const was = sat.running;
+    stopSolver();
+    if(was) $('sat-feedback').textContent = 'Search paused. Press “Find an answer for me” again.';
+  }
+  if(i === 1){ if(!checker.started) startChecker(); else startCheckClock(); }
+  else pauseCheckClock();
+  if(i === 3){ if(!expState.inited) initExplosion(); else drawSpace(expState.n); }
+});
+const m = /^#s([0-6])$/.exec(location.hash);
+show(m ? Number(m[1]) : 0);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+var host=$262.IsHTMLDDA;
+if(typeof host!=="undefined"||Boolean(host)!==false||host!=null)throw Error('IsHTMLDDA primitive semantics lost');
+var hits=0;
+Object.defineProperty(host,Symbol.match,{configurable:true,get:function(){hits++;return host;}});
+if(''.match(host)!==null||hits!==1)throw Error('IsHTMLDDA Symbol.match getter not observed');
+var desc=Object.getOwnPropertyDescriptor(host,Symbol.match);
+if(!desc||typeof desc.get!=='function'||!desc.configurable)throw Error('host callable property descriptor missing');
+if(!delete host[Symbol.match])throw Error('host callable property delete failed');
+if(Object.getOwnPropertyDescriptor(host,Symbol.match)!==undefined)throw Error('host property deletion not observable');
+print('PHASE_A_HOST_CALLABLE_OK');

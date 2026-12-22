@@ -1,0 +1,3429 @@
+// JX-VM Call Operations — Phase 2 (spec/bytecode-semantics.md §1.6)
+//
+// Closures: `Closure` (Phase 1) is a bare function index; `ClosureEnv` wraps a
+// function id + captured environment object in a heap closure object
+// (FLAG_CLOSURE, fields [fid, env]). `Call` binds this=undefined,
+// `CallMethod` binds this=receiver, `New` binds this=fresh object and applies
+// the constructor-return rule. Captured bindings are read/written with
+// GetEnv/SetEnv through the frame's environment object.
+//
+// M2 Core Built-ins (AGENTS.md §2.1): Function.prototype.call/apply, Reflect.apply
+// using shared guard recipes from vm_ic.rs (GuardCallable, GuardCallTarget).
+
+use crate::reference::interpreter::{ObjectRef, Value};
+use crate::vm::bytecode::BytecodeModule;
+use crate::vm::Instr;
+use crate::vm::helpers::{heap_get, heap_get_mut, prop_key, PropKey, FLAG_CLOSURE, FLAG_ARRAY};
+use crate::vm::interpreter::{Frame, Interpreter};
+use crate::vm::bytecode::Pc;
+
+// Cached lexical binding metadata. A shape's field names are immutable:
+// the (heap owner, shape id, exact name) triple identifies both its slot and
+// the compiler-owned const/function-name marker fields. This replaces the
+// full field-list scan on repeated SetMutableBinding operations. The small
+// direct-mapped cache never owns guest Values, GC handles, or raw pointers.
+struct EnvBindSlotEntry {
+    owner: u64,
+    shape_id: u32,
+    name: String,
+    slot: Option<usize>,
+    is_const: bool,
+    is_fnro: bool,
+}
+thread_local! {
+    static ENV_BIND_SLOTS: std::cell::RefCell<Vec<Option<EnvBindSlotEntry>>> =
+        std::cell::RefCell::new(std::iter::repeat_with(|| None).take(256).collect());
+}
+/// The generic lexical-TDZ message `env_lookup` raises for a slot holding the
+/// sentinel. Only its prefix is matched; the label varies per binding.
+const LEXICAL_TDZ_ERROR: &str = "ReferenceError: Cannot access '";
+/// ES 8.1.1.3.4: reading `this` in a derived constructor before `super()`
+/// completes. node's wording names both the access and the return.
+const THIS_TDZ_ERROR: &str = "ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
+#[inline]
+fn env_bind_meta(
+    heap: &crate::reference::interpreter::Heap,
+    shape: &crate::runtime::value::Shape,
+    name: &str,
+) -> Option<(usize, bool, bool)> {
+    let owner = heap.owner_id();
+    let bytes = name.as_bytes();
+    let bucket = ((owner as usize).wrapping_mul(0x9e3779b1)
+        ^ (shape.id as usize).wrapping_mul(0x85ebca6b)
+        ^ (name.len().wrapping_mul(0xc2b2ae35))
+        ^ (bytes.first().copied().unwrap_or(0) as usize).wrapping_mul(0x27d4eb2f)
+        ^ (bytes.last().copied().unwrap_or(0) as usize).wrapping_mul(0x165667b1)) & 255;
+    ENV_BIND_SLOTS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(hit) = &cache[bucket] {
+            if hit.owner == owner && hit.shape_id == shape.id && hit.name == name {
+                return hit.slot.map(|slot| (slot, hit.is_const, hit.is_fnro));
+            }
+        }
+        let mut slot = None;
+        let mut is_const = false;
+        let mut is_fnro = false;
+        for (i, f) in shape.field_names.iter().enumerate() {
+            if f == name {
+                slot = Some(i);
+            } else if f.strip_prefix("«const»") == Some(name) {
+                is_const = true;
+            } else if f.strip_prefix("«fnro»") == Some(name) {
+                is_fnro = true;
+            }
+        }
+        cache[bucket] = Some(EnvBindSlotEntry {
+            owner, shape_id: shape.id, name: name.to_owned(),
+            slot, is_const, is_fnro,
+        });
+        slot.map(|slot| (slot, is_const, is_fnro))
+    })
+}
+
+/// Decoder specialized for the strictness bit. Identical metadata validation
+/// to helpers::decode_fn_meta, but avoids allocating its unused display name
+/// on every guest function invocation.
+#[inline]
+fn guest_fn_is_strict(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("«meta:") else { return false; };
+    let Some((display_len, rest)) = rest.split_once(':') else { return false; };
+    let Ok(display_len) = display_len.parse::<usize>() else { return false; };
+    let Some(tail) = rest.get(display_len..).and_then(|r|r.strip_prefix(':')) else { return false; };
+    let Some((nums, rest)) = tail.split_once(';') else { return false; };
+    let (num, strict) = nums.split_once(':').unwrap_or((nums,"0"));
+    rest.starts_with('»') && num.parse::<u32>().is_ok() && strict == "1"
+}
+
+/// Outcome of a dynamic env-chain lookup (`get_env` / `get_env_strict`).
+pub enum EnvGet {
+    /// The name resolved to this value.
+    Value(Value),
+    /// A getter/setter on a `with`-object was invoked: a callee frame was
+    /// pushed and the op's `dst` is written when it returns (like `Call`).
+    Pushed,
+    /// No env in the chain and no builtin global carries the name.
+    NotFound,
+}
+
+/// Non-observable examination of a single lexical environment for an
+/// ordinary name read. Own data bindings can be returned immediately;
+/// with-wrappers retain their exact HasProperty/@@unscopables path.
+enum EnvChainProbe {
+    With(Value),
+    /// An own DATA slot on an eligible record: the value and the slot it was
+    /// read from.
+    Own(Value, usize),
+    /// The object was positively identified as an eligible environment record
+    /// and carries no own binding for the name. Every caller treats this
+    /// exactly like `Other`; the distinction lets the environment-read memo
+    /// prove that the record does not shadow an outer binding.
+    AbsentRecord,
+    Other,
+}
+
+// ---------------------------------------------------------------------------
+// Environment-read memo
+//
+// A `GetEnv` walks the `«outer»` chain and, on every hop, resolves the
+// record's shape, its compiler-private with marker and the requested own
+// slot. In a loop that walk repeats identically on every iteration and it
+// dominates outer/global binding reads. This memo caches the RESOLVED PATH —
+// never a value:
+//
+//   (heap owner, start record handle, exact name) -> [record handles+shape ids], slot
+//
+// A hit is served only after re-validating the path:
+//   * every handle is still in range and still carries the recorded shape id.
+//     Shapes are interned and immutable, so an unchanged shape proves the
+//     record's binding list (the absence of a `«with»` marker, the name ->
+//     slot mapping, and the absence of a shadowing binding in an intermediate
+//     record) is unchanged;
+//   * every intermediate record still links to the next record on the path
+//     through its own `«outer»` field;
+//   * the final record still has the recorded slot in range.
+// A miss, a stale entry or any failed check falls through to the canonical
+// walk, so the memo can never answer a lookup the walk would not. Entries
+// hold no guest Values and no raw pointers, so GC roots, moving compaction
+// and object lifetimes are unchanged.
+const ENV_MEMO_NAME_INLINE: usize = 23;
+const ENV_MEMO_BUCKETS: usize = 256;
+const ENV_MEMO_CHAIN: usize = 4;
+
+#[derive(Clone, Copy)]
+struct EnvReadEntry {
+    heap_id: u64,
+    /// `Heap::relocation_epoch` when the entry was built. A compaction
+    /// renumbers every handle, so the entry is dropped rather than trusted.
+    epoch: u64,
+    /// Handle of the record the lookup started from (the frame env head, or
+    /// the outer record a `with`-resume continued from).
+    head: usize,
+    name_len: u8,
+    chain_len: u8,
+    /// Slot of the resolved binding in the last record of the path.
+    slot: usize,
+    name: [u8; ENV_MEMO_NAME_INLINE],
+    /// Record handles from the start record to the resolving record.
+    objs: [usize; ENV_MEMO_CHAIN],
+    /// Immutable shape id of each record on the path.
+    shapes: [u32; ENV_MEMO_CHAIN],
+}
+
+thread_local! {
+    static ENV_READS: [std::cell::Cell<Option<EnvReadEntry>>; ENV_MEMO_BUCKETS] =
+        const { [const { std::cell::Cell::new(None) }; ENV_MEMO_BUCKETS] };
+}
+
+#[inline]
+fn env_read_bucket(heap_id: u64, head: usize, n: &[u8]) -> usize {
+    let first = n.first().copied().unwrap_or(0) as usize;
+    let last = n.last().copied().unwrap_or(0) as usize;
+    (head.wrapping_mul(0x9e37_79b1)
+        ^ (heap_id as usize).wrapping_mul(0xd6e8_feb9)
+        ^ first.wrapping_mul(0x85eb_ca6b)
+        ^ last.wrapping_mul(0xc2b2_ae35)
+        ^ n.len().wrapping_mul(0x27d4_eb2f))
+        & (ENV_MEMO_BUCKETS - 1)
+}
+
+/// Outcome of a dynamic env-chain write (`set_env`).
+pub enum EnvSet {
+    Done,
+    /// A setter on a `with`-object was invoked: a callee frame was pushed
+    /// (the op has no result register; the return path just advances).
+    Pushed,
+    /// An accessor that decides whether the `with`-object binds the name
+    /// (its `@@unscopables` map, the per-name flag, or a Proxy `has` trap)
+    /// is running: the write is parked and resumes through
+    /// `resume_with_unscopables` when that accessor returns.
+    PendingWith,
+}
+
+/// Outcome of consulting a `with`-object for a binding name (the `«with»`
+/// wrapper's HasBinding: HasProperty, then `@@unscopables`).
+pub(crate) enum WithBinding {
+    /// The name is bound and this is its value.
+    Bound(Value),
+    /// The name is present and `@@unscopables` allows it, but its value was
+    /// not read — the `«with-allows-binding»` builtin answers presence only
+    /// (its caller reads the value itself with a plain `GetProp`).
+    Allowed,
+    /// The with-object lacks the name, or `@@unscopables` blocks it: the env
+    /// walk continues outward.
+    Blocked,
+    /// An accessor was invoked to decide: a callee frame was pushed and the
+    /// check resumes through `resume_with_unscopables` when it returns.
+    Pushed,
+}
+
+/// Outcome of the raw HasProperty step of a with-environment's HasBinding.
+/// A Proxy with-object answers through its `has` trap, which is a guest
+/// call — so the answer can be deferred (`Pushed`).
+enum HasStep {
+    Yes,
+    No,
+    Pushed,
+}
+
+/// Which step of a `with`-environment's binding consultation is currently
+/// running as a guest call. Every step can invoke guest code — a Proxy
+/// trap, or an accessor — so the consultation parks and resumes at whichever
+/// step produced the value being settled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WithStage {
+    /// HasProperty on the with-object (a Proxy `has` trap).
+    Has,
+    /// Reading the with-object's `@@unscopables` map.
+    Unscopables,
+    /// Reading the per-name flag inside that map.
+    Flag,
+    /// Reading the binding's value (GetBindingValue step 4).
+    Value,
+    /// Storing the binding (SetMutableBinding step 4).
+    Write,
+}
+
+/// Walk context of a pending `with` binding consultation. Carried on
+/// `Interpreter::pending_with_unscopables` while a guest call that the
+/// consultation needs runs, so the consultation can be completed when that
+/// call returns.
+#[derive(Clone)]
+pub(crate) struct WithUnscopablesPending {
+    /// The with-object being consulted.
+    pub with_val: Value,
+    /// The binding name being resolved.
+    pub name: Value,
+    /// The env object the walk continues from when the name is blocked.
+    pub outer: Option<Value>,
+    /// The step whose guest call is running.
+    pub stage: WithStage,
+}
+
+/// What a settled step of a `with` consultation still has to do.
+enum WithSettle {
+    /// The parked site is complete. A read produced the value in `0`; a
+    /// write, or a presence-only answer, produced none.
+    Done(Option<Value>),
+    /// The with-object does not bind the name: the env walk continues
+    /// outward from the wrapper's `«outer»`.
+    Blocked,
+    /// Another guest call was pushed; the site stays parked.
+    Pushed,
+}
+
+/// A property read that may need a guest call (a Proxy `get` trap, or an
+/// accessor) before it has a value.
+enum PropStep {
+    Value(Value),
+    Pushed,
+}
+
+/// A property store that may need a guest call (a Proxy `set` trap, or a
+/// setter) before it is complete.
+enum SetStep {
+    Done,
+    Pushed,
+}
+
+/// Per-function call-path flags, cached on the interpreter.
+///
+/// `prepare_call_full` parses the strictness bit out of the function name's
+/// `«meta:…;»` marker and `try_inline_numeric_leaf` / the generator check
+/// scan the name for markers — on EVERY call. Both are pure functions of
+/// the (module arena, function id) pair, so they are computed once.
+#[derive(Clone, Copy)]
+pub struct CallFlags {
+    /// The callee is strict: a primitive `this` is not boxed.
+    pub strict: bool,
+    /// The callee is a generator: a plain call parks before any body code.
+    pub is_gen: bool,
+    /// The callee is async: never inlined as a numeric leaf.
+    pub is_async: bool,
+    /// The verified numeric-leaf shape of the body, when it has one. Pure
+    /// function of the immutable bytecode, so a call that is NOT a leaf pays
+    /// one cache read instead of re-matching the whole body.
+    pub leaf: Option<NumericLeaf>,
+}
+
+/// A verified three-op numeric leaf — `Const(k)`, one numeric binop, `Ret` —
+/// that the VM fuses into its `Call` instruction instead of pushing a frame.
+#[derive(Clone, Copy, Debug)]
+pub struct NumericLeaf {
+    /// The numeric operator of the fused binop.
+    pub op: crate::vm::helpers::NumOp,
+    /// The constant operand, reconstructed exactly as `Constant::to_value`
+    /// builds it: an in-range `Int` stays `Value::Int`, anything else widens
+    /// to `Value::Float`.
+    pub kint: i64,
+    pub kfloat: f64,
+    pub is_float: bool,
+    /// True when the constant is the LEFT operand of the binop.
+    pub const_left: bool,
+}
+
+/// The fused numeric-leaf shape of `f`, if its body is exactly
+/// `Const(k); <numeric binop>; Ret` with one Alloc marker. This is every
+/// body-shape guard `Interpreter::try_inline_numeric_leaf` applies; that
+/// function keeps the dynamic preconditions (GC clear, depth, primitive
+/// argument, no parked continuation) and re-checks nothing static.
+fn numeric_leaf_of(
+    f: &crate::vm::bytecode::BytecodeFunction,
+    is_gen: bool,
+    is_async: bool,
+) -> Option<NumericLeaf> {
+    if f.register_count > 8
+        || f.param_count != 1
+        || !f.handlers.is_empty()
+        || !(1..=2).contains(&f.blocks.len())
+        || is_gen
+        || is_async
+    {
+        return None;
+    }
+    let [Instr::Const { dst: kdst, k }, instr, Instr::Ret { val }] = f.blocks[0].instrs.as_slice()
+    else {
+        return None;
+    };
+    if *kdst == 0 {
+        return None;
+    }
+    if f.blocks.len() == 2
+        && !matches!(
+            f.blocks[1].instrs.as_slice(),
+            [Instr::Undef { .. }, Instr::Ret { .. }]
+        )
+    {
+        return None;
+    }
+    let (dst, a, b, op) = match instr {
+        Instr::Add { dst, a, b } => (*dst, *a, *b, crate::vm::helpers::NumOp::Add),
+        Instr::Sub { dst, a, b } => (*dst, *a, *b, crate::vm::helpers::NumOp::Sub),
+        Instr::Mul { dst, a, b } => (*dst, *a, *b, crate::vm::helpers::NumOp::Mul),
+        Instr::Div { dst, a, b } => (*dst, *a, *b, crate::vm::helpers::NumOp::Div),
+        Instr::Mod { dst, a, b } => (*dst, *a, *b, crate::vm::helpers::NumOp::Mod),
+        _ => return None,
+    };
+    if *val != dst || !((a == 0 && b == *kdst) || (a == *kdst && b == 0)) {
+        return None;
+    }
+    if f.markers.len() != 1
+        || !matches!(
+            f.markers[0].kind,
+            crate::vm::bytecode::MarkerKind::Alloc
+        )
+        || f.markers[0].pc != Pc::new(0, 1)
+    {
+        return None;
+    }
+    let (kint, kfloat, is_float) = match f.constants.get(*k as usize)? {
+        crate::vm::bytecode::Constant::Int(i) => {
+            if *i >= i32::MIN as i64 && *i <= i32::MAX as i64 {
+                (*i, 0.0, false)
+            } else {
+                (0, *i as f64, true)
+            }
+        }
+        crate::vm::bytecode::Constant::Float(x) => (0, *x, true),
+        _ => return None,
+    };
+    Some(NumericLeaf {
+        op,
+        kint,
+        kfloat,
+        is_float,
+        const_left: a == *kdst,
+    })
+}
+
+impl Interpreter {
+    /// Cached call flags for `fid`, computed on first use.
+    pub(crate) fn call_flags_for(&mut self, fid: usize) -> CallFlags {
+        let mod_id = self
+            .module
+            .as_ref()
+            .map(|m| std::rc::Rc::as_ptr(m) as usize)
+            .unwrap_or(0);
+        if self.call_flags_mod != mod_id {
+            self.call_flags.clear();
+            self.call_flags_mod = mod_id;
+        }
+        if self.call_flags.len() <= fid {
+            self.call_flags.resize(fid + 1, None);
+        }
+        if let Some(f) = self.call_flags[fid] {
+            return f;
+        }
+        let name = self
+            .module
+            .as_ref()
+            .and_then(|m| m.functions.get(fid))
+            .map(|f| f.name.as_str())
+            .unwrap_or("");
+        let (is_gen, is_async) = (
+            crate::vm::ops_async::is_generator_name(name),
+            crate::vm::ops_async::is_async_name(name),
+        );
+        let leaf = match self.module.as_ref().and_then(|m| m.functions.get(fid)) {
+            Some(func) => numeric_leaf_of(func, is_gen, is_async),
+            None => None,
+        };
+        let flags = CallFlags {
+            strict: guest_fn_is_strict(name),
+            is_gen,
+            is_async,
+            leaf,
+        };
+        self.call_flags[fid] = Some(flags);
+        flags
+    }
+}
+
+/// Per-function closure construction data, cached on the interpreter.
+///
+/// Every field is a pure function of the bytecode function's name marker
+/// (`«meta:…;»`), which is immutable for a given (module arena, function
+/// id) pair. Caching it removes, from every closure creation, the repeated
+/// name-marker parsing, the display-name `String` clone and the realm
+/// scan. Object references are never cached (compaction may move them).
+#[derive(Clone)]
+pub struct ClosureMeta {
+    /// `name` property value (`""` for an anonymous function expression).
+    pub disp: String,
+    /// `length` property value.
+    pub len: i32,
+    /// Strict functions install `caller`/`callee` poison accessors.
+    pub strict: bool,
+    /// The `«noproto»` marker: no `prototype` property (arrows, methods).
+    pub no_proto_marker: bool,
+    /// Generator marker.
+    pub is_gen: bool,
+    /// Async marker.
+    pub is_async: bool,
+    /// Shape of a closure object carrying `fid`, `env`, `name`, `length`.
+    /// Learned on the first creation; `None` until then.
+    pub shape4: Option<u32>,
+}
+
+impl Interpreter {
+    /// Cached closure metadata for `fid`, computed on first use.
+    pub(crate) fn closure_meta_for(&mut self, fid: u32) -> ClosureMeta {
+        // The arena identity guards the cache: `run`/`run_next_verified`
+        // may install a different module, and function ids are only
+        // meaningful within the arena they were lowered for.
+        let mod_id = self
+            .module
+            .as_ref()
+            .map(|m| std::rc::Rc::as_ptr(m) as usize)
+            .unwrap_or(0);
+        if self.closure_meta_mod != mod_id {
+            self.closure_meta.clear();
+            self.closure_meta_mod = mod_id;
+        }
+        let idx = fid as usize;
+        if self.closure_meta.len() <= idx {
+            self.closure_meta.resize(idx + 1, None);
+        }
+        if let Some(m) = &self.closure_meta[idx] {
+            return m.clone();
+        }
+        let fname = self
+            .module
+            .as_ref()
+            .and_then(|m| m.functions.get(idx))
+            .map(|f| f.name.clone())
+            .unwrap_or_default();
+        let (disp, len, strict) = match self.module.as_ref().and_then(|m| m.functions.get(idx)) {
+            Some(f) => match crate::vm::helpers::decode_fn_meta(&f.name) {
+                Some((d, l, s, _)) => (d, l, s),
+                None => (
+                    crate::vm::helpers::display_fn_name(&f.name).to_string(),
+                    f.param_count,
+                    false,
+                ),
+            },
+            None => (String::new(), 0, false),
+        };
+        let meta = ClosureMeta {
+            disp,
+            len: len as i32,
+            strict,
+            no_proto_marker: crate::vm::helpers::has_no_proto_marker(&fname),
+            is_gen: crate::vm::helpers::has_gen_marker(&fname),
+            is_async: crate::vm::helpers::has_async_marker(&fname),
+            shape4: None,
+        };
+        self.closure_meta[idx] = Some(meta.clone());
+        meta
+}
+}
+
+impl Interpreter {
+    /// Create the canonical Arguments exotic, with an optional parameter map.
+    pub(crate) fn vm_make_arguments(&mut self, params: Option<&[String]>) -> Result<Value, String> {
+        let f = self.frames.last().ok_or("missing arguments frame")?;
+        let args = f.args.clone();
+        let callee = f.self_closure.clone().unwrap_or(Value::Undefined);
+        let map = if let Some(params) = params {
+            let Some(Value::Object(env)) = f.env.as_ref() else { return Err("missing mapped parameter environment".into()); };
+            let env = *env;
+            let names = crate::runtime::object::mapped_argument_names(params.iter().map(String::as_str).enumerate(), args.len());
+            for name in names.values() {
+                if !self.env_owns_slot(env, &Value::String(name.clone().into())) { return Err("missing mapped parameter binding".into()); }
+            }
+            Some(crate::runtime::value::MappedArguments { env, names })
+        } else { None };
+        let mut keys: Vec<String> = (0..args.len()).map(|i| i.to_string()).collect();
+        let mut fields = args;
+        let argc = fields.len();
+        keys.push("length".into()); fields.push(crate::vm::helpers::int_or_float(argc as i64));
+        if map.is_some() {
+            keys.push("callee".into()); fields.push(callee);
+        } else {
+            let thrower = Value::BuiltinMethod { receiver: Box::new(Value::Null), method: "ThrowTypeError".into() };
+            keys.push("«get»callee".into()); fields.push(thrower.clone());
+            keys.push("«set»callee".into()); fields.push(thrower);
+        }
+        let iter = format!("@@symbol:{}", crate::vm::ops_iter::SYMBOL_ITERATOR);
+        keys.push(iter.clone()); fields.push(Value::BuiltinMethod { receiver: Box::new(Value::Null), method: "ArrayProto.values".into() });
+        let shape = self.heap.create_shape("Arguments".into(), keys, vec![crate::vm::helpers::dynamic_field_type(); fields.len()], 0, crate::vm::helpers::object_elem_kind());
+        let o = self.heap.allocate_fields(shape, fields);
+        let parent = self.object_prototype();
+        crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap, o)?, Some(parent));
+        for k in ["length".to_string(), iter] { self.property_attrs.insert((o.0, k), (true, false, true)); }
+        self.property_attrs.insert((o.0, "callee".into()), if map.is_some() {(true,false,true)} else {(false,false,false)});
+        if let Some(map) = map { self.heap.set_arguments_map(o, map); }
+        Ok(Value::Object(o))
+    }
+
+    /// The shared closure-object shape (fields ["fid", "env"]).
+    pub fn closure_shape(&mut self) -> u32 {
+        if let Some(id) = self.closure_shape_id {
+            return id;
+        }
+        let id = self.heap.create_shape(
+            "Closure".into(),
+            vec!["fid".into(), "env".into()],
+            vec![crate::vm::helpers::dynamic_field_type(); 2],
+            FLAG_CLOSURE,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        self.closure_shape_id = Some(id);
+        id
+    }
+
+    /// The %ThrowTypeError% function object: the intrinsic poison pill the
+    /// restricted function properties (`caller`/`callee` of a strict
+    /// function, and of a strict function's unmapped `arguments`) install
+    /// as both getter and setter. Calling it — or merely reading the
+    /// property — is a TypeError (ES RestrictedFunctionProperties).
+    pub fn throw_type_error_fn(&mut self) -> Value {
+        if let Some(v) = self.throw_type_error.clone() {
+            return v;
+        }
+        let v = Value::BuiltinMethod {
+            receiver: Box::new(Value::Null),
+            method: "ThrowTypeError".into(),
+        };
+        self.throw_type_error = Some(v.clone());
+        v
+    }
+
+    /// Does the %ThrowTypeError% poison pill apply to `recv`?
+    ///
+    /// ES RestrictedFunctionProperties installs the pill as the get/set of
+    /// `caller`/`callee` on strict function objects, on a strict function's
+    /// unmapped `arguments`, and on %Function.prototype% itself. An ordinary
+    /// SLOPPY function has no such own property, and reading `.caller`
+    /// through the inherited %Function.prototype% accessor keeps the legacy
+    /// answer (`undefined` — "extension not supported", which is what
+    /// test262's language/arguments-object/10.6-13-a-* accept) instead of
+    /// throwing. Everything else throws.
+    pub fn restricted_property_applies(&self, recv: &Value) -> bool {
+        let Value::Object(o) = recv else { return true };
+        let shape_name = crate::vm::helpers::shape_name_of(&self.heap, *o)
+            .unwrap_or_default();
+        if shape_name == "FunctionPrototype" || shape_name == "Arguments" {
+            return true;
+        }
+        // A closure carries its function id in the own `fid` field. The
+        // object HEADER's flags are not maintained across shape
+        // transitions, so read the brand off the shape (`obj_flags`).
+        let is_closure = crate::vm::helpers::obj_flags(&self.heap, *o)
+            .map(|f| f & crate::vm::helpers::FLAG_CLOSURE != 0)
+            .unwrap_or(false);
+        if !is_closure {
+            return true;
+        }
+        let Ok(h) = crate::vm::helpers::heap_get(&self.heap, *o) else { return true };
+        let fid = match h.fields.first() {
+            Some(Value::Int(i)) => *i as u32,
+            Some(Value::Float(f)) => *f as u32,
+            _ => return true,
+        };
+        self.module
+            .as_ref()
+            .and_then(|m| m.functions.get(fid as usize))
+            .and_then(|f| crate::vm::helpers::decode_fn_meta(&f.name))
+            .map(|(_, _, strict, _)| strict)
+            .unwrap_or(true)
+    }
+
+    /// Spec IsConstructor for a VM function, including bound functions and
+    /// Proxy wrappers. A generator owns an observable `.prototype` property
+    /// but is NOT constructible; the old shape-only probe incorrectly
+    /// treated its field as a [[Construct]] internal method.
+    ///
+    /// This is only called on `new`/Reflect.construct, not on calls or hot
+    /// property access. It reads immutable bytecode function kind metadata
+    /// without invoking getters, callbacks, or the AST interpreter.
+    pub(crate) fn vm_is_constructor_exact(&self, value:&Value)->bool {
+        use crate::vm::helpers::{has_bound_function_fields,heap_get,is_closure};
+        let mut current=value.clone();
+        for _ in 0..64 {
+            if let Value::Object(o)=&current {
+                // Proxy [[Construct]] is fixed by the target's constructor
+                // capability; consulting the target directly does not call
+                // guest traps. A revoked proxy rejects construction.
+                if self.vm_is_proxy(&current) {
+                    let Ok(h)=heap_get(&self.heap,*o) else{return false};
+                    if !self.reflect_object(h.fields.get(1).unwrap_or(&Value::Null)){
+                        return false;
+                    }
+                    current=h.fields.first().cloned().unwrap_or(Value::Null);
+                    continue;
+                }
+                if has_bound_function_fields(&self.heap,*o) {
+                    let Ok(h)=heap_get(&self.heap,*o) else{return false};
+                    current=h.fields.first().cloned().unwrap_or(Value::Null);
+                    continue;
+                }
+                if is_closure(&self.heap,*o) {
+                    if !crate::vm::ops_classes::is_constructible_value(&self.heap,&current){
+                        return false;
+                    }
+                    let Ok(h)=heap_get(&self.heap,*o) else{return false};
+                    let fid=match h.fields.first(){
+                        Some(Value::Int(i)) if *i>=0=>*i as usize,
+                        Some(Value::Float(f)) if f.is_finite()&&*f>=0.0&&f.fract()==0.0=>*f as usize,
+                        _=>return false,
+                    };
+                    return self.module.as_ref().and_then(|m|m.functions.get(fid))
+                        .is_some_and(|f|!crate::vm::ops_async::is_generator_name(&f.name)
+                            && !crate::vm::ops_async::is_async_name(&f.name));
+                }
+            }
+            if let Value::Closure{func,..}=&current {
+                return self.module.as_ref().and_then(|m|m.functions.get(*func))
+                    .is_some_and(|f|!crate::vm::ops_async::is_generator_name(&f.name)
+                        && !crate::vm::ops_async::is_async_name(&f.name));
+            }
+            return crate::vm::ops_classes::is_constructible_value(&self.heap,&current);
+        }
+        false
+    }
+
+    /// (must be an object). Alloc: yes.
+    /// `closure_env rd, fid, renv`: build a closure object capturing `env`
+    /// (must be an object). Alloc: yes.
+    pub fn vm_closure_env(&mut self, fid: u32, env: Value) -> Result<Value, String> {
+        if !matches!(env, Value::Object(_)) {
+            return Err(format!("closure_env: env must be an object, got {env:?}"));
+        }
+        let meta = self.closure_meta_for(fid);
+        // Fast path: once the fully-shaped object is known, allocate it
+        // directly and fill every field, skipping the two shape
+        // transitions and generic property writes `name`/`length` would
+        // otherwise cost on EVERY closure creation.
+        let shape4 = meta.shape4;
+        let obj = match shape4 {
+            Some(s) => self.heap.allocate(s, 4),
+            None => {
+                let s = self.closure_shape();
+                self.heap.allocate(s, 2)
+            }
+        };
+        {
+            let h = heap_get_mut(&mut self.heap, obj)?;
+            h.fields[0] = if fid <= i32::MAX as u32 {
+                Value::Int(fid as i32)
+            } else {
+                Value::Float(fid as f64)
+            };
+            h.fields[1] = env;
+            if shape4.is_some() {
+                h.fields[2] = Value::String(meta.disp.clone().into());
+                h.fields[3] = Value::Int(meta.len);
+            }
+        }
+        // [[Realm]] is determined at bytecode function creation, not call site.
+        let function_home=self.vm_function_home_realm(fid);
+        let proto=if function_home==0 {self.builtin_proto_for("Function")}
+            else {self.vm_realm_prototype(function_home,"Function")?};
+        crate::vm::helpers::set_proto_link(crate::vm::helpers::heap_get_mut(&mut self.heap, obj)?, Some(proto));
+        // ECMAScript: an ordinary function gets a `prototype` property at
+        // creation — a fresh object whose `constructor` points back — so
+        // `F.prototype.x = …` and `new F()` (instance proto = F.prototype)
+        // work. Arrow functions and method definitions (name marker
+        // «noproto») do not get one.
+        // ES FunctionInitialize / MakeConstructor: an ASYNC function is not
+        // constructible and gets NO `prototype` property at all, while a
+        // generator (and an async generator) does get one — but its
+        // `prototype` object carries no own `constructor` (the generator
+        // prototype is created by OrdinaryObjectCreate(%Generator%),
+        // %AsyncGenerator%), so `Object.getOwnPropertyNames(g.prototype)`
+        // is empty (node).
+        let is_gen = meta.is_gen;
+        let is_async = meta.is_async;
+        let no_proto = (meta.no_proto_marker && !is_gen) || (is_async && !is_gen);
+        if is_async && !is_gen {
+            // ES AsyncFunctionStart: every async function has
+            // [[Prototype]] = %AsyncFunction.prototype%, not the ordinary
+            // Function prototype. This is observable through nested proxies
+            // and inherited Symbol.toStringTag/constructor properties.
+            let parent=self.builtin_proto_for("AsyncFunction");
+            crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap,obj)?,Some(parent));
+        }
+        if is_gen {
+            if is_async {
+                let parent=self.builtin_proto_for("AsyncGeneratorFunction");
+                crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap,obj)?,Some(parent));
+            } else {
+                // ES 25.2.1.1: a generator function object's [[Prototype]] is
+                // %GeneratorFunction.prototype%, so
+                // `Object.getPrototypeOf(function*(){}).constructor` is the
+                // GeneratorFunction constructor (node), not Function.
+                let parent=self.builtin_proto_for("GeneratorFunction");
+                crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap,obj)?,Some(parent));
+            }
+        }
+        // Function `name` / `length` properties (ECMAScript
+        // FunctionInitialize): the lowerer encodes them in the function
+        // name's «meta:…;» marker; fall back to the stripped name and the
+        // raw parameter count when no marker is present.
+        // An anonymous function expression has NO name of its own, and
+        // NamedEvaluation only applies to an identifier target (`var f = …`,
+        // `f = …`) — never to a member target (`o.fn = function(){}`), whose
+        // `name` is the empty string (node). The lowerer's `«anon»`
+        // placeholder must never reach the property.
+        let disp = if meta.disp == "«anon»" { String::new() } else { meta.disp };
+        if shape4.is_none() {
+            let name_v = Value::String(disp.into());
+            self.set_prop_object(obj, &PropKey::Name("name".to_string()), name_v)?;
+            let len_v = Value::Int(meta.len);
+            self.set_prop_object(obj, &PropKey::Name("length".to_string()), len_v)?;
+            // Learn the fully-shaped object for every later creation of
+            // this same function.
+            let learned = heap_get(&self.heap, obj)?.shape_id;
+            if let Some(slot) = self.closure_meta.get_mut(fid as usize).and_then(|e| e.as_mut()) {
+                slot.shape4 = Some(learned);
+            }
+        }
+        // FunctionInitialize: `name`/`length` are non-writable,
+        // non-enumerable, configurable (verifyProperty checks all three).
+        self.property_attrs.insert((obj.0, "name".to_string()), (false, false, true));
+        self.property_attrs
+            .insert((obj.0, "length".to_string()), (false, false, true));
+        // Strict and non-ordinary function objects inherit restricted
+        // caller/arguments accessors from %Function.prototype%. Never
+        // install own poison properties on function instances.
+        if !no_proto {
+            let proto = self.vm_new_object()?;
+            if let Value::Object(p) = proto {
+                if function_home!=0 {
+                    let parent=self.vm_realm_prototype(function_home,"Object")?;
+                    crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap,p)?,Some(parent));
+                }
+                // `prototype.constructor` is non-enumerable (ES
+                // FunctionInitialize → DefinePropertyOrThrow with
+                // {writable: true, enumerable: false, configurable: true}),
+                // so it carries the `«m»` marker. A generator's prototype
+                // object has NO own `constructor` (MakeConstructor is not
+                // applied to generators).
+                if is_gen && is_async {
+                    let parent=self.builtin_proto_for("AsyncGenerator");
+                    crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap,p)?,Some(parent));
+                }
+                if is_gen && !is_async {
+                    // ES 25.2.3.1: a generator function's `prototype` object
+                    // inherits from %Generator.prototype%.
+                    let parent=self.builtin_proto_for("Generator");
+                    crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap,p)?,Some(parent));
+                }
+                if !is_gen {
+                    self.set_prop_object(
+                        p,
+                        &PropKey::Name("«m»constructor".to_string()),
+                        Value::Object(obj),
+                    )?;
+                    self.property_attrs.insert((p.0,"constructor".into()),(true,false,true));
+                }
+            }
+            self.set_prop_object(
+                obj,
+                &PropKey::Name("prototype".to_string()),
+                proto,
+            )?;
+            // MakeConstructor / GeneratorFunctionCreate install a real,
+            // writable, non-enumerable, non-configurable prototype.
+            self.property_attrs.insert((obj.0, "prototype".into()), (true,false,false));
+        }
+        Ok(Value::Object(obj))
+    }
+
+    /// `get_this rd`: the current frame's `this` binding. In the bottom
+    /// (`<main>`) frame, `this` is the global environment object (globalThis).
+    ///
+    /// ES 8.1.1.3.4 `GetThisBinding`: a DERIVED constructor's `this` binding is
+    /// uninitialised until `super()` completes, and reading it before then is a
+    /// ReferenceError. A base constructor's binding is created at entry
+    /// (`OrdinaryCreateFromConstructor`), so it is always readable. The frame
+    /// records the derived-ness in `ctor_class` (the class object's `«super»`
+    /// slot is `undefined` exactly when there is no heritage clause) and the
+    /// initialisation state in `super_initialized`, so both halves of the rule
+    /// are already available here without a new frame field.
+    ///
+    /// Two reads of the receiver are part of the VM's own prologue rather than
+    /// a guest `GetThisBinding`, and must keep working: the lexical-receiver
+    /// seeding read that copies `this` into the function environment's `«this»`
+    /// slot (which a nested arrow later reads through the environment chain).
+    /// It is recognised from the bytecode shape (see
+    /// `this_read_seeds_lexical_slot`). The seeding read hands out the TDZ
+    /// sentinel instead of the receiver, so an arrow that runs before
+    /// `super()` raises the same ReferenceError through the ordinary
+    /// lexical-TDZ path, and an arrow that runs after it reads the bound
+    /// receiver (`mark_super_initialized` / `pop_return` overwrite the same
+    /// slot).
+    ///
+    /// Instance field initialisers need NO exemption: the lowerer emits them at
+    /// the `super()` call site (ES 2022 InitializeInstanceElements), so a
+    /// derived constructor's `super_initialized` is already true when they
+    /// read the receiver. EVERY read between function entry and `super()` is
+    /// therefore a guest access and throws — the plain read `var t = this`,
+    /// the dot write `this.x = 1`, the computed write `this[k()] = 1`, the
+    /// compound forms `this.x += 1` / `this.x++` / `this.x ||= 1`, the private
+    /// write `this.#p = 1`, a computed class key, a parameter default, a
+    /// nested arrow's or direct eval's `this` alike.
+    pub fn vm_get_this(&self) -> Result<Value, String> {
+        let f = self.frames.last().ok_or("empty frame stack")?;
+        if self.frames.len() == 1 && self.active_promise_job.is_none() && f.self_closure.is_none() {
+            let module_body = self.module.as_ref().and_then(|m| m.functions.get(f.func as usize))
+                .is_some_and(|bf| crate::vm::helpers::display_fn_name(&bf.name) == "«module-body»");
+            if !module_body {
+                if let Some(g) = self.vm_global_for_realm(self.vm_current_guest_realm()) { return Ok(g); }
+            }
+        }
+        if self.derived_ctor_this_is_pending(f) {
+            // The VM's own prologue performs exactly ONE receiver read before
+            // `super()`: the lexical `«this»` seeding read at function entry
+            // (see `this_read_seeds_lexical_slot`). It hands out the TDZ
+            // sentinel, so an arrow reading the slot before `super()` throws,
+            // and the same arrow reading it after `super()` sees the bound
+            // receiver. Everything else is a guest `GetThisBinding` (ES
+            // 8.1.1.3.4) and throws.
+            if !self.this_read_seeds_lexical_slot(f) {
+                return Err(THIS_TDZ_ERROR.to_string());
+            }
+            return Ok(Value::TdzSentinel);
+        }
+        Ok(f.this_val.clone())
+    }
+
+    /// Is `f` a derived constructor whose `super()` has not completed yet?
+    /// Exactly the state in which `this` is uninitialised.
+    fn derived_ctor_this_is_pending(&self, f: &Frame) -> bool {
+        if f.super_initialized {
+            return false;
+        }
+        // Only constructor frames carry a class link; every other frame
+        // (plain function, method, arrow, eval body) owns no `this` TDZ.
+        let Some(Value::Object(co)) = f.ctor_class.as_ref() else {
+            return false;
+        };
+        // `vm_new_class` stores the superclass in the class object's `«super»`
+        // slot; `undefined` means "no heritage clause" (a base constructor).
+        // A heap miss is treated as base: refusing to read `this` on evidence
+        // we cannot confirm would be a false throw.
+        matches!(
+            heap_get(&self.heap, *co).ok().and_then(|h| h.fields.get(2).cloned()),
+            Some(sv) if !matches!(sv, Value::Undefined | Value::Null)
+        )
+    }
+
+    /// Is the `GetThis` currently executing the constructor prologue's
+    /// lexical-receiver seeding read?
+    ///
+    /// The VM's own prologue copies the frame receiver into the function
+    /// environment's `«this»` slot once, at function entry: a nested arrow has
+    /// no `this` binding of its own (ES 8.3.3/8.3.4), so it reads the lexical
+    /// receiver through the environment chain (`GetEnv «this»`, the arrow's
+    /// `super()` receiver, and direct eval inside an arrow all resolve that
+    /// slot). The read is recognised exactly, from the instruction at the
+    /// frame's PC:
+    ///
+    /// * a `GetThis`, immediately followed by
+    /// * a `SetProp` that stores that read's destination
+    /// * into the frame's CURRENT environment object (the `PushEnv` that
+    ///   installed it is the instruction right in front of this pair)
+    /// * under the key `«this»` — a name no guest source can write, so a body
+    ///   statement can never pose as the read.
+    ///
+    /// Everything else a derived constructor executes between entry and
+    /// `super()` is a guest receiver access and throws (see `vm_get_this`).
+    /// Notably NO store-through scan is involved: an instance field
+    /// initialiser's receiver read also lowers to `GetThis` followed by a
+    /// `SetProp` through that same register, byte-for-byte the shape of a body
+    /// `this.x += 1` / `this.x++` / `this.x ||= 1` / `this.#p = 1` — which is
+    /// why a store-through test could never tell them apart. It does not need
+    /// to: the lowerer emits initialisers at the `super()` call site, so a
+    /// field-initialiser read never runs while `super_initialized` is false.
+    fn this_read_seeds_lexical_slot(&self, f: &Frame) -> bool {
+        let Some(module) = self.module.as_ref() else {
+            return false;
+        };
+        let Some(bf) = module.functions.get(f.func as usize) else {
+            return false;
+        };
+        let Some(instrs) = bf.blocks.get(f.pc.block as usize).map(|b| &b.instrs) else {
+            return false;
+        };
+        let Some(Instr::GetThis { dst }) = instrs.get(f.pc.offset as usize) else {
+            return false;
+        };
+        // The prologue emits the seeding `SetProp` directly behind its
+        // `GetThis`, in the same (entry) block.
+        let Some(Instr::SetProp { obj, key, val, .. }) =
+            instrs.get(f.pc.offset as usize + 1)
+        else {
+            return false;
+        };
+        val == dst
+            && matches!(f.regs.get(*key as usize), Some(Value::String(s)) if s == "«this»")
+            // The store lands on the function environment the prologue just
+            // installed, never on an ordinary guest object: a computed-key
+            // write into an object that merely holds the string key is not
+            // the seeding read.
+            && matches!(
+                (f.env.as_ref(), f.regs.get(*obj as usize)),
+                (Some(Value::Object(env)), Some(Value::Object(reg))) if *reg == *env
+            )
+    }
+
+    /// `get_self_closure rd`: the closure value the current frame was called
+    /// through (for named function self-reference), or undefined in `<main>`.
+    pub fn vm_get_self_closure(&self) -> Result<Value, String> {
+        let f = self.frames.last().ok_or("empty frame stack")?;
+        Ok(f.self_closure.clone().unwrap_or(Value::Undefined))
+    }
+    /// If `o` is a `with`-environment wrapper (created by `push_with_env`),
+    /// return the with-object stored in its `«with»` slot.
+    fn with_slot(&self, o: ObjectRef) -> Result<Option<Value>, String> {
+        let h = heap_get(&self.heap, o)?;
+        let shape = self.heap.get_shape(h.shape_id);
+        if let Some(s) = shape {
+            // Most lexical environments do not have a with slot. The
+            // existing heap/shape/key-guarded cache remembers that *own*
+            // absence without skipping any outer-env or Proxy semantics.
+            // Lowerer-created with wrappers always place this marker at
+            // index zero. Avoid a TLS cache probe on that overwhelmingly
+            // common valid wrapper shape. Retain the guarded general search
+            // for unusual layouts and internally added markers.
+            let idx = if s.field_names.first().is_some_and(|f| f == "«with»") {
+                Some(0)
+            } else {
+                crate::vm::ops_objects::cached_own_field_slot(&self.heap, s, "«with»")
+            };
+            if let Some(idx) = idx {
+                return Ok(h.fields.get(idx).cloned());
+            }
+        }
+        Ok(None)
+    }
+
+    /// The `«outer»` link of an env object (None when absent/not an object).
+    fn outer_of(&self, o: ObjectRef) -> Result<Option<Value>, String> {
+        // The shape and the field belong to the same immutable heap snapshot.
+        // Reuse the validated object instead of resolving its handle a second
+        // time on every lexical-environment chain hop.
+        let h = heap_get(&self.heap, o)?;
+        let outer = self
+            .heap
+            .get_shape(h.shape_id)
+            .and_then(|s| {
+                // Ordinary lexical records store their immutable parent at
+                // field zero. Still support with/global and unusual shapes
+                // through the same full-key guarded fallback.
+                if s.field_names.first().is_some_and(|f| f == "«outer»") {
+                    Some(0)
+                } else {
+                    crate::vm::ops_objects::cached_own_field_slot(&self.heap, s, "«outer»")
+                }
+            })
+            .and_then(|idx| h.fields.get(idx))
+            .map(crate::vm::ops_objects::clone_value);
+        Ok(match outer {
+            Some(Value::Object(_)) => outer,
+            _ => None,
+        })
+    }
+
+    /// HasProperty semantics for a `with`-object, which may be a primitive
+    /// (string wrapper: "length" and indices; other primitives: nothing).
+    /// WITHOUT the `@@unscopables` consultation — the raw ES HasProperty
+    /// step of a with-environment's HasBinding.
+    fn with_has_own_prop(&mut self, with_val: &Value, name: &Value) -> Result<bool, String> {
+        match with_val {
+            Value::Object(_) => self.vm_has_prop(with_val.clone(), name.clone()),
+            Value::String(s) => {
+                let n = s.encode_utf16().count();
+                Ok(match prop_key(name)? {
+                    PropKey::Name(k) if k == "length" => true,
+                    PropKey::Index(i) if i >= 0 && (i as usize) < n => true,
+                    _ => false,
+                })
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// HasProperty + `@@unscopables` for a `with`-object. Used by the
+    /// non-resumable callers (`vm_set_env`, `vm_dyn_delete`, and the
+    /// module-less `GetEnv` walk): an accessor for `@@unscopables` is a
+    /// clean refusal there, never an unsound guess.
+    fn with_has_prop(&mut self, with_val: &Value, name: &Value) -> Result<bool, String> {
+        match with_val {
+            Value::Object(_) => {
+                if !self.with_has_own_prop(with_val, name)? {
+                    return Ok(false);
+                }
+                self.with_allows_binding(with_val, name)
+            }
+            other => self.with_has_own_prop(other, name),
+        }
+    }
+
+    /// Read `key` off a `with`-object in a RESUMABLE context. A Proxy
+    /// answers through its `get` trap, which is a guest call; an accessor on
+    /// an ordinary object is dispatched the same way. Everything else is
+    /// answered synchronously.
+    fn with_get_step(
+        &mut self,
+        module: &BytecodeModule,
+        obj: &Value,
+        key: Value,
+    ) -> Result<PropStep, String> {
+        if self.vm_is_proxy(obj) {
+            let strict = self.cur_strict();
+            return match self.vm_proxy_opcode(
+                module,
+                "Reflect.get",
+                vec![obj.clone(), key, obj.clone()],
+                strict,
+            )? {
+                crate::vm::ops_async::BuiltinOutcome::Direct(v) => Ok(PropStep::Value(v)),
+                crate::vm::ops_async::BuiltinOutcome::Pushed => Ok(PropStep::Pushed),
+                crate::vm::ops_async::BuiltinOutcome::Raise(v) => {
+                    // The trap threw: `unwind` transfers control to a handler
+                    // (or propagates the error), so no value is produced.
+                    self.unwind(module, v)?;
+                    Ok(PropStep::Value(Value::Undefined))
+                }
+            };
+        }
+        match self.vm_get_prop_or_accessor(obj.clone(), key)? {
+            crate::vm::ops_classes::PropOutcome::Value(v) => Ok(PropStep::Value(v)),
+            crate::vm::ops_classes::PropOutcome::Getter(f, recv) => {
+                self.prepare_call(module, f, recv, None, Vec::new())?;
+                Ok(PropStep::Pushed)
+            }
+        }
+    }
+
+    /// Store `val` on a `with`-object in a RESUMABLE context (SetMutableBinding
+    /// step 4). A Proxy answers through its `set` trap; a setter on an
+    /// ordinary object is dispatched the same way.
+    fn with_set_step(
+        &mut self,
+        module: &BytecodeModule,
+        obj: &Value,
+        key: Value,
+        val: Value,
+    ) -> Result<SetStep, String> {
+        if self.vm_is_proxy(obj) {
+            let strict = self.cur_strict();
+            return match self.vm_proxy_opcode(
+                module,
+                "Reflect.set",
+                vec![obj.clone(), key, val, obj.clone()],
+                strict,
+            )? {
+                crate::vm::ops_async::BuiltinOutcome::Direct(_) => Ok(SetStep::Done),
+                crate::vm::ops_async::BuiltinOutcome::Pushed => Ok(SetStep::Pushed),
+                crate::vm::ops_async::BuiltinOutcome::Raise(v) => {
+                    self.unwind(module, v)?;
+                    Ok(SetStep::Done)
+                }
+            };
+        }
+        match self.vm_set_prop_or_accessor(obj.clone(), key, val)? {
+            crate::vm::ops_classes::SetOutcome::Done(_) => Ok(SetStep::Done),
+            crate::vm::ops_classes::SetOutcome::Setter(f, recv, v) => {
+                self.prepare_call(module, f, recv, None, vec![v])?;
+                Ok(SetStep::Pushed)
+            }
+        }
+    }
+
+    /// Park a `with` consultation at `stage` and answer `Pushed`. The caller
+    /// has already pushed the guest frame the consultation waits for, so the
+    /// entry's depth is that frame's caller.
+    fn with_park(
+        &mut self,
+        with_val: Value,
+        name: Value,
+        outer: Option<Value>,
+        stage: WithStage,
+    ) -> WithBinding {
+        let depth = self.frames.len().saturating_sub(1);
+        self.pending_with_unscopables.push((
+            depth,
+            WithUnscopablesPending {
+                with_val,
+                name,
+                outer,
+                stage,
+            },
+        ));
+        WithBinding::Pushed
+    }
+
+    /// The raw HasProperty step of a with-environment's HasBinding, in a
+    /// RESUMABLE context. Everything but a Proxy is answered synchronously
+    /// (`with_has_own_prop`); a Proxy's `has` trap is a guest call, so it is
+    /// dispatched through `vm_proxy_opcode` and the caller parks until it
+    /// returns (`HasStep::Pushed`).
+    fn with_has_prop_step(
+        &mut self,
+        module: &BytecodeModule,
+        with_val: &Value,
+        name: &Value,
+    ) -> Result<HasStep, String> {
+        if self.vm_is_proxy(with_val) {
+            let strict = self.cur_strict();
+            return match self.vm_proxy_opcode(
+                module,
+                "Reflect.has",
+                vec![with_val.clone(), name.clone()],
+                strict,
+            )? {
+                crate::vm::ops_async::BuiltinOutcome::Direct(v) => {
+                    Ok(if crate::vm::helpers::to_boolean_heap(&self.heap, &v) {
+                        HasStep::Yes
+                    } else {
+                        HasStep::No
+                    })
+                }
+                crate::vm::ops_async::BuiltinOutcome::Pushed => Ok(HasStep::Pushed),
+                crate::vm::ops_async::BuiltinOutcome::Raise(v) => {
+                    // The trap threw: `unwind` transfers control to a handler
+                    // (or propagates the error), so no answer is produced.
+                    self.unwind(module, v)?;
+                    Ok(HasStep::No)
+                }
+            };
+        }
+        Ok(if self.with_has_own_prop(with_val, name)? {
+            HasStep::Yes
+        } else {
+            HasStep::No
+        })
+    }
+
+    /// Consult a `with`-object for `name` in a RESUMABLE context (the
+    /// `GetEnvStrict` walk, the `«with-allows-binding»` builtin and the
+    /// `SetEnvStrict` write path, all of which park in a caller frame):
+    /// HasProperty first, then `@@unscopables`. A guest call at either step
+    /// is invoked as an ordinary call and the check resumes through
+    /// `resume_with_unscopables` when it returns — the call's side effects (a
+    /// getter that deletes the binding, as in test262
+    /// `with/get-mutable-binding-binding-deleted-in-get-unscopables`) are
+    /// therefore observed in the right order.
+    ///
+    /// `read_value` selects what an allowed binding yields: its value (the
+    /// `GetEnvStrict` walk) or mere presence (the builtin, whose caller
+    /// reads the value itself with a plain `GetProp`).
+    fn with_binding_step(
+        &mut self,
+        module: &BytecodeModule,
+        pending: WithUnscopablesPending,
+        read_value: bool,
+    ) -> Result<WithBinding, String> {
+        // HasBinding step 3: HasProperty on the with-object. A Proxy's
+        // `has` trap is a guest call, so it parks here and resumes through
+        // `resume_with_unscopables` with `stage = Has`.
+        match self.with_has_prop_step(module, &pending.with_val, &pending.name)? {
+            HasStep::No => return Ok(WithBinding::Blocked),
+            HasStep::Pushed => {
+                return Ok(self.with_park(
+                    pending.with_val,
+                    pending.name,
+                    pending.outer,
+                    WithStage::Has,
+                ))
+            }
+            HasStep::Yes => {}
+        }
+        self.with_unscopables_consult(module, pending, read_value)
+    }
+
+    /// HasBinding steps 4-7: read the with-object's `@@unscopables` map and,
+    /// when it carries a truthy per-name flag, block the binding. Reached
+    /// directly when HasProperty already answered synchronously, and on
+    /// resume when a Proxy `has` trap returned.
+    fn with_unscopables_consult(
+        &mut self,
+        module: &BytecodeModule,
+        pending: WithUnscopablesPending,
+        read_value: bool,
+    ) -> Result<WithBinding, String> {
+        let symbol = Value::Symbol(
+            crate::runtime::symbol::well_known_symbol("unscopables")
+                .ok_or("missing @@unscopables well-known symbol")?,
+        );
+        let with_val = pending.with_val.clone();
+        match self.with_get_step(module, &with_val, symbol)? {
+            PropStep::Value(map) => self.with_unscopables_flag(module, pending, map, read_value),
+            PropStep::Pushed => Ok(self.with_park(
+                pending.with_val,
+                pending.name,
+                pending.outer,
+                WithStage::Unscopables,
+            )),
+        }
+    }
+
+    /// `unscopables` is the value the with-object's `@@unscopables` property
+    /// produced: only an Object carries a per-name flag, and only a truthy
+    /// flag blocks the binding (ES WithEnvironment HasBinding step 5).
+    fn with_unscopables_flag(
+        &mut self,
+        module: &BytecodeModule,
+        pending: WithUnscopablesPending,
+        unscopables: Value,
+        read_value: bool,
+    ) -> Result<WithBinding, String> {
+        if !matches!(
+            unscopables,
+            Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. }
+        ) || crate::vm::helpers::bigint_digits(&self.heap, &unscopables).is_some()
+        {
+            // No map (or a primitive that cannot carry properties): bound.
+            return self.with_binding_allowed(module, pending, read_value);
+        }
+        match self.with_get_step(module, &unscopables, pending.name.clone())? {
+            PropStep::Value(flag) => {
+                if crate::vm::helpers::to_boolean_heap(&self.heap, &flag) {
+                    Ok(WithBinding::Blocked)
+                } else {
+                    self.with_binding_allowed(module, pending, read_value)
+                }
+            }
+            PropStep::Pushed => Ok(self.with_park(
+                pending.with_val,
+                pending.name,
+                pending.outer,
+                WithStage::Flag,
+            )),
+        }
+    }
+
+    /// The `@@unscopables` check passed. With `read_value`, the binding's
+    /// value is read (an accessor on the with-object, or a Proxy `get` trap,
+    /// is dispatched as a guest call); without it, only presence is reported.
+    fn with_binding_allowed(
+        &mut self,
+        module: &BytecodeModule,
+        pending: WithUnscopablesPending,
+        read_value: bool,
+    ) -> Result<WithBinding, String> {
+        if !read_value {
+            return Ok(WithBinding::Allowed);
+        }
+        let with_val = pending.with_val.clone();
+        match self.with_get_step(module, &with_val, pending.name.clone())? {
+            PropStep::Value(v) => Ok(WithBinding::Bound(v)),
+            PropStep::Pushed => Ok(self.with_park(
+                pending.with_val,
+                pending.name,
+                pending.outer,
+                WithStage::Value,
+            )),
+        }
+    }
+
+    /// Resume a pending `with` binding consultation after the guest call it
+    /// parked for returned `v`. Settles the lookup whose destination register
+    /// the parked instruction carries: that register receives the lookup's
+    /// RESULT (the binding's value, or a ReferenceError when the name turns
+    /// out to be unbound), never the guest call's return value. Returns `true`
+    /// when an entry was pending and has now been settled — or when settling
+    /// it needed yet another guest call, which was pushed.
+    pub(crate) fn resume_with_unscopables(
+        &mut self,
+        module: &BytecodeModule,
+        v: Value,
+        ret_pc: Option<Pc>,
+    ) -> Result<bool, String> {
+        // Entries whose caller frame unwound (the guest call threw and a
+        // handler caught it) can never be resumed — drop them first.
+        while self
+            .pending_with_unscopables
+            .last()
+            .map_or(false, |e| e.0 != self.frames.len())
+        {
+            self.pending_with_unscopables.pop();
+        }
+        let Some((_, pending)) = self.pending_with_unscopables.pop() else {
+            return Ok(false);
+        };
+        // A parked WRITE (`SetEnvStrict` inside a `with` body) has no result
+        // register: the parked instruction's `src` register carries the value
+        // to store, and the walk continues outward from the wrapper's
+        // `«outer»` when the with-object turns out not to bind the name.
+        let write_val = self.with_pending_write_site(module)?;
+        let (dst, read_value) = if write_val.is_some() {
+            (0, false)
+        } else {
+            self.with_pending_site(module)?
+        };
+        let name = pending.name.clone();
+        let outer = pending.outer.clone();
+        match self.with_settle(module, pending, v, write_val.clone(), read_value)? {
+            WithSettle::Done(found) => {
+                if let Some(val) = found {
+                    self.set_reg(dst, val)?;
+                } else if write_val.is_none() && !read_value {
+                    // Presence-only site: the builtin answers `true`.
+                    self.set_reg(dst, Value::Bool(true))?;
+                }
+                if let Some(pc) = ret_pc {
+                    self.step(pc);
+                }
+                Ok(true)
+            }
+            WithSettle::Blocked => {
+                if let Some(write_val) = write_val {
+                    // The with-object does not bind the name: continue the
+                    // write walk outward, exactly where the synchronous path
+                    // would have.
+                    match self.vm_set_env_walk(
+                        module,
+                        name,
+                        write_val,
+                        self.cur_strict(),
+                        outer,
+                    )? {
+                        EnvSet::Done => {
+                            if let Some(pc) = ret_pc {
+                                self.step(pc);
+                            }
+                        }
+                        // A setter further out pushed a callee frame; the
+                        // return path advances past the parked instruction.
+                        EnvSet::PendingWith | EnvSet::Pushed => {}
+                    }
+                    return Ok(true);
+                }
+                if read_value {
+                    // Blocked (or the with-object lost the name while the
+                    // guest call ran): continue the walk outward from the
+                    // wrapper's outer env.
+                    let label = match &name {
+                        Value::String(s) => s.clone(),
+                        other => crate::vm::helpers::render(other).into(),
+                    };
+                    match self.env_lookup_from(Some(module), Some(dst), name, true, outer)? {
+                        EnvGet::Value(val) => {
+                            self.set_reg(dst, val)?;
+                            if let Some(pc) = ret_pc {
+                                self.step(pc);
+                            }
+                        }
+                        EnvGet::NotFound => {
+                            return Err(format!("ReferenceError: {label} is not defined"));
+                        }
+                        EnvGet::Pushed => {}
+                    }
+                } else {
+                    // Presence-only site: this with-object does not carry
+                    // the binding; the lowerer's own loop tries the next one.
+                    self.set_reg(dst, Value::Bool(false))?;
+                    if let Some(pc) = ret_pc {
+                        self.step(pc);
+                    }
+                }
+                Ok(true)
+            }
+            WithSettle::Pushed => Ok(true),
+        }
+    }
+
+    /// Advance a parked `with` consultation by one step now that the guest
+    /// call it waited for returned `v`. `write` is the value a parked
+    /// `SetEnvStrict` stores (`None` for a read or presence-only site), and
+    /// `read_value` says whether an allowed binding must produce its value
+    /// (a `GetEnvStrict` read) or mere presence (the lowerer's builtin).
+    fn with_settle(
+        &mut self,
+        module: &BytecodeModule,
+        mut pending: WithUnscopablesPending,
+        v: Value,
+        write: Option<Value>,
+        read_value: bool,
+    ) -> Result<WithSettle, String> {
+        // Cloned up front: the step helpers below take `pending` by value, and
+        // a settled WRITE still needs the with-object and the name to store.
+        let (with_val, wname) = (pending.with_val.clone(), pending.name.clone());
+        let outcome = match pending.stage {
+            WithStage::Has => {
+                // `v` is the HasProperty answer.
+                if !crate::vm::helpers::to_boolean_heap(&self.heap, &v) {
+                    return Ok(WithSettle::Blocked);
+                }
+                pending.stage = WithStage::Unscopables;
+                self.with_unscopables_consult(module, pending, read_value)?
+            }
+            WithStage::Unscopables => {
+                // `v` is the `@@unscopables` map.
+                self.with_unscopables_flag(module, pending, v, read_value)?
+            }
+            WithStage::Flag => {
+                // `v` is the per-name flag.
+                if crate::vm::helpers::to_boolean_heap(&self.heap, &v) {
+                    return Ok(WithSettle::Blocked);
+                }
+                self.with_binding_allowed(module, pending, read_value)?
+            }
+            WithStage::Value => {
+                // `v` is the binding's value.
+                return Ok(WithSettle::Done(Some(v)));
+            }
+            WithStage::Write => {
+                // The store completed.
+                return Ok(WithSettle::Done(None));
+            }
+        };
+        let settled = match outcome {
+            WithBinding::Bound(val) => WithSettle::Done(Some(val)),
+            WithBinding::Allowed => WithSettle::Done(None),
+            WithBinding::Blocked => WithSettle::Blocked,
+            WithBinding::Pushed => WithSettle::Pushed,
+        };
+        // A parked WRITE that has now been found to bind the name performs its
+        // store (SetMutableBinding step 4) — that store is itself a guest call
+        // for a Proxy with-object, so it parks once more at `WithStage::Write`.
+        match (write, settled) {
+            (Some(val), WithSettle::Done(None)) => self
+                .with_write_store(module, &with_val, wname, val)
+                .map(|step| match step {
+                    SetStep::Done => WithSettle::Done(None),
+                    SetStep::Pushed => WithSettle::Pushed,
+                }),
+            (_, settled) => Ok(settled),
+        }
+    }
+
+    /// Perform the store half of a `with` write once the with-object has been
+    /// found to bind the name. The site stays parked at `WithStage::Write`
+    /// while the store's guest call (a Proxy `set` trap, or a setter) runs, so
+    /// the resume can recognise a completed store by its stage alone.
+    fn with_write_store(
+        &mut self,
+        module: &BytecodeModule,
+        with_val: &Value,
+        name: Value,
+        val: Value,
+    ) -> Result<SetStep, String> {
+        self.pending_with_unscopables.push((
+            self.frames.len(),
+            WithUnscopablesPending {
+                with_val: with_val.clone(),
+                name: name.clone(),
+                outer: None,
+                stage: WithStage::Write,
+            },
+        ));
+        let step = self.with_set_step(module, with_val, name, val)?;
+        if matches!(step, SetStep::Done) {
+            self.pending_with_unscopables.pop();
+        }
+        Ok(step)
+    }
+
+    /// Resumable form of `with_allows_binding` for the
+    /// `«with-allows-binding»` builtin. The lowerer emits that builtin for a
+    /// register local read inside a `with` body (`lower_var_in_with`), where
+    /// the answer is a Bool in the call's destination register and the value
+    /// itself is read afterwards with a plain `GetProp` — so this reports
+    /// PRESENCE only, never the value. A guest call for `@@unscopables` (or
+    /// for the per-name flag, or a Proxy trap) is invoked as an ordinary
+    /// call and the check resumes through `resume_with_unscopables`.
+    pub(crate) fn with_allows_binding_step(
+        &mut self,
+        module: &BytecodeModule,
+        with_val: &Value,
+        name: &Value,
+    ) -> Result<WithBinding, String> {
+        if !matches!(with_val, Value::Object(_)) {
+            // A primitive with-object carries no `@@unscopables`: whatever
+            // HasProperty found is bound (the caller already checked it).
+            return Ok(WithBinding::Allowed);
+        }
+        // HasBinding steps 4-7 ONLY. The lowerer's `emit_with_has_binding`
+        // emits a proxy-aware `HasProp` immediately before this builtin and
+        // calls it only when that answered true, so re-running HasProperty
+        // here would invoke a Proxy `has` trap twice for one lookup (node
+        // calls it once).
+        let pending = WithUnscopablesPending {
+            with_val: with_val.clone(),
+            name: name.clone(),
+            // Presence-only: the walk never continues outward from here, so
+            // the outer env is not needed.
+            outer: None,
+            stage: WithStage::Unscopables,
+        };
+        self.with_unscopables_consult(module, pending, false)
+    }
+
+
+    pub(crate) fn with_allows_binding(&mut self,with_val:&Value,name:&Value)->Result<bool,String>{
+        if !matches!(with_val,Value::Object(_)){return Ok(true);}
+                use crate::vm::ops_classes::PropOutcome;
+                let symbol=Value::Symbol(crate::runtime::symbol::well_known_symbol("unscopables").unwrap());
+                let blocked=match self.vm_get_prop_or_accessor(with_val.clone(),symbol)? {
+                    PropOutcome::Value(v)=>v,
+                    PropOutcome::Getter(..)=>return Err("with unscopables accessor requires environment continuation".into()),
+                };
+                if matches!(&blocked,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+                    && crate::vm::helpers::bigint_digits(&self.heap,&blocked).is_none() {
+                    let flag=match self.vm_get_prop_or_accessor(blocked,name.clone())?{
+                        PropOutcome::Value(v)=>v,
+                        PropOutcome::Getter(..)=>return Err("with unscopables flag accessor requires environment continuation".into()),
+                    };
+                    if crate::vm::helpers::to_boolean_heap(&self.heap,&flag){return Ok(false);}
+                }
+                Ok(true)
+    }
+
+    /// Serve a repeated env-chain read from the memo when the whole validated
+    /// record path is still intact. `None` means "run the canonical walk".
+    #[inline]
+    fn env_memo_read(&self, head: ObjectRef, name: &str) -> Option<Value> {
+        let bytes = name.as_bytes();
+        if bytes.len() > ENV_MEMO_NAME_INLINE {
+            return None;
+        }
+        let owner = self.heap.owner_id();
+        let epoch = self.heap.relocation_epoch();
+        let bucket = env_read_bucket(owner, head.0, bytes);
+        let entry = ENV_READS.with(|e| e[bucket].get())?;
+        if entry.heap_id != owner
+            || entry.epoch != epoch
+            || entry.head != head.0
+            || entry.name_len as usize != bytes.len()
+            || &entry.name[..bytes.len()] != bytes
+        {
+            return None;
+        }
+        let count = self.heap.object_count();
+        let chain_len = entry.chain_len as usize;
+        if chain_len == 0 || chain_len > ENV_MEMO_CHAIN {
+            return None;
+        }
+        for i in 0..chain_len {
+            let o = entry.objs[i];
+            if o as usize >= count {
+                return None;
+            }
+            let h = self.heap.get(ObjectRef(o));
+            if h.shape_id != entry.shapes[i] {
+                return None;
+            }
+            // Every intermediate record must still link to the next record on
+            // the validated path through its own `«outer»` field.
+            if i + 1 < chain_len {
+                match h.fields.first() {
+                    Some(Value::Object(next)) if next.0 == entry.objs[i + 1] => {}
+                    _ => return None,
+                }
+            }
+        }
+        let h = self.heap.get(ObjectRef(entry.objs[chain_len - 1]));
+        let slot = entry.slot as usize;
+        if slot >= h.fields.len() {
+            return None;
+        }
+        Some(crate::vm::ops_objects::clone_value(&h.fields[slot]))
+    }
+
+    /// Record a resolved env-chain read. Only paths whose every hop was a
+    /// positively identified lexical record (field zero is the `«outer»`
+    /// link) are memoized.
+    #[inline]
+    fn env_memo_store(
+        &self,
+        head: ObjectRef,
+        name: &str,
+        objs: &[usize],
+        shapes: &[u32],
+        slot: usize,
+    ) {
+        let bytes = name.as_bytes();
+        if bytes.len() > ENV_MEMO_NAME_INLINE
+            || objs.is_empty()
+            || objs.len() > ENV_MEMO_CHAIN
+            || objs.len() != shapes.len()
+        {
+            return;
+        }
+        // Intermediates are read through `fields[0]` on the hit path, so a
+        // record whose first field is not the `«outer»` link (the global
+        // object record, or an exotic shape) is never memoized.
+        for &o in &objs[..objs.len() - 1] {
+            let h = self.heap.get(ObjectRef(o));
+            match self.heap.get_shape(h.shape_id) {
+                Some(s) if s.field_names.first().is_some_and(|f| f == "«outer»") => {}
+                _ => return,
+            }
+        }
+        let owner = self.heap.owner_id();
+        let bucket = env_read_bucket(owner, head.0, bytes);
+        let mut entry = EnvReadEntry {
+            heap_id: owner,
+            epoch: self.heap.relocation_epoch(),
+            head: head.0,
+            name_len: bytes.len() as u8,
+            chain_len: objs.len() as u8,
+            slot,
+            name: [0; ENV_MEMO_NAME_INLINE],
+            objs: [0; ENV_MEMO_CHAIN],
+            shapes: [0; ENV_MEMO_CHAIN],
+        };
+        entry.name[..bytes.len()].copy_from_slice(bytes);
+        entry.objs[..objs.len()].copy_from_slice(objs);
+        entry.shapes[..shapes.len()].copy_from_slice(shapes);
+        ENV_READS.with(|e| e[bucket].set(Some(entry)));
+    }
+
+    /// The frame's current env chain head: the frame env if set, else the
+    /// global env (installed by `set_global_env` at the top of `<main>`).
+    fn env_head(&self) -> Result<Option<Value>, String> {
+        let f = self.frames.last().ok_or("empty frame stack")?;
+        Ok(f.env.clone().or_else(|| self.vm_global_for_realm(self.vm_current_guest_realm())))
+    }
+
+    /// Does the env object `o` carry an OWN binding named `name`? Env objects
+    /// hold their bindings as ordinary fields (see `new_env_object`), so the
+    /// shape's field list answers existence independently of the stored
+    /// value — a binding whose value is `undefined` still exists.
+    fn env_owns_slot(&self, o: ObjectRef, name: &Value) -> bool {
+        let Value::String(s) = name else { return false };
+        let h = match heap_get(&self.heap, o) {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+        match self.heap.get_shape(h.shape_id) {
+            Some(sh) => {
+                if crate::vm::ops_objects::cached_own_field_slot(&self.heap, sh, s).is_some(){
+                    return true;
+                }
+                // The global object is an Object Environment Record. An own
+                // accessor property is a binding, even though its underlying
+                // heap shape uses separate «get»/«set» storage. A plain data
+                // field is deliberately checked FIRST. Internal class and
+                // lexical records retain their old field-only semantics.
+                if self.global_env.as_ref()!=Some(&Value::Object(o)) {
+                    return false;
+                }
+                if !self.property_attrs.contains_key(&crate::vm::fast_hash::attr_key(o.0,s)) {
+                    return false;
+                }
+                let get=format!("«get»{s}");
+                let set=format!("«set»{s}");
+                crate::vm::ops_objects::cached_own_field_slot(&self.heap,sh,&get).is_some()
+                    || crate::vm::ops_objects::cached_own_field_slot(&self.heap,sh,&set).is_some()
+            },
+            None => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn env_is_record(&self, o: ObjectRef, shape: &crate::runtime::value::Shape) -> bool {
+        match shape.field_names.first() {
+            // A lowerer-built lexical environment.
+            Some(f) if f == "«outer»" => true,
+            // The global environment record (first field `«this»`).
+            Some(f) if f == "«this»" => matches!(self.global_env, Some(Value::Object(g)) if g == o),
+            _ => false,
+        }
+    }
+
+    /// Single heap/shape resolution for a lexical binding read, replacing the
+    /// former with_slot -> env_plain_slot -> heap_get triple probe.
+    ///
+    /// Examine the compiler-private with marker FIRST, including malformed
+    /// non-leading marker placements. Only a plain own DATA slot in a known
+    /// lexical/global record can bypass the generic property-resolution walk.
+    /// A module alias, Proxy, exotic wrapper, and every other miss retain the
+    /// existing observable path unchanged.
+    #[inline]
+    fn env_chain_probe(
+        &self,
+        o: ObjectRef,
+        name: &Value,
+        linked_modules: bool,
+    ) -> Result<EnvChainProbe, String> {
+        let h = heap_get(&self.heap, o)?;
+        let Some(shape) = self.heap.get_shape(h.shape_id) else {
+            return Ok(EnvChainProbe::Other);
+        };
+        // Most compiler-generated lexical records have only a few named
+        // slots. Resolve the with marker and requested own binding in one
+        // exact, non-allocating shape scan instead of two independent cache
+        // probes. Preserve with priority, including malformed records with
+        // a non-leading with marker. Large shapes retain the global slot IC.
+        let small_slots = if shape.field_names.len() <= 8 {
+            let requested = match name { Value::String(s) => Some(s.as_str()), _ => None };
+            let mut with_slot = None;
+            let mut own_slot = None;
+            for (slot, field) in shape.field_names.iter().enumerate() {
+                // Match the existing position() helper: first duplicate wins.
+                if with_slot.is_none() && field == "«with»" { with_slot = Some(slot); }
+                if own_slot.is_none() && requested.is_some_and(|n| crate::vm::ops_objects::inline_str_eq(field, n)) { own_slot = Some(slot); }
+                if with_slot.is_some() && (requested.is_none() || own_slot.is_some()) { break; }
+            }
+            Some((with_slot, own_slot))
+        } else {
+            None
+        };
+        let with_slot = small_slots
+            .map(|(slot, _)| slot)
+            .unwrap_or_else(|| crate::vm::ops_objects::cached_own_field_slot(&self.heap, shape, "«with»"));
+        if let Some(slot) = with_slot {
+            if let Some(with_val) = h.fields.get(slot) {
+                return Ok(EnvChainProbe::With(crate::vm::ops_objects::clone_value(with_val)));
+            }
+        }
+        if linked_modules || h.flags & crate::runtime::object::PROXY_INSTANCE != 0
+            || shape.flags != 0
+            || !(shape.name == "Object" || shape.name.starts_with("shape+"))
+            || !self.env_is_record(o, shape)
+        {
+            return Ok(EnvChainProbe::Other);
+        }
+        // The `BufferTable` and mapped-arguments sidecar probes that used to
+        // run here are PROVABLY absent once the shape is known to be named
+        // "Object"/"shape+*". A buffer entry is created only by
+        // `vm_alloc_buffer_max`, whose every call site passes one of the two
+        // backing-store constructor names, and a mapped-arguments entry only
+        // by `vm_make_arguments`, which allocates its object with the
+        // "Arguments" shape. Neither name passes the test above, so an object
+        // that reaches this point can never carry either sidecar — exactly the
+        // argument `try_fast_ordinary_own_load_name` already relies on. Two
+        // hash probes per environment hop disappear.
+        if let Value::String(n) = name {
+            let own_slot = small_slots
+                .map(|(_, slot)| slot)
+                .unwrap_or_else(|| crate::vm::ops_objects::cached_own_field_slot(&self.heap, shape, n));
+            if let Some(slot) = own_slot {
+                return Ok(EnvChainProbe::Own(
+                    h.fields.get(slot).map(crate::vm::ops_objects::clone_value)
+                        .unwrap_or(Value::Undefined),
+                    slot,
+                ));
+            }
+            // Positively identified record with no own binding for `name`:
+            // the memo may cache that absence as part of a validated path.
+            return Ok(EnvChainProbe::AbsentRecord);
+        }
+        Ok(EnvChainProbe::Other)
+    }
+
+    /// Probe a read through plain declarative records before any guest effects.
+    pub(crate) fn tier1_plain_env_read(&self, name: &Value) -> Option<Value> {
+        let Value::String(key) = name else { return None };
+        if key.starts_with('«') || self.has_linked_module_envs() || self.realms.len() > 1 {
+            return None;
+        }
+        let mut current = self.env_head().ok()?;
+        for _ in 0..16 {
+            let Some(Value::Object(object)) = current else { return None };
+            let h = heap_get(&self.heap, object).ok()?;
+            let shape = self.heap.get_shape(h.shape_id)?;
+            let global = matches!(self.global_env, Some(Value::Object(g)) if g == object);
+            if h.flags != 0 || shape.flags != 0
+                || (!self.env_is_record(object, shape) && !global)
+                || self.buffers.get(object.0).is_some()
+                || self.heap.arguments_map(object).is_some()
+                || crate::vm::ops_objects::cached_own_field_slot(&self.heap, shape, "«with»").is_some()
+                || crate::vm::ops_objects::shape_has_accessor_marker(&self.heap, shape, key)
+            {
+                return None;
+            }
+            // Removing Tier-1's transfer holder can leave a deletion
+            // shape. Only the live global may use that shape as a binding
+            // record, and only for the own data slot already guarded above.
+            if global && shape.name == "shape-baseline-frame" && key != "__proto__" {
+                let slot = crate::vm::ops_objects::cached_own_field_slot(&self.heap, shape, key)?;
+                let value = h.fields.get(slot)?;
+                return (!matches!(value, Value::TdzSentinel))
+                    .then(|| crate::vm::ops_objects::clone_value(value));
+            }
+            match self.env_chain_probe(object, name, false).ok()? {
+                EnvChainProbe::Own(value, _) if !matches!(value, Value::TdzSentinel) => return Some(value),
+                EnvChainProbe::Own(..) | EnvChainProbe::With(_) => return None,
+                EnvChainProbe::Other | EnvChainProbe::AbsentRecord if global => return self.try_fast_ordinary_own_load_name(object, key)
+                    .filter(|v| !matches!(v, Value::TdzSentinel)),
+                EnvChainProbe::Other | EnvChainProbe::AbsentRecord => current = self.outer_of(object).ok()?,
+            }
+        }
+        None
+    }
+
+    /// Fast `SetMutableBinding` on a plain lexical environment.
+    ///
+    /// Resolves the binding slot together with the two immutability marker
+    /// slots (`«const»<name>` for a global const/class, `«fnro»<name>` for a
+    /// named function expression's own name) in ONE pass over the shape's
+    /// field list — the general path builds a `format!`-allocated marker
+    /// String for each of them and scans separately — then performs the TDZ
+    /// guard and the in-place store directly.
+    ///
+    /// Returns `None` when `o` is not a plain environment or does not own
+    /// `name`, leaving the general walk in charge. Callers must ensure no
+    /// linked module environment is in play.
+    fn env_plain_bind(
+        &mut self,
+        o: ObjectRef,
+        name: &str,
+        val: &Value,
+    ) -> Option<Result<EnvSet, String>> {
+        let (slot, is_const, is_fnro, is_tdz) = {
+            let h = heap_get(&self.heap, o).ok()?;
+            if h.flags & crate::runtime::object::PROXY_INSTANCE != 0 {
+                return None;
+            }
+            let shape = self.heap.get_shape(h.shape_id)?;
+            if shape.flags != 0 {
+                return None;
+            }
+            if !(shape.name == "Object" || shape.name.starts_with("shape+")) {
+                return None;
+            }
+            // Only environment records (see `env_is_record`).
+            if !self.env_is_record(o, shape) {
+                return None;
+            }
+            // The general walk gives with-environments priority even if an
+            // unusual compiler-owned marker is not at position zero.
+            if crate::vm::ops_objects::cached_own_field_slot(&self.heap, shape, "«with»").is_some() {
+                return None;
+            }
+            if self.buffers.get(o.0).is_some() || self.heap.arguments_map(o).is_some() {
+                return None;
+            }
+            let (slot, is_const, is_fnro) = env_bind_meta(&self.heap, shape, name)?;
+            // Only the TDZ discriminant is inspected. Cloning an owned String,
+            // Utf16String or builtin receiver here allocated on ordinary
+            // writes, even though the previous value is immediately dropped.
+            let is_tdz = matches!(h.fields.get(slot), Some(Value::TdzSentinel));
+            (slot, is_const, is_fnro, is_tdz)
+        };
+        // Keep the original TDZ-before-const error ordering.
+        if is_tdz {
+            return Some(Err(format!("«tdz-write»{name}")));
+        }
+        if is_const {
+            return Some(Err(format!("«const-write»{name}")));
+        }
+        if is_fnro {
+            return Some(if self.cur_strict() {
+                Err(format!("«const-write»{name}"))
+            } else {
+                Ok(EnvSet::Done)
+            });
+        }
+        // The global environment record can carry non-writable descriptors
+        // (`undefined`, `NaN`, `Infinity`, redefined builtins). Rather than
+        // reproducing the generic path's exact TypeError, decline and let it
+        // answer — a lexical environment never carries such attributes.
+        let is_global = matches!(self.global_env, Some(Value::Object(g)) if g == o);
+        if is_global
+            && self
+                .property_attrs
+                .get(&crate::vm::fast_hash::attr_key(o.0, name))
+                .is_some_and(|a| !a.0)
+        {
+            return None;
+        }
+        let _ = heap_get_mut(&mut self.heap, o).map(|h| h.fields[slot] = val.clone());
+        Some(Ok(EnvSet::Done))
+    }
+
+    /// Read an OWN field of an env object by name (None when the object has
+    /// no such field). Unlike `vm_get_env` this is a raw field read: no chain
+    /// walk, no with-object consultation, no builtin fallback — exactly what
+    /// a compiler-published marker (`«privnames»`) needs.
+    fn env_own_field(&self, o: ObjectRef, name: &str) -> Option<Value> {
+        let h = heap_get(&self.heap, o).ok()?;
+        let idx = crate::vm::ops_objects::cached_own_field_slot(
+            &self.heap,
+            self.heap.get_shape(h.shape_id)?,
+            name,
+        )?;
+        h.fields.get(idx).cloned()
+    }
+
+    /// The private names visible to a direct eval at the current frame (ES
+    /// AllPrivateNamesValid). The lowering publishes each class's declared
+    /// names on its class env as a U+0001-separated `«privnames»` string, so
+    /// the union over the caller's env chain is exactly the set the parser
+    /// must accept — an eval inside a class member may legally reference the
+    /// enclosing classes' private names. Innermost class first, duplicates
+    /// removed; the walk is bounded so a malformed chain cannot loop.
+    pub(crate) fn vm_eval_private_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = match self.env_head() {
+            Ok(Some(v)) => v,
+            _ => return out,
+        };
+        for _ in 0..256 {
+            let Value::Object(o) = cur else { break };
+            if let Some(Value::String(s)) = self.env_own_field(o, "«privnames»") {
+                for n in s.split('\u{1}') {
+                    if !n.is_empty() && !out.iter().any(|e| e == n) {
+                        out.push(n.to_string());
+                    }
+                }
+            }
+            match self.outer_of(o) {
+                Ok(Some(next)) => cur = next,
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// Core env-chain walk shared by `get_env`/`get_env_strict`. When the
+    /// walk meets a `with`-wrapper it consults the with-object with
+    /// HasProperty semantics (so a property whose value is `undefined`
+    /// still binds, matching `with`); accessors on the with-object are
+    /// dispatched (pushing a callee frame) when `module` is given. A normal
+    /// env binds a name when the slot exists — including a slot whose value
+    /// is `undefined` (the global `undefined` binding, a captured `var x;`).
+    /// At the end of the chain, builtin globals answer; otherwise `NotFound`.
+    fn env_lookup(
+        &mut self,
+        module: Option<&BytecodeModule>,
+        name: Value,
+        _strict: bool,
+    ) -> Result<EnvGet, String> {
+        let env = self.env_head()?;
+        self.env_lookup_from(module, None, name, _strict, env)
+    }
+
+    /// The env-chain walk, starting at `env`. `dst` is the destination
+    /// register of the `GetEnvStrict` that started the lookup; it is carried
+    /// on the pending `@@unscopables` stack when a with-object's unscopables
+    /// map is an accessor, so the resumed check can complete the lookup.
+    /// `None` marks a non-resumable context (a plain `GetEnv`), where an
+    /// accessor is a clean refusal rather than a pushed frame.
+    fn env_lookup_from(
+        &mut self,
+        module: Option<&BytecodeModule>,
+        dst: Option<crate::vm::opcodes::Reg>,
+        name: Value,
+        _strict: bool,
+        mut env: Option<Value>,
+    ) -> Result<EnvGet, String> {
+        let mut hops = 0usize;
+        if matches!(&name,Value::String(s) if matches!(s.as_str(),
+            "«dynamic-import»"|"«dynamic-import-source»")){
+            // Resolve lexical module ownership, ignoring with-object
+            // properties and ordinary global property lookups.
+            while let Some(Value::Object(o))=env{
+                hops+=1;if hops>256{return Err("dynamic import environment chain limit".into());}
+                if self.env_owns_slot(o,&name){
+                    return Ok(EnvGet::Value(self.vm_get_prop_ref(&Value::Object(o),&name)?));
+                }
+                env=self.outer_of(o)?;
+            }
+            let source=matches!(&name,Value::String(s) if s=="«dynamic-import-source»");
+            return Ok(self.script_import_binding_phase(source).map(EnvGet::Value)
+                .unwrap_or(EnvGet::NotFound));
+        }
+        // Loop-invariant: whether any module environment is linked cannot
+        // change while the chain is walked, so it is resolved ONCE here
+        // instead of on every hop.
+        let linked_modules = self.has_linked_module_envs();
+        // Memo probe: answer a repeated read of the same binding from the same
+        // starting record without re-walking (and re-resolving) the chain. A
+        // hit re-validates every record's immutable shape id, so it can only
+        // ever answer what the canonical walk below answers.
+        let head_obj = match &env {
+            Some(Value::Object(h)) => Some(*h),
+            _ => None,
+        };
+        if !linked_modules {
+            if let (Value::String(n), Some(head)) = (&name, head_obj) {
+                if let Some(v) = self.env_memo_read(head, n.as_str()) {
+                    if !matches!(v, Value::TdzSentinel) {
+                        return Ok(EnvGet::Value(v));
+                    }
+                }
+            }
+        }
+        // Records proven to be eligible lexical records that do NOT carry the
+        // name, innermost first, for the memo store below.
+        let mut memo_objs = [0usize; ENV_MEMO_CHAIN];
+        let mut memo_shapes = [0u32; ENV_MEMO_CHAIN];
+        let mut memo_len = 0usize;
+        let mut memo_ok = !linked_modules && matches!(&name, Value::String(_));
+        while let Some(Value::Object(o)) = env {
+            hops += 1;
+            if hops > 256 {
+                break; // cycle guard
+            }
+            // One validated heap/shape read answers both the compiler-private
+            // with marker and a directly-bound lexical name. This avoids
+            // re-resolving the same GC handle two additional times per hit.
+            let with_val = match self.env_chain_probe(o, &name, linked_modules)? {
+                EnvChainProbe::With(with_val) => {
+                    memo_ok = false;
+                    Some(with_val)
+                }
+                EnvChainProbe::Own(v, slot) => {
+                    if matches!(v, Value::TdzSentinel) {
+                        let label = match &name {
+                            Value::String(s) => s.as_str(),
+                            _ => "",
+                        };
+                        return Err(format!(
+                            "ReferenceError: Cannot access '{label}' before initialization"
+                        ));
+                    }
+                    if memo_ok && memo_len < ENV_MEMO_CHAIN {
+                        if let (Value::String(n), Some(head)) = (&name, head_obj) {
+                            // The probe above proved `o` is a live handle.
+                            memo_objs[memo_len] = o.0;
+                            memo_shapes[memo_len] = self.heap.get(o).shape_id;
+                            memo_len += 1;
+                            self.env_memo_store(
+                                head,
+                                n.as_str(),
+                                &memo_objs[..memo_len],
+                                &memo_shapes[..memo_len],
+                                slot,
+                            );
+                        }
+                    }
+                    return Ok(EnvGet::Value(v));
+                }
+                EnvChainProbe::AbsentRecord => {
+                    if memo_ok && memo_len < ENV_MEMO_CHAIN {
+                        memo_objs[memo_len] = o.0;
+                        memo_shapes[memo_len] = self.heap.get(o).shape_id;
+                        memo_len += 1;
+                    } else {
+                        memo_ok = false;
+                    }
+                    None
+                }
+                EnvChainProbe::Other => {
+                    memo_ok = false;
+                    None
+                }
+            };
+            if let Some(with_val) = with_val {
+                if let (Some(m), Some(dst)) = (module, dst) {
+                    // Resumable context: `@@unscopables` may be an accessor.
+                    let pending = WithUnscopablesPending {
+                        with_val: with_val.clone(),
+                        name: name.clone(),
+                        outer: self.outer_of(o)?,
+                        stage: WithStage::Has,
+                    };
+                    match self.with_binding_step(m, pending, true)? {
+                        WithBinding::Bound(v) => return Ok(EnvGet::Value(v)),
+                        WithBinding::Blocked => {}
+                        // `read_value` is set here, so presence-only is
+                        // unreachable: refuse rather than guess.
+                        WithBinding::Allowed => {
+                            return Err(
+                                "internal: with lookup answered presence without a value".into()
+                            )
+                        }
+                        WithBinding::Pushed => return Ok(EnvGet::Pushed),
+                    }
+                } else if self.with_has_prop(&with_val, &name)? {
+                    if let Some(m) = module {
+                        match self.vm_get_prop_or_accessor(with_val.clone(), name.clone())? {
+                            crate::vm::ops_classes::PropOutcome::Value(v) => {
+                                return Ok(EnvGet::Value(v))
+                            }
+                            crate::vm::ops_classes::PropOutcome::Getter(f, recv) => {
+                                self.prepare_call(m, f, recv, None, Vec::new())?;
+                                return Ok(EnvGet::Pushed);
+                            }
+                        }
+                    } else {
+                        let v = self.vm_get_prop(with_val, name.clone())?;
+                        return Ok(EnvGet::Value(v));
+                    }
+                }
+                env = self.outer_of(o)?;
+                continue;
+            }
+            // [[HasBinding]] on a global Object Environment Record must
+            // recognize an own accessor descriptor. Its GetValue can execute
+            // arbitrary guest JS, so the real getter runs through the normal
+            // resumable VM continuation. The former raw vm_get_prop treated
+            // the «get» slot as missing and raised ReferenceError before
+            // invoking user code (compound-assignment PutValue tests).
+            if let Value::String(n)=&name {
+                if self.global_env.as_ref()==Some(&Value::Object(o)) &&
+                    self.property_attrs.contains_key(&crate::vm::fast_hash::attr_key(o.0,n)) {
+                    let (has_data,has_accessors)={
+                        let obj=heap_get(&self.heap,o)?;
+                        let sh=self.heap.get_shape(obj.shape_id)
+                            .ok_or("missing global environment shape")?;
+                        let data=crate::vm::ops_objects::cached_own_field_slot(&self.heap,sh,n).is_some();
+                        // The two `format!("«get»{n}")` / `format!("«set»{n}")`
+                        // marker Strings this used to build allocated on every
+                        // environment hop that reached the global record; the
+                        // helper assembles the same keys in a stack buffer.
+                        let accessors=crate::vm::ops_objects::shape_has_accessor_marker(&self.heap,sh,n);
+                        (data,accessors)
+                    };
+                    if !has_data && has_accessors {
+                        if let Some(m)=module {
+                            match self.vm_get_prop_or_accessor(Value::Object(o),name.clone())? {
+                                crate::vm::ops_classes::PropOutcome::Value(v)=>return Ok(EnvGet::Value(v)),
+                                crate::vm::ops_classes::PropOutcome::Getter(f,recv)=>{
+                                    self.prepare_call(m,f,recv,None,Vec::new())?;
+                                    return Ok(EnvGet::Pushed);
+                                }
+                            }
+                        }
+                        // Non-resumable compiler lookup cannot invoke a guest
+                        // getter. Never execute it synchronously or guess a
+                        // value; the caller must choose GetEnvStrict.
+                        return Err("VM continuation required for global binding accessor".into());
+                    }
+                }
+            }
+            let v = if linked_modules {
+                if let Value::String(n)=&name {
+                    let marker=Value::String(format!("«import»{n}").into());
+                    if self.env_owns_slot(o,&marker){
+                        let alias=self.vm_get_prop(Value::Object(o),marker)?;
+                        let Value::Object(a)=alias else{return Err("invalid import alias".into());};
+                        let h=heap_get(&self.heap,a)?;
+                        let [target,Value::String(binding)]=h.fields.as_slice() else{return Err("invalid import binding record".into());};
+                        let target=target.clone();let key=Value::String(binding.clone().into());
+                        if !matches!(&target,Value::Object(t) if self.env_owns_slot(*t,&key)){
+                            return Err("ReferenceError: missing module export binding".into());
+                        }
+                        // Resolve only the target's OWN declaration slot,
+                        // never an outer/global fallback.
+                        self.vm_get_prop(target,key)?
+                    }else{self.vm_get_prop_ref(&Value::Object(o),&name)?}
+                }else{self.vm_get_prop_ref(&Value::Object(o),&name)?}
+            }else{self.vm_get_prop_ref(&Value::Object(o),&name)?};
+            if matches!(v, Value::TdzSentinel) {
+                // The slot exists but holds the TDZ sentinel: an
+                // uninitialized `let`/`const` binding (env objects never
+                // hold array holes, so the sentinel here is always a TDZ
+                // marker). Reading it is a ReferenceError abrupt
+                // completion (ES GetValue on an uninitialized lexical
+                // binding), never a value — leaking the sentinel would let
+                // it reach user code as a bogus value.
+                let label = match &name {
+                    Value::String(s) => s.clone(),
+                    other => crate::vm::helpers::render(other).into(),
+                };
+                return Err(format!(
+                    "ReferenceError: Cannot access '{label}' before initialization"
+                ));
+            }
+            // A slot that EXISTS is a binding even when it holds
+            // `undefined`: the global `undefined` binding (seeded by
+            // `init_standard_builtins`) and any `var x;` captured by a
+            // closure both live in an env object with that value. Reading
+            // the value as "not found" made those reads raise
+            // ReferenceError (every test262 harness program reads
+            // `undefined`). Only a genuine miss continues the walk.
+            if !matches!(v, Value::Undefined) || self.env_owns_slot(o, &name) {
+                return Ok(EnvGet::Value(v));
+            }
+            env = self.outer_of(o)?;
+        }
+        match env {
+            Some(other) => Err(format!("closure env is not an object: {other:?}")),
+            None => {
+                // Builtin globals live behind the env object: a name no env
+                // carries falls back to the builtin value (a declared
+                // `var String = ...` shadows it, because the env wins first).
+                if let Value::String(n) = &name {
+                    // The real, mutable Atomics global is an object; it cannot
+                    // be represented by the legacy callable-builtin fallback.
+                    // Some Script lexical records do not link the physical
+                    // global object. Read its canonical own property instead,
+                    // respecting overrides and deletions. Foreign realms must
+                    // use their own global record, never the primary realm.
+                    if n == "Atomics" && self.vm_current_guest_realm() == 0 {
+                        if let Some(Value::Object(global)) = self.global_env.clone() {
+                            if self.env_owns_slot(global, &name) {
+                                return Ok(EnvGet::Value(self.vm_get_prop(
+                                    Value::Object(global), name.clone())?));
+                            }
+                        }
+                    }
+                    if let Some(b) = crate::vm::helpers::builtin_global(n) {
+                        return Ok(EnvGet::Value(b));
+                    }
+                }
+                Ok(EnvGet::NotFound)
+            }
+        }
+    }
+
+    /// `get_env rd, rname`: read a binding from the frame's closure env,
+    /// walking the `«outer»` chain (class envs, captured-local envs and
+    /// `with`-wrappers link to their enclosing env there) before falling
+    /// back to builtin globals. With-aware: a `with`-object in the chain is
+    /// consulted with HasProperty semantics (plain read — no accessor
+    /// dispatch on this non-pushing path).
+    pub fn vm_get_env(&mut self, name: Value) -> Result<Value, String> {
+        // Compiler-owned async-iteration helpers. These names cannot be
+        // source identifiers and do not consult guest environment bindings.
+        if let Value::String(key) = &name {
+            match key.as_str() {
+                "«asyncIterator-symbol»" => return Ok(Value::Symbol(crate::runtime::symbol::well_known_symbol("asyncIterator").unwrap())),
+                "«require-iterator-object»" | "«async-from-sync-value»" | "«with-allows-binding»" | "«super-get»" | "«super-set»" | "«await-using-bind»" | "«await-using-fallback»" | "«await-using-invoke»" | "«await-using-merge»" => return Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:key.to_string()}),
+                "«async-close-kind»" | "«async-close-target»" => return Ok(self.async_close_context(key)),
+                _ => {}
+            }
+        }
+        // The lowering of an unshadowed `new TypeError(...)` uses a
+        // compiler-private constructor marker.  That marker is not a guest
+        // identifier, so ordinary environment lookup cannot find the home
+        // realm constructor.  In foreign guest frames, resolve Error-family
+        // markers to their home native constructor instead of the primary
+        // realm's builtin fallback.  Error call/construct are equivalent.
+        if let Value::String(s)=&name {
+            if let Some(base)=s.strip_prefix("«new:").and_then(|v|v.strip_suffix('»')) {
+                let home=self.vm_current_guest_realm();
+                if home!=0 && crate::vm::helpers::is_error_ctor(base){
+                    return Ok(Value::BuiltinMethod{
+                        receiver:Box::new(Value::Null),
+                        method:crate::vm::realms::realm_builtin_name(home,base),
+                    });
+                }
+            }
+        }
+        // Pure compiler sentinel, handled before ordinary guest env lookup.
+        // Preserve the current dynamic-import/super resolution logic.
+        if matches!(&name,Value::String(s) if s=="«template.ToString»"){
+            return Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"TemplateToString".into()});
+        }
+        if matches!(&name,Value::String(s) if s=="«template.GetObject»"){
+            return Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"TemplateGetObject".into()});
+        }
+        // Compiler-only lexical meta-property. Resolve before ordinary
+        // with/property lookup: new.target cannot be shadowed by a property.
+        if matches!(&name, Value::String(s) if s == "«new.target»") {
+            return self.vm_get_new_target();
+        }
+        // A derived constructor's lexical `«this»` slot carries the TDZ
+        // sentinel until `super()` completes (see `vm_get_this`): a nested
+        // arrow reading it before then reports the constructor rule rather
+        // than the generic lexical-TDZ wording node also uses.
+        let lexical_this = matches!(&name, Value::String(s) if s == "«this»");
+        match self.env_lookup(None, name, false) {
+            Ok(EnvGet::Value(v)) => Ok(v),
+            // unreachable: module=None never pushes
+            Ok(EnvGet::Pushed) => Ok(Value::Undefined),
+            Ok(EnvGet::NotFound) => Ok(Value::Undefined),
+            Err(e) => Err(if lexical_this && e.starts_with(LEXICAL_TDZ_ERROR) {
+                THIS_TDZ_ERROR.to_string()
+            } else {
+                e
+            }),
+        }
+    }
+
+    /// Resolve the constructor target for the current ordinary function,
+    /// or the captured target for an arrow. No opcode or frame ABI changes:
+    /// ordinary constructor frames already retain their target and super
+    /// frames retain the call-chain relationship.
+    pub(crate) fn vm_eval_new_target(&self) -> Result<Option<Value>, String> {
+        let frame = self.frames.last().ok_or("empty frame stack")?;
+        let name = self.module.as_ref().and_then(|m|m.functions.get(frame.func as usize)).map(|f|f.name.as_str()).unwrap_or("");
+        if matches!(crate::vm::helpers::display_fn_name(name), "<main>" | "«module-body»") { return Ok(None); }
+        if crate::vm::helpers::display_fn_name(name) == "«eval-body»" { return Ok(frame.new_target_override.clone()); }
+        if crate::vm::helpers::has_arrow_marker(name) {
+            let mut env = frame.env.clone();
+            for _ in 0..256 {
+                let Some(Value::Object(o)) = env else { break; };
+                let h = heap_get(&self.heap,o)?;
+                if let Some(i) = self.heap.get_shape(h.shape_id).and_then(|s|s.field_names.iter().position(|n|n=="«new.target»")) {
+                    return Ok(h.fields.get(i).cloned());
+                }
+                env = self.outer_of(o)?;
+            }
+            return Ok(None);
+        }
+        self.vm_get_new_target().map(Some)
+    }
+
+    fn vm_get_new_target(&self) -> Result<Value, String> {
+        let frame = self.frames.last().ok_or("empty frame stack")?;
+        if let Some(v) = &frame.new_target_override { return Ok(v.clone()); }
+        let is_arrow = self.module.as_ref()
+            .and_then(|m| m.functions.get(frame.func as usize))
+            .is_some_and(|f| crate::vm::helpers::has_arrow_marker(&f.name));
+        if is_arrow {
+            let mut env = frame.env.clone();
+            for _ in 0..256 {
+                let Some(Value::Object(o)) = env else { break; };
+                let h = heap_get(&self.heap, o)?;
+                if let Some(i) = self.heap.get_shape(h.shape_id)
+                    .and_then(|shape| shape.field_names.iter().position(|n| n == "«new.target»"))
+                {
+                    return h.fields.get(i).cloned().ok_or("new.target binding slot missing".into());
+                }
+                env = self.outer_of(o)?;
+            }
+            return Ok(Value::Undefined);
+        }
+        for f in self.frames.iter().rev() {
+            if f.is_super_ctor_call {
+                continue;
+            }
+            return Ok(if f.ctor_this.is_some() {
+                f.new_target_override.clone().or_else(|| f.ctor_class.clone()).or_else(|| f.self_closure.clone()).unwrap_or(Value::Undefined)
+            } else {
+                Value::Undefined
+            });
+        }
+        Ok(Value::Undefined)
+    }
+
+    /// `get_env`/`get_env_strict` with accessor dispatch on `with`-objects:
+    /// returns `Pushed` when a getter frame was pushed (the op's dst is
+    /// written on its return). `strict` selects ReferenceError vs undefined
+    /// for names no env carries (handled by the caller via `NotFound`).
+    /// Dynamic-scope-aware env lookup for `GetEnvStrict`. `dst` is the
+    /// instruction's destination register: it is carried on the pending
+    /// `@@unscopables` stack when a with-object's unscopables map is an
+    /// accessor, so the resumed check can complete this lookup.
+    pub fn vm_get_env_dyn(
+        &mut self,
+        module: &BytecodeModule,
+        dst: crate::vm::opcodes::Reg,
+        name: Value,
+        strict: bool,
+    ) -> Result<EnvGet, String> {
+        let env = self.env_head()?;
+        self.env_lookup_from(Some(module), Some(dst), name, strict, env)
+    }
+
+    /// `set_env rname, rs`: write a binding into the env that already holds
+    /// it (walking the `«outer»` chain; a `with`-wrapper in the chain is
+    /// consulted with HasProperty semantics and its setters fire); when no
+    /// env holds it, write to the outermost env (the global env) so the
+    /// binding becomes global. Writing a TDZ-sentinel binding returns the
+    /// `«tdz-write»` marker, which the handler unwinds as ReferenceError.
+    pub fn vm_set_env(
+        &mut self,
+        module: &BytecodeModule,
+        name: Value,
+        val: Value,
+    ) -> Result<EnvSet, String> {
+        self.vm_set_env_checked(module, name, val, false)
+    }
+
+    /// Resolve the variable environment for sloppy EvalDeclarationInstantiation.
+    /// Lexical records may intervene, but the first function variable record
+    /// (or global record) is the declaration target, never an outer function.
+    fn eval_var_environment(&mut self, names: &[String]) -> Result<ObjectRef, String> {
+        let mut env = self.env_head()?;
+        let mut target = None;
+        for _ in 0..256 {
+            let Some(Value::Object(o)) = env else { break; };
+            if self.with_slot(o)?.is_none() {
+                for n in names {
+                    if self.env_owns_slot(o, &Value::String(format!("«lex»{n}").into())) {
+                        return Err("SyntaxError: eval var conflicts with lexical declaration".into());
+                    }
+                }
+            }
+            target = Some(o);
+            if self.env_owns_slot(o, &Value::String("«var-env»".into())) { return Ok(o); }
+            env = self.outer_of(o)?;
+        }
+        target.ok_or_else(|| "missing eval variable environment".into())
+    }
+
+    /// Strict dynamic assignment must resolve an existing binding. Ordinary
+    /// declaration initialization retains the existing SetEnv behavior.
+    pub(crate) fn vm_set_env_checked(
+        &mut self, module: &BytecodeModule, name: Value, val: Value, require_binding: bool,
+    ) -> Result<EnvSet, String> {
+        // A write to an immutable binding (`const` / class): the lowerer marks
+        // the name with `«cw»` and never performs the real write, so the VM
+        // turns it into the spec's TypeError (ES PutValue on an immutable
+        // binding — node: "Assignment to constant variable."). Checked before
+        // any env walk, so a `with`-object property of the same name (which
+        // the lowerer handles on its own path) is never reached here.
+        if let Value::String(s) = &name {
+            if s=="«module-instantiated»" {
+                self.module_instantiation_boundary()?;
+                return Ok(EnvSet::Done);
+            }
+            if s=="«publish-module-env»" {
+                self.publish_module_env(val)?;
+                return Ok(EnvSet::Done);
+            }
+            if let Some(payload)=s.strip_prefix("«global-script-lex»"){
+                let (names,immutable):(Vec<String>,Vec<String>)=
+                    serde_json::from_str(payload)
+                    .or_else(|_|serde_json::from_str::<Vec<String>>(payload).map(|n|(n,Vec::new())))
+                    .map_err(|_|"invalid global lexical declaration metadata")?;
+                let Some(Value::Object(lex))=self.env_head()? else {
+                    return Err("missing global Script declarative environment".into());
+                };
+                let Some(Value::Object(global))=self.outer_of(lex)? else {
+                    return Err("missing global Script object environment".into());
+                };
+                // Declarative bindings are NOT own properties of globalThis.
+                // Preflight every declaration before touching either record.
+                for name in &names{
+                    if self.env_owns_slot(lex,&Value::String(format!("«lex»{name}").into()))
+                        || self.env_owns_slot(lex,&Value::String(name.clone().into())){
+                        return Err(format!("SyntaxError: Identifier '{name}' has already been declared"));
+                    }
+                    if self.env_owns_slot(global,&Value::String(name.clone().into()))
+                        && self.property_attrs.get(&crate::vm::fast_hash::attr_key(global.0, &name)).is_some_and(|a|!a.2){
+                        return Err(format!("SyntaxError: Identifier '{name}' conflicts with global property"));
+                    }
+                }
+                for name in names{
+                    let marker=Value::String(format!("«lex»{name}").into());
+                    if !self.vm_set_prop(Value::Object(lex),marker,Value::Bool(true))?{
+                        return Err("TypeError: cannot create global lexical metadata".into());
+                    }
+                    let key=Value::String(name.clone().into());
+                    if !self.vm_set_prop(Value::Object(lex),key,Value::TdzSentinel)?{
+                        return Err("TypeError: cannot create global lexical binding".into());
+                    }
+                    if immutable.contains(&name){
+                        let marker=Value::String(format!("«const»{name}").into());
+                        if !self.vm_set_prop(Value::Object(lex),marker,Value::Bool(true))?{
+                            return Err("TypeError: cannot register immutable global lexical".into());
+                        }
+                    }
+                    self.property_attrs.insert((lex.0,name),(true,false,false));
+                }
+                return Ok(EnvSet::Done);
+            }
+            if let Some(payload)=s.strip_prefix("«script-vars-bulk»") {
+                let names:Vec<String>=serde_json::from_str(payload)
+                    .map_err(|e|format!("invalid Script var declaration metadata: {e}"))?;
+                let Some(Value::Object(global))=self.global_env.clone() else{
+                    return Err("missing Script global environment".into());
+                };
+                let (old_name,mut fields,mut types,flags,kind,existing)={
+                    let h=heap_get(&self.heap,global)?;
+                    let sh=self.heap.get_shape(h.shape_id)
+                        .ok_or("missing Script global shape")?;
+                    (sh.name.clone(),sh.field_names.clone(),sh.field_types.clone(),
+                     crate::vm::helpers::obj_flags(&self.heap,global)?,sh.elem_kind,
+                     sh.field_names.iter().cloned().collect::<std::collections::HashSet<_>>())
+                };
+                let mut missing=Vec::new();
+                let mut new_values=Vec::new();
+                for n in names {
+                    if existing.contains(&n){continue;}
+                    // CreateGlobalVarBinding initializes ONLY missing OWN
+                    // global bindings with undefined. It must not invoke
+                    // inherited getters or read another binding's value.
+                    // Existing own global properties were filtered above and
+                    // keep their original values and descriptors untouched.
+                    new_values.push(Value::Undefined);
+                    fields.push(n.clone());
+                    types.push(crate::vm::helpers::dynamic_field_type());
+                    missing.push(n);
+                }
+                if !missing.is_empty(){
+                    if !crate::runtime::object::is_extensible(heap_get(&self.heap,global)?) {
+                        return Err("TypeError: cannot declare Script vars on non-extensible global".into());
+                    }
+                    let new_id=self.heap.create_shape(old_name,fields,types,flags,kind);
+                    let h=heap_get_mut(&mut self.heap,global)?;
+                    h.shape_id=new_id;
+                    h.fields.extend(new_values);
+                    for n in missing {
+                        self.property_attrs.insert((global.0,n),(true,true,false));
+                    }
+                }
+                return Ok(EnvSet::Done);
+            }
+            if let Some(real) = s.strip_prefix("«script-var»") {
+                let Some(Value::Object(o)) = self.global_env.clone() else { return Err("missing script global environment".into()); };
+                let key = Value::String(real.to_owned().into());
+                if !self.env_owns_slot(o, &key) {
+                    if !self.vm_set_prop(Value::Object(o), key, val)? { return Err("TypeError: cannot declare script variable".into()); }
+                    self.property_attrs.insert((o.0, real.to_owned()), (true, true, false));
+                }
+                return Ok(EnvSet::Done);
+            }
+            if let Some(payload) = s.strip_prefix("«eval-vars»") {
+                // Accept old cached declaration lists as well as the new
+                // list containing function names for descriptor preflight.
+                let (names, functions): (Vec<String>, Vec<String>) = serde_json::from_str(payload)
+                    .or_else(|_| serde_json::from_str::<Vec<String>>(payload).map(|n|(n,Vec::new())))
+                    .map_err(|_| "invalid eval declaration metadata")?;
+                let o = self.eval_var_environment(&names)?;
+                let global = self.global_env.as_ref() == Some(&Value::Object(o));
+                if global {
+                    // CanDeclareGlobalFunction/Var: check every declaration
+                    // before any property is created or replaced.
+                    let extensible = crate::runtime::object::is_extensible(heap_get(&self.heap,o)?);
+                    for n in &names {
+                        let desc = self.vm_object_get_own_property_descriptor(Value::Object(o), Value::String(n.clone().into()))?;
+                        let missing = matches!(desc, Value::Undefined);
+                        let allowed = if missing { extensible } else if functions.contains(n) {
+                            let configurable = self.vm_get_prop(desc.clone(),Value::String("configurable".into()))?;
+                            let writable = self.vm_get_prop(desc.clone(),Value::String("writable".into()))?;
+                            let enumerable = self.vm_get_prop(desc,Value::String("enumerable".into()))?;
+                            matches!(configurable,Value::Bool(true)) || (matches!(writable,Value::Bool(true)) && matches!(enumerable,Value::Bool(true)))
+                        } else { true };
+                        if !allowed { return Err("TypeError: cannot declare global eval binding".into()); }
+                    }
+                }
+                for n in names {
+                    let key = Value::String(n.clone().into());
+                    if global {
+                        let desc = self.vm_object_get_own_property_descriptor(Value::Object(o),key.clone())?;
+                        if matches!(desc,Value::Undefined) {
+                            let d = crate::runtime::object::PropertyDesc { value:Some(Value::Undefined),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default() };
+                            if self.vm_apply_normalized_descriptor(o,&n,&d)? != Some(true) { return Err("TypeError: cannot create eval global binding".into()); }
+                        }
+                    } else if !self.env_owns_slot(o, &key) {
+                        if !self.vm_set_prop(Value::Object(o), key, Value::Undefined)? {
+                            return Err("TypeError: cannot create eval variable binding".into());
+                        }
+                        // Only newly created eval bindings are deletable.
+                        // Ordinary parameter/captured-var slots retain their
+                        // original non-deletable environment semantics.
+                        self.property_attrs.insert((o.0, n), (true, true, true));
+                    }
+                }
+                return Ok(EnvSet::Done);
+            }
+            if let Some(real) = s.strip_prefix("«eval-block-fn»") {
+                // Annex B declaration-time update, not a global function
+                // declaration. An existing configurable non-enumerable
+                // global data property must STAY non-enumerable: ordinary
+                // SetMutableBinding changes its value, not attributes.
+                let o = self.eval_var_environment(&[real.to_owned()])?;
+                let _ = self.vm_set_prop(Value::Object(o), Value::String(real.to_owned().into()), val)?;
+                return Ok(EnvSet::Done);
+            }
+            if let Some(real) = s.strip_prefix("«eval-fn»") {
+                let o = self.eval_var_environment(&[real.to_owned()])?;
+                if self.global_env.as_ref() == Some(&Value::Object(o)) {
+                    let desc = self.vm_object_get_own_property_descriptor(Value::Object(o), Value::String(real.into()))?;
+                    let configurable = matches!(desc,Value::Undefined) || matches!(self.vm_get_prop(desc,Value::String("configurable".into()))?,Value::Bool(true));
+                    let d = if configurable { crate::runtime::object::PropertyDesc { value:Some(val),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default() } }
+                        else { crate::runtime::object::PropertyDesc { value:Some(val),..Default::default() } };
+                    if self.vm_apply_normalized_descriptor(o,real,&d)? != Some(true) { return Err("TypeError: cannot initialize eval global function".into()); }
+                } else if !self.vm_set_prop(Value::Object(o), Value::String(real.to_owned().into()), val)? {
+                    return Err("TypeError: cannot initialize eval function binding".into());
+                }
+                return Ok(EnvSet::Done);
+            }
+            if let Some(real) = s.strip_prefix("«cw»") {
+                return Err(format!("«const-write»{real}"));
+            }
+        }
+        // A write to a named function expression's own name: that binding is
+        // immutable (ES CreateImmutableBinding in funcEnv), so strict code
+        // throws the same TypeError as a `const` write while sloppy code
+        // silently ignores it (node). The lowerer marks the name `«fnro»` and
+        // never performs the real write. Checked before any env walk, so a
+        // `with`-object property of the same name is never reached here.
+        if let Value::String(s) = &name {
+            if let Some(real) = s.strip_prefix("«fnro»") {
+                return if self.cur_strict() {
+                    Err(format!("«const-write»{real}"))
+                } else {
+                    Ok(EnvSet::Done)
+                };
+            }
+        }
+        self.vm_set_env_walk(module, name, val, require_binding, self.env_head()?)
+    }
+
+    /// The env-chain walk of `vm_set_env_checked`, starting at `env`.
+    /// Split out of the caller so a `with`-object whose HasBinding decision
+    /// parked (an `@@unscopables` / per-name-flag accessor, or a Proxy
+    /// `has` trap) can resume the walk outward from that wrapper's
+    /// `«outer»` — exactly where the synchronous path would have continued.
+    fn vm_set_env_walk(
+        &mut self,
+        module: &BytecodeModule,
+        name: Value,
+        val: Value,
+        require_binding: bool,
+        env: Option<Value>,
+    ) -> Result<EnvSet, String> {
+        let mut env = env;
+        let mut outermost: Option<Value> = None;
+        let mut hops = 0usize;
+        while let Some(Value::Object(o)) = env {
+            hops += 1;
+            if hops > 256 {
+                break;
+            }
+            // On a proven compiler-owned lexical record, take the guarded
+            // direct write BEFORE probing for a with-wrapper. The direct
+            // helper explicitly rejects any `«with»` own marker and keeps
+            // TDZ, immutable binding, and descriptor ordering unchanged.
+            if !self.has_linked_module_envs() {
+                if let Value::String(ns) = &name {
+                    if let Some(r) = self.env_plain_bind(o, ns, &val) {
+                        return r;
+                    }
+                }
+            }
+            if let Some(with_val) = self.with_slot(o)? {
+                // PutValue on a with-environment: HasBinding (HasProperty,
+                // then `@@unscopables`) decides whether this with-object
+                // receives the write. Both steps can run guest accessors,
+                // so the decision is made in the resumable
+                // `with_binding_step` — the same machinery the read path
+                // uses — and a parked decision resumes the walk outward
+                // from this wrapper's `«outer»`.
+                let pending = WithUnscopablesPending {
+                    with_val: with_val.clone(),
+                    name: name.clone(),
+                    outer: self.outer_of(o)?,
+                    stage: WithStage::Has,
+                };
+                match self.with_binding_step(module, pending, false)? {
+                    WithBinding::Allowed | WithBinding::Bound(_) => {
+                        // The store itself may be a guest call (a Proxy `set`
+                        // trap, or a setter), so it parks at
+                        // `WithStage::Write` and the resume reads the value
+                        // back out of the parked `SetEnvStrict`'s `src`.
+                        match self.with_write_store(module, &with_val, name, val)? {
+                            SetStep::Done => return Ok(EnvSet::Done),
+                            SetStep::Pushed => return Ok(EnvSet::PendingWith),
+                        }
+                    }
+                    // Not bound here: keep walking outward.
+                    WithBinding::Blocked => {}
+                    // An accessor is running; the write is parked.
+                    WithBinding::Pushed => return Ok(EnvSet::PendingWith),
+                }
+                outermost = Some(Value::Object(o));
+                env = self.outer_of(o)?;
+                continue;
+            }
+            let has = {
+                let h = heap_get(&self.heap, o)?;
+                match &name {
+                    Value::String(n) => self
+                        .heap
+                        .get_shape(h.shape_id)
+                        .map(|s| s.field_names.iter().any(|f| f == n))
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            };
+            if has {
+                return self.set_binding_in_env(o, name, val);
+            }
+            outermost = Some(Value::Object(o));
+            env = self.outer_of(o)?;
+        }
+        if require_binding {
+            if let Value::String(n) = &name {
+                if crate::vm::helpers::builtin_global(n).is_none() {
+                    return Err(format!("ReferenceError: {n} is not defined"));
+                }
+            }
+        }
+        match outermost.or(env) {
+            Some(Value::Object(o)) => {
+                self.vm_set_prop(Value::Object(o), name, val).map(|_| ())?;
+                Ok(EnvSet::Done)
+            }
+            Some(other) => Err(format!("closure env is not an object: {other:?}")),
+            None => Err(format!(
+                "ReferenceError: SetEnv of {name:?} with no closure environment"
+            )),
+        }
+    }
+
+    /// SetMutableBinding on the environment object `o`, which must already
+    /// own the binding. This is the tail of the `vm_set_env_checked` walk,
+    /// factored out so `vm_set_env_ref` can perform the very same checks on
+    /// an environment that was resolved EARLIER (a materialised Reference).
+    fn set_binding_in_env(
+        &mut self,
+        o: ObjectRef,
+        name: Value,
+        val: Value,
+    ) -> Result<EnvSet, String> {
+        // A materialised strict global reference still points at its
+        // original Object Environment Record after a getter has deleted the
+        // property. SetMutableBinding must NOT recreate a strict binding:
+        // HasProperty now fails and PutValue raises ReferenceError. Sloppy
+        // writes are allowed to recreate the ordinary own property.
+        if self.cur_strict() && self.global_env.as_ref()==Some(&Value::Object(o))
+            && !self.env_owns_slot(o,&name) {
+            let label=match &name { Value::String(s)=>s.clone(), other=>crate::vm::helpers::render(other).into() };
+            return Err(format!("ReferenceError: {label} is not defined"));
+        }
+        // TDZ guard FIRST: writing an uninitialized let/const binding is a
+        // ReferenceError (ECMAScript PutValue on a lexical binding), and an
+        // uninitialized binding is never an "assignment to constant" — the
+        // spec's abrupt completion for it names the binding, not the
+        // immutability. The marker carries the binding's name so the handler
+        // emits node's exact message ("Cannot access 'x' before
+        // initialization"), exactly as `vm_get_env` does for a read.
+        let old = self.vm_get_prop(Value::Object(o), name.clone())?;
+        if matches!(old, Value::TdzSentinel) {
+            let label = match &name {
+                Value::String(s) => s.clone(),
+                other => crate::vm::helpers::render(other).into(),
+            };
+            return Err(format!("«tdz-write»{label}"));
+        }
+        // A global const/class is immutable even in sloppy Script
+        // code. Unlike named function-expression self names, writing
+        // it always throws, regardless of the caller's strictness.
+        if let Value::String(n)=&name {
+            if self.env_owns_slot(o,&Value::String(format!("«const»{n}").into())){
+                return Err(format!("«const-write»{n}"));
+            }
+        }
+        // An immutable binding: the env object carries a companion
+        // `«fnro»<name>` marker slot next to the binding itself (a
+        // named function expression's own name, ES funcEnv). Strict
+        // code throws the same TypeError as a `const` write; sloppy
+        // code silently ignores it (node).
+        let immutable = match &name {
+            Value::String(n) => {
+                let marker = format!("«fnro»{n}");
+                let h = heap_get(&self.heap, o)?;
+                self.heap
+                    .get_shape(h.shape_id)
+                    .map(|s| s.field_names.iter().any(|f| f == &marker))
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+        if immutable {
+            let real = match &name {
+                Value::String(n) => n.clone(),
+                _ => String::new().into(),
+            };
+            return if self.cur_strict() {
+                Err(format!("«const-write»{real}"))
+            } else {
+                Ok(EnvSet::Done)
+            };
+        }
+        self.vm_set_prop(Value::Object(o), name, val).map(|_| ())?;
+        Ok(EnvSet::Done)
+    }
+
+    /// `get_env_ref rd, rname` — the environment OBJECT that owns the binding
+    /// `rname`, or `undefined` when no environment in the frame's chain owns
+    /// it. `with` wrappers are skipped: they never carry a plain binding slot
+    /// (the with-object's properties live on the with-object, and the lowering
+    /// resolves a name a `with` binds on its own with-path), so a walk that
+    /// meets one continues outward — which is exactly where PutValue on a
+    /// with-environment writes when the with-object does not bind the name.
+    pub fn vm_env_ref(&mut self, name: Value) -> Result<Value, String> {
+        let mut env = self.env_head()?;
+        let mut hops = 0usize;
+        while let Some(Value::Object(o)) = env {
+            hops += 1;
+            if hops > 256 {
+                break; // cycle guard, mirrors env_lookup_from
+            }
+            if self.env_owns_slot(o, &name) {
+                return Ok(Value::Object(o));
+            }
+            env = self.outer_of(o)?;
+        }
+        Ok(Value::Undefined)
+    }
+
+    /// `set_env_ref renv, rname, rs` — SetMutableBinding on the environment
+    /// object `renv` (the one `get_env_ref` materialised for this reference).
+    /// A non-object `renv` means no environment owned the name when the
+    /// reference was created, so the write falls back to the ordinary
+    /// env-chain walk — byte-for-byte the `set_env` behaviour, which is what
+    /// creates a sloppy implicit global.
+    pub fn vm_set_env_ref(
+        &mut self,
+        module: &BytecodeModule,
+        env: Value,
+        name: Value,
+        val: Value,
+    ) -> Result<EnvSet, String> {
+        match env {
+            Value::Object(o) => self.set_binding_in_env(o, name, val),
+            _ => self.vm_set_env_checked(module, name, val, false),
+        }
+    }
+
+    /// `push_with_env ro`: build the `with`-environment wrapper (a fresh
+    /// object whose `«with»` slot holds the with-object and whose `«outer»`
+    /// links the current env), save the current env on the frame's env
+    /// stack, and make the wrapper the frame's current env. The with-object
+    /// itself is stored as-is (primitives are looked up directly).
+    pub fn vm_push_with_env(&mut self, obj: Value) -> Result<(), String> {
+        let shape = self.object_shape();
+        let w = self.heap.allocate(shape, 0);
+        self.shape_transition_add(w, "«with»", obj)?;
+        let outer = self.env_head()?.unwrap_or(Value::Null);
+        self.shape_transition_add(w, "«outer»", outer)?;
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        f.env_stack.push(f.env.clone());
+        f.env = Some(Value::Object(w));
+        Ok(())
+    }
+
+    /// `pop_env`: restore the env saved by the matching `push_with_env`.
+    pub fn vm_pop_env(&mut self) -> Result<(), String> {
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        if let Some(saved) = f.env_stack.pop() {
+            f.env = saved;
+        }
+        Ok(())
+    }
+
+    /// `dyn_delete rname`: `delete <identifier>` inside a `with` body. A
+    /// `with`-object in the chain that has the property gets it deleted
+    /// (result = DelProp's Bool); a declared binding elsewhere in the chain
+    /// -> false (non-configurable); builtin globals -> true except the
+    /// non-configurable NaN/Infinity; otherwise NotFound (sloppy true).
+    pub fn vm_dyn_delete(&mut self, name: Value) -> Result<EnvGet, String> {
+        let mut env = self.env_head()?;
+        let mut hops = 0usize;
+        while let Some(Value::Object(o)) = env {
+            hops += 1;
+            if hops > 256 {
+                break;
+            }
+            if let Some(with_val) = self.with_slot(o)? {
+                if self.with_has_prop(&with_val, &name)? {
+                    let ok = self.vm_del_prop(with_val, name)?;
+                    return Ok(EnvGet::Value(Value::Bool(ok)));
+                }
+                env = self.outer_of(o)?;
+                continue;
+            }
+            let has = {
+                let h = heap_get(&self.heap, o)?;
+                match &name {
+                    Value::String(n) => self
+                        .heap
+                        .get_shape(h.shape_id)
+                        .map(|s| s.field_names.iter().any(|f| f == n))
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            };
+            if has {
+                if let Value::String(n) = &name {
+                    let lexical = self.env_owns_slot(o, &Value::String(format!("«lex»{n}").into()));
+                    let global = self.global_env.as_ref() == Some(&Value::Object(o));
+                    let deletable = self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, &n)).map(|a|a.2).unwrap_or(global);
+                    if !lexical && deletable {
+                        let ok = self.vm_del_prop(Value::Object(o), name)?;
+                        return Ok(EnvGet::Value(Value::Bool(ok)));
+                    }
+                }
+                return Ok(EnvGet::Value(Value::Bool(false)));
+            }
+            env = self.outer_of(o)?;
+        }
+        match env {
+            Some(other) => Err(format!("closure env is not an object: {other:?}")),
+            None => {
+                if let Value::String(n) = &name {
+                    if crate::vm::helpers::builtin_global(n).is_some() {
+                        // NaN/Infinity are non-configurable global properties.
+                        let ok = !matches!(n.as_str(), "NaN" | "Infinity" | "undefined");
+                        return Ok(EnvGet::Value(Value::Bool(ok)));
+                    }
+                }
+                Ok(EnvGet::NotFound)
+            }
+        }
+    }
+
+    /// Resolve a callee value to (fid, env) and push a call frame.
+    /// `ctor_this`, when set (New), is the fresh `this` object used as the
+    /// result when the constructor returns a non-object.
+    pub fn prepare_call(
+        &mut self,
+        module: &BytecodeModule,
+        callee: Value,
+        this_val: Value,
+        ctor_this: Option<Value>,
+        args: Vec<Value>,
+    ) -> Result<(), String> {
+        self.prepare_call_full(module, callee, this_val, ctor_this, args, None, false)
+    }
+
+    /// Full call-frame push: also records all call arguments (for `RestArgs`)
+    /// and, for class constructors, the class object + super-call marker.
+    pub fn prepare_call_full(
+        &mut self,
+        module: &BytecodeModule,
+        callee: Value,
+        this_val: Value,
+        ctor_this: Option<Value>,
+        args: Vec<Value>,
+        ctor_class: Option<Value>,
+        is_super_ctor_call: bool,
+    ) -> Result<(), String> {
+        let (fid, env) = match &callee {
+            Value::Closure { func: fid, .. } => (*fid, None),
+            Value::Object(o) => {
+                // ONE heap resolution serves the closure test, the fid slot
+                // and the captured environment. The former code ran
+                // `is_closure` (a handle-range check, a header load and a
+                // shape load) and then `heap_get` on the very same object,
+                // so every object-callee call paid for two lookups of one
+                // header. The shape flags are read straight off the header
+                // the single lookup already returned, which is exactly what
+                // `obj_flags` computed.
+                let h = match heap_get(&self.heap, *o) {
+                    Ok(h) => h,
+                    // An out-of-range handle is not callable; keep the exact
+                    // original message rather than the range diagnostic.
+                    Err(_) => return Err(format!("TypeError: {callee:?} is not a function")),
+                };
+                let shape_flags = self
+                    .heap
+                    .get_shape(h.shape_id)
+                    .map(|s| s.flags)
+                    .unwrap_or(0);
+                if shape_flags & FLAG_CLOSURE == 0 {
+                    return Err(format!("TypeError: {callee:?} is not a function"));
+                }
+                let fid = match &h.fields[0] {
+                    Value::Int(i) => *i as usize,
+                    Value::Float(f) => *f as usize,
+                    other => return Err(format!("closure fid slot corrupt: {other:?}")),
+                };
+                // Borrow, don't clone: a captured environment is a plain
+                // handle, so copying the variant out of the field IS the
+                // clone — no discriminant dispatch, no refcount work. Only
+                // an object slot is ever captured, exactly as before.
+                let env = match &h.fields[1] {
+                    Value::Object(e) => Some(Value::Object(*e)),
+                    _ => None,
+                };
+                (fid, env)
+            }
+            other => {
+                return Err(format!("TypeError: {other:?} is not a function"));
+            }
+        };
+        self.prepare_guest_frame(module, callee, this_val, ctor_this, args, ctor_class, is_super_ctor_call, fid, env, None, None)
+    }
+
+    /// Whether a verified function needs its original argument values retained.
+    pub(crate) fn frame_needs_arguments(func: &crate::vm::BytecodeFunction) -> bool {
+        func.blocks.iter().flat_map(|b| &b.instrs).any(|i|
+            matches!(i, Instr::RestArgs { .. } | Instr::MakeArguments { .. }))
+    }
+
+    pub(crate) fn prepare_register_call(
+        &mut self, module: &BytecodeModule, callee: Value, this_val: Value,
+        fid: usize, env: Option<Value>, sources: &[crate::vm::opcodes::Reg],
+        keep_arguments: Option<bool>,
+    ) -> Result<(), String> {
+        self.prepare_guest_frame(module, callee, this_val, None, Vec::new(), None, false, fid, env, Some(sources), keep_arguments)
+    }
+
+    fn prepare_guest_frame(
+        &mut self, module: &BytecodeModule, callee: Value, this_val: Value,
+        ctor_this: Option<Value>, mut args: Vec<Value>, ctor_class: Option<Value>,
+        is_super_ctor_call: bool, fid: usize, env: Option<Value>,
+        sources: Option<&[crate::vm::opcodes::Reg]>, keep_arguments: Option<bool>,
+    ) -> Result<(), String> {
+        // Call-depth limit (mirrors the reference interpreter's 8000): deep
+        // non-tail recursion ends in a clean RangeError, never an unbounded
+        // frame Vec (which would OOM the process).
+        if self.frames.len() >= 8000 {
+            return Err("RangeError: Maximum call stack size exceeded".into());
+        }
+        let callee_fn = module
+            .functions
+            .get(fid)
+            .ok_or_else(|| format!("closure target {fid} out of range"))?;
+        // Sloppy-mode receiver (ES: a sloppy function called with a primitive
+        // `this` gets it boxed into the corresponding wrapper object, and
+        // undefined/null become the global object). Strict callees — the
+        // strictness bit is encoded in the function name's «meta:…;» marker —
+        // keep the receiver exactly as passed.
+        // One `call_flags_for` lookup serves both the strictness test and the
+        // generator-park decision below; the cache is keyed on the module
+        // arena pointer, so it stays valid for the whole call. The hit path
+        // is inlined here: the outlined call plus its prologue cost more
+        // than the two loads and a compare it performs, and this runs on
+        // EVERY call. Measured on Richards-50k (min-of-5, interleaved,
+        // 0.005 B run-to-run spread): inlining is worth −1.0 % retired
+        // instructions. A miss (or a stale module pointer) still goes
+        // through the full derivation, which also grows the cache.
+        let flags = {
+            let mod_id = self
+                .module
+                .as_ref()
+                .map(|m| std::rc::Rc::as_ptr(m) as usize)
+                .unwrap_or(0);
+            if self.call_flags_mod == mod_id {
+                self.call_flags.get(fid).copied().flatten()
+            } else {
+                None
+            }
+        };
+        let flags = match flags {
+            Some(f) => f,
+            None => self.call_flags_for(fid),
+        };
+        let this_val = if flags.strict {
+            this_val
+        } else {
+            match &this_val {
+                Value::Int(_)
+                | Value::Float(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Bool(_)
+                | Value::Symbol(_) => self.vm_wrap_primitive(this_val.clone())?,
+                Value::Undefined | Value::Null => {
+                    // With no foreign realm, every guest function's home
+                    // realm is zero. Avoid the per-call scan through realm
+                    // ownership metadata and fetch the same canonical
+                    // primary global directly. Any multi-realm interpreter
+                    // retains the exact original resolution algorithm.
+                    if self.realms.len() <= 1 {
+                        self.global_env.clone().unwrap_or(this_val.clone())
+                    } else {
+                        self.vm_global_for_realm(self.vm_function_home_realm(fid as u32))
+                            .unwrap_or(this_val.clone())
+                    }
+                },
+                _ => this_val,
+            }
+        };
+        let count = callee_fn.register_count as usize;
+        let mut regs = self.reusable_guest_regs.pop().unwrap_or_default();
+        regs.clear();
+        // Fill every register slot exactly once: the leading parameter
+        // slots take the call arguments, the tail is Undefined. The
+        // former resize()+clone-loop pair wrote each parameter slot
+        // twice (Undefined, then the cloned argument) and ran the
+        // generic `Vec::extend_with` fill across the whole register
+        // file on every call.
+        regs.reserve(count);
+        let nparams = count.min(callee_fn.param_count as usize);
+        // Only the arguments actually supplied fill parameter slots; a call
+        // with fewer arguments than the callee declares leaves the rest
+        // Undefined, exactly as `Vec::resize`'s padding did.
+        let given = args.len().min(nparams);
+        // The former `push` loop re-loaded the Vec's length, capacity and
+        // buffer pointer from memory on every slot and re-materialised the
+        // 32-byte `Undefined` constant into a stack slot inside the loop,
+        // costing ~17 instructions per register. Writing straight into the
+        // capacity `reserve` already guaranteed removes the per-slot
+        // capacity test and the length spill, so the tail collapses to one
+        // 32-byte store per slot.
+        //
+        // SAFETY: `clear()` set the length to 0 and `reserve(count)`
+        // guaranteed capacity for `count` more elements, so `0..count` is
+        // owned, uninitialised capacity. Every slot in that range is
+        // written exactly once below (the supplied arguments first, then
+        // the Undefined tail) and `set_len` publishes the file only after
+        // all writes, so no `Value` is ever observed uninitialised and no
+        // previously-live `Value` is dropped twice. `Value::clone` aborts
+        // rather than unwinding on allocation failure, so a panic cannot
+        // leave the length short of the written prefix.
+        if let Some(sources) = sources {
+            let caller = self.frames.last().ok_or("missing register caller")?;
+            let keep = keep_arguments.unwrap_or_else(|| Self::frame_needs_arguments(callee_fn));
+            if keep { args = self.reusable_guest_args.pop().unwrap_or_default(); }
+            // `given` reproduces the old `i < nparams` test exactly: only the
+            // first `nparams` sources occupy parameter slots, the remainder
+            // are argument-list only. Every source is still range-checked
+            // against the caller's register file, so a malformed operand
+            // list is rejected exactly as the per-iteration `get` did.
+            let given = sources.len().min(nparams);
+            if keep { args.reserve(sources.len()); }
+            unsafe {
+                let base = regs.as_mut_ptr();
+                for (i, &src) in sources.iter().enumerate() {
+                    let value = caller.regs.get(src as usize).ok_or("invalid call argument register")?;
+                    if i < given { base.add(i).write(crate::vm::ops_objects::clone_value(value)); }
+                    if keep { args.push(crate::vm::ops_objects::clone_value(value)); }
+                }
+                // The Undefined tail is written straight into the capacity
+                // `reserve` already guaranteed, so the former `push` loop's
+                // per-slot length/capacity reload and the `resize` call's
+                // second pass over the same slots both disappear.
+                let tail = base.add(given);
+                for i in 0..count - given {
+                    tail.add(i).write(Value::Undefined);
+                }
+                regs.set_len(count);
+            }
+        } else {
+            unsafe {
+                let base = regs.as_mut_ptr();
+                for (i, arg) in args.iter().take(given).enumerate() {
+                    // Inlined clone: `Value::clone` is outlined, and the call plus
+                    // its sret copy dominated the per-argument cost.
+                    base.add(i).write(crate::vm::ops_objects::clone_value(arg));
+                }
+                let tail = base.add(given);
+                for i in 0..count - given {
+                    tail.add(i).write(Value::Undefined);
+                }
+                regs.set_len(count);
+            }
+        }
+        let is_gen_call = ctor_this.is_none()
+            && !is_super_ctor_call
+            && flags.is_gen;
+        // Hoisted out of the frame literal so the borrow of `callee_fn`
+        // (which may alias `self.module`) is dead before the frame stack is
+        // touched again below.
+        let handlers = if callee_fn.handlers.is_empty() {
+            Vec::new()
+        } else {
+            callee_fn.handlers.clone()
+        };
+        // In-place frame write. The former code built the whole `Frame` in a
+        // stack temporary and let `Vec::push` memcpy it into the frame
+        // stack, so every call wrote its entire frame twice. Writing the
+        // literal straight into the spare capacity removes that copy.
+        //
+        // SAFETY: `reserve(1)` is the only fallible step and it aborts
+        // (never unwinds) on allocation failure; every field initialiser in
+        // the literal is infallible (`Vec::new`, `Option::None`, plain
+        // moves, and `Value::clone`, which aborts rather than unwinds). So
+        // the slot is completely written before `set_len` publishes it, no
+        // `Value` is ever observed uninitialised, and a panic cannot leave
+        // the length short of the written prefix. Nothing between the two
+        // statements can run guest code, allocate on the VM heap, or move a
+        // GC root, so the frame stack cannot be reallocated underneath the
+        // raw pointer.
+        self.frames.reserve(1);
+        let depth = self.frames.len();
+        unsafe {
+            std::ptr::write(
+                self.frames.as_mut_ptr().add(depth),
+                Frame {
+                    func: fid as u32,
+                    regs,
+                    pc: Pc::new(0, 0),
+                    handlers,
+                    pending: None,
+                    this_val,
+                    env,
+                    ctor_this,
+                    self_closure: Some(callee),
+                    yields: Vec::new(),
+                    args,
+                    ctor_class,
+                    new_target_override:None,
+                    super_initialized: false,
+                    is_super_ctor_call,
+                    env_stack: Vec::new(),
+                    tpk_obj: None,
+                    tpk_stage: None,
+                    pending_mcall: None,
+                    pending_iter_proto: None,
+                    pending_collection: Vec::new(),
+                    pending_reflect: Vec::new(),
+                    is_iter_close: false,
+                    iter_close_throwing: false,
+                    ret_promise: None,
+                    gen_obj: None,
+                    is_gen_resume: false,
+                    // A plain sync-generator call runs no body code (spec §25.2):
+                    // the exec loop parks this frame at once and hands the Generator
+                    // object to the call site.
+                    gen_start: is_gen_call,
+                },
+            );
+            self.frames.set_len(depth + 1);
+        }
+        Ok(())
+    }
+
+    /// `Function.prototype.call(thisArg, ...args)` — calls the function with a given `this` and arguments.
+    /// Guard recipe: GuardCallable → PrepareArgs → DirectCall.
+    pub fn vm_function_call(
+        &mut self,
+        module: &BytecodeModule,
+        callee: Value,
+        this_arg: Value,
+        args: Vec<Value>,
+    ) -> Result<(), String> {
+        // Validate that callee is callable
+        match &callee {
+            Value::Closure { .. } | Value::Object(_) => {}
+            _ => return Err(format!("TypeError: Function.prototype.call on non-function: {callee:?}")),
+        }
+        self.prepare_call(module, callee, this_arg, None, args)
+    }
+
+    /// `Function.prototype.apply(thisArg, argsArray)` — calls the function with a given `this` and arguments from an array.
+    /// Guard recipe: GuardCallable → PrepareArgsFromArray → DirectCall.
+    pub fn vm_function_apply(
+        &mut self,
+        module: &BytecodeModule,
+        callee: Value,
+        this_arg: Value,
+        args_array: Value,
+    ) -> Result<(), String> {
+        // Validate that callee is callable
+        match &callee {
+            Value::Closure { .. } | Value::Object(_) => {}
+            _ => return Err(format!("TypeError: Function.prototype.apply on non-function: {callee:?}")),
+        }
+        // Extract arguments from array
+        let args = match &args_array {
+            Value::Object(o) => {
+                // ONE heap resolution serves the array test and the field
+                // copy: the former code ran `obj_flags` (a range check, a
+                // header load and a shape load) and then `heap_get` on the
+                // same object, paying for two lookups of one header.
+                let h = heap_get(&self.heap, *o)?;
+                let shape_flags = self
+                    .heap
+                    .get_shape(h.shape_id)
+                    .map(|s| s.flags)
+                    .unwrap_or(0);
+                if shape_flags & FLAG_ARRAY == 0 {
+                    return Err("TypeError: Function.prototype.apply: arguments must be an array".into());
+                }
+                h.fields.clone()
+            }
+            Value::Null | Value::Undefined => Vec::new(),
+            _ => return Err("TypeError: Function.prototype.apply: arguments must be an array or null/undefined".into()),
+        };
+        self.prepare_call(module, callee, this_arg, None, args)
+    }
+
+    /// `Reflect.apply(target, thisArg, argsArray)` — calls a target function with arguments from an array.
+    /// Guard recipe: GuardCallable → PrepareArgsFromArray → DirectCall.
+    pub fn vm_reflect_apply(
+        &mut self,
+        module: &BytecodeModule,
+        target: Value,
+        this_arg: Value,
+        args_array: Value,
+    ) -> Result<(), String> {
+        // Validate that target is callable
+        match &target {
+            Value::Closure { .. } | Value::Object(_) => {}
+            _ => return Err(format!("TypeError: Reflect.apply on non-function: {target:?}")),
+        }
+        // Extract arguments from array
+        let args = match &args_array {
+            Value::Object(o) => {
+                // ONE heap resolution serves the array test and the field
+                // copy (see `vm_function_apply`).
+                let h = heap_get(&self.heap, *o)?;
+                let shape_flags = self
+                    .heap
+                    .get_shape(h.shape_id)
+                    .map(|s| s.flags)
+                    .unwrap_or(0);
+                if shape_flags & FLAG_ARRAY == 0 {
+                    return Err("TypeError: Reflect.apply: arguments must be an array".into());
+                }
+                h.fields.clone()
+            }
+            Value::Null | Value::Undefined => Vec::new(),
+            _ => return Err("TypeError: Reflect.apply: arguments must be an array or null/undefined".into()),
+        };
+        self.prepare_call(module, target, this_arg, None, args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reference::interpreter::Value;
+    use crate::vm::interpreter::Interpreter;
+    use crate::vm::bytecode::{BytecodeModule, BytecodeFunction, Block, Pc, Constant};
+    use crate::vm::opcodes::{Instr, Reg, BlockId, FuncIdx};
+
+    fn make_interpreter() -> Interpreter {
+        Interpreter::new()
+    }
+
+    fn make_test_module() -> BytecodeModule {
+        let func = BytecodeFunction {
+            name: "test_fn".into(),
+            param_count: 2,
+            register_count: 3,
+            constants: vec![],
+            blocks: vec![Block {
+                instrs: vec![
+                    Instr::Mov { dst: 2, src: 0 }, // return first arg (this)
+                    Instr::Ret { val: 2 },
+                ],
+            }],
+            handlers: vec![],
+            markers: vec![],
+            src_map: vec![],
+        };
+        BytecodeModule {
+            version: crate::vm::bytecode::BYTECODE_VERSION,
+            functions: vec![func],
+            entry: 0,
+        }
+    }
+
+    #[test]
+    fn test_function_call_apply() {
+        let mut vm = make_interpreter();
+        let module = make_test_module();
+        
+        // Create a closure
+        let obj_shape = vm.object_shape();
+        let env_obj = vm.heap.allocate(obj_shape, 0);
+        let closure = vm.vm_closure_env(0, Value::Object(env_obj)).unwrap();
+        
+        // Test call
+        let result = vm.vm_function_call(&module, closure.clone(), Value::Int(42), vec![Value::Int(1), Value::Int(2)]);
+        assert!(result.is_ok());
+        
+        // Test apply with array
+        let array_shape = vm.array_shape();
+        let args_arr = vm.heap.allocate(array_shape, 2);
+        {
+            let h = vm.heap.get_mut(args_arr);
+            h.fields[0] = Value::Int(10);
+            h.fields[1] = Value::Int(20);
+        }
+        let result = vm.vm_function_apply(&module, closure, Value::Int(99), Value::Object(args_arr));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_reflect_apply() {
+        let mut vm = make_interpreter();
+        let module = make_test_module();
+        
+        // Create a closure
+        let obj_shape = vm.object_shape();
+        let env_obj = vm.heap.allocate(obj_shape, 0);
+        let closure = vm.vm_closure_env(0, Value::Object(env_obj)).unwrap();
+        
+        // Test Reflect.apply with array
+        let array_shape = vm.array_shape();
+        let args_arr = vm.heap.allocate(array_shape, 2);
+        {
+            let h = vm.heap.get_mut(args_arr);
+            h.fields[0] = Value::Int(100);
+            h.fields[1] = Value::Int(200);
+        }
+        let result = vm.vm_reflect_apply(&module, closure, Value::Int(999), Value::Object(args_arr));
+        assert!(result.is_ok());
+        
+        // Test Reflect.apply with null args
+        let obj_shape2 = vm.object_shape();
+        let env_obj2 = vm.heap.allocate(obj_shape2, 0);
+        let closure2 = vm.vm_closure_env(0, Value::Object(env_obj2)).unwrap();
+        let result = vm.vm_reflect_apply(&module, closure2, Value::Undefined, Value::Null);
+        assert!(result.is_ok());
+    }
+}

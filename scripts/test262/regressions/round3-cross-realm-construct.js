@@ -1,0 +1,17 @@
+var r1=$262.createRealm().global;
+var r2=$262.createRealm().global;
+var r3=$262.createRealm().global;
+var C=new r1.Function(); C.prototype='primitive';
+var P=new r2.Proxy(C,{});
+var B=r2.Function.prototype.bind.call(C);
+var a=Reflect.construct(r3.Array,[],P);
+if(Object.getPrototypeOf(a)!==r1.Array.prototype)throw Error('Proxy newTarget fallback must use target realm');
+var d=Reflect.construct(r3.Date,[],B);
+if(Object.getPrototypeOf(d)!==r1.Date.prototype)throw Error('bound newTarget fallback must use target realm');
+var self=Reflect.construct(r3.Array,[2]);
+if(Object.getPrototypeOf(self)!==r3.Array.prototype||self.length!==2)throw Error('foreign builtin constructor must preserve home Realm');
+var calls=0, own={};
+var other=new r2.Proxy(C,{get:function(obj,key,recv){if(key==='prototype'){calls++;return own;}return Reflect.get(obj,key,recv);}});
+var custom=Reflect.construct(r3.Array,[],other);
+if(calls!==1||Object.getPrototypeOf(custom)!==own)throw Error('observable newTarget prototype getter not invoked once');
+print('PHASEB_FOREIGN_CONSTRUCTOR_OK');

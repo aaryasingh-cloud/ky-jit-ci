@@ -1,0 +1,1 @@
+/home/kumarr/extraction/dataset/test262/test/language/source-text/6.1.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: A character outside the BMP (Unicode CodePoint > 0xFFF

@@ -1,0 +1,6081 @@
+// JX-VM Object Operations — Phase 2 (spec/bytecode-semantics.md §1.4)
+//
+// Canonical object semantics on the reference heap model: shape-based own
+// properties with prototype-chain lookup, shape transitions on property add,
+// and the `aux` slot as the prototype link (see vm/helpers.rs). These are the
+// same helpers the IC-miss and native generic paths call (FINAL.md §3.3).
+//
+// No panics: every malformed input returns `Err`.
+
+use crate::reference::interpreter::{Heap, ObjectRef, Value};
+use crate::vm::helpers::{
+    heap_get, heap_get_mut, obj_flags, prop_key, proto_of, set_proto_link, PropKey,
+};
+use crate::vm::interpreter::Interpreter;
+use crate::vm::ops_classes::{
+    slot_matches, GETTER_PREFIX, METHOD_PREFIX, SETTER_PREFIX,
+};
+use crate::vm::ops_strings::vm_str_len;
+
+/// Wrap one ASCII byte as a single-unit string `Value`.
+///
+/// Equivalent to `String::from_utf16(&[b as u16])` for an ASCII byte, which
+/// always validates: no UTF-16 buffer is built and no revalidation happens
+/// because an ASCII byte is a valid one-unit scalar.
+#[inline]
+fn ascii_unit_string(b: u8) -> String {
+    let mut s = String::with_capacity(1);
+    s.push(b as char);
+    s
+}
+
+// AGENT 2 / perf-round58: bounded two-way positive own-slot cache.
+//
+// The cache stores offsets, never Value, ObjectRef, HeapObject or GcHandle,
+// so a moving collection cannot invalidate a cached pointer. A hit rechecks
+// the LIVE shape's name at the offset. The heap owner ID prevents cached
+// own-slot absences from leaking between isolates that reuse shape IDs.
+// A shape's ordered field_names are immutable once interned. Caching its
+// OWN missing slot says NOTHING about prototype lookup; the caller still
+// walks the live prototype chain and observes accessors/traps.
+//
+// P0-property (2026-12-05): the entry keeps the compared key bytes INLINE
+// instead of an owned `String`. A cache miss therefore no longer allocates,
+// and the key test is a word-wise inline compare instead of a libc `memcmp`
+// call — `String == &str` lowers to `__memcmp_avx2_movbe`, which costs more
+// than the rest of the probe put together on short property names. Keys that
+// do not fit inline are simply not cached: they fall through to the shape's
+// own immutable field scan, which is a pure optimisation either way.
+const OWN_KEY_INLINE: usize = 23;
+/// Two-way set-associative bucket count. A power of two so the bucket index
+/// is a mask.
+const OWN_SLOT_BUCKETS: usize = 512;
+/// Sentinel slot meaning "this immutable shape has no own field with this
+/// exact key" — a proven OWN miss, never a prototype/accessor claim.
+const OWN_SLOT_ABSENT: u32 = u32::MAX;
+
+/// Largest field count served by a direct inline `field_names` scan. Small
+/// shapes are the overwhelming common case; scanning a handful of names
+/// inline beats a thread-local access plus any allocation. Above this the
+/// per-shape hash index (`SHAPE_FIELD_INDEX`) answers in O(1) instead of
+/// rescanning the whole list on every inline-cache miss.
+///
+/// Raised from 4 to 8: the shapes the real applications actually read —
+/// Richards task/scheduler records and the lowerer's lexical environments —
+/// carry five to eight fields, and an inline byte compare over that many
+/// names is cheaper than the thread-local probe it replaces.
+const OWN_LINEAR_SCAN_MAX: usize = 8;
+
+/// Bound on the number of interned per-shape field indices retained. Each
+/// index is O(fields); the cap keeps the side memory bounded on workloads
+/// that touch very many distinct large shapes. Exceeding it drops the whole
+/// table — a pure cache, so the next access simply rebuilds. This never
+/// affects correctness: every entry is derived from an immutable shape.
+const SHAPE_FIELD_INDEX_CAP: usize = 4096;
+
+/// Bound on the number of shapes recorded as "touched once, not yet indexed".
+/// A shape is only indexed on its SECOND access, so a shape touched exactly
+/// once (e.g. the write path's per-write existence probe on a fresh
+/// intermediate shape while an object grows) never allocates an index. This
+/// set is bounded for the same reason as the index table; clearing it only
+/// forces a re-probe, never a wrong answer.
+const SHAPE_FIELD_PENDING_CAP: usize = 8192;
+
+thread_local! {
+    /// Per-(heap,shape) own-field index: exact key -> own slot, built once
+    /// from a shape's immutable `field_names`. Shape ids are monotonic and
+    /// never reused (`create_shape` only ever increments `next_shape_id`),
+    /// and an interned shape's `field_names` never changes in place (every
+    /// mutation clones the shape and interns a fresh id), so an entry stays
+    /// valid for the heap's entire lifetime with no invalidation. A retired
+    /// shape id is never observed again because retirement only fires when no
+    /// live object references it. This is what turns reading N distinct keys
+    /// off one large shape from O(N^2) — a linear `field_names` rescan per
+    /// inline-cache miss — into O(N): one O(fields) build, then O(1) reads.
+    static SHAPE_FIELD_INDEX: std::cell::RefCell<ShapeFieldIndex> =
+        std::cell::RefCell::new(ShapeFieldIndex::new());
+}
+
+/// Own-field slot index for large shapes, keyed by `(heap_id, shape_id)`.
+struct ShapeFieldIndex {
+    /// Outer key is `(heap_id << 32) | shape_id`; shape ids are only unique
+    /// within a heap, so the owner id disambiguates across realms/isolates.
+    maps: crate::vm::fast_hash::FxHashMap<
+        u64,
+        std::rc::Rc<crate::vm::fast_hash::FxHashMap<Box<str>, u32>>,
+    >,
+    /// Shapes touched once but not yet indexed. A shape graduates to a full
+    /// index only on its second touch, so a shape that is probed exactly once
+    /// — the common case while an object is still growing, where every write
+    /// re-probes a brand-new intermediate shape — pays only a linear scan and
+    /// never allocates an index it would not reuse.
+    pending: crate::vm::fast_hash::FxHashSet<u64>,
+}
+
+impl ShapeFieldIndex {
+    fn new() -> Self {
+        Self {
+            maps: crate::vm::fast_hash::FxHashMap::default(),
+            pending: crate::vm::fast_hash::FxHashSet::default(),
+        }
+    }
+}
+
+#[inline]
+fn shape_index_key(heap_id: u64, shape_id: u32) -> u64 {
+    (heap_id << 32) | shape_id as u64
+}
+
+/// Build the exact key -> own-slot map for `shape`. Keeps the FIRST
+/// occurrence of each name, matching `field_names.iter().position()`.
+fn build_shape_field_index(
+    shape: &crate::runtime::value::Shape,
+) -> std::rc::Rc<crate::vm::fast_hash::FxHashMap<Box<str>, u32>> {
+    let mut m = crate::vm::fast_hash::FxHashMap::with_capacity_and_hasher(
+        shape.field_names.len(),
+        crate::vm::fast_hash::FxBuildHasher::default(),
+    );
+    for (i, s) in shape.field_names.iter().enumerate() {
+        m.entry(Box::<str>::from(s.as_str())).or_insert(i as u32);
+    }
+    std::rc::Rc::new(m)
+}
+
+/// O(1) own-field slot for a large shape via its per-shape hash index.
+///
+/// The index is built lazily on a shape's SECOND access: the first access
+/// answers with the same linear `field_names` scan the code always used (so a
+/// shape touched once — the write path's existence probe on a fresh
+/// intermediate shape while an object grows — is never slowed by an index it
+/// would not reuse), and only a shape that is genuinely revisited pays the
+/// one-time O(fields) build, after which every lookup is O(1). The result is
+/// byte-for-byte what `iter().position()` returns, so semantics are unchanged;
+/// only the cost of a hot large shape drops from O(fields) per lookup to O(1).
+fn shape_field_slot_indexed(
+    heap: &crate::reference::interpreter::Heap,
+    shape: &crate::runtime::value::Shape,
+    n: &str,
+) -> Option<usize> {
+    let owner = heap.owner_id();
+    let key = shape_index_key(owner, shape.id);
+    SHAPE_FIELD_INDEX.with(|cell| {
+        let mut idx = cell.borrow_mut();
+        // Already indexed: O(1).
+        if let Some(res) = idx.maps.get(&key).map(|m| m.get(n).map(|&s| s as usize)) {
+            return res;
+        }
+        // First touch of this shape: answer with a linear scan and remember
+        // to index it only if it is touched again. No allocation here.
+        if idx.pending.len() >= SHAPE_FIELD_PENDING_CAP && !idx.pending.contains(&key) {
+            idx.pending.clear();
+        }
+        if idx.pending.insert(key) {
+            return shape.field_names.iter().position(|s| inline_str_eq(s, n));
+        }
+        // Second touch: the shape is hot — build its index once. Clearing the
+        // table on overflow is always sound (a pure cache over immutable
+        // shapes); a later access simply rebuilds.
+        if idx.maps.len() >= SHAPE_FIELD_INDEX_CAP && !idx.maps.contains_key(&key) {
+            idx.maps.clear();
+        }
+        // Drop the pending marker before taking the `maps` entry borrow: both
+        // reach through `RefMut`'s `DerefMut`, so the two mutable borrows must
+        // not overlap.
+        idx.pending.remove(&key);
+        let map = idx.maps.entry(key).or_insert_with(|| build_shape_field_index(shape));
+        map.get(n).map(|&slot| slot as usize)
+    })
+}
+
+#[derive(Clone, Copy)]
+struct OwnSlotEntry {
+    heap_id: u64,
+    shape_id: u32,
+    slot: u32,
+    key_len: u32,
+    key: [u8; OWN_KEY_INLINE],
+}
+
+impl OwnSlotEntry {
+    #[inline]
+    fn key_bytes(&self) -> &[u8] {
+        &self.key[..self.key_len as usize]
+    }
+    /// Does this entry describe `(owner, shape, key)`? Shape descriptors are
+    /// interned and immutable, so an exact triple match proves the slot (or
+    /// the proven own-field absence) for the whole heap lifetime.
+    #[inline]
+    fn matches(&self, owner: u64, shape_id: u32, key: &[u8]) -> bool {
+        self.heap_id == owner
+            && self.shape_id == shape_id
+            && self.key_len as usize == key.len()
+            && inline_bytes_eq(self.key_bytes(), key)
+    }
+    #[inline]
+    fn slot_of(&self) -> Option<usize> {
+        if self.slot == OWN_SLOT_ABSENT {
+            None
+        } else {
+            Some(self.slot as usize)
+        }
+    }
+}
+
+/// Byte equality without a libc call. Fixed-width 8-byte loads fold into a
+/// single 64-bit compare each, so a short property name never reaches
+/// `memcmp`; the final partial word is covered by one overlapping load.
+#[inline]
+pub(crate) fn inline_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
+        let y = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+        if x != y {
+            return false;
+        }
+        i += 8;
+    }
+    if i < n {
+        if n >= 8 {
+            let x = u64::from_ne_bytes(a[n - 8..].try_into().unwrap());
+            let y = u64::from_ne_bytes(b[n - 8..].try_into().unwrap());
+            return x == y;
+        }
+        while i < n {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
+/// `str` equality through [`inline_bytes_eq`]. `String == &str` lowers to a
+/// `__memcmp_avx2_movbe` call, which costs more than the rest of a small
+/// shape scan put together; this keeps the compare in registers.
+#[inline]
+pub(crate) fn inline_str_eq(a: &str, b: &str) -> bool {
+    inline_bytes_eq(a.as_bytes(), b.as_bytes())
+}
+
+/// Inlined `Value` clone for the hot property and call paths.
+///
+/// `Value::clone` is outlined because it must branch on the discriminant to
+/// decide whether to allocate, and the call plus its sret copy costs more
+/// than the rest of a monomorphic property access put together. Only three
+/// variants own heap memory — `String`, `Utf16String` and `BuiltinMethod` —
+/// so every other variant is a plain 32-byte move that needs no call.
+#[inline]
+pub(crate) fn clone_value(v: &Value) -> Value {
+    match v {
+        Value::String(_) | Value::Utf16String(_) | Value::BuiltinMethod { .. } => v.clone(),
+        // Trivially copyable: the variant owns no heap resource, so a bitwise
+        // copy IS the clone and the source is left completely untouched.
+        other => unsafe { std::ptr::read(other as *const Value) },
+    }
+}
+
+/// Does `shape` carry an own slot named `«get»<name>` or `«set»<name>`?
+///
+/// Answers without allocating either marker String. Both prefixes are eight
+/// bytes, so the whole key is assembled in a fixed stack buffer and compared
+/// as bytes; the descriptor store is the only writer of these slots and always
+/// appends the guest name verbatim, so the assembled key is exactly the one a
+/// `format!` would have produced.
+pub(crate) fn shape_has_accessor_marker(
+    heap: &crate::reference::interpreter::Heap,
+    shape: &crate::runtime::value::Shape,
+    name: &str,
+) -> bool {
+    // `«` and `»` are two-byte UTF-8 sequences, so each marker prefix is
+    // 2 + 3 + 2 = 7 bytes.
+    const PREFIXES: [&[u8]; 2] = [b"\xc2\xabget\xc2\xbb", b"\xc2\xabset\xc2\xbb"];
+    let nb = name.as_bytes();
+    // The stack buffer holds the longest prefix plus the name.
+    const CAP: usize = 7 + 40;
+    if nb.len() > CAP - 7 {
+        return false;
+    }
+    let mut buf = [0u8; CAP];
+    for p in PREFIXES {
+        let plen = p.len();
+        buf[..plen].copy_from_slice(p);
+        buf[plen..plen + nb.len()].copy_from_slice(nb);
+        // SAFETY: both halves are valid UTF-8 (`«`/`»` are two-byte sequences
+        // and `name` is a `&str`), so their concatenation is too.
+        let key = unsafe { std::str::from_utf8_unchecked(&buf[..plen + nb.len()]) };
+        if cached_own_field_slot(heap, shape, key).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// A predecessor shape is only worth reclaiming once its field list is long
+/// enough that retaining it matters; below this the scan costs more than the
+/// memory it frees.
+const SHAPE_RETIRE_MIN_FIELDS: usize = 32;
+/// Above this many live objects the exclusivity scan is skipped entirely, so
+/// a huge object table can never make property addition super-linear. The
+/// reclamation is a pure optimisation: skipping it is always sound.
+const SHAPE_RETIRE_SCAN_LIMIT: usize = 65_536;
+
+// ---------------------------------------------------------------------------
+// Dense index objects: O(1) canonical-index property adds
+// ---------------------------------------------------------------------------
+//
+// An ordinary object whose own properties are exactly the canonical array
+// indices `0..k` used to pay O(k) PER ADD: `shape_transition_add` cloned the
+// growing `field_names` list (k String allocations), `create_shape` re-hashed
+// that list for interning, the own-slot cache missed and rescanned it, and
+// retiring the predecessor freed it — so `for (i…) o[i] = v` was O(n²)
+// (10 000 adds ≈ 7.2 s), and a read loop rescanned the same list.
+//
+// Such an object now lives on a shape whose NAME encodes the count —
+// `«idx:k»` — with an EMPTY `field_names`: the keys are implied by position,
+// `fields[i]` IS own property `i`, and `fields.len()` IS `k`. One tiny shape
+// per count (O(1) to build, O(1) to intern, nothing to retire because it
+// holds no field storage), so an append is a `Vec::push` plus one shape swap.
+//
+// The name matches no builtin, exotic or ordinary-object fast path — every
+// one of those gates on `name == "Object" || name.starts_with("shape+")` or
+// on a fixed name table — so a dense index object is never mistaken for a
+// pristine object, an array, a typed array, a closure, an environment record
+// or a branded native, and each of those paths declines it safely.
+//
+// `cached_own_field_slot` answers index keys ARITHMETICALLY on these shapes,
+// so the generic read/write walks — which resolve own data exclusively
+// through it — stay exact with no change of their own. Every operation that
+// is not a plain index read/write (a descriptor write, a delete, a named
+// field, an enumeration) MATERIALISES the implied key list first: one O(k)
+// transition that builds byte-for-byte the shape the incremental path would
+// have built, after which the ordinary path continues unchanged.
+
+/// Prefix of a dense index object's shape name; the suffix is the count.
+const INDEX_SHAPE_PREFIX: &str = "«idx:";
+
+/// The count encoded in a dense index object's shape name, if `shape` is one.
+#[inline]
+fn index_shape_count(shape: &crate::runtime::value::Shape) -> Option<usize> {
+    if !shape.field_names.is_empty() || shape.flags != 0 {
+        return None;
+    }
+    let rest = shape.name.strip_prefix(INDEX_SHAPE_PREFIX)?;
+    rest.strip_suffix('»')?.parse::<usize>().ok()
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PropertyIcStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub direct_loads: u64,
+    pub direct_stores: u64,
+}
+impl PropertyIcStats {
+    /// Const zero value, so the diagnostic counters can live in a `Cell`
+    /// with a `const` thread-local initializer (no lazy-init, no `Drop`).
+    pub(crate) const EMPTY: PropertyIcStats =
+        PropertyIcStats { hits: 0, misses: 0, direct_loads: 0, direct_stores: 0 };
+}
+
+/// Number of `OwnSlotEntry` slots: two ways per bucket.
+const OWN_SLOT_ENTRIES: usize = OWN_SLOT_BUCKETS * 2;
+
+thread_local! {
+    /// Two-way polymorphic own-slot cache as a flat array of `Cell`s.
+    ///
+    /// The previous shape of this cache was `RefCell<OwnSlotCache>` holding a
+    /// `Vec<[Option<OwnSlotEntry>; 2]>`. Every hit therefore paid a lazy-init
+    /// state check (the `RefCell` had a `Drop` impl, so the thread-local could
+    /// not use the `const`-init fast path), a `borrow()`/`borrow_flag` write,
+    /// and a heap-indirected `Vec` index. Entries are `Copy` and never need to
+    /// be borrowed across a call, so a `const`-initialised array of `Cell`s
+    /// answers the same question with one TLS address computation and one
+    /// load. The entries are byte-identical to the `Vec` form: the same
+    /// `(heap owner, immutable shape id, exact key)` guard is verified on
+    /// every probe, so a `Cell` here can never observe a stale fact — shapes
+    /// are interned and immutable for the heap's lifetime and the owner id
+    /// disambiguates heaps that reuse shape ids.
+    static OWN_SLOTS: [std::cell::Cell<Option<OwnSlotEntry>>; OWN_SLOT_ENTRIES] =
+        const { [const { std::cell::Cell::new(None) }; OWN_SLOT_ENTRIES] };
+
+    /// Diagnostic counters, only touched when `JX_PROPERTY_IC_STATS` is set.
+    static OWN_SLOT_STATS: std::cell::Cell<PropertyIcStats> =
+        const { std::cell::Cell::new(PropertyIcStats::EMPTY) };
+
+    /// Prints the counters at thread exit exactly as the old `Drop` on
+    /// `OwnSlotCache` did. Kept as a separate zero-sized thread-local so the
+    /// cache itself can stay `const`-initialised.
+    static OWN_SLOT_REPORTER: OwnSlotStatsReporter = OwnSlotStatsReporter;
+}
+
+struct OwnSlotStatsReporter;
+impl Drop for OwnSlotStatsReporter {
+    fn drop(&mut self) {
+        let stats = OWN_SLOT_STATS.with(|c| c.get());
+        eprintln!(
+            "JX_PROPERTY_IC hits={} misses={} direct_loads={} direct_stores={}",
+            stats.hits, stats.misses, stats.direct_loads, stats.direct_stores
+        );
+    }
+}
+#[inline]
+fn own_slot_bucket(heap_id:u64, id:u32, n:&str)->usize {
+    let bytes=n.as_bytes();
+    let first=bytes.first().copied().unwrap_or(0) as usize;
+    let last=bytes.last().copied().unwrap_or(0) as usize;
+    ((id as usize).wrapping_mul(0x9e3779b1)
+        ^ (heap_id as usize).wrapping_mul(0xd6e8feb9)
+        ^ first.wrapping_mul(0x85ebca6b)
+         ^ last.wrapping_mul(0xc2b2ae35)
+         ^ n.len().wrapping_mul(0x27d4eb2f)) & (OWN_SLOT_BUCKETS - 1)
+}
+/// Two-way polymorphic cache for own shape field names (512 buckets).
+/// A negative cache entry only proves absent OWN raw data slot for this
+/// immutable shape, never absence from a prototype/Proxy/accessor.
+#[inline]
+pub(crate) fn cached_own_field_slot(
+    heap:&crate::reference::interpreter::Heap,
+    shape:&crate::runtime::value::Shape,
+    n:&str,
+)->Option<usize>{
+    // A dense index object's own properties are exactly the canonical
+    // indices 0..k and its shape name encodes k, so the slot IS the index.
+    // Answering here keeps the generic read/write walks — which resolve own
+    // data only through this function — exact, and keeps every access O(1)
+    // instead of rescanning an implied k-entry key list.
+    if let Some(k)=index_shape_count(shape){
+        return crate::runtime::property_key::canonical_index(n).filter(|&i|i<k);
+    }
+    // A direct scan of small, immutable shapes avoids a TLS access, an
+    // RefCell borrow, and a two-way inline-cache probe. Keep the polymorphic
+    // TLS cache for larger shapes, where the scan cost grows with fields.
+    if shape.field_names.len() <= OWN_LINEAR_SCAN_MAX {
+        return shape.field_names.iter().position(|s| inline_str_eq(s, n));
+    }
+    let key = n.as_bytes();
+    // A key that does not fit the inline buffer is never cached in the 2-way
+    // table, but the per-shape hash index below resolves any length in O(1),
+    // so a long key no longer falls back to a full `field_names` rescan.
+    if key.len() > OWN_KEY_INLINE {
+        return shape_field_slot_indexed(heap, shape, n);
+    }
+    let owner=heap.owner_id();
+    // Hot monomorphic hits need no borrow at all: the array is a
+    // `const`-initialised thread-local of `Cell<Option<OwnSlotEntry>>`, so a
+    // probe is one TLS address computation plus one load per way.
+    // Negative cache entries are also hits: `Some(None)` must not trigger
+    // a shape rescan. A shape descriptor is interned and immutable for the
+    // entire heap lifetime, and `(heap owner, shape, exact key)` guards both
+    // slot hits and misses, so a cached entry can never be stale. Live
+    // object/descriptor checks remain at callers.
+    let bucket = own_slot_bucket(owner, shape.id, n) * 2;
+    let mut candidate: Option<usize> = None;
+    let mut found = false;
+    OWN_SLOTS.with(|entries| {
+        // Both ways are verified with the SAME `(heap owner, shape id, exact
+        // key)` guard; a way that does not match is a miss, never a fact.
+        let probe = match entries[bucket].get() {
+            Some(e) if e.matches(owner, shape.id, key) => Some(e),
+            _ => match entries[bucket + 1].get() {
+                Some(e) if e.matches(owner, shape.id, key) => Some(e),
+                _ => None,
+            },
+        };
+        if let Some(e) = probe {
+            candidate = e.slot_of();
+            found = true;
+        }
+    });
+    if found {
+        if property_ic_counters_enabled() {
+            OWN_SLOT_STATS.with(|c| { let mut s = c.get(); s.hits += 1; c.set(s); });
+        }
+        return candidate;
+    }
+    // Resolve the miss through the per-shape hash index (O(1) after a
+    // one-time O(fields) build) instead of rescanning `field_names`.
+    // The index returns the identical slot a linear scan would, so this
+    // only changes the cost of a cold lookup, never its result.
+    let slot = shape_field_slot_indexed(heap, shape, n);
+    let mut entry = OwnSlotEntry {
+        heap_id: owner, shape_id: shape.id,
+        slot: slot.map_or(OWN_SLOT_ABSENT, |s| s as u32),
+        key_len: key.len() as u32,
+        key: [0; OWN_KEY_INLINE],
+    };
+    entry.key[..key.len()].copy_from_slice(key);
+    OWN_SLOTS.with(|entries| {
+        let older = entries[bucket].take();
+        entries[bucket + 1].set(older);
+        entries[bucket].set(Some(entry));
+    });
+    if property_ic_counters_enabled() {
+        OWN_SLOT_STATS.with(|c| { let mut s = c.get(); s.misses += 1; c.set(s); });
+    }
+    slot
+}
+pub(crate) fn property_ic_stats()->PropertyIcStats {
+    OWN_SLOT_STATS.with(|c|c.get())
+}
+/// Kill switch for the ordinary own-data lane's shape-level guard
+/// (`JX_VM_OWNPROP_FAST=0`). Diagnostic/control only: when off, the lane
+/// re-derives the ordinary-shape predicate with the original full-name
+/// compares and re-runs the two sidecar hash probes on every access,
+/// exactly as it did before. The cache lookups stay active either way.
+#[inline]
+fn ownprop_fast_on()->bool{
+    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("JX_VM_OWNPROP_FAST").as_deref()
+        != Some(std::ffi::OsStr::new("0")))
+}
+// Only pay the additional thread-local counter update for profiling
+// when counters are requested. Shape/key cache lookup remains active
+// regardless of this switch and retains all semantic guards.
+#[inline]
+fn property_ic_counters_enabled()->bool{
+    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ENABLED.get_or_init(||{
+        let on = std::env::var_os("JX_PROPERTY_IC_STATS").is_some();
+        if on {
+            // Initialise the reporter eagerly so the counters are printed at
+            // thread exit even on a run that never touched the slot cache.
+            OWN_SLOT_REPORTER.with(|_| {});
+        }
+        on
+    })
+}
+#[inline]
+pub(crate) fn property_ic_direct_load(){
+    if property_ic_counters_enabled(){
+        OWN_SLOT_STATS.with(|c|{let mut s=c.get();s.direct_loads+=1;c.set(s);});
+    }
+}
+#[inline]
+pub(crate) fn property_ic_direct_store(){
+    if property_ic_counters_enabled(){
+        OWN_SLOT_STATS.with(|c|{let mut s=c.get();s.direct_stores+=1;c.set(s);});
+    }
+}
+
+
+// Bounded shape-transition PIC for add-existing-layout operations.
+//
+// Cache only the immutable relation (heap owner, parent Shape ID, added
+// property name) -> child Shape ID. No object pointers/JS Values are retained.
+// Each hit validates the live parent and child shape relationship; a
+// different isolate may reuse numeric IDs, hence the owner guard.
+struct ShapeTransitionEntry {
+    heap_id: u64,
+    parent_id: u32,
+    key: String,
+    child_id: u32,
+    /// The parent shape's flags and field count, recorded at insert time.
+    /// Shape content is immutable apart from retirement (which CLEARS a
+    /// shape's fields), so a cached child can be validated against these
+    /// recorded parent values with ONE live shape lookup instead of two —
+    /// and a retired parent no longer forces a spurious cache miss.
+    parent_flags: u16,
+    parent_fields: u32,
+}
+#[derive(Default)]
+struct ShapeTransitionCache {
+    entries: Vec<[Option<ShapeTransitionEntry>; 2]>,
+    hits: u64,
+    misses: u64,
+}
+impl ShapeTransitionCache {
+    fn new()->Self{
+        Self{entries:std::iter::repeat_with(||[None,None]).take(1024).collect(),..Default::default()}
+    }
+}
+impl Drop for ShapeTransitionCache {
+    fn drop(&mut self) {
+        if std::env::var_os("JX_PROPERTY_IC_STATS").is_some(){
+            eprintln!("JX_SHAPE_TRANSITION hits={} misses={}",self.hits,self.misses);
+        }
+    }
+}
+thread_local!{
+    static SHAPE_TRANSITIONS:std::cell::RefCell<ShapeTransitionCache> =
+        std::cell::RefCell::new(ShapeTransitionCache::new());
+}
+#[inline]
+fn shape_transition_bucket(heap_id:u64,old_id:u32,key:&str)->usize{
+    let bytes=key.as_bytes();
+    ((heap_id as usize).wrapping_mul(0x517cc1b7)
+        ^(old_id as usize).wrapping_mul(0x9e3779b1)
+        ^bytes.first().copied().unwrap_or(0) as usize * 0x45d9f3b
+        ^bytes.last().copied().unwrap_or(0) as usize * 0x119de1f3
+        ^key.len().wrapping_mul(0x27d4eb2f)) & 1023
+}
+// Diagnostic-only A/B switch. No shape relation is cached when disabled;
+// semantically both routes use the same live shape lookup/transition code.
+#[inline]
+fn property_transition_ic_enabled()->bool {
+    static DISABLE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    !*DISABLE.get_or_init(||std::env::var_os("JX_DISABLE_TRANSITION_IC").is_some())
+}
+/// The transition-IC hit/miss counters are diagnostic only: pay the extra
+/// mutable borrow to maintain them solely when profiling requested them.
+#[inline]
+fn property_transition_counters_enabled()->bool{
+    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ENABLED.get_or_init(||std::env::var_os("JX_PROPERTY_IC_STATS").is_some())
+}
+#[inline]
+fn cached_shape_transition(
+    heap:&crate::reference::interpreter::Heap,
+    old_id:u32,
+    key:&str
+)->Option<u32>{
+    let owner=heap.owner_id();
+    SHAPE_TRANSITIONS.with(|cell|{
+        // Hot monomorphic hits only need an immutable borrow: the probe
+        // itself no longer mutates the cache (the diagnostic counters are
+        // gated behind the same env switch as the own-slot IC).
+        let cache=cell.borrow();
+        let b=shape_transition_bucket(owner,old_id,key);
+        let child=cache.entries[b].iter().flatten().find(|e|
+            e.heap_id==owner&&e.parent_id==old_id&&e.key==key
+        ).and_then(|e|{
+            // One live lookup validates the cached relation: the child's
+            // flags/field-count must match the recorded parent plus the
+            // added key, and its last field name must BE that key.
+            // Retirement clears a shape's fields, so a retired child can
+            // never pass.
+            let new=heap.get_shape(e.child_id)?;
+            if new.flags==e.parent_flags &&
+               new.field_names.len()==e.parent_fields as usize+1 &&
+               new.field_names.last().is_some_and(|s|s==key) &&
+               new.field_types.len()==new.field_names.len(){
+                Some(e.child_id)
+            }else{None}
+        });
+        if property_transition_counters_enabled() {
+            drop(cache);
+            let mut cache=cell.borrow_mut();
+            if child.is_some(){cache.hits+=1;}else{cache.misses+=1;}
+        }
+        child
+    })
+}
+#[inline]
+fn remember_shape_transition(
+    heap:&crate::reference::interpreter::Heap,
+    old_id:u32,
+    key:&str,
+    child_id:u32
+){
+    let owner=heap.owner_id();
+    // Record the parent's flags and field count so a later hit validates
+    // the child with a single live shape lookup.
+    let (parent_flags,parent_fields)=heap.get_shape(old_id)
+        .map(|s|(s.flags,s.field_names.len() as u32)).unwrap_or((0,0));
+    SHAPE_TRANSITIONS.with(|cell|{
+        let mut cache=cell.borrow_mut();
+        let b=shape_transition_bucket(owner,old_id,key);
+        let old=cache.entries[b][0].take();
+        cache.entries[b][1]=old;
+        cache.entries[b][0]=Some(ShapeTransitionEntry{
+            heap_id:owner,parent_id:old_id,key:key.to_owned(),child_id,
+            parent_flags,parent_fields,
+        });
+    })
+}
+
+
+/// Builtin method table for special shape names (matches the reference
+/// interpreter): Generator/Promise/iterator objects answer their methods,
+/// TypedArrays answer values/keys/entries, Object.prototype answers toString,
+/// Arrays answer push/pop/shift/unshift/slice (sound VM implementations
+/// only), error objects answer toString/constructor. Shared by the plain
+/// and the accessor-dispatch property walks.
+/// Class objects expose their built-in fields in spec own-property order
+/// (node: getOwnPropertyNames(C) === ["length", "name", "prototype", …]) even
+/// though the internal shape stores them in a different slot order.
+pub(crate) fn order_class_names(is_class: bool, names: &mut Vec<String>) {
+    if !is_class {
+        return;
+    }
+    let mut ordered: Vec<String> = Vec::new();
+    for k in ["length", "name", "prototype"] {
+        if let Some(pos) = names.iter().position(|n| n == k) {
+            ordered.push(names.remove(pos));
+        }
+    }
+    let mut rest = std::mem::take(names);
+    ordered.append(&mut rest);
+    *names = ordered;
+}
+
+/// Function objects expose their own properties in spec order (node:
+/// getOwnPropertyNames(f) === ["length", "name", "prototype"]).
+pub(crate) fn order_fn_names(is_fn: bool, names: &mut Vec<String>) {
+    if !is_fn {
+        return;
+    }
+    let mut ordered: Vec<String> = Vec::new();
+    for k in ["length", "name", "prototype"] {
+        if let Some(pos) = names.iter().position(|n| n == k) {
+            ordered.push(names.remove(pos));
+        }
+    }
+    let mut rest = std::mem::take(names);
+    ordered.append(&mut rest);
+    *names = ordered;
+}
+
+/// `Some(plain)` when `n` is a string-keyed accessor slot name
+/// (`«get»a`/`«set»a` → `"a"`). Symbol-keyed accessors (`«get»@@sym:…`) and
+/// every other internal slot answer `None`.
+pub(crate) fn accessor_slot_key(n: &str) -> Option<String> {
+    for p in ["«get»", "«set»"] {
+        if let Some(rest) = n.strip_prefix(p) {
+            if !rest.starts_with("@@") {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn builtin_method_for(shape_name: &str, n: &str, recv: &Value) -> Option<Value> {
+    let bm = |method: String| Value::BuiltinMethod {
+        receiver: Box::new(recv.clone()),
+        method,
+    };
+
+    // Two dominant ordinary-object shape families can ONLY synthesize the
+    // ObjectProto methods listed below. A generic miss used to visit every
+    // Temporal, iterator, error-constructor and collection-specialization
+    // branch of the table before reaching `_ => None`, per prototype hop.
+    // Keep the exact preexisting eligibility and method names for each
+    // family; do not synthesize toString for `shape+`, which previously
+    // inherited it normally rather than creating a virtual own method.
+    if shape_name == "Object" {
+        return match n {
+            "toString" | "toLocaleString" | "hasOwnProperty"
+            | "propertyIsEnumerable" | "isPrototypeOf" | "valueOf" => {
+                Some(bm(format!("ObjectProto.{n}")))
+            }
+            _ => None,
+        };
+    }
+    if shape_name.starts_with("shape+") {
+        return match n {
+            "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf"
+            | "valueOf" | "toLocaleString" => Some(bm(format!("ObjectProto.{n}"))),
+            _ => None,
+        };
+    }
+
+    if let Some(typ)=shape_name.strip_prefix("Temporal.") {
+        let typ=typ.strip_suffix("Prototype").unwrap_or(typ);
+        if crate::runtime::temporal::prototype_field_kind(typ,n)==Some(false) {
+            return Some(bm(format!("Temporal.{typ}.{n}")));
+        }
+    }
+
+    if let Some(t) = shape_name.strip_prefix("Temporal.") {
+        let t=t.strip_suffix("Prototype").unwrap_or(t);
+        if crate::runtime::temporal::extension_method(t,n) {
+            return Some(bm(format!("Temporal.{t}.{n}")));
+        }
+    }
+
+    if let Some(typ) = shape_name.strip_prefix("Temporal.") {
+        let typ = typ.strip_suffix("Prototype").unwrap_or(typ);
+
+        if matches!(
+            typ,
+            "PlainDate" | "PlainTime" | "PlainDateTime" | "PlainYearMonth"
+        ) && matches!(n, "until" | "since" | "equals")
+        {
+            return Some(bm(format!("Temporal.{typ}.{n}")));
+        }
+    }
+
+
+    if let Some(name) = shape_name.strip_prefix("Temporal.") {
+        let name = name.strip_suffix("Prototype").unwrap_or(name);
+
+        let allowed = (
+            matches!(
+                name,
+                "PlainDate" | "PlainTime" | "PlainDateTime"
+                    | "PlainYearMonth" | "PlainMonthDay" | "Duration"
+            ) && matches!(n,"toString" | "toJSON")
+        ) || (
+            matches!(
+                name,
+                "PlainDate" | "PlainTime" | "PlainDateTime"
+                    | "Duration"
+            ) && matches!(n,"add" | "subtract")
+         ) || (
+            name == "Duration"
+            && matches!(n,"round" | "total")
+        ) || n == "valueOf";
+
+        if allowed {
+            return Some(bm(format!("Temporal.{name}.{n}")));
+        }
+    }
+
+    match shape_name {
+        // `Symbol.iterator` on iterable shapes (checked FIRST so the
+        // typed-array arm below cannot shadow it): arrays get the live array
+        // iterator, typed arrays their TA iterator, and iterator/generator
+        // objects are their own iterator (return the receiver itself).
+        // `Symbol.iterator` on iterable shapes: arrays get the live array
+        // iterator (`Array.prototype.values`), and iterator/generator objects
+        // are their own iterator (return the receiver itself).
+        // No temporary String allocation for the overwhelmingly common
+        // non-symbol property names. The suffix comparison remains an exact
+        // canonical-spelling comparison, including leading zeros.
+        sn if n.strip_prefix("@@symbol:").is_some_and(|suffix|
+            suffix==crate::vm::ops_iter::SYMBOL_ITERATOR.to_string()) => {
+            if crate::vm::helpers::is_typed_array_name(sn) {
+                None // inherited from the materialized %TypedArray%.prototype
+            } else {
+                match sn {
+                    "Array" | "ArrayPrototype" => Some(bm("ArrayProto.values".to_string())),
+                    // `Map.prototype[Symbol.iterator] === Map.prototype.entries`
+                    // (ES §24.2.3.7) but `Set.prototype[Symbol.iterator] ===
+                    // Set.prototype.values` (§24.3.3.7) — a Set iterates its
+                    // values, not `[v, v]` pairs.
+                    "Generator" | "ArrayIterator" | "StringIterator" | "RegExpStringIterator"
+                    | "TAIterator" => {
+                        Some(bm("IteratorSelf".to_string()))
+                    }
+                    _ => None,
+                }
+            }
+        }
+        // Promise.prototype methods are materialized on the shared
+        // prototype, not invented here. Deletion/redefinition must be
+        // observable and ordinary prototype walking owns the property.
+        "ArrayIterator" | "StringIterator" | "RegExpStringIterator" | "TAIterator" if n == "next" => {
+            Some(bm(format!("{shape_name}.next")))
+        }
+        // BigInt is currently represented as canonical heap-backed primitive
+        // data with a «digits» slot; supply the ECMA-402 intrinsic through
+        // the same virtual method mechanism as other native primitives.
+        "BigInt" if matches!(n,"toLocaleString"|"valueOf"|"toString") => {
+            Some(bm(format!("BigInt.{n}")))
+        }
+        "Object" if matches!(n, "toString" | "toLocaleString") => Some(bm(format!("ObjectProto.{n}"))),
+        // A Proxy's [[Get]] trap is not dispatched by the accessor walk (it
+        // needs resumable guest-call dispatch, which `CallMethod` has but a
+        // plain lookup does not), so the prototype chain cannot supply
+        // `Object.prototype.toString` the way it does for an Array or an
+        // Error. Answer it here: without this arm a Proxy resolves `toString`
+        // to `undefined` while still resolving `valueOf` (the catch-all arm
+        // below), which makes ToPrimitive call `valueOf`, get the Proxy back
+        // as an object, and throw instead of keying "[object Object]"
+        // (node: `x[new Proxy({}, {})]`).
+        "Proxy" if n == "toString" => Some(bm("ObjectProto.toString".to_string())),
+        // Date methods are now materialized on the shared Date prototype.
+        // Do not bypass observable prototype overrides with virtual methods.
+        // Object.prototype's other core methods (used by the test262
+        // propertyHelper harness: hasOwnProperty / propertyIsEnumerable).
+        "Object"
+            if matches!(n, "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf" | "valueOf") =>
+        {
+            Some(bm(format!("ObjectProto.{n}")))
+        }
+        // Function.prototype: call/apply/bind (bind materialises a
+        // BoundFunction object; see call_builtin "FunctionProto.bind").
+        "FunctionPrototype" if matches!(n, "call" | "apply" | "bind" | "toString") => {
+            Some(bm(format!("FunctionProto.{n}")))
+        }
+        // Heap-allocated closure objects (shape "Closure") answer
+        // Function.prototype's call/apply/bind.
+        "Closure" if matches!(n, "call" | "apply" | "bind") => {
+            Some(bm(format!("FunctionProto.{n}")))
+        }
+        // Bound functions still answer call/apply (dispatch through the
+        // bound target with the bound this/args).
+        "BoundFunction" if matches!(n, "call" | "apply") => {
+            Some(bm(format!("FunctionProto.{n}")))
+        }
+        // Array.prototype methods with sound VM implementations
+        // (push/pop/shift/unshift/slice/join). map/filter/forEach take
+        // callbacks and are deliberately NOT wired: their ops_arrays stubs
+        // do not invoke the callback, so exposing them would answer wrongly.
+        "Array" | "ArrayPrototype"
+            if matches!(n, "push" | "pop" | "shift" | "unshift" | "slice" | "join" | "sort" | "indexOf" | "lastIndexOf" | "includes" | "at" | "reverse" | "fill" | "copyWithin" | "toReversed" | "toSorted" | "toSpliced" | "with") =>
+        {
+            Some(bm(format!("Array.{n}")))
+        }
+        // `Array.prototype.values/keys/entries` (values === [Symbol.iterator]).
+        "ArrayPrototype" if matches!(n, "values" | "keys" | "entries") => {
+            Some(bm(format!("ArrayProto.{n}")))
+        }
+        // Error objects (shape name is an error constructor name).
+        sn if crate::vm::helpers::is_error_ctor(sn) => {
+            if n == "toString" {
+                Some(bm("Error.toString".to_string()))
+            } else if n == "constructor" {
+                Some(Value::BuiltinMethod {
+                    receiver: Box::new(Value::Null),
+                    method: sn.to_string(),
+                })
+            } else {
+                None
+            }
+        }
+        // Every object inherits Object.prototype's core methods. This VM's
+        // Object.prototype is null, so the prototype walk cannot supply them;
+        // answer them here for any shape the arms above did not claim (own
+        // field lookup already ran, so a same-named own field still wins).
+        _ if matches!(
+            n,
+            "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf" | "valueOf"
+                | "toLocaleString"
+        ) =>
+        {
+            Some(bm(format!("ObjectProto.{n}")))
+        }
+        _ => None,
+    }
+}
+
+/// Read `fields[idx]` of object `o` (heap-safe).
+fn h_get_field(heap: &Heap, o: ObjectRef, idx: usize) -> Result<Value, String> {
+    Ok(crate::vm::helpers::heap_get(heap, o)?.fields[idx].clone())
+}
+
+/// The `name` property of a builtin function value: the last dotted
+/// segment of the method (`Object.keys` → `"keys"`,
+/// `String.prototype.charAt` → `"charAt"`), or the whole method name for a
+/// constructor (`TypeError` → `"TypeError"`). Namespace objects (Math, JSON,
+/// Reflect) are not functions and have no `name` — they answer `undefined`,
+/// as in node.
+fn typed_array_prototype_shape(name:&str)->bool{
+    name.strip_suffix("Prototype").is_some_and(|base|matches!(base,"ArrayBuffer"|"SharedArrayBuffer"|"DataView"|"TypedArray")||crate::vm::helpers::is_typed_array_name(base))
+}
+
+pub(crate) fn reflect_method(n:&str)->bool {
+    matches!(n,"apply"|"construct"|"defineProperty"|"deleteProperty"|"get"|"getOwnPropertyDescriptor"|"getPrototypeOf"|"has"|"isExtensible"|"ownKeys"|"preventExtensions"|"set"|"setPrototypeOf")
+}
+
+pub fn builtin_fn_name(method: &str) -> Option<String> {
+    // Native functions carry home-realm provenance in a reversible tag.
+    // Their ECMAScript callability and standard name/length metadata are
+    // determined by the underlying builtin, never by the provenance tag.
+    // Preserve the tag on the VALUE for actual home-realm dispatch.
+    let method = crate::vm::realms::split_realm_builtin(method)
+        .map(|(_, base)| base).unwrap_or(method);
+if method=="ErrorProto.get stack"{return Some("get stack".into());}
+// %ThrowTypeError% is an anonymous built-in function object (ES
+// RestrictedFunctionProperties): its `name` is the empty string.
+if method=="ThrowTypeError"{return Some(String::new());}
+if method=="ErrorProto.set stack"{return Some("set stack".into());}
+if method=="ObjectProto.__proto__get"{return Some("get __proto__".into());}
+if method=="ObjectProto.__proto__set"{return Some("set __proto__".into());}
+if method=="Symbol.get description"{return Some("get description".into());}
+if let Some((name,_))=crate::vm::intl_support::intl_function_metadata(method){return Some(name);}
+if method=="FunctionProto.hasInstance"{return Some("[Symbol.hasInstance]".into());}
+if method=="DateProto.[Symbol.toPrimitive]"{return Some("[Symbol.toPrimitive]".into());}
+if let Some(symbol)=method.strip_prefix("RegExp.[Symbol.").and_then(|s|s.strip_suffix(']')){
+    return Some(format!("[Symbol.{symbol}]"));
+}
+if method=="StringProto.values"{return Some("[Symbol.iterator]".into());}
+if let Some(n)=method.strip_prefix("RegExpLegacy.get "){return Some(format!("get {n}"));}
+if let Some(n)=method.strip_prefix("RegExpLegacy.set "){return Some(format!("set {n}"));}
+if let Some(name)=method.strip_prefix("AB.get ").or_else(||method.strip_prefix("SAB.get ")).or_else(||method.strip_prefix("DV.get ")).or_else(||method.strip_prefix("TA.get ")){return Some(format!("get {name}"));}
+if method=="IteratorProto.identity"{return Some("[Symbol.iterator]".into());}
+if method=="IteratorProto.get [Symbol.toStringTag]"{return Some("get [Symbol.toStringTag]".into());}
+if matches!(method,"Map.get [Symbol.species]"|"Set.get [Symbol.species]"|"Promise.get [Symbol.species]"
+    |"Array.get [Symbol.species]"|"ArrayBuffer.get [Symbol.species]"
+    |"RegExp.get [Symbol.species]"|"TypedArray.get [Symbol.species]"){
+    return Some("get [Symbol.species]".into());
+}
+if method=="IteratorProto.set [Symbol.toStringTag]"{return Some("set [Symbol.toStringTag]".into());}
+if method=="AsyncIteratorProto.identity"{return Some("[Symbol.asyncIterator]".into());}
+if method=="AsyncIteratorProto.[Symbol.asyncDispose]"{return Some("[Symbol.asyncDispose]".into());}
+if method=="IteratorProto.dispose"{return Some("[Symbol.dispose]".into());}
+if matches!(method, "PromiseInternal.resolve" | "PromiseInternal.reject" | "PromiseInternal.capability")
+    || method.starts_with("PromiseInternal.combineElement")
+    || method=="PromiseInternal.combineRejectCapability" {
+    return Some(String::new());
+}
+// The lowerer's `new:X` construction markers and internal «…» markers are
+// never observable as function values.
+if method.starts_with("new:") || method.starts_with('«') {
+    return None;
+}
+if let Some((_, last)) = method.rsplit_once('.') {
+    return (!last.is_empty()).then(|| last.to_string());
+}
+if matches!(
+    method,
+    "Math" | "JSON" | "Reflect" | "Atomics" | "Temporal" | "Intl"
+) {
+    return None;
+}
+Some(method.to_string())
+}
+
+/// The `length` property (arity) of a builtin function value. Only the
+/// builtins test262 actually inspects are tabulated; an unknown builtin
+/// answers `undefined` rather than a guessed arity.
+// Native function metadata is currently virtual. Keep eligibility shared
+// between descriptor reads, dispatch and deletion for migrated collections.
+pub(crate) fn collection_function_metadata(method:&str)->Option<(String,u32)>{
+    // All implemented Array builtins are native function objects with
+    // configurable, non-writable, non-enumerable name/length properties.
+    // Virtual descriptor reads, [[Set]], [[Delete]], and [[OwnPropertyKeys]]
+    // must agree on the same eligibility, including search and mutation
+    // methods. A value-only metadata lookup is not sufficient.
+    if matches!(method,
+        "Array.sort"|"Array.indexOf"|"Array.lastIndexOf"|"Array.includes"|"Array.at"
+        |"Array.push"|"Array.pop"|"Array.shift"|"Array.unshift"
+        |"Array.slice"|"Array.join"
+    ){
+        return Some((builtin_fn_name(method)?,builtin_fn_length(method)? as u32));
+    }
+    if method=="ArrayBuffer.isView"{
+        return Some(("isView".into(),1));
+    }
+    if matches!(method,"Error.toString"|"Number.toLocaleString"|"Number.toString"|"Number.toFixed"|"Number.toExponential"|"Number.toPrecision"|"BigInt.toLocaleString"|"BigInt.valueOf")
+        || (method.starts_with("String.") && builtin_fn_length(method).is_some())
+        || matches!(method,"RegExp.[Symbol.match]"|"RegExp.[Symbol.search]"|"RegExp.[Symbol.split]"|"RegExp.[Symbol.replace]"|"RegExp.[Symbol.matchAll]"|"RegExpStringIterator.next"
+            |"Array.reverse"|"Array.fill"|"Array.copyWithin"|"Array.toReversed"|"Array.toSorted"|"Array.toSpliced"|"Array.with") {
+        return Some((builtin_fn_name(method)?, builtin_fn_length(method)? as u32));
+    }
+    if !matches!(method,"Iterator"|"Object.fromEntries"|"Map"|"Set"|"WeakMap"|"WeakSet"|"Map.get [Symbol.species]"|"Set.get [Symbol.species]"|"AsyncIteratorProto.identity"|"AsyncIteratorProto.[Symbol.asyncDispose]"|"Array.fromAsync"|"Object.groupBy"|"Map.groupBy"|"Iterator.from"|"Iterator.concat"|"Iterator.zip"|"Iterator.zipKeyed"|"IteratorProto.identity"|"IteratorProto.dispose") && !method.starts_with("IteratorProto.") && !method.starts_with("IteratorHelper.") && !method.starts_with("IteratorWrapper.") && !matches!(method,"MapIterator.next"|"SetIterator.next"|"ArrayIterator.next"|"StringIterator.next"|"Symbol.for"|"Symbol.keyFor"|"Array.forEach"|"Array.some"|"Array.every"|"Array.find"|"Array.findIndex"|"Array.findLast"|"Array.findLastIndex"|"Array.reduce"|"Array.reduceRight"|"Array.map"|"Array.filter"|"Array.flat"|"Array.flatMap"|"Array.concat"|"Array.from"|"Array.toString")
+        && !method.starts_with("AsyncGenerator.") && !method.starts_with("DateProto.") && !method.starts_with("Date.") && !method.starts_with("TA.") && !method.starts_with("StringHTML.") && !matches!(method,"String.trim"|"String.trimStart"|"String.trimEnd"|"String.padStart"|"String.padEnd") && !method.starts_with("RE.get ") && !matches!(method,"RegExp.test"|"RegExp.exec"|"RegExp.toString"|"RegExp.compile") && !method.starts_with("Uint8Proto.") && !matches!(method,"Uint8Array.fromBase64"|"Uint8Array.fromHex") && method!="TAIterator.next" && !method.starts_with("DataView.") && !matches!(method,"ArrayBuffer.resize"|"SharedArrayBuffer.grow"|"ArrayBuffer.transfer"|"ArrayBuffer.transferToFixedLength"|"ArrayBuffer.transferToImmutable") && !["MapProto.","SetProto.","WeakMapProto.","WeakSetProto."].iter().any(|p|method.starts_with(p)){
+        return None;
+    }
+    Some((builtin_fn_name(method)?,builtin_fn_length(method)? as u32))
+}
+
+// Only virtual Object functions with registered arity participate here.
+fn object_function_metadata(method:&str)->bool{
+    (method=="Object"||method.starts_with("Object.")||method.starts_with("ObjectProto."))
+        && builtin_fn_length(method).is_some()
+}
+
+pub fn builtin_fn_length(method: &str) -> Option<i32> {
+    // Native functions carry home-realm provenance in a reversible tag.
+    // Their ECMAScript callability and standard name/length metadata are
+    // determined by the underlying builtin, never by the provenance tag.
+    // Preserve the tag on the VALUE for actual home-realm dispatch.
+    let method = crate::vm::realms::split_realm_builtin(method)
+        .map(|(_, base)| base).unwrap_or(method);
+    if method=="TypedArray" { return Some(0); }
+    if method=="DataView" { return Some(1); }
+    if crate::vm::helpers::is_typed_array_name(method){return Some(3);}
+    if let Some((_,len))=crate::vm::intl_support::intl_function_metadata(method){return Some(len);}
+    if matches!(method,"RegExp.test"|"RegExp.exec"|"RegExp.[Symbol.match]"|"RegExp.[Symbol.search]"|"RegExp.[Symbol.matchAll]"|"String.matchAll"){return Some(1);}
+    if method=="RegExpStringIterator.next"{return Some(0);}
+    if matches!(method,"RegExp.[Symbol.split]"|"RegExp.[Symbol.replace]"){return Some(2);}
+    if method=="RegExp.toString"{return Some(0);}
+    if method=="RegExp.compile"{return Some(2);}
+    if method=="$262.IsHTMLDDA"{return Some(0);}
+    if method=="Array.toLocaleString"{return Some(0);}
+    if method=="StringProto.values"{return Some(0);}
+    if method=="Date"{return Some(7);}
+    // %ThrowTypeError% takes no parameters.
+    if method=="ThrowTypeError"{return Some(0);}
+    if method=="Iterator"{return Some(0);}
+    if matches!(method,"Map.get [Symbol.species]"|"Set.get [Symbol.species]"|"Promise.get [Symbol.species]"
+        |"Array.get [Symbol.species]"|"ArrayBuffer.get [Symbol.species]"
+        |"RegExp.get [Symbol.species]"|"TypedArray.get [Symbol.species]"){return Some(0);}
+    if method=="Iterator.from"{return Some(1);}
+    if method=="Iterator.concat"{return Some(0);}
+    if method=="Iterator.zip"||method=="Iterator.zipKeyed"{return Some(1);}
+    if method=="Map.groupBy"||method=="Object.groupBy"{return Some(2);}
+    if method=="Object.fromEntries"{return Some(1);}
+    if method=="Array.fromAsync"{return Some(1);}
+    if method=="Array.flat"{return Some(0);}
+    if matches!(method,"Array.pop"|"Array.shift"){return Some(0);}
+    if matches!(method,"Array.push"|"Array.unshift"|"Array.join"){return Some(1);}
+    if method=="Array.slice"{return Some(2);}
+    if matches!(method,"AsyncIteratorProto.identity"|"AsyncIteratorProto.[Symbol.asyncDispose]"){return Some(0);}
+    if method=="IteratorProto.identity"||method=="IteratorProto.dispose"||method.starts_with("IteratorHelper.")||method.starts_with("IteratorWrapper."){return Some(0);}
+    if matches!(method,"IteratorProto.get constructor"|"IteratorProto.get [Symbol.toStringTag]"){return Some(0);}
+    if matches!(method,"IteratorProto.set constructor"|"IteratorProto.set [Symbol.toStringTag]"){return Some(1);}
+    if let Some(m)=method.strip_prefix("IteratorProto."){return Some(match m{"toArray"=>0,"reduce"=>1,"take"|"drop"|"map"|"filter"|"flatMap"|"some"|"every"|"find"|"forEach"|"includes"|"join"|"chunks"|"windows"=>1,_=>return None});}
+    if method.starts_with("RegExpLegacy.get "){return Some(0);}
+    if method.starts_with("RegExpLegacy.set "){return Some(1);}
+    if method.starts_with("RE.get "){return Some(0);}
+    if let Some(m)=method.strip_prefix("DateProto."){
+        if m=="[Symbol.toPrimitive]"||m=="toJSON"{return Some(1);}
+        if !crate::runtime::date::METHODS.contains(&m){return None;}
+        return Some(match m{
+            "setHours"|"setUTCHours"=>4,
+            "setMinutes"|"setUTCMinutes"|"setFullYear"|"setUTCFullYear"=>3,
+            "setSeconds"|"setUTCSeconds"|"setMonth"|"setUTCMonth"=>2,
+            "setTime"|"setMilliseconds"|"setUTCMilliseconds"|"setDate"|"setUTCDate"|"setYear"=>1,
+            _=>0,
+        });
+    }
+
+    if let Some(m)=method.strip_prefix("StringHTML."){
+        return crate::runtime::annex_b_strings::tag_and_attr(m).ok().map(|(_,attr)|if attr.is_some(){1}else{0});
+    }
+    if matches!(method,"Uint8Array.fromBase64"|"Uint8Array.fromHex"|"Uint8Proto.setFromBase64"|"Uint8Proto.setFromHex"){return Some(1);}
+    if matches!(method,"Uint8Proto.toBase64"|"Uint8Proto.toHex"){return Some(0);}
+    if matches!(method,"Number.toString"|"Number.toFixed"|"Number.toExponential"|"Number.toPrecision"){return Some(1);}
+    if method=="Error.toString"{return Some(0);}
+    if method=="ErrorProto.get stack"{return Some(0);}
+    if method=="ErrorProto.set stack"{return Some(1);}
+    if matches!(method,"Number.toLocaleString"|"BigInt.toLocaleString"|"BigInt.valueOf"){return Some(0);}
+    if method=="BigInt.toString"{return Some(1);}
+    if matches!(method,"Array.toString"|"Array.toReversed"|"Array.reverse"){return Some(0);}
+    if method=="Array.copyWithin"{return Some(2);}
+    if method=="Array.fill"{return Some(1);}
+    if matches!(method,"Array.toSpliced"|"Array.with"){return Some(2);}
+    if method=="Array.toSorted"{return Some(1);}
+    if method=="Array.splice"{return Some(2);}
+    if method=="TA.toLocaleString"{return Some(0);}
+    if method=="TA.join"{return Some(1);}
+    if method=="TA.from"{return Some(1);}
+    if method=="TA.of"{return Some(0);}
+    if matches!(method,"TA.sort"|"TA.toSorted"){return Some(1);}
+    if method=="TA.with"{return Some(2);}
+    if method=="TA.toReversed"{return Some(0);}
+    if matches!(method,"TA.includes"|"TA.indexOf"|"TA.lastIndexOf"){return Some(1);}
+    if matches!(method,"TA.slice"|"TA.subarray"){return Some(2);}
+    if matches!(method,"TA.set"|"TA.reverse"|"TA.fill"|"TA.copyWithin"|"TA.at"){return Some(match method{"TA.reverse"=>0,"TA.copyWithin"=>2,_=>1});}
+    if matches!(method,"TA.map"|"TA.filter"|"TA.forEach"|"TA.some"|"TA.every"|"TA.find"|"TA.findIndex"|"TA.findLast"|"TA.findLastIndex"|"TA.reduce"|"TA.reduceRight"){return Some(1);}
+    if matches!(method,"TA.values"|"TA.keys"|"TA.entries"|"TAIterator.next"){return Some(0);}
+    if method=="ArrayBuffer.isView"{return Some(1);}
+    if matches!(method,"ArrayBuffer.transfer"|"ArrayBuffer.transferToFixedLength"|"ArrayBuffer.transferToImmutable"){return Some(0);}
+    if matches!(method,"ArrayBuffer.resize"|"SharedArrayBuffer.grow"){return Some(1);}
+    if matches!(method,"ArrayBuffer.slice"|"SharedArrayBuffer.slice"|"ArrayBuffer.sliceToImmutable"){return Some(2);}
+    if let Some(m)=method.strip_prefix("DataView."){
+        let write=m.starts_with("set");
+        if m.strip_prefix(if write{"set"}else{"get"}).and_then(crate::runtime::buffer::ElemType::from_dataview_suffix).is_some(){return Some(if write{2}else{1});}
+    }
+
+let n: i32 = match method {
+    // Error constructors (spec: message parameter only).
+    "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError"
+    | "URIError" => 1,
+    "SuppressedError" => 3,
+    "WeakRefProto.deref" | "DisposableStack" | "AsyncDisposableStack" => 0,
+    "FinalizationRegistryProto.register" => 2,
+    "FinalizationRegistryProto.unregister" => 1,
+    "AggregateError" => 2,
+    // Constructors.
+    // `Symbol ( description )` — the parameter is optional, so the length is 0.
+    "Symbol" => 0,
+    // `RegExp ( pattern, flags )` — two parameters.
+    "RegExp" => 2,
+    "Object" | "Array" | "Function" | "GeneratorFunction" | "AsyncFunction"
+    | "AsyncGeneratorFunction" | "BigInt" | "String" | "Number" | "Boolean"
+    | "Promise" | "WeakRef" | "FinalizationRegistry" | "ArrayBuffer" | "SharedArrayBuffer" => 1,
+    "Map" | "Set" | "WeakMap" | "WeakSet" => 0,
+    "Proxy" | "Proxy.revocable" => 2,
+    // Global functions.
+    "eval" | "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent"
+    | "encodeURI" | "decodeURI" | "escape" | "unescape" | "print" => 1,
+    "RegExp.escape" => 1,
+    // Atomics is a namespace of nonconstructors, each with a canonical arity.
+    "Atomics.pause" => 0,
+    "Atomics.isLockFree" => 1,
+    "Atomics.load" => 2,
+    "Atomics.wait" | "Atomics.waitAsync" | "Atomics.compareExchange" => 4,
+    "Atomics.store" | "Atomics.exchange" | "Atomics.add"
+    | "Atomics.sub" | "Atomics.and" | "Atomics.or"
+    | "Atomics.xor" | "Atomics.notify" => 3,
+    "parseInt" | "BigInt.asIntN" | "BigInt.asUintN" => 2,
+    "Error.isError" => 1,
+    // Object statics.
+    "Object.keys" | "Object.values" | "Object.entries" | "Object.getPrototypeOf"
+    | "Object.getOwnPropertyNames" | "Object.getOwnPropertySymbols" | "Object.freeze" | "Object.seal" | "Object.preventExtensions"
+    | "Object.isExtensible" | "Object.isSealed" | "Object.isFrozen" => 1,
+    "Object.getOwnPropertyDescriptor" | "Object.assign" | "Object.setPrototypeOf"
+    | "Object.create" | "Object.is" | "Object.defineProperties" | "Object.hasOwn" => 2,
+    "Object.getOwnPropertyDescriptors" => 1,
+    "Object.defineProperty" => 3,
+    "Reflect.getPrototypeOf"|"Reflect.isExtensible"|"Reflect.ownKeys"|"Reflect.preventExtensions"=>1,
+    "Reflect.get"|"Reflect.getOwnPropertyDescriptor"|"Reflect.has"|"Reflect.deleteProperty"|"Reflect.setPrototypeOf"|"Reflect.construct"=>2,
+    "Reflect.set"|"Reflect.defineProperty"|"Reflect.apply"=>3,
+
+    // Array statics.
+    "Array.isArray" | "Array.from" => 1,
+    // `Array.of ( ...items )` is variadic, so its length is 0.
+    "Array.of" => 0,
+    // The three Array iterator methods take no arguments.
+    "ArrayProto.entries" | "ArrayProto.keys" | "ArrayProto.values" => 0,
+    "Array.indexOf" | "Array.lastIndexOf" | "Array.includes" | "Array.at" | "Array.sort" | "Array.forEach" | "Array.some" | "Array.every" | "Array.find" | "Array.findIndex" | "Array.findLast" | "Array.findLastIndex" | "Array.reduce" | "Array.reduceRight" | "Array.map" | "Array.filter" | "Array.flatMap" | "Array.concat" => 1,
+    // Math (variadic ones report their fixed arity, as in node).
+    "Math.abs" | "Math.acos" | "Math.acosh" | "Math.asin" | "Math.asinh" | "Math.atan"
+    | "Math.atanh" | "Math.cbrt" | "Math.ceil" | "Math.clz32" | "Math.cos" | "Math.cosh"
+    | "Math.exp" | "Math.expm1" | "Math.floor" | "Math.fround" | "Math.f16round" | "Math.log" | "Math.log1p"
+    | "Math.log2" | "Math.log10" | "Math.round" | "Math.sign" | "Math.sin" | "Math.sinh"
+    | "Math.sqrt" | "Math.tan" | "Math.tanh" | "Math.trunc" | "Math.sumPrecise" => 1,
+    "Math.atan2" | "Math.hypot" | "Math.imul" | "Math.max" | "Math.min" | "Math.pow" => 2,
+    "Math.random" => 0,
+    "ObjectProto.__proto__get"
+    | "ObjectProto.toString" | "ObjectProto.toLocaleString" | "ObjectProto.valueOf"
+    | "String.valueOf" | "Number.valueOf" | "Boolean.valueOf" | "Symbol.valueOf" | "Symbol.toString" | "Symbol.get description" | "String.toString" |
+    "String.trim" | "String.trimStart" | "String.trimEnd" | "String.toLowerCase" | "String.toUpperCase" |
+    "String.toLocaleLowerCase" | "String.toLocaleUpperCase" | "String.normalize"
+    | "String.isWellFormed" | "String.toWellFormed" => 0,
+    "String.slice" | "String.substring" | "String.substr" | "String.split" => 2,
+    // `match`/`search` are arity-1 like `matchAll`: without an entry here the
+    // method carries no own `length` at all (test262 S15.5.4.10_A9).
+    "String.match" | "String.search" |
+    "String.concat" | "String.includes" | "String.startsWith" | "String.endsWith" |
+    "String.repeat" | "String.padStart" | "String.padEnd" | "String.charAt"
+    | "String.charCodeAt" | "String.codePointAt" | "String.localeCompare" | "String.at"
+    | "String.indexOf" | "String.lastIndexOf" => 1,
+    "ObjectProto.__proto__set" => 1,
+    "ObjectProto.__lookupGetter__" | "ObjectProto.__lookupSetter__" => 1,
+    "ObjectProto.__defineGetter__" | "ObjectProto.__defineSetter__" => 2,
+    "String.split" | "String.replace" | "String.replaceAll" => 2,
+    "ObjectProto.hasOwnProperty" | "ObjectProto.propertyIsEnumerable" | "ObjectProto.isPrototypeOf" => 1,
+    "Symbol.toPrimitive" => 1,
+    // JSON.
+    "JSON.rawJSON" | "JSON.isRawJSON" => 1,
+    "JSON.parse" => 2,
+    "JSON.stringify" => 3,
+    // Promise statics, prototype methods and resolving functions.
+    "Promise.reject" | "Promise.resolve" | "Promise.all" | "Promise.race"
+    | "Promise.allSettled" | "Promise.any" | "Promise.allKeyed" | "Promise.allSettledKeyed"
+    | "Promise.catch" | "Promise.finally"
+    | "PromiseInternal.resolve" | "PromiseInternal.reject"
+    | "PromiseInternal.combineElementFulfill"
+    | "PromiseInternal.combineElementReject"
+    | "PromiseInternal.combineRejectCapability" => 1,
+    "Promise.then" | "PromiseInternal.capability" => 2,
+    "Promise.withResolvers" => 0,
+    "DisposableStackProto.use" | "DisposableStackProto.defer"
+    | "AsyncDisposableStackProto.use" | "AsyncDisposableStackProto.defer" => 1,
+    "DisposableStackProto.adopt" | "AsyncDisposableStackProto.adopt" => 2,
+    "DisposableStackProto.dispose" | "DisposableStackProto.move" | "DisposableStackProto.get disposed"
+    | "AsyncDisposableStackProto.disposeAsync" | "AsyncDisposableStackProto.move" | "AsyncDisposableStackProto.get disposed" => 0,
+    "Promise.try" => 1,
+    "AsyncGenerator.next" | "AsyncGenerator.return" | "AsyncGenerator.throw" => 1,
+    "AB.get byteLength" | "AB.get maxByteLength" | "AB.get resizable" | "AB.get detached" | "AB.get immutable"
+    | "SAB.get byteLength" | "SAB.get maxByteLength" | "SAB.get growable"
+    | "DV.get buffer" | "DV.get byteLength" | "DV.get byteOffset"
+    | "TA.get buffer" | "TA.get byteLength" | "TA.get byteOffset" | "TA.get length" | "TA.get [Symbol.toStringTag]" => 0,
+    "FunctionProto.hasInstance" => 1,
+    // Function.prototype.
+    "FunctionProto.toString" => 0,
+    "FunctionProto.call" | "FunctionProto.bind" => 1,
+    "FunctionProto.apply" => 2,
+    // Number statics.
+    "Number.isNaN" | "Number.isFinite" | "Number.isInteger" | "Number.isSafeInteger"
+    | "Number.parseFloat" => 1,
+    "Number.parseInt" => 2,
+    // Symbol statics.
+    "Symbol.for" | "Symbol.keyFor" => 1,
+    // Date statics.
+    "Date.now" => 0,
+    "Date.parse" => 1,
+    "Date.UTC" => 7,
+    // Map / Set prototype methods (spec arities).
+    "MapIterator.next" | "SetIterator.next" | "ArrayIterator.next" | "StringIterator.next"
+    | "MapProto.get size" | "SetProto.get size" => 0,
+    "MapProto.forEach" | "SetProto.forEach" => 1,
+    "MapProto.set" | "WeakMapProto.set" | "MapProto.getOrInsert" | "WeakMapProto.getOrInsert" | "MapProto.getOrInsertComputed" | "WeakMapProto.getOrInsertComputed" => 2,
+    "WeakMapProto.get" | "WeakMapProto.has" | "WeakMapProto.delete" | "WeakSetProto.add" | "WeakSetProto.has" | "WeakSetProto.delete" => 1,
+    "MapProto.get" | "MapProto.has" | "MapProto.delete" | "SetProto.add" | "SetProto.has"
+    | "SetProto.delete" => 1,
+    "SetProto.union" | "SetProto.intersection" | "SetProto.difference" | "SetProto.symmetricDifference" | "SetProto.isSubsetOf" | "SetProto.isSupersetOf" | "SetProto.isDisjointFrom" => 1,
+    "MapProto.clear" | "SetProto.clear" | "MapProto.keys" | "MapProto.values"
+    | "MapProto.entries" | "SetProto.keys" | "SetProto.values" | "SetProto.entries" => 0,
+    // String statics.
+    "String.fromCharCode" | "String.fromCodePoint" | "String.raw" => 1,
+    _ => return None,
+};
+Some(n)
+}
+
+/// Unique across evaluations and realms, including GC object movement.
+/// Private name keys are never exposed as ordinary JS string properties.
+pub(crate) fn fresh_class_private_brand() -> Value {
+    static NEXT_CLASS_PRIVATE_BRAND: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1_000_000_000_000);
+    let id=NEXT_CLASS_PRIVATE_BRAND.fetch_add(1,
+        std::sync::atomic::Ordering::Relaxed);
+    Value::String(format!("«p{id}»").into())
+}
+
+impl Interpreter {
+    /// Allocate an ordinary object with the empty base shape and Object.prototype as proto.
+    /// Contract `new_object rd`: alloc yes (safepoint), no reentrancy.
+    pub fn vm_new_object(&mut self) -> Result<Value, String> {
+        let shape = self.object_shape();
+        let obj = self.heap.allocate(shape, 0);
+        // OrdinaryObjectCreate uses the executing guest function's intrinsic
+        // Object.prototype, not the realm of the calling/capturing function.
+        let home=self.vm_current_guest_realm();
+        let proto=if home==0 {self.object_prototype()}
+            else {self.vm_realm_prototype(home,"Object")?};
+        crate::vm::helpers::set_proto_link(crate::vm::helpers::heap_get_mut(&mut self.heap, obj)?, Some(proto));
+        Ok(Value::Object(obj))
+    }
+
+    /// Allocate an error object: shape `<name>` (an error-constructor name),
+    /// with an own `message` field only when a message argument was supplied
+    /// — the same layout the reference interpreter uses, so `e.name` /
+    /// `e.message` / `e.toString()` behave identically.
+    ///
+    /// Spec (ES §20.5.1.1 / §20.5.6.1): an instance has NO own `message` when
+    /// the constructor is called without one (`new Error()`), and NO own
+    /// `name` at all — both live on the prototypes, which carry the defaults
+    /// (`Error.prototype.message === ""`, `TypeError.prototype.name ===
+    /// "TypeError"`). `message` is a writable, NON-enumerable, configurable
+    /// data property, so `Object.keys`/`JSON.stringify` see nothing. Alloc: yes.
+    pub fn vm_make_error(&mut self, name: &str, message: &str) -> Result<Value, String> {
+        if !crate::vm::helpers::is_error_ctor(name) {
+            return Err(format!("TypeError: vm_make_error: {name} is not an error constructor"));
+        }
+        let has_msg = !message.is_empty();
+        let field_names: Vec<String> = if has_msg {
+            vec!["message".into()]
+        } else {
+            Vec::new()
+        };
+        let shape = self.heap.create_shape(
+            name.to_string(),
+            field_names,
+            vec![crate::vm::helpers::dynamic_field_type(); if has_msg { 1 } else { 0 }],
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        let obj = self.heap.allocate(shape, if has_msg { 1 } else { 0 });
+        let proto = self.builtin_proto_for(name);
+        {
+            let h = heap_get_mut(&mut self.heap, obj)?;
+            if has_msg {
+                h.fields[0] = Value::String(message.to_string().into());
+            }
+            crate::vm::helpers::set_proto_link(h, Some(proto));
+        }
+        // `message` is writable, NON-enumerable, configurable.
+        if has_msg {
+            self.property_attrs
+                .insert((obj.0, "message".to_string()), (true, false, true));
+        }
+        Ok(Value::Object(obj))
+    }
+
+    /// User-visible Error and AggregateError construction. Build guest own
+    /// data properties with exact nonenumerable descriptors, preserving
+    /// absence vs explicit undefined on the options bag.
+    pub fn vm_construct_error_from_args(&mut self,name:&str,argv:&[Value])->Result<Value,String>{
+        if !crate::vm::helpers::is_error_ctor(name){
+            return Err("TypeError: not an error constructor".into());
+        }
+        // SuppressedError has a distinct (error,suppressed,message,options)
+        // constructor contract; leave it on the pre-existing path until the
+        // dedicated disposal/continuation implementation owns that change.
+        if name=="SuppressedError" {
+            let msg=argv.first().filter(|v|!matches!(v,Value::Undefined))
+                .map(crate::vm::helpers::render).unwrap_or_default();
+            return self.vm_make_error(name,&msg);
+        }
+        let is_aggregate=name=="AggregateError";
+        let message=argv.get(if is_aggregate{1}else{0});
+        let provided_message=message.filter(|v|!matches!(v,Value::Undefined));
+        let msg=match provided_message{
+            None=>None,
+            Some(Value::Symbol(_))=>return Err("TypeError: cannot convert Symbol error message to string".into()),
+            Some(v)=>{
+                let text=if let Some(d)=crate::vm::helpers::bigint_digits(&self.heap,v){d.to_string()}
+                    else{crate::vm::helpers::render(v)};
+                Some(text)
+            },
+        };
+        let error=self.vm_make_error(name,msg.as_deref().unwrap_or(""))?;
+        let Value::Object(o)=error else{unreachable!()};
+        // vm_make_error intentionally omits an empty message for internal
+        // exceptions. A *guest* explicit empty message instead has an own
+        // nonenumerable, writable, configurable property.
+        if msg.as_deref()==Some("") {
+            self.shape_transition_add(o,"message",Value::String(String::new().into()))?;
+            self.property_attrs.insert((o.0,"message".into()),(true,false,true));
+        }
+        if let Some(options)=argv.get(if is_aggregate{2}else{1}){
+            if self.reflect_object(options){
+                if self.vm_is_proxy(options){
+                    return Err("TypeError: Error options proxy requires VM HasProperty continuation".into());
+                }
+                let key=Value::String("cause".into());
+                if self.vm_has_prop(options.clone(),key.clone())? {
+                    let cause=match self.vm_get_prop_or_accessor(options.clone(),key)? {
+                        crate::vm::ops_classes::PropOutcome::Value(v)=>v,
+                        _=>return Err("TypeError: Error cause getter requires VM continuation".into()),
+                    };
+                    self.shape_transition_add(o,"cause",cause)?;
+                    self.property_attrs.insert((o.0,"cause".into()),(true,false,true));
+                }
+            }
+        }
+        if is_aggregate {
+            let source=argv.first().cloned().unwrap_or(Value::Undefined);
+            if matches!(source,Value::Undefined|Value::Null){
+                return Err("TypeError: AggregateError errors argument is not iterable".into());
+            }
+            let iter=self.intl_iterator_get(source)?;
+            let mut values=Vec::new();
+            while let Some(v)=self.intl_iterator_step(&iter)?{
+                if values.len()>=crate::vm::intl_support::ARRAY_ELEM_CAP {
+                    return Err("RangeError: AggregateError iterable size exceeded".into());
+                }
+                values.push(v);
+            }
+            let array=self.make_array_value(values);
+            self.shape_transition_add(o,"errors",array)?;
+            self.property_attrs.insert((o.0,"errors".into()),(true,false,true));
+        }
+        Ok(Value::Object(o))
+    }
+
+    pub(crate) fn vm_construct_suppressed_error(&mut self, args:&[Value])->Result<Value,String>{
+        let message=args.get(2).cloned().unwrap_or(Value::Undefined);
+        let has_message=!matches!(message,Value::Undefined);
+        let text=if has_message {
+            // Objects need observable ToPrimitive/ToString, not a debug rendering.
+            // Reject the unsupported continuation rather than silently skip effects.
+            if matches!(message,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}) {
+                return Err("TypeError: SuppressedError message requires observable ToString continuation".into());
+            }
+            if matches!(message,Value::Symbol(_)){
+                return Err("TypeError: Cannot convert Symbol to string".into());
+            }
+            Some(crate::vm::helpers::render(&message))
+        } else {None};
+        let mut keys=Vec::<String>::new();
+        let mut values=Vec::<Value>::new();
+        if let Some(s)=text{ keys.push("message".into()); values.push(Value::String(s.into())); }
+        keys.push("error".into());
+        values.push(args.first().cloned().unwrap_or(Value::Undefined));
+        keys.push("suppressed".into());
+        values.push(args.get(1).cloned().unwrap_or(Value::Undefined));
+        let n=values.len();
+        let shape=self.heap.create_shape("SuppressedError".into(),keys.clone(),
+            vec![crate::vm::helpers::dynamic_field_type();n],0,
+            crate::vm::helpers::object_elem_kind());
+        let obj=self.heap.allocate(shape,n);
+        let proto=self.builtin_proto_for("SuppressedError");
+        let h=heap_get_mut(&mut self.heap,obj)?;
+        h.fields=values;
+        crate::vm::helpers::set_proto_link(h,Some(proto));
+        for key in keys{self.property_attrs.insert((obj.0,key),(true,false,true));}
+        Ok(Value::Object(obj))
+    }
+
+    /// `get_prop rd, ro, rk`: own field → prototype chain → undefined.
+    /// Arrays: integer index reads the backing store, "length" reads the
+    /// length; holes and OOB fall through to the prototype chain. Strings:
+    /// integer index reads a code unit, "length" the UTF-16 length.
+    pub(crate) fn object_static_key(name:&str)->bool{
+        matches!(name,"groupBy"|"fromEntries"|"keys"|"getPrototypeOf"|"defineProperty"|"getOwnPropertyDescriptor"|"create"|"defineProperties"|"getOwnPropertyNames"|"getOwnPropertySymbols"|"assign"|"setPrototypeOf"|"freeze"|"is"|"entries"|"values"|"seal"|"preventExtensions"|"isExtensible"|"isSealed"|"isFrozen"|"hasOwn"|"getOwnPropertyDescriptors")
+    }
+    // Materialize just the Object constructor's implemented static methods.
+    // Native call identity remains unchanged; canonical heap properties hold
+    // their mutable descriptors and are traced by the VM's existing GC.
+    pub(crate) fn object_static_properties(&mut self)->Result<ObjectRef,String>{
+        if let Some(o)=self.object_static_storage{return Ok(o);}
+        let names=["groupBy","fromEntries","keys","getPrototypeOf","defineProperty","getOwnPropertyDescriptor","create","defineProperties","getOwnPropertyNames","getOwnPropertySymbols","assign","setPrototypeOf","freeze","is","entries","values","seal","preventExtensions","isExtensible","isSealed","isFrozen","hasOwn","getOwnPropertyDescriptors"];
+        let Value::Object(o)=self.vm_new_object()? else{unreachable!()};
+        crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap,o)?,None);
+        for n in names{
+            self.shape_transition_add(o,n,Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Object.{n}")})?;
+            self.property_attrs.insert((o.0,n.into()),(true,false,true));
+        }
+        self.object_static_storage=Some(o);
+        Ok(o)
+    }
+    /// Materialize observable native-function properties on the canonical heap.
+    /// Reuses the ordinary property descriptor, mutation and GC machinery;
+    /// there is no parallel ECMAScript object representation.
+    pub(crate) fn temporal_static_key(method:&str,key:&str)->bool{
+        crate::vm::ops_classes::is_constructible_builtin(method)
+            && method.starts_with("Temporal.")
+            && (matches!(key,"from"|"compare")
+                || (method=="Temporal.Instant" && matches!(key,
+                    "fromEpochMilliseconds"|"fromEpochNanoseconds"|"prototype")))
+    }
+    pub(crate) fn native_static_storage(&mut self,obj:&Value,key:&PropKey)->Result<Option<ObjectRef>,String>{
+        let Value::BuiltinMethod{method,..}=obj else{return Ok(None);};
+        // Test262's [[IsHTMLDDA]] value is a callable host exotic object,
+        // not a primitive. Its falsy/typeof/loose-equality behavior belongs
+        // to ToBoolean/typeof/IsLooselyEqual, but own symbol properties must
+        // use the same ordinary descriptor machinery as native functions.
+        // The canonical sidecar is traced by native_static_objects, allowing
+        // getters, deletion and descriptor flags without losing callability.
+        if method=="$262.IsHTMLDDA" {
+            if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+            let names=vec!["length".to_string(),"name".to_string()];
+            let shape=self.heap.create_shape("Object".into(),names,
+                vec![crate::vm::helpers::dynamic_field_type();2],
+                0,crate::vm::helpers::object_elem_kind());
+            let owner=self.heap.try_allocate(shape,2)?;
+            heap_get_mut(&mut self.heap,owner)?.fields=vec![
+                Value::Int(0),Value::String("IsHTMLDDA".into())];
+            for key in ["length","name"] {
+                self.property_attrs.insert((owner.0,key.into()),(false,false,true));
+            }
+            self.native_static_objects.insert(method.clone(),owner);
+            return Ok(Some(owner));
+        }
+        // Object is a native *function object* even when represented by a
+        // BuiltinMethod call tag. A foreign Object constructor can acquire
+        // a user-created own @@species data property, and Get and
+        // GetOwnPropertyDescriptor must both observe the SAME canonical
+        // property owner. Keep the owner scoped to this tagged Realm so
+        // mutations never leak across realm globals.
+        if let Some((_home,"Object"))=crate::vm::realms::split_realm_builtin(method){
+            if let PropKey::Name(k)=key {
+                let species_key=format!("@@symbol:{}",
+                    crate::runtime::symbol::well_known_symbol("species").unwrap());
+                if k==&species_key {
+                    if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+                    let Value::Object(owner)=self.vm_new_object()? else{unreachable!()};
+                    self.native_static_objects.insert(method.clone(),owner);
+                    return Ok(Some(owner));
+                }
+            }
+        }
+        // Realm-tagged Array and ArrayBuffer constructors own independent
+        // static descriptor storage. Mutating the foreign constructor's
+        // @@species accessor must never mutate the primary constructor or
+        // another realm's intrinsic function object. This sidecar participates
+        // in the same descriptor, moving-GC and shape machinery as all other
+        // native static function property owners.
+        if let Some((home,base))=crate::vm::realms::split_realm_builtin(method){
+            if matches!(base,"Array"|"ArrayBuffer"){
+                let PropKey::Name(k)=key else{return Ok(None)};
+                let species_key=format!("@@symbol:{}",
+                    crate::runtime::symbol::well_known_symbol("species").unwrap());
+                let relevant=k==&species_key || (base=="Array" &&
+                    matches!(k.as_str(),"isArray"|"from"|"of"|"fromAsync"))
+                    || (base=="ArrayBuffer" && k=="isView");
+                if !relevant{return Ok(None);}
+                if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+                let mut names=vec![format!("«get»{species_key}")];
+                if base=="Array"{
+                    names.extend(["isArray","from","of","fromAsync"].map(String::from));
+                }else{names.push("isView".into());}
+                let shape=self.heap.create_shape("Object".into(),names.clone(),
+                    vec![crate::vm::helpers::dynamic_field_type();names.len()],
+                    0,crate::vm::helpers::object_elem_kind());
+                let owner=self.heap.try_allocate(shape,names.len())?;
+                for (i,key) in names.iter().enumerate(){
+                    let species_getter=key.starts_with("«get»");
+                    let builtin=if species_getter{format!("{base}.get [Symbol.species]")}
+                        else{format!("{base}.{key}")};
+                    let name=crate::vm::realms::realm_builtin_name(home,&builtin);
+                    heap_get_mut(&mut self.heap,owner)?.fields[i]=Value::BuiltinMethod{
+                        receiver:Box::new(Value::Null),method:name};
+                    self.property_attrs.insert((owner.0,
+                        key.strip_prefix("«get»").unwrap_or(key).into()),
+                        (!species_getter,false,true));
+                }
+                self.native_static_objects.insert(method.clone(),owner);
+                return Ok(Some(owner));
+            }
+        }
+        // ECMA-402 native functions must be real, persistent function property
+        // owners. Their metadata and static methods are ordinary own
+        // descriptors, not ephemeral synthesized values. Store these on the
+        // existing heap (one canonical Function object storage per intrinsic).
+        // Keep bound instance format/compare closures out of this shared
+        // storage: they have individual identities and captured receivers.
+        if method=="ThrowTypeError" {
+            if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+            let names=vec!["length".into(),"name".into()];
+            let shape=self.heap.create_shape("Object".into(),names,
+                vec![crate::vm::helpers::dynamic_field_type();2],0,crate::vm::helpers::object_elem_kind());
+            let o=self.heap.try_allocate(shape,2)?;
+            let h=heap_get_mut(&mut self.heap,o)?;
+            h.fields=vec![Value::Int(0),Value::String(String::new().into())];
+            crate::runtime::object::prevent_extensions(h);
+            for k in ["length","name"]{self.property_attrs.insert((o.0,k.into()),(false,false,false));}
+            self.native_static_objects.insert(method.clone(),o);
+            return Ok(Some(o));
+        }
+        let intl_function=crate::vm::intl_support::intl_function_metadata(method);
+        let intl_bound=method.ends_with(".boundFormat")||method.ends_with(".boundCompare");
+        // A Promise resolving function is a new callable identity for each
+        // Promise constructor, even though it shares the intrinsic method
+        // dispatcher. Store name/length on an individual GC-traced native
+        // sidecar keyed by its canonical resolving-cell owner. Reuse the
+        // existing ephemeron machinery: metadata must not root the Promise
+        // or cause a leak, and owner/sidecar remap together at compaction.
+        let promise_resolving_function=matches!(method.as_str(),
+            "PromiseInternal.resolve"|"PromiseInternal.reject"|"PromiseInternal.combineElementFulfill"|"PromiseInternal.combineElementReject");
+        let bound_metadata=if promise_resolving_function {
+            Some((String::new(),1))
+        } else {intl_function.clone()};
+        if intl_bound || promise_resolving_function {
+            // Native bound-function metadata lives only as long as its
+            // captured owner is alive, never as a shared intrinsic sidecar.
+            if let (Some((name,length)),Value::BuiltinMethod{receiver,..})=(bound_metadata.as_ref(),obj) {
+                if let Value::Object(owner)=receiver.as_ref() {
+                    let identity=(method.clone(),*owner);
+                    if let Some(p)=self.intl_bound_function_objects.get(&identity) {
+                        return Ok(Some(*p));
+                    }
+                    let names=["length".to_owned(),"name".to_owned()];
+                    let shape=self.heap.create_shape("Object".into(),names.to_vec(),
+                        vec![crate::vm::helpers::dynamic_field_type();2],0,
+                        crate::ir::types::ElemKind::PackedObject);
+                    let sidecar=self.heap.try_allocate(shape,2)?;
+                    heap_get_mut(&mut self.heap,sidecar)?.fields=vec![
+                        Value::Int(*length),Value::String(name.clone().into())
+                    ];
+                    for key in names {
+                        self.property_attrs.insert((sidecar.0,key),(false,false,true));
+                    }
+                    self.intl_bound_function_objects.insert(identity,sidecar);
+                    return Ok(Some(sidecar));
+                }
+            }
+        }
+        if let Some((name,length))=intl_function.filter(|_|!intl_bound) {
+            if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+            let ctor=crate::vm::intl_support::is_intl_constructor(method);
+            let mut names=vec!["length".to_string(),"name".to_string()];
+            if ctor{names.push("prototype".into());}
+            if ctor && method!="Intl.Locale"{names.push("supportedLocalesOf".into());}
+            let shape=self.heap.create_shape("Object".into(),names.clone(),
+                vec![crate::vm::helpers::dynamic_field_type();names.len()],
+                0,crate::ir::types::ElemKind::PackedObject);
+            let o=self.heap.try_allocate(shape,names.len())?;
+            for (i,k) in names.iter().enumerate(){
+                let (value,attrs)=match k.as_str(){
+                    "length"=>(Value::Int(length),(false,false,true)),
+                    "name"=>(Value::String(name.clone().into()),(false,false,true)),
+                    "prototype"=>(Value::Object(self.builtin_proto_for(method)),(false,false,false)),
+                    "supportedLocalesOf"=>(Value::BuiltinMethod{
+                        receiver:Box::new(Value::Null),method:format!("{method}.supportedLocalesOf")
+                    },(true,false,true)),
+                    _=>unreachable!(),
+                };
+                heap_get_mut(&mut self.heap,o)?.fields[i]=value;
+                self.property_attrs.insert((o.0,k.clone()),attrs);
+            }
+            self.native_static_objects.insert(method.clone(),o);
+            return Ok(Some(o));
+        }
+        // Canonical own-properties of native resource-management functions.
+        // A persistent property owner is required here: ordinary virtual
+        // name/length lookup cannot implement Object.getOwnPropertyDescriptor,
+        // writable/configurable guards, delete, or constructor.prototype.
+        // Call/apply/bind continue through Function.prototype, not this store.
+        // Atomics namespace operations are real native functions. Their
+        // own name/length descriptors participate in ordinary [[GetOwnProperty]]
+        // and mutation just like resource-management functions. The sidecars
+        // are rooted and shared with ordinary VM native-function metadata.
+        let atomics_function=method.starts_with("Atomics.") && builtin_fn_length(method).is_some();
+        // Every intrinsic Promise prototype function and the @@species
+        // getter is a mutable, ordinary function object. A virtual
+        // name/length response cannot implement DeleteProperty or
+        // DefineOwnProperty, both of which Test262 observes. Keep a
+        // *persistent* heap sidecar per intrinsic function identity.
+        let promise_method_function=matches!(method.as_str(),
+            "Promise.then"|"Promise.catch"|"Promise.finally"|
+            "Promise.get [Symbol.species]"|
+            "Promise.resolve"|"Promise.reject"|
+            "Promise.all"|"Promise.allSettled"|"Promise.any"|"Promise.race"|
+            "Promise.withResolvers"|"PromiseInternal.capability");
+        let resource_function=atomics_function || promise_method_function || matches!(method.as_str(),"TypedArray"|"DataView")
+            || matches!(method.as_str(),"WeakRef"|"WeakRefProto.deref"|"FinalizationRegistry"|"FinalizationRegistryProto.register"|"FinalizationRegistryProto.unregister"|"DisposableStack"|"AsyncDisposableStack"|"SuppressedError"|"Promise.try"|"Promise.allKeyed"|"Promise.allSettledKeyed")
+            || method.starts_with("DisposableStackProto.")
+            || method.starts_with("AsyncDisposableStackProto.");
+        // Canonical %%Promise%% owns its constructor metadata and all
+        // static methods, backed by one heap Function sidecar. In particular
+        // ordinary DefineProperty(Promise, 'resolve', getter) must be visible
+        // to every subsequent Get, not rejected or served from a virtual
+        // always-intrinsic method table. The @@species accessor is represented
+        // by the same «get» convention as Map/Set.
+        let promise_species=format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("species").unwrap());
+        let promise_static=method=="Promise" &&
+            matches!(key,PropKey::Name(n) if matches!(n.as_str(),
+                "length"|"name"|"prototype"|"all"|"allSettled"|"allKeyed"|
+                "allSettledKeyed"|"any"|"race"|"reject"|"resolve"|"try"|"withResolvers") || n==&promise_species);
+        if resource_function || promise_static {
+            let PropKey::Name(prop)=key else{return Ok(None)};
+            if resource_function && !matches!(prop.as_str(),"name"|"length"|"prototype")
+                && !(method=="TypedArray" && matches!(prop.as_str(),"from"|"of") || method=="TypedArray" && prop==&promise_species){
+                return Ok(None);
+            }
+            if resource_function && prop=="prototype" && !matches!(method.as_str(),"TypedArray"|"DataView"|"WeakRef"|"FinalizationRegistry"|"DisposableStack"|"AsyncDisposableStack"|"SuppressedError"){
+                return Ok(None);
+            }
+            if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+            let mut fields=Vec::<(String,Value,(bool,bool,bool))>::new();
+            if resource_function {
+                let name=builtin_fn_name(method).ok_or("missing native resource function name")?;
+                let length=builtin_fn_length(method).ok_or("missing native resource function arity")?;
+                // Ordinary native functions define length before name.
+                // The insertion order is directly observable through
+                // Object.getOwnPropertyNames and Reflect.ownKeys.
+                fields.push(("length".into(),Value::Int(length),(false,false,true)));
+                fields.push(("name".into(),Value::String(name.into()),(false,false,true)));
+                if matches!(method.as_str(),"TypedArray"|"DataView") {
+                    fields.push(("prototype".into(),Value::Object(self.builtin_proto_for(method)),
+                        (false,false,false)));
+                }
+                if method=="TypedArray" {
+                    for n in ["of","from"] {
+                        fields.push((n.into(),Value::BuiltinMethod{
+                            receiver:Box::new(Value::Null),method:format!("TA.{n}")
+                        },(true,false,true)));
+                    }
+                    fields.push((format!("«get»{promise_species}"),Value::BuiltinMethod{
+                        receiver:Box::new(Value::Null),
+                        method:"TypedArray.get [Symbol.species]".into(),
+                    },(false,false,true)));
+                }
+                if method=="WeakRef" {
+                    fields.push(("prototype".into(),Value::Object(self.vm_weak_ref_proto()),
+                        (false,false,false)));
+                }
+                if method=="FinalizationRegistry" {
+                    fields.push(("prototype".into(),Value::Object(self.vm_finalization_proto()),
+                        (false,false,false)));
+                }
+                if method=="DisposableStack"{
+                    fields.push(("prototype".into(),Value::Object(self.vm_disposable_proto()),
+                        (false,false,false)));
+                }
+                if method=="AsyncDisposableStack"{
+                    fields.push(("prototype".into(),Value::Object(self.vm_async_stack_proto()),
+                        (false,false,false)));
+                }
+                if method=="SuppressedError"{
+                    fields.push(("prototype".into(),Value::Object(self.builtin_proto_for("SuppressedError")),
+                        (false,false,false)));
+                }
+            }else{
+                // Spec native Function own property order: length before
+                // name, then prototype. A shared sidecar is required for
+                // GetOwnPropertyDescriptor, Delete, DefineProperty and OwnKeys.
+                fields.push(("length".into(),Value::Int(1),(false,false,true)));
+                fields.push(("name".into(),Value::String("Promise".into()),(false,false,true)));
+                fields.push(("prototype".into(),Value::Object(self.builtin_proto_for("Promise")),(false,false,false)));
+                for op in ["all","allSettled","allKeyed","allSettledKeyed","any","race","reject","resolve","try","withResolvers"]{
+                    fields.push((op.into(),Value::BuiltinMethod{
+                        receiver:Box::new(Value::Null),method:format!("Promise.{op}")},
+                        (true,false,true)));
+                }
+                fields.push((format!("«get»{promise_species}"),Value::BuiltinMethod{
+                    receiver:Box::new(Value::Null),method:"Promise.get [Symbol.species]".into()},
+                    (false,false,true)));
+            }
+            let keys=fields.iter().map(|x|x.0.clone()).collect::<Vec<_>>();
+            let shape=self.heap.create_shape("Object".into(),keys,
+                vec![crate::vm::helpers::dynamic_field_type();fields.len()],
+                0,crate::vm::helpers::object_elem_kind());
+            let o=self.heap.try_allocate(shape,fields.len())?;
+            for (i,(key,value,attrs)) in fields.into_iter().enumerate(){
+                heap_get_mut(&mut self.heap,o)?.fields[i]=value;
+                self.property_attrs.insert((o.0,
+                    key.strip_prefix("«get»").unwrap_or(&key).to_string()),attrs);
+            }
+            self.native_static_objects.insert(method.clone(),o);
+            return Ok(Some(o));
+        }
+        // Annex B: %RegExp% itself owns observable, reconfigurable static
+        // accessors. Every alias must be the same persistent heap property
+        // owner (not a virtual value), including descriptor and delete paths.
+        // Keep construction, species, name and prototype on this very same
+        // canonical owner rather than losing them after the first accessor.
+        if method=="RegExp"{
+            let PropKey::Name(_) = key else{return Ok(None)};
+            if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+            let native=|m:String|Value::BuiltinMethod{receiver:Box::new(Value::Null),method:m};
+            let mut fields:Vec<(String,Value,(bool,bool,bool))>=vec![
+                ("length".into(),Value::Int(2),(false,false,true)),
+                ("name".into(),Value::String("RegExp".into()),(false,false,true)),
+                ("prototype".into(),Value::Object(self.builtin_proto_for("RegExp")),(false,false,false)),
+                // Preserve the pre-existing RegExp.escape static method. It
+                // is a writable/configurable own function; the sidecar must
+                // not hide it when materializing Annex-B legacy accessors.
+                ("escape".into(),native("RegExp.escape".into()),(true,false,true)),
+            ];
+            for n in ["input","$_","lastMatch","$&","lastParen","$+",
+                "leftContext","$`","rightContext","$'",
+                "$1","$2","$3","$4","$5","$6","$7","$8","$9"]{
+                fields.push((format!("«get»{n}"),native(format!("RegExpLegacy.get {n}")),
+                    (false,false,true)));
+                if matches!(n,"input"|"$_"){
+                    fields.push((format!("«set»{n}"),native(format!("RegExpLegacy.set {n}")),
+                        (false,false,true)));
+                }
+            }
+            let species=format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("species").unwrap());
+            fields.push((format!("«get»{species}"),native("RegExp.get [Symbol.species]".into()),
+                (false,false,true)));
+            let keys=fields.iter().map(|(k,..)|k.clone()).collect::<Vec<_>>();
+            let shape=self.heap.create_shape("Object".into(),keys,
+                vec![crate::vm::helpers::dynamic_field_type();fields.len()],
+                0,crate::vm::helpers::object_elem_kind());
+            let o=self.heap.try_allocate(shape,fields.len())?;
+            for (i,(key,value,attrs)) in fields.into_iter().enumerate(){
+                heap_get_mut(&mut self.heap,o)?.fields[i]=value;
+                self.property_attrs.insert((o.0,key.strip_prefix("«get»")
+                    .or_else(||key.strip_prefix("«set»")).unwrap_or(&key).into()),attrs);
+            }
+            self.native_static_objects.insert("RegExp".into(),o);
+            return Ok(Some(o));
+        }
+        let PropKey::Name(key)=key else{return Ok(None);};
+        let regexp=matches!(method.as_str(),"RegExp.exec"|"RegExp.test");
+        let species_key=format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("species").unwrap());
+        // %Map%, %Set%, %Array%, %ArrayBuffer%, %RegExp% and %TypedArray% all
+        // carry a real @@species accessor whose getter returns the receiver.
+        let species=matches!(method.as_str(),"Map"|"Set"|"Array"|"ArrayBuffer"|"RegExp"|"TypedArray")
+            && key==&species_key;
+        // Iterator static methods are mutable own data properties, rather
+        // than synthesized read-only BuiltinMethod names. Their identity,
+        // writable/configurable attributes, deletion and replacement must
+        // be backed by the canonical heap property storage.
+        let iterator_static=method=="Iterator" &&
+            matches!(key.as_str(),"from"|"concat"|"zip"|"zipKeyed");
+        // Date and Array.fromAsync statics share the canonical native
+        // own-property heap store with iterators and builtins.
+        let date_static=method=="Date" && matches!(key.as_str(),"now"|"parse"|"UTC");
+        let number_static=method=="Number" && matches!(key.as_str(),"isNaN"|"isFinite"|"isInteger"|"isSafeInteger"|"parseInt"|"parseFloat");
+        let string_static=method=="String" && matches!(key.as_str(),"raw"|"fromCharCode"|"fromCodePoint");
+        let bigint_static=method=="BigInt" && matches!(key.as_str(),"asIntN"|"asUintN");
+        let error_static=method=="Error" && key=="isError";
+        // Array statics are ordinary configurable data properties, shared by
+        // every reference to the Array constructor. The old virtual-only
+        // representation could report a descriptor but ignored subsequent
+        // define/delete/write, breaking verifyProperty(Array, "of"/"from").
+        // Materialize the WHOLE static group together so fromAsync and
+        // @@species never shadow each other after first lookup.
+        let array_static=method=="Array" && matches!(key.as_str(),"from"|"of"|"isArray"|"fromAsync");
+        // %Symbol%'s well-known symbols are real own properties
+        // ({writable:false, enumerable:false, configurable:false}), so
+        // GetOwnPropertyDescriptor / hasOwnProperty / OwnKeys must see them
+        // — the virtual read path alone answered Get but made every
+        // `verifyProperty(Symbol, 'iterator', …)` test fail.
+        let symbol_static=method=="Symbol" &&
+            matches!(key.as_str(),"name"|"length"|"prototype"|"for"|"keyFor"
+                |"toPrimitive"|"iterator"|"toStringTag"|"hasInstance"|"isConcatSpreadable"
+                |"species"|"match"|"replace"|"search"|"split"|"unscopables"
+                |"asyncIterator"|"dispose"|"asyncDispose"|"matchAll");
+        // ArrayBuffer.isView is a persistent, writable/configurable OWN
+        // property of the native constructor, not a prototype method.
+        let arraybuffer_isview=method=="ArrayBuffer" && key=="isView";
+        if !Self::temporal_static_key(method,key)
+            && !(regexp && matches!(key.as_str(),"name"|"length"))
+            && !species && !iterator_static && !date_static && !array_static && !arraybuffer_isview
+            && !number_static && !bigint_static && !string_static && !error_static && !symbol_static {return Ok(None);}
+        if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+// One constructor can own several static keys at once — %Array% has
+         // both `fromAsync` and @@species, %ArrayBuffer% both `isView` and
+         // @@species — so the sidecar is the union of every applicable key
+         // rather than the first match. A first-match sidecar would shadow
+         // the other statics for the lifetime of the cached object.
+         let mut names:Vec<String>=Vec::new();
+         // The %Array% static-method sidecar and its @@species accessor are
+         // one persistent property owner. Install BOTH regardless of which
+         // property is queried first; otherwise Array.of then Array[@@species]
+         // lost the species getter (an observable semantic regression).
+         if species || method=="Array" {names.push(format!("«get»{species_key}"));}
+         if method=="Array"{
+             names.extend(["isArray","from","of","fromAsync"].map(String::from));
+         }
+         if arraybuffer_isview {names.push("isView".into());}
+         if iterator_static {names.extend(["from","concat","zip","zipKeyed"].map(String::from));}
+         if regexp {names.push("length".to_string());names.push("name".to_string());}
+         if date_static {names.extend(["now","parse","UTC"].map(String::from));}
+         if number_static {names.extend(["isNaN","isFinite","isInteger","isSafeInteger","parseInt","parseFloat"].map(String::from));}
+         if bigint_static {names.extend(["asIntN".into(),"asUintN".into()]);}
+         if string_static {names.extend(["fromCharCode","fromCodePoint","raw"].map(String::from));}
+         if error_static {names.push("isError".into());}
+         if symbol_static {
+             // Spec own-property order: length, name, prototype, then the
+             // statics in source order. The well-known symbols follow the
+             // spec table's alphabetical order (node agrees).
+             names.extend(["length","name","prototype","for","keyFor"].map(String::from));
+             names.extend(["asyncDispose","asyncIterator","dispose","hasInstance","isConcatSpreadable",
+                 "iterator","match","matchAll","replace","search","species","split",
+                 "toPrimitive","toStringTag","unscopables"].map(String::from));
+         }
+         if names.is_empty() {
+             names.extend(["from","compare","fromEpochMilliseconds","fromEpochNanoseconds","prototype"]
+                 .into_iter().filter(|k|Self::temporal_static_key(method,k))
+                 .map(str::to_owned));
+         }
+        let shape=self.heap.create_shape("Object".into(),names.clone(),
+            vec![crate::vm::helpers::dynamic_field_type();names.len()],
+            0,crate::ir::types::ElemKind::PackedObject);
+        let o=self.heap.try_allocate(shape,names.len())?;
+        for (i,k) in names.iter().enumerate(){
+            let value=if k.starts_with("«get»"){
+                Value::BuiltinMethod{receiver:Box::new(Value::Null),
+                    method:format!("{method}.get [Symbol.species]")}
+            }else if symbol_static && crate::runtime::symbol::well_known_symbol(&k).is_some(){
+                Value::Symbol(crate::runtime::symbol::well_known_symbol(&k).unwrap())
+            }else if symbol_static && k=="length"{
+                // `Symbol ( description )` — the parameter is optional.
+                Value::Int(0)
+            }else if symbol_static && k=="name"{
+                Value::String("Symbol".into())
+            }else if regexp{
+                if k=="length"{Value::Int(1)}else{Value::String(builtin_fn_name(method).ok_or("missing native name")?.into())}
+            }else if k=="prototype"{Value::Object(self.builtin_proto_for(method))}
+                else{Value::BuiltinMethod{receiver:Box::new(Value::Null),
+                    // ES Number.parseInt/parseFloat are the *same function*
+                    // objects as the corresponding global aliases.
+                    method:if number_static && matches!(k.as_str(),"parseInt"|"parseFloat"){
+                        k.clone()
+                    }else{format!("{method}.{k}")}
+                }};
+            heap_get_mut(&mut self.heap,o)?.fields[i]=value;
+            self.property_attrs.insert((o.0,
+                k.strip_prefix("«get»").unwrap_or(k).to_string()),
+                if k.starts_with("«get»") || regexp{(false,false,true)}
+                else if symbol_static && crate::runtime::symbol::well_known_symbol(&k).is_some(){
+                    // ES: every well-known symbol is {writable:false,
+                    // enumerable:false, configurable:false}.
+                    (false,false,false)
+                }
+                else if symbol_static && matches!(k.as_str(),"length"|"name"){(false,false,true)}
+                else if k=="prototype"{(false,false,false)}else{(true,false,true)});
+        }
+        self.native_static_objects.insert(method.clone(),o);
+        Ok(Some(o))
+    }
+    pub fn vm_get_prop(&mut self, obj: Value, key: Value) -> Result<Value, String> {
+        // Thin owned wrapper: the implementation borrows both operands so a
+        // caller that already holds them (the environment-chain walk, which
+        // reads one property per hop) never pays a `Value::String` clone.
+        self.vm_get_prop_ref(&obj, &key)
+    }
+
+    /// Borrowed-receiver/key `GetProp`. Identical semantics to
+    /// [`Self::vm_get_prop`]; see the comment there for the guard order.
+    pub(crate) fn vm_get_prop_ref(&mut self, obj: &Value, key: &Value) -> Result<Value, String> {
+        // VM callers commonly know both operands are an ordinary Object and
+        // a primitive String. Take the same guarded own-data lane as GetProp
+        // BEFORE converting the key into an owned PropKey. This removes one
+        // temporary String allocation and a second heap resolution for an
+        // exact own slot; exotic keys, Proxy, getters and module namespace
+        // stay on the original observable algorithm.
+        if let (Value::Object(o), Value::String(n)) = (obj, key) {
+            if let Some(v) = self.try_fast_ordinary_own_load_name(*o, n) {
+                return Ok(v);
+            }
+        }
+        // A primitive String receiver with the primitive String key "length"
+        // is the second hottest property read after an own object field
+        // (`s.length` in a loop). Answer it BEFORE `prop_key`, which clones
+        // the key String on every access. The generic path below reaches the
+        // identical `Value::Int(vm_str_len(s))` answer for this exact
+        // (receiver, key) pair with no intervening side effect: every guard
+        // between here and the `Value::String` match arm either does not
+        // match a primitive receiver or is side-effect free (`prop_key`
+        // cannot fail for a String key, and `native_static_storage` returns
+        // `None` for a non-BuiltinMethod without allocating). Every other
+        // string key — an index, a method name, an annex-B name, a symbol —
+        // keeps the original observable algorithm, so no answer changes.
+        if let (Value::String(s), Value::String(n)) = (obj, key) {
+            if n == "length" {
+                return Ok(Value::Int(s.len_units() as i32));
+            }
+        }
+        if let Value::BuiltinMethod{method,..}=obj {
+            if let Some((home,base))=crate::vm::realms::split_realm_builtin(method){
+                return self.vm_realm_builtin_get(home,base,obj.clone(),key.clone());
+            }
+        }
+        let key = prop_key(key)?;
+        // Intl native functions have a canonical own-property store, but
+        // Function.prototype.call/apply/bind must remain inherited functions.
+        // A user-defined own override (even undefined) still shadows them.
+        if let (Value::BuiltinMethod{method,..},PropKey::Name(n))=(obj,&key) {
+            if (crate::vm::intl_support::intl_function_metadata(method).is_some()
+                || matches!(method.as_str(),"PromiseInternal.resolve"|"PromiseInternal.reject"|"WeakRef"|"WeakRefProto.deref"|"FinalizationRegistry"|"FinalizationRegistryProto.register"|"FinalizationRegistryProto.unregister"))
+                && matches!(n.as_str(),"call"|"apply"|"bind") {
+                if let Some(o)=self.native_static_storage(obj,&key)? {
+                    if self.vm_has_own_prop(Value::Object(o),Value::String(n.clone().into()))? {
+                        return self.get_prop_object(o,&key);
+                    }
+                }
+                return Ok(Value::BuiltinMethod{
+                    receiver:Box::new(obj.clone()),method:format!("FunctionProto.{n}")
+                });
+            }
+        }
+        // %Map% and %Set% have a real @@species accessor whose getter
+        // returns the receiver. Ordinary property access must invoke it,
+        // not expose its stored getter function as a property value.
+        // %Array%, %ArrayBuffer%, %RegExp% and %TypedArray% share the same
+        // accessor shape.
+        if let Value::BuiltinMethod{method,..}=obj{
+            if matches!(method.as_str(),"Map"|"Set"|"Array"|"ArrayBuffer"|"RegExp"|"TypedArray") &&
+                matches!(&key,PropKey::Name(k) if k==
+                    &format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("species").unwrap())){
+                return Ok(obj.clone());
+            }
+        }
+        if let Some(o)=self.native_static_storage(obj,&key)?{
+            // An intrinsic's native sidecar stores OWN function properties,
+            // not its Function.prototype inheritance. In particular native
+            // functions must still inherit Object.prototype helpers such as
+            // hasOwnProperty, even if their sidecar has no such own slot.
+            let inherited_helper=matches!(&key,PropKey::Name(n) if matches!(n.as_str(),
+                "hasOwnProperty"|"propertyIsEnumerable"|"isPrototypeOf"|"valueOf"|"toString"));
+            if !inherited_helper || self.vm_has_own_prop(Value::Object(o),
+                    Value::String(crate::vm::helpers::prop_key_name(&key).into()))? {
+                return self.get_prop_object(o,&key);
+            }
+        }
+        match obj {
+            Value::Object(o) => self.get_prop_object(*o, &key),
+            Value::Utf16String(units) => match &key {
+                PropKey::Index(i) => Ok(if *i < 0 { Value::Undefined } else {
+                    units.get(*i as usize).map(|&u| Value::from_utf16_units(vec![u]))
+                        .unwrap_or(Value::Undefined)
+                }),
+                PropKey::Name(n) if n == "length" => Ok(Value::Int(units.len() as i32)),
+                _ => {
+                    let proto = self.builtin_proto_for("String");
+                    self.get_prop_object(proto, &key)
+                }
+            },
+            Value::String(s) => match &key {
+                PropKey::Index(i) => Ok(if *i < 0 {
+                    Value::Undefined
+                } else {
+                    s.unit(*i as usize).map(|u| Value::from_utf16_units(vec![u]))
+                        .unwrap_or(Value::Undefined)
+                }),
+                PropKey::Name(n) if n == "length" => Ok(Value::Int(s.len_units() as i32)),
+                _ => {
+                    let proto = self.builtin_proto_for("String");
+                    self.get_prop_object(proto, &key)
+                }
+            },
+            Value::Int(i) => match &key {
+                PropKey::Name(n) if n == "toString" => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: "Number.toString".to_string(),
+                    })
+                }
+                PropKey::Name(n) if matches!(n.as_str(),"toFixed"|"toExponential"|"toPrecision") => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: format!("Number.{n}"),
+                    })
+                }
+                PropKey::Name(n) if n == "valueOf" => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: "Number.valueOf".to_string(),
+                    })
+                }
+                _ => Ok(Value::Undefined),
+            },
+            Value::Float(f) => match &key {
+                PropKey::Name(n) if n == "toString" => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: "Number.toString".to_string(),
+                    })
+                }
+                PropKey::Name(n) if matches!(n.as_str(),"toFixed"|"toExponential"|"toPrecision") => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: format!("Number.{n}"),
+                    })
+                }
+                PropKey::Name(n) if n == "valueOf" => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: "Number.valueOf".to_string(),
+                    })
+                }
+                _ => Ok(Value::Undefined),
+            },
+            Value::Number(f) => match &key {
+                PropKey::Name(n) if n == "toString" => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: "Number.toString".to_string(),
+                    })
+                }
+                PropKey::Name(n) if matches!(n.as_str(),"toFixed"|"toExponential"|"toPrecision") => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: format!("Number.{n}"),
+                    })
+                }
+                PropKey::Name(n) if n == "valueOf" => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: "Number.valueOf".to_string(),
+                    })
+                }
+                _ => Ok(Value::Undefined),
+            },
+            Value::Symbol(_)=>match &key{
+                PropKey::Name(n) if n=="valueOf"=>Ok(Value::BuiltinMethod{receiver:Box::new(obj.clone()),method:"Symbol.valueOf".into()}),
+                PropKey::Name(n) if n==&format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("toPrimitive").unwrap())=>Ok(Value::BuiltinMethod{receiver:Box::new(obj.clone()),method:"Symbol.toPrimitive".into()}),
+                PropKey::Name(n) if n=="toString"=>Ok(Value::BuiltinMethod{receiver:Box::new(obj.clone()),method:"Symbol.toString".into()}),
+                // `description` is an INHERITED accessor, not a direct
+                // registry read. vm_get_prop_or_accessor boxes primitive
+                // symbols for prototype lookup and invokes the current
+                // getter with the original primitive receiver, observing
+                // override and deletion of Symbol.prototype.description.
+                _=>Ok(Value::Undefined),
+            },
+            Value::Bool(b) => match &key {
+                PropKey::Name(n) if n == "toString" => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: "Boolean.toString".to_string(),
+                    })
+                }
+                PropKey::Name(n) if n == "valueOf" => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: "Boolean.valueOf".to_string(),
+                    })
+                }
+                _ => Ok(Value::Undefined),
+            },
+            Value::Null | Value::Undefined => {
+                Err(format!("TypeError: get_prop of {obj:?}: cannot read property of null/undefined"))
+            }
+            // Builtin namespace objects: `Symbol.iterator` and friends are
+            // well-known symbol values; `Object.keys` / `Object.getPrototypeOf`
+            // / `Object.prototype` are served here; `call`/`apply` on any
+            // builtin method value wrap it as Function.prototype.call/apply.
+            Value::BuiltinMethod { method, .. } => {
+                if let PropKey::Name(n)=&key {
+                    if method=="Object" && Self::object_static_key(n){
+                        let o=self.object_static_properties()?;
+                        return self.get_prop_object(o,&key);
+                    }
+                    if self.temporal_builtin_deleted.contains(&(method.clone(),n.clone())) {
+                        // A deleted own function name/length exposes the
+                        // inherited Function.prototype defaults.
+                        if method.starts_with("Reflect.")||object_function_metadata(method){
+                            if n=="name"{return Ok(Value::String(String::new().into()));}
+                            if n=="length"{return Ok(Value::Int(0));}
+                        }
+                        return Ok(Value::Undefined);
+                    }
+                    if let Some((native_name,native_length))=
+                        crate::runtime::temporal::function_metadata(method).or_else(|| {
+                            Some((builtin_fn_name(method)?, builtin_fn_length(method)? as _))
+                        })
+                    {
+                        if n=="name" {return Ok(Value::String(native_name.into()));}
+                        if n=="length" {return Ok(Value::Number(native_length as f64));}
+                    }
+                }
+                match (method.as_str(), &key) {
+                ("Proxy",PropKey::Name(n)) if n=="revocable"=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Proxy.revocable".into()})
+                }
+                (m,PropKey::Name(n)) if m.starts_with("Intl.") && n=="supportedLocalesOf"
+                    && crate::vm::intl_support::is_intl_constructor(m) =>
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{m}.supportedLocalesOf")}),
+                ("Iterator",PropKey::Name(n)) if matches!(n.as_str(),"from"|"concat"|"zip"|"zipKeyed") => Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Iterator.{n}")}),
+                ("Iterator", PropKey::Name(n)) if n=="prototype" => Ok(Value::Object(self.builtin_proto_for("Iterator"))),
+                ("Symbol", PropKey::Name(n)) if n=="prototype" => Ok(Value::Object(self.builtin_proto_for("Symbol"))),
+                ("Symbol", PropKey::Name(n)) => Ok(match crate::vm::helpers::well_known_symbol(n) {
+                    // `Symbol.name`/`Symbol.length` are the function's own
+                    // properties, not well-known symbol keys.
+                    Some(id) if n != "name" && n != "length" => Value::Symbol(id),
+                    _ if n == "name" => Value::String("Symbol".into()),
+                    _ if n == "length" => Value::Int(0),
+                    _ if n == "for" || n == "keyFor" => Value::BuiltinMethod {
+                        receiver: Box::new(Value::Null),
+                        method: format!("Symbol.{n}"),
+                    },
+                    _ => Value::Undefined,
+                }),
+                ("Number",PropKey::Name(n)) if matches!(n.as_str(),"isNaN"|"isFinite"|"isInteger"|"isSafeInteger")=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Number.{n}")})
+                }
+                ("Number",PropKey::Name(n)) if matches!(n.as_str(),"parseInt"|"parseFloat")=>{
+                    Ok(crate::vm::helpers::builtin_global(n).unwrap_or(Value::Undefined))
+                }
+                ("Number",PropKey::Name(n)) if matches!(n.as_str(),"MAX_VALUE"|"MIN_VALUE"|"MAX_SAFE_INTEGER"|"MIN_SAFE_INTEGER"|"EPSILON"|"NaN"|"POSITIVE_INFINITY"|"NEGATIVE_INFINITY")=>{
+                    Ok(Value::Float(match n.as_str(){
+                        "MAX_VALUE"=>f64::MAX,"MIN_VALUE"=>f64::from_bits(1),
+                        "MAX_SAFE_INTEGER"=>9007199254740991.0,"MIN_SAFE_INTEGER"=>-9007199254740991.0,
+                        "EPSILON"=>f64::EPSILON,"NaN"=>f64::NAN,
+                        "POSITIVE_INFINITY"=>f64::INFINITY,_=>f64::NEG_INFINITY
+                    }))
+                }
+                ("RegExp",PropKey::Name(n)) if n=="escape"=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"RegExp.escape".into()})
+                }
+                ("String",PropKey::Name(n)) if matches!(n.as_str(),"fromCharCode"|"fromCodePoint")=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("String.{n}")})
+                }
+                ("Math",PropKey::Name(n)) if matches!(n.as_str(),"E"|"PI"|"LN2"|"LN10"|"LOG2E"|"LOG10E"|"SQRT2"|"SQRT1_2")=>{
+                    use std::f64::consts::*;
+                    Ok(Value::Float(match n.as_str(){
+                        "E"=>E,"PI"=>PI,"LN2"=>LN_2,"LN10"=>LN_10,
+                        "LOG2E"=>LOG2_E,"LOG10E"=>LOG10_E,"SQRT2"=>SQRT_2,_=>FRAC_1_SQRT_2
+                    }))
+                }
+                ("BigInt",PropKey::Name(n)) if matches!(n.as_str(),"asIntN"|"asUintN")=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("BigInt.{n}")})
+                }
+                ("Uint8Array",PropKey::Name(n)) if matches!(n.as_str(),"fromBase64"|"fromHex")=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Uint8Array.{n}")})
+                }
+                (m,PropKey::Name(n)) if crate::vm::helpers::is_typed_array_name(m)&&n=="BYTES_PER_ELEMENT"=>{
+                    Ok(Value::Int(crate::vm::helpers::typed_array_bpe(m) as i32))
+                }
+                (m,PropKey::Name(n)) if (m=="TypedArray"||crate::vm::helpers::is_typed_array_name(m))&&matches!(n.as_str(),"from"|"of")=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("TA.{n}")})
+                }
+                ("Date",PropKey::Name(n)) if matches!(n.as_str(),"hasOwnProperty"|"propertyIsEnumerable")=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(obj.clone()),method:format!("ObjectProto.{n}")})
+                }
+                ("Array",PropKey::Name(n)) if n=="from"||n=="fromAsync"=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Array.{n}")})
+                }
+                ("Array",PropKey::Name(n)) if n=="of"=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Array.of".into()})
+                }
+                ("Map", PropKey::Name(n)) if n=="groupBy" =>
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Map.groupBy".into()}),
+                ("Array", PropKey::Name(n)) if n == "isArray" => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(Value::Null),
+                        method: "Array.isArray".to_string(),
+                    })
+                }
+                ("Reflect",PropKey::Name(n)) if reflect_method(n)=>{
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Reflect.{n}")})
+                }
+                ("Reflect",PropKey::Name(n)) if n==&format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("toStringTag").unwrap())=>{
+                    Ok(Value::String("Reflect".into()))
+                }
+                ("Object", PropKey::Name(n))
+                    if matches!(
+                        n.as_str(),
+                        "groupBy" | "fromEntries" | "keys" | "getPrototypeOf" | "defineProperty" | "getOwnPropertyDescriptor"
+                            | "create" | "defineProperties" | "getOwnPropertyNames" | "getOwnPropertySymbols" | "assign" | "setPrototypeOf" | "freeze"
+                            | "is" | "entries" | "values" | "seal" | "preventExtensions"
+                            | "isExtensible" | "isSealed" | "isFrozen" | "hasOwn" | "getOwnPropertyDescriptors"
+                    ) =>
+                {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(Value::Null),
+                        method: format!("Object.{n}"),
+                    })
+                }
+                // `Math.<fn>` / `JSON.<fn>` — static namespace methods.
+                ("Math", PropKey::Name(n))
+                    if matches!(
+                        n.as_str(),
+                        "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "atan2"
+                            | "cbrt" | "ceil" | "clz32" | "cos" | "cosh" | "exp" | "expm1"
+                            | "floor" | "fround" | "f16round" | "hypot" | "imul" | "log" | "log1p" | "log2"
+                            | "log10" | "max" | "min" | "pow" | "random" | "round" | "sign"
+                            | "sin" | "sinh" | "sqrt" | "tan" | "tanh" | "trunc" | "sumPrecise"
+                    ) =>
+                {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(Value::Null),
+                        method: format!("Math.{n}"),
+                    })
+                }
+                ("JSON", PropKey::Name(n)) if matches!(n.as_str(), "stringify" | "parse" | "rawJSON" | "isRawJSON") => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(Value::Null),
+                        method: format!("JSON.{n}"),
+                    })
+                }
+                // `Date.now` / `Date.parse` / `Date.UTC` — static namespace
+                // methods on the Date constructor (ES §21.4.3/§21.4.4).
+                ("Date", PropKey::Name(n))
+                    if matches!(n.as_str(), "now" | "parse" | "UTC") =>
+                {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(Value::Null),
+                        method: format!("Date.{n}"),
+                    })
+                }
+                ("Object", PropKey::Name(n)) if n == "prototype" => {
+                    let p = self.object_prototype();
+                    Ok(Value::Object(p))
+                }
+                // Any other builtin constructor's `prototype` (Function,
+                // Array, Map, …): the cached `{X}Prototype` object.
+                (m, PropKey::Name(n))
+                    if n == "prototype"
+                        && (crate::vm::helpers::BUILTIN_GLOBALS.contains(&m)
+                            || matches!(m,"TypedArray"|"GeneratorFunction"|"AsyncFunction"|"AsyncGeneratorFunction") || crate::vm::helpers::is_typed_array_name(m) || m.starts_with("Temporal.") || crate::vm::intl_support::is_intl_constructor(m)) =>
+                {
+                    let p = self.builtin_proto_for(m);
+                    Ok(Value::Object(p))
+                }
+
+                (m, PropKey::Name(n))
+                    if m.starts_with("Temporal.")
+                        && (matches!(n.as_str(),"from" | "compare")
+                            || (m=="Temporal.Instant" && matches!(n.as_str(),"fromEpochMilliseconds"|"fromEpochNanoseconds"))) =>
+                {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(Value::Null),
+                        method: format!("{m}.{n}"),
+                    })
+                }
+
+                // Promise static methods: reject, resolve, all, race, allSettled, any
+                ("Promise", PropKey::Name(n)) if n=="try"=>
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Promise.try".into()}),
+                ("Promise", PropKey::Name(n)) if n=="withResolvers"=>
+                    Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Promise.withResolvers".into()}),
+                ("Promise", PropKey::Name(n))
+                    if matches!(n.as_str(), "reject" | "resolve" | "all" | "race" | "allSettled" | "any") =>
+                {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(Value::Null),
+                        method: format!("Promise.{n}"),
+                    })
+                }
+                // `name` / `length` on any builtin FUNCTION value (a
+                // constructor or a dotted method). The test262 harness reads
+                // `ExpectedError.name` in `assert.throws`, so a missing `name`
+                // turns every expected-throw failure into an unreadable
+                // "Expected a undefined" message. Namespace objects (Math,
+                // JSON, Reflect) are not functions and answer undefined.
+                (_, PropKey::Name(n)) if n == "name" => Ok(match builtin_fn_name(method) {
+                    Some(nm) => Value::String(nm.into()),
+                    None => Value::Undefined,
+                }),
+                (_, PropKey::Name(n)) if n == "length" => Ok(match builtin_fn_length(method) {
+                    Some(l) => Value::Int(l),
+                    None => Value::Undefined,
+                }),
+                (_, PropKey::Name(n)) if matches!(n.as_str(), "call" | "apply" | "bind") => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: format!("FunctionProto.{n}"),
+                    })
+                }
+                // Builtin function values inherit Object.prototype through
+                // Function.prototype. This includes legacy RegExp and Temporal
+                // methods; generic native method dispatch must not lose the
+                // inherited own-property helpers.
+                (_,PropKey::Name(n)) if matches!(n.as_str(),
+                    "hasOwnProperty"|"propertyIsEnumerable"|"isPrototypeOf"|"valueOf")=>
+                    Ok(Value::BuiltinMethod{receiver:Box::new(obj.clone()),
+                        method:format!("ObjectProto.{n}")}),
+                (_,PropKey::Name(n)) if n=="toString"=>
+                    Ok(Value::BuiltinMethod{receiver:Box::new(obj.clone()),
+                        method:if builtin_fn_name(method).is_some() || crate::runtime::temporal::function_metadata(method).is_some(){
+                            "FunctionProto.toString".into()
+                        }else{"ObjectProto.toString".into()}}),
+                // A typed-array constructor has no own @@species; it
+                // inherits the accessor from the abstract %TypedArray%
+                // intrinsic, whose getter returns its `this` value. Reading
+                // `Uint8Array[Symbol.species]` therefore has to reach the
+                // parent constructor and answer with the *original*
+                // receiver, not with %TypedArray% itself.
+                (m,PropKey::Name(n))
+                    if crate::vm::helpers::is_typed_array_name(m)
+                        && n==&format!("@@symbol:{}",
+                            crate::runtime::symbol::well_known_symbol("species").unwrap())=>
+                    Ok(obj.clone()),
+                // All native constructor functions have [[Prototype]] =
+                // %Function.prototype%. In particular a guest data property
+                // added to Function.prototype must be visible through Array,
+                // String and Function themselves, while remaining inherited
+                // (Object.hasOwn(Array, key) is false). Ordinary scalar data
+                // reads reuse the canonical prototype and heap descriptor;
+                // no hardcoded guest values or synthetic own properties.
+                (_,PropKey::Name(n)) if builtin_fn_name(method).is_some() => {
+                    let parent=self.builtin_proto_for("Function");
+                    if self.vm_has_own_prop(Value::Object(parent),Value::String(n.clone().into()))?{
+                        self.get_prop_object(parent,&key)
+                    }else{Ok(Value::Undefined)}
+                },
+                _ => Ok(Value::Undefined),
+                }
+            },
+            // A user closure answers Function.prototype's call/apply/bind
+            // with itself as the receiver.
+            Value::Closure { .. } => match &key {
+                PropKey::Name(n) if matches!(n.as_str(), "call" | "apply" | "bind"|"toString") => {
+                    Ok(Value::BuiltinMethod {
+                        receiver: Box::new(obj.clone()),
+                        method: format!("FunctionProto.{n}"),
+                    })
+                }
+                PropKey::Name(n) if matches!(n.as_str(),"hasOwnProperty"|"propertyIsEnumerable"|"isPrototypeOf"|"valueOf")=>
+                    Ok(Value::BuiltinMethod{receiver:Box::new(obj.clone()),method:format!("ObjectProto.{n}")}),
+                _ => Ok(Value::Undefined),
+            },
+            _ => Ok(Value::Undefined), // boxed primitive lookup finds nothing
+        }
+    }
+
+    /// The cached `Object.prototype` object (shape "Object"): its
+    /// `toString` is the `ObjectProto.toString` builtin (ES
+    /// Object.prototype.toString → "[object Tag]").
+    /// Per spec, Object.prototype's [[Class]] is "Object", so
+    /// Object.prototype.toString.call(Object.prototype) returns "[object Object]".
+    pub fn object_prototype(&mut self) -> ObjectRef {
+        if let Some(p) = self.builtin_protos.get("ObjectPrototype") {
+            return *p;
+        }
+        // Use the base "Object" shape (id 1) so that shape_name_of returns "Object"
+        let shape_id = self.object_shape();
+        let obj = self.heap.allocate(shape_id, 0);
+        // Object.prototype's prototype is null
+        if let Ok(mut h) = crate::vm::helpers::heap_get_mut(&mut self.heap, obj) {
+            crate::vm::helpers::set_proto_link(&mut h, None);
+        }
+        self.builtin_protos.insert("ObjectPrototype".to_string(), obj);
+        let methods=["constructor","toString","toLocaleString","valueOf","hasOwnProperty","isPrototypeOf","propertyIsEnumerable",
+            "__defineGetter__","__defineSetter__","__lookupGetter__","__lookupSetter__"];
+        let mut names:Vec<String>=methods.iter().map(|m|m.to_string()).collect();
+        // Annex B Object.prototype.__proto__ is a genuine inherited
+        // accessor, not an enumerable value slot or a magic string key.
+        names.push("«get»__proto__".into());
+        names.push("«set»__proto__".into());
+        let shape=self.heap.create_shape("Object".into(),names,
+            vec![crate::vm::helpers::dynamic_field_type();methods.len()+2],0,crate::vm::helpers::object_elem_kind());
+        let h=self.heap.get_mut(obj);
+        h.shape_id=shape;
+        h.fields=methods.iter().map(|m|Value::BuiltinMethod{receiver:Box::new(Value::Null),method:if *m=="constructor"{"Object".into()}else{format!("ObjectProto.{m}")}}).collect();
+        h.fields.push(Value::BuiltinMethod{
+            receiver:Box::new(Value::Null),method:"ObjectProto.__proto__get".into()
+        });
+        h.fields.push(Value::BuiltinMethod{
+            receiver:Box::new(Value::Null),method:"ObjectProto.__proto__set".into()
+        });
+        for m in methods{self.property_attrs.insert((obj.0,m.into()),(true,false,true));}
+        self.property_attrs.insert((obj.0,"__proto__".into()),(false,false,true));
+        obj
+    }
+
+    /// True when some object on `start`'s prototype chain (inclusive) carries
+    /// an own shape field named exactly `n`. Used to keep the builtin-method
+    /// table from shadowing a user override installed on a builtin
+    /// prototype: the VM materializes no `Array.prototype` methods as own
+    /// fields, so a reassignment such as
+    /// `Array.prototype[Symbol.iterator] = function* () { … }` creates the
+    /// only own field on that prototype — and it must win over the table
+    /// (spec OrdinaryGet: own properties are found before the table's
+    /// shape-based answer would apply).
+    pub fn chain_has_own_field(
+        &self,
+        start: ObjectRef,
+        n: &str,
+    ) -> Result<bool, String> {
+        let mut cur = Some(start);
+        let mut hops = 0usize;
+        while let Some(c) = cur {
+            hops += 1;
+            if hops > 256 {
+                break;
+            }
+            // One GC-safe object resolution per prototype hop. This helper
+            // runs on property misses and must not re-resolve a moving handle
+            // for the shape scan and then AGAIN for the prototype link.
+            // Shapes are immutable; reuse the same exact-key/shape-guarded
+            // own-slot cache as ordinary property loads.
+            let h = heap_get(&self.heap, c)?;
+            if let Some(shape) = self.heap.get_shape(h.shape_id) {
+                if cached_own_field_slot(&self.heap, shape, n).is_some() {
+                    return Ok(true);
+                }
+            }
+            cur = proto_of(h);
+        }
+        Ok(false)
+    }
+
+    /// True when `n` was deleted (via `DelProp`) from some object on `start`'s
+    /// prototype chain and the key is one the builtin fast path would serve.
+    /// Used to suppress `builtin_method_for` so a deleted builtin-served
+    /// property (e.g. `Array.prototype[Symbol.iterator]`) reads as `undefined`
+    /// instead of being re-materialised.
+    pub fn chain_has_deleted_prop(&self, start: ObjectRef, n: &str) -> bool {
+        if self.deleted_builtin_props.is_empty() {
+            return false;
+        }
+        let mut cur = Some(start);
+        let mut hops = 0usize;
+        while let Some(c) = cur {
+            hops += 1;
+            if hops > 256 {
+                break;
+            }
+            if self.deleted_builtin_props.contains(&(c.0, n.to_string())) {
+                return true;
+            }
+            let Ok(h) = heap_get(&self.heap, c) else { break };
+            cur = proto_of(h);
+        }
+        false
+    }
+
+    pub(crate) fn string_exotic_primitive(&self,o:ObjectRef)->Option<&Value>{
+        let h=heap_get(&self.heap,o).ok()?;
+        let sh=self.heap.get_shape(h.shape_id)?;
+        if sh.field_names.first().map(String::as_str)!=Some("«prim»"){return None;}
+        let v=h.fields.first()?;
+        matches!(v,Value::String(_)|Value::Utf16String(_)).then_some(v)
+    }
+    pub(crate) fn string_exotic_own(&self,o:ObjectRef,key:&PropKey)->Option<crate::runtime::object::PropertyDesc>{
+        let v=self.string_exotic_primitive(o)?;
+        crate::runtime::string::string_exotic_descriptor(v,&crate::vm::helpers::prop_key_name(key))
+    }
+
+    pub(crate) fn is_module_namespace(&self,o:ObjectRef)->bool{
+        heap_get(&self.heap,o).ok().and_then(|h|self.heap.get_shape(h.shape_id)).is_some_and(|s|s.name=="ModuleNamespace")
+    }
+
+    /// Every ordinary-string operation on a deferred namespace invokes
+    /// GetModuleExportsList and therefore EvaluateSync, including an unknown
+    /// export name. Symbol-like keys and `then` are special and do not wake
+    /// the module. Return the live identity after any moving-GC safepoint.
+    pub(crate) fn defer_namespace_trigger(&mut self,o:ObjectRef,
+        key:Option<&PropKey>)->Result<ObjectRef,String>{
+        let Some(id)=self.deferred_namespace_id(o) else{return Ok(o)};
+        if matches!(key,Some(PropKey::Name(n)) if
+            n=="then" || n.starts_with("@@symbol:")){return Ok(o);}
+        self.vm_activate_deferred_sync(id)?;
+        self.module_deferred_namespaces.get(&id).cloned()
+            .and_then(|ns|match ns {Value::Object(updated)=>Some(updated),_=>None})
+            .ok_or_else(||"missing rooted deferred namespace after evaluation".into())
+    }
+
+    // Namespace fields contain traced binding records, never copied export
+    // values. The only ordinary own field is @@toStringTag.
+    pub(crate) fn module_namespace_value(&mut self,o:ObjectRef,key:&PropKey)->Result<Option<Value>,String>{
+        let name=crate::vm::helpers::prop_key_name(key);
+        // On deferred namespaces, even an unknown *ordinary string* key
+        // calls GetModuleExportsList/EvaluateSync. Symbol-like keys and the
+        // special `then` key never activate the module.
+        if name=="then"&&self.deferred_namespace_id(o).is_some(){
+            return Ok(Some(Value::Undefined));
+        }
+        let obj=self.defer_namespace_trigger(o,Some(key))?;
+        let h=heap_get(&self.heap,obj)?;
+        let sh=self.heap.get_shape(h.shape_id).ok_or("missing namespace shape")?;
+        let Some(idx)=sh.field_names.iter().position(|k|k==&name) else{return Ok(None);};
+        let slot=h.fields.get(idx).cloned().ok_or("missing namespace slot")?;
+        if idx+1==sh.field_names.len(){return Ok(Some(slot));}
+        let Value::Object(record)=slot else{return Err("invalid namespace binding record".into());};
+        let h=heap_get(&self.heap,record)?;
+        let [target,name]=h.fields.as_slice() else{return Err("invalid namespace binding".into());};
+        let target=target.clone();let name=name.clone();
+        if matches!(name,Value::Undefined){return Ok(Some(target));}
+        let v=self.vm_get_prop(target,name)?;
+        if matches!(v,Value::TdzSentinel){return Err("ReferenceError: module binding is uninitialized".into());}
+        Ok(Some(v))
+    }
+
+    /// Fast existing own DATA read. Still checks a live object, live shape,
+    /// live slot and exotic/sidecar guards for EVERY read. No prototype
+    /// assumption is needed: an existing own data field wins before any
+    /// inherited property by ECMAScript OrdinaryGet.
+    ///
+    /// Cached entries carry only slot offsets and names, never raw heap
+    /// addresses; compaction, realm reuse and shape transitions are safe.
+    pub(crate) fn try_fast_ordinary_own_load(
+        &self, o:ObjectRef, key:&PropKey,
+    )->Option<Value>{
+        let PropKey::Name(n)=key else{return None;};
+        self.try_fast_ordinary_own_load_name(o,n)
+    }
+
+    /// Borrowed string lookup, avoiding ToPropertyKey String allocation on
+    /// proven primitive-string own-field loads. Other JS key types retain
+    /// ordinary coercion and observable conversion sequencing.
+    pub(crate) fn try_fast_ordinary_own_load_name(
+        &self, o:ObjectRef, n:&str,
+    )->Option<Value>{
+        // `is_private_key` only ever matches names beginning with the
+        // private `«` prefix (both of its patterns start with it), so the
+        // leading-marker test below is a strict superset: dropping the
+        // second call removes one outlined call per property access
+        // without changing a single answer.
+        if n.starts_with('«') {return None;}
+        // Inline the `heap_get` bounds check instead of calling the
+        // `Result<&HeapObject, String>` helper: the helper's error path builds
+        // a `String`, which forces every call site to carry drop glue and a
+        // landing pad for a value that is never produced on this path. The
+        // check and the resolved reference are identical.
+        if o.0 >= self.heap.object_count() { return None; }
+        let h=self.heap.get(o);
+        if h.flags & crate::runtime::object::PROXY_INSTANCE!=0{return None;}
+        let shape=self.heap.get_shape(h.shape_id)?;
+        // A dense index object's shape name is `«idx:N»` — the only
+        // ordinary-eligible name family that begins with 0xc2. Every other
+        // shape name starts with a different byte, so one byte test keeps
+        // this call off the hot path entirely.
+        if shape.name.as_bytes().first() == Some(&0xc2) {
+            // A dense index object's own properties are exactly the canonical
+            // indices 0..k, and `fields[i]` is the value of own property `i`.
+            if let Some(k)=index_shape_count(shape){
+                return crate::runtime::property_key::canonical_index(n)
+                    .filter(|&i|i<k)
+                    .map(|i|clone_value(&h.fields[i]));
+            }
+        }
+        // ONE byte test on the shape name answers the whole ordinary-object
+        // predicate. The eligible names are exactly "Object" and "shape+*";
+        // every exotic family — ArrayBuffer/SharedArrayBuffer, the eleven
+        // TypedArray constructors, DataView, Arguments, Closure, Class,
+        // ModuleNamespace, Intl.* and every `«…»` marker shape — begins
+        // with a different byte, so a first-byte mismatch rejects them all
+        // before any full-name compare runs, and the one compare that does
+        // run is an inlined fixed-width load rather than a `memcmp` call.
+        let name_bytes = shape.name.as_bytes();
+        let ordinary = if ownprop_fast_on() {
+            match name_bytes.first().copied() {
+                Some(b'O') => name_bytes.len() == 6 && name_bytes == b"Object",
+                Some(b's') => name_bytes.len() >= 6 && name_bytes.starts_with(b"shape+"),
+                _ => false,
+            }
+        } else {
+            shape.name == "Object" || shape.name.starts_with("shape+")
+        };
+        if !ordinary || shape.flags!=0 {
+            return None;
+        }
+        // Environment records (`«outer»`-first lexical envs, `«this»`-first
+        // global env) hold their bindings as plain data fields too, so they
+        // qualify for this same guarded direct load. Every other guard is
+        // unchanged, so anything that does not pass them still walks.
+        // Testing the leading marker FIRST keeps the ordinary-object case
+        // free of the two full key comparisons `env_is_record` performs:
+        // neither environment marker can match a field that does not begin
+        // with the private `«` prefix, so a non-marker first field already
+        // proves `env_is_record` would answer false.
+        let first_field = shape.field_names.first();
+        let env_record = match first_field {
+            Some(f) if f.starts_with('«') => self.env_is_record(o,shape),
+            _ => false,
+        };
+        if !env_record && first_field.is_some_and(|f|f.starts_with('«')) {
+            return None;
+        }
+        // Read the immutable shape slot.
+        //
+        // The two sidecar probes that used to run here are PROVABLY
+        // redundant once the shape is known ordinary. A `BufferTable` entry
+        // is only ever created for an object whose shape name is
+        // "ArrayBuffer" or "SharedArrayBuffer" — `vm_alloc_buffer_max` is
+        // the sole writer and every one of its call sites passes one of
+        // those two literals (a TypedArray *view* is never in the table;
+        // only its backing ArrayBuffer is, and that object carries the
+        // "ArrayBuffer" shape). A mapped-arguments entry is only ever
+        // created for an object whose shape name is "Arguments"
+        // (`vm_make_arguments`). Neither name passes the `ordinary` test
+        // above, so an ordinary-shaped object can never carry either
+        // sidecar, and the two hash probes could only ever answer "absent".
+        let slot=cached_own_field_slot(&self.heap,shape,n)?;
+        if !ownprop_fast_on()
+            && (self.buffers.get(o.0).is_some() || self.heap.arguments_map(o).is_some())
+        {
+            return None;
+        }
+        let val=clone_value(h.fields.get(slot)?);
+        property_ic_direct_load();
+        Some(val)
+    }
+
+    fn get_prop_object(&mut self, mut cur: ObjectRef, key: &PropKey) -> Result<Value, String> {
+        if let Some(v)=self.try_fast_ordinary_own_load(cur,key){return Ok(v);}
+        let original=cur;
+        // Private names never resolve to `undefined`: a receiver whose whole
+        // prototype chain lacks the key fails the brand check with a
+        // TypeError (spec PrivateGet). The chain is still walked because the
+        // VM installs private *methods* on the class prototype under the
+        // non-enumerable `«m»` prefix.
+        let private_key = matches!(key, PropKey::Name(n) if crate::vm::helpers::is_private_key(n));
+        loop {
+            // ONE GC-safe object resolution per prototype hop. The shape id,
+            // the shape's flags, the field count, the module-namespace
+            // predicate, the string-exotic own descriptor, the
+            // buffer/typed-array shape predicates, the class predicate and
+            // the prototype link are all read from this single borrow:
+            // `is_module_namespace` and `string_exotic_own` each resolved
+            // this same handle again, the shape was looked up twice more
+            // for the flags and the exotic predicates, and the hop's
+            // prototype link resolved the header a SECOND time below.
+            //
+            // The prototype link and the canonical «super» slot are safe to
+            // read here because every path from this borrow to the walk's
+            // tail is provably side-effect free: the namespace, string-
+            // exotic, buffer (`vm_buffer_property`, `&self`) and typed-array
+            // (`ta_prop`, pure reads) branches either return or fall through
+            // without executing guest code or mutating a header, the array
+            // and own-field reads are pure table lookups, and the
+            // builtin-method guards (`chain_has_own_field`,
+            // `chain_has_deleted_prop`, `collection_size_getter` — all
+            // `&self`) never call into JavaScript. An `ObjectRef` is a
+            // stable semantic index into the heap's slot table (the
+            // collector forwards slots in place), so the link stays valid
+            // even if a later hop's exotic handler allocates.
+            let (shape_id, flags, nfields, module_ns, string_own, is_view, typed_shape,
+                 next, is_class, super_slot) = {
+                let h = heap_get(&self.heap, cur)?;
+                // obj_flags() independently resolves this same heap handle
+                // and then reads shape.flags. We already hold the validated
+                // object and can read the exact authoritative shape flag.
+                let shape = self.heap.get_shape(h.shape_id);
+                let flags = shape.map(|shape| shape.flags).unwrap_or(0);
+                // Both predicates are answered from the shape and the first
+                // field already in hand, in the same order the helpers used.
+                let module_ns = shape.is_some_and(|s| s.name == "ModuleNamespace");
+                let string_own = shape
+                    .filter(|s| s.field_names.first().map(String::as_str) == Some("«prim»"))
+                    .and_then(|_| h.fields.first())
+                    .filter(|v| matches!(v, Value::String(_) | Value::Utf16String(_)))
+                    .and_then(|v| crate::runtime::string::string_exotic_descriptor(
+                        v,
+                        &crate::vm::helpers::prop_key_name(key),
+                    ));
+                // Avoid allocating/cloning the shape name on every ordinary
+                // inherited property miss. Only exotic buffer and typed-array
+                // shapes require these specialised virtual property handlers.
+                // The first byte rules out every ordinary shape name before
+                // the eleven-way typed-array constructor match runs: all
+                // eleven names begin with I, U, F or B.
+                let is_view = shape.is_some_and(|s| s.name == "DataView");
+                let typed_shape = shape
+                    .filter(|s| matches!(s.name.as_bytes().first(), Some(b'I' | b'U' | b'F' | b'B'))
+                        && crate::vm::helpers::is_typed_array_name(&s.name))
+                    .map(|s| s.name.clone());
+                // The prototype link, the class predicate and the canonical
+                // «super» slot all come from one resolution of this handle.
+                // `shape_name_of` cloned the shape's `name` String on every hop
+                // just to compare it with "Class"; the borrowed comparison needs
+                // no allocation and reads the same live shape.
+                let is_class = shape.is_some_and(|s| s.name.as_bytes() == b"Class");
+                (h.shape_id, flags, h.fields.len(), module_ns, string_own, is_view, typed_shape,
+                 proto_of(h), is_class, if is_class { h.fields.get(2).cloned() } else { None })
+            };
+            if module_ns {return Ok(self.module_namespace_value(cur,key)?.unwrap_or(Value::Undefined));}
+            if let Some(d)=string_own {return Ok(d.value.unwrap_or(Value::Undefined));}
+            if is_view || self.buffers.get(cur.0).is_some() {
+                if let Some(v)=self.vm_buffer_property(cur,key)?{return Ok(v);}
+            }
+            if let Some(sn)=typed_shape {
+                if let Some(d)=self.heap.array_named_property(cur,&crate::vm::helpers::prop_key_name(key)){
+                    if d.accessor()&&!matches!(d.get,Some(Value::Undefined)|None){return Err("TypeError: named typed array getter requires callback dispatch".into());}
+                    return Ok(d.value.clone().unwrap_or(Value::Undefined));
+                }
+                if let Some(v)=self.ta_prop(&sn,cur,key,flags,nfields)?{return Ok(v);}
+            }
+            if flags & crate::vm::helpers::FLAG_ARRAY != 0 {
+                if let Some(d)=self.heap.array_named_property(cur,&crate::vm::helpers::prop_key_name(key)){
+                    if d.accessor() && !matches!(d.get,Some(Value::Undefined)|None){
+                        return Err("TypeError: named array getter requires callback dispatch".into());
+                    }
+                    return Ok(d.value.clone().unwrap_or(Value::Undefined));
+                }
+
+                // A string key that is a canonical array index reads the
+                // backing store: `a["1"]` === `a[1]` (ES §10.4.2.1).
+                let idx = match key {
+                    PropKey::Index(i) => Some(*i),
+                    PropKey::Name(n) => crate::vm::helpers::canonical_array_index(n),
+                    _ => None,
+                };
+                if let Some(i) = idx {
+                    if i>=0 {
+                        if let Some(pair)=self.heap.indexed_accessor(cur,i as usize){
+                            return if matches!(pair.get,Value::Undefined){Ok(Value::Undefined)}
+                                else{Err("TypeError: indexed getter requires callback dispatch".into())};
+                        }
+                    }
+                    if i >= 0 && (i as usize) < nfields {
+                        let v = heap_get(&self.heap, cur)?.fields[i as usize].clone();
+                        if !matches!(v, Value::TdzSentinel) {
+                            return Ok(v);
+                        }
+                    }
+                    // hole / OOB: fall through to the prototype chain
+                }
+                if let PropKey::Name(n) = &key {
+                    if n == "length" {
+                        return Ok(crate::vm::helpers::int_or_float(self.heap.array_length(cur) as i64));
+                    }
+                }
+            }
+            // The shape is BORROWED, not cloned: `Shape::clone` allocates the
+            // `name` String plus the `field_names`/`field_types` Vecs, and
+            // this runs on every property read.
+            if let Some(shape) = self.heap.get_shape(shape_id) {
+                // An array-index key on an ordinary object is the canonical
+                // string key (`o[1]` reads the own property "1"), so the
+                // shape lookup is keyed by name (arrays consumed `Index`
+                // above, against their backing store). A `Name` key is used
+                // in place — no `prop_key_name` clone on the hot path.
+                let index_owned;
+                let n: &str = match key {
+                    PropKey::Name(n) => n.as_str(),
+                    PropKey::Index(i) => {
+                        index_owned = i.to_string();
+                        &index_owned
+                    }
+                };
+                if let Some(idx) = cached_own_field_slot(&self.heap,shape,n) {
+                    // Inlined fixed-width compare: `String == &str` lowers to
+                    // a `memcmp` call, and this runs on every generic
+                    // own-field hit.
+                    if shape.name.as_bytes() == b"Arguments" {
+                        if let Some(v) = self.heap.mapped_argument_value(cur, n) { return Ok(v); }
+                    }
+                    let v = clone_value(&heap_get(&self.heap, cur)?.fields[idx]);
+                    return Ok(v);
+                }
+                if n=="size"{
+                    if let Some(i)=shape.field_names.iter().position(|f|f=="«get»size"){
+                        let v=&heap_get(&self.heap,cur)?.fields[i];
+                        if let Value::BuiltinMethod{method,..}=v{
+                            if matches!(method.as_str(),"MapProto.get size"|"SetProto.get size"){
+                                return self.collection_size_getter(method,&Value::Object(original));
+                            }
+                        }
+                        return Err("TypeError: size getter requires callback dispatch".into());
+                    }
+                }
+                // Methods are stored with "«m»" prefix for non-enumerable attribute.
+                // Check for the prefixed name.
+                if let Some(idx) = shape
+                    .field_names
+                    .iter()
+                    .position(|f| slot_matches(f, METHOD_PREFIX, n))
+                {
+                    let v = clone_value(&heap_get(&self.heap, cur)?.fields[idx]);
+                    return Ok(v);
+                }
+                // Builtin method table for special shapes (shared with
+                // the accessor-dispatch walk below). A user override
+                // installed further up the chain (e.g. a reassigned
+                // `Array.prototype[Symbol.iterator]`) wins: the chain is
+                // still walked so the own field is found there. A deletion
+                // (`delete Array.prototype[Symbol.iterator]`) suppresses
+                // the fast path too, so the read resolves to `undefined`.
+                // The builtin table is an exact, side-effect-free name test.
+                // Most ordinary names are NOT builtins. Previously every
+                // failed own-property read walked the *entire* prototype
+                // chain here, then walked it AGAIN in the normal loop below,
+                // just to decide whether to synthesize a nonexistent builtin.
+                // Only pay for override/deletion/prototype guards when a
+                // real builtin method has actually been recognized.
+                if let Some(b) = builtin_method_for(&shape.name, n, &Value::Object(cur)) {
+                    let overridden = self.chain_has_own_field(cur, n)?;
+                    let deleted = self.chain_has_deleted_prop(cur, n);
+                    // A normal Object inherits Object.prototype's methods,
+                    // but Object.create(null) does not. The intrinsic
+                    // Object.prototype itself (null [[Prototype]]) still has
+                    // own virtual builtins, so exempt that exact heap identity.
+                    // A lexical/global ENVIRONMENT RECORD is an internal
+                    // compiler structure with a NULL [[Prototype]] (see
+                    // `detach_env_proto`), so it inherits nothing either: a
+                    // routed read of a name the record does not own must keep
+                    // walking the `«outer»` chain instead of being answered
+                    // here with a synthesized `ObjectProto.*` method. The
+                    // `<main>` global record deliberately keeps
+                    // `Object.prototype`, so the null-prototype test below
+                    // still exempts it.
+                    let null_plain_object=(shape.name.as_bytes() == b"Object"
+                        || self.env_is_record(cur,shape))
+                        && proto_of(heap_get(&self.heap,cur)?).is_none()
+                        && self.builtin_protos.get("ObjectPrototype")!=Some(&cur);
+                    if !overridden && !deleted && !null_plain_object {
+                        return Ok(b);
+                    }
+                }
+            }
+            // The prototype link, the class predicate and the canonical
+            // «super» slot were read from this hop's single borrow above.
+            match next {
+                Some(p) => {
+                    // A class object's [[Prototype]] IS its superclass
+                    // constructor, and a BUILTIN superclass is a callable
+                    // Value rather than a heap ObjectRef, so `proto_of`
+                    // cannot encode it: the ordinary hop would land on
+                    // %Function.prototype% and skip the superclass's statics
+                    // entirely. Delegate the read instead, but only when a
+                    // next prototype exists, so a getter already invoked on
+                    // this object is not invoked twice.
+                    if is_class {
+                        if let Some(v@Value::BuiltinMethod{..})=super_slot {
+                            let r=self.vm_get_prop(v,Value::String(crate::vm::helpers::prop_key_name(key).into()))?;
+                            if !matches!(r,Value::Undefined) { return Ok(r); }
+                        }
+                    }
+                    cur = p;
+                }
+                None => {
+                    // Builtin constructors are callable Values, not heap
+                    // ObjectRefs; a derived class retains its inherited
+                    // constructor in the canonical «super» slot.
+                    if is_class {
+                        if let Some(v@Value::BuiltinMethod{..})=super_slot {
+                            return self.vm_get_prop(v,Value::String(crate::vm::helpers::prop_key_name(key).into()));
+                        }
+                    }
+                    if private_key {
+                        let PropKey::Name(n) = key else { unreachable!() };
+                        return Err(format!(
+                            "TypeError: Cannot read private member {n} from an object whose class did not declare it"
+                        ));
+                    }
+                    return Ok(Value::Undefined)
+                }
+            }
+        }
+    }
+
+    /// `define_field ro, rk, rv` — the class field-initializer write: add an
+    /// own private field under its internal «…»-marked key (spec
+    /// PrivateFieldAdd). Unlike `set_prop` this never brand-checks (the field
+    /// comes into existence here) and never dispatches an accessor. A
+    /// non-private key is refused: ordinary fields go through `set_prop`.
+    /// Install an own field with [[DefineOwnProperty]] semantics: no
+    /// accessor dispatch and no brand check. This is what a class field
+    /// initializer (`this.x = …` in the spec's ClassFieldDefinitionEvaluation
+    /// → CreateDataPropertyOrThrow) and an object-literal data property need —
+    /// a [[Set]] would instead run an inherited accessor with the same name
+    /// and silently DROP the field (node: with
+    /// `Object.defineProperty(Object.prototype, 'constructor', {set})`,
+    /// `{constructor: 1}` still has an own `constructor`).
+    pub fn vm_define_field(&mut self, obj: Value, key: Value, val: Value) -> Result<(), String> {
+        // A String key is BORROWED in place: `prop_key` clones it, and
+        // DefineField runs once per object field — one String allocation
+        // per field of every object literal. Any other key kind keeps the
+        // exact original normalization and error.
+        let owned;
+        let n: &str = match &key {
+            Value::String(s) => s.as_str(),
+            _ => {
+                owned = prop_key(&key)?;
+                let PropKey::Name(nm) = &owned else {
+                    return Err(format!(
+                        "TypeError: define_field of non-string key {owned:?}"
+                    ));
+                };
+                nm.as_str()
+            }
+        };
+        let Value::Object(o) = &obj else {
+            return Err(format!(
+                "TypeError: define_field of {obj:?}: cannot add a private field to a non-object"
+            ));
+        };
+        let o = *o;
+        // Already present (a re-initialization, e.g. a derived class running
+        // the same field twice): overwrite in place, never duplicate the slot.
+        // The shape is only read to find the slot index, so borrow it —
+        // cloning it allocates on every field define.
+        let shape_id = heap_get(&self.heap, o)?.shape_id;
+        let slot = self
+            .heap
+            .get_shape(shape_id)
+            .and_then(|s| cached_own_field_slot(&self.heap,s,n));
+        if let Some(idx) = slot {
+            heap_get_mut(&mut self.heap, o)?.fields[idx] = val;
+            return Ok(());
+        }
+        // A dense index object (or a pristine object receiving its first index)
+        // takes the O(1) append. DefineField has [[DefineOwnProperty]]
+        // semantics — no accessor dispatch and no brand check — so an append
+        // needs no prototype-chain proof.
+        if let Some(i)=crate::runtime::property_key::canonical_index(n) {
+            if self.try_index_object_write(o, i, n, &val, true)? { return Ok(()); }
+        }
+        self.shape_transition_add(o, n, val)
+    }
+
+    /// `set_prop rd, ro, rk, rv`: own write with shape transition when the key
+    /// is new; arrays route integer keys to the backing store and "length" to
+    /// a resize. Result: Bool (strict-mode success). Returns Err (TypeError)
+    /// on null/undefined receivers.
+    pub fn vm_set_prop(&mut self, obj: Value, key: Value, val: Value) -> Result<bool, String> {
+        let key = prop_key(&key)?;
+        if let (Value::Object(o),PropKey::Name(k))=(&obj,&key) {
+            if let Some(raw)=k.strip_prefix("«privpf-bulk»") {
+                let h=heap_get(&self.heap,*o)?;
+                let shape=self.heap.get_shape(h.shape_id).ok_or("missing class marker environment")?;
+                if shape.field_names.first().is_none_or(|n|n!="«outer»")
+                    || !shape.field_names.iter().any(|n|n=="«class»")
+                    || !shape.field_names.iter().any(|n|n=="«privnames»") {
+                    return Err("TypeError: bulk class binding requires class environment".into());
+                }
+                let names:Vec<String>=serde_json::from_str(raw)
+                    .map_err(|e|format!("invalid class metadata: {e}"))?;
+                if names.len()<512 || names.iter().collect::<std::collections::HashSet<_>>().len()!=names.len() {
+                    return Err("invalid duplicate bulk class names".into());
+                }
+                let (sn,mut fields,mut types,flags,kind)=(shape.name.clone(),shape.field_names.clone(),
+                    shape.field_types.clone(),shape.flags,shape.elem_kind);
+                let present:std::collections::HashSet<_>=fields.iter().cloned().collect();
+                for name in &names {
+                    let field=format!("«privpf:{name}»");
+                    if present.contains(&field){return Err("duplicate class marker field".into());}
+                    fields.push(field);
+                    types.push(crate::vm::helpers::dynamic_field_type());
+                }
+                let shape_id=self.heap.create_shape(sn,fields,types,flags,kind);
+                let h=heap_get_mut(&mut self.heap,*o)?;
+                h.shape_id=shape_id;
+                h.fields.extend(std::iter::repeat(val).take(names.len()));
+                return Ok(true);
+            }
+        }
+        // Class private names are scoped to *class evaluation*. A function
+        // may evaluate the same class AST multiple times, each requiring
+        // independent brands. The lowerer seeds this private metadata once
+        // per newly allocated Class; turn its compiler prefix into a fresh
+        // globally unique numeric prefix, still recognized as a private key.
+        let val = if matches!(&key,PropKey::Name(k) if k=="«privpf»")
+            && matches!(&obj,Value::Object(o) if
+                crate::vm::helpers::shape_name_of(&self.heap,*o).as_deref()==Some("Class"))
+            && matches!(&val,Value::String(s) if s.starts_with("«p") && s.ends_with('»'))
+        {
+            crate::vm::ops_objects::fresh_class_private_brand()
+        } else {val};
+        if let Value::Object(o)=&obj{
+            // Iterator's constructor and @@toStringTag inherited setters
+            // implement SetterThatIgnoresPrototypeProperties. Assigning to
+            // the home prototype *itself* always throws, not an own data
+            // overwrite. Derived objects still get normal own shadow fields.
+            // No temporary String allocation for the overwhelmingly common
+            // non-symbol property names: the suffix comparison remains an
+            // exact canonical-spelling comparison.
+            let tag=crate::runtime::symbol::well_known_symbol("toStringTag");
+            if matches!(&key,PropKey::Name(k)
+                if k=="constructor" || k.strip_prefix("@@symbol:")
+                    .is_some_and(|s|s.parse::<u64>().ok()==tag))
+                && *o==self.builtin_proto_for("Iterator"){
+                return Err("TypeError: cannot overwrite Iterator prototype accessor".into());
+            }
+        }
+        if let Value::BuiltinMethod{method,..}=&obj{
+            let species=crate::runtime::symbol::well_known_symbol("species");
+            if matches!(method.as_str(),"Map"|"Set"|"Array"|"ArrayBuffer"|"RegExp"|"TypedArray") &&
+                matches!(&key,PropKey::Name(k) if k.strip_prefix("@@symbol:")
+                    .is_some_and(|s|s.parse::<u64>().ok()==species)){
+                if self.cur_strict(){return Err("TypeError: read-only intrinsic @@species getter".into());}
+                return Ok(false);
+            }
+        }
+        if let Some(o)=self.native_static_storage(&obj,&key)?{return self.set_prop_object(o,&key,val);}
+        if let Value::BuiltinMethod{method,..}=&obj{
+            let n=crate::vm::helpers::prop_key_name(&key);
+            if n=="prototype" && matches!(method.as_str(),
+                "Temporal.Duration"|"Temporal.PlainDate"|"Temporal.PlainTime"|
+                "Temporal.PlainDateTime"|"Temporal.PlainYearMonth"|
+                "Temporal.PlainMonthDay"|"Temporal.Instant"|"Temporal.ZonedDateTime") {
+                if self.cur_strict(){return Err("TypeError: read-only Temporal constructor prototype".into());}
+                return Ok(false);
+            }
+            if method=="Date"&&n=="prototype"{
+                if self.cur_strict(){return Err("TypeError: read-only Date.prototype".into());}
+                return Ok(false);
+            }
+            if method=="Object" && Self::object_static_key(&n){
+                let o=self.object_static_properties()?;
+                return self.set_prop_object(o,&key,val);
+            }
+            if crate::vm::helpers::is_typed_array_name(method)&&n=="BYTES_PER_ELEMENT"{
+                if self.cur_strict(){return Err("TypeError: read-only intrinsic property".into());}
+                return Ok(false);
+            }
+            if ((method.starts_with("Reflect.") && builtin_fn_length(method).is_some())
+                ||object_function_metadata(method)||method=="ArrayBuffer.isView") &&
+                matches!(n.as_str(),"name"|"length") &&
+                !self.temporal_builtin_deleted.contains(&(method.clone(),n)){
+                if self.cur_strict(){return Err("TypeError: read-only intrinsic property".into());}
+                return Ok(false);
+            }
+        }
+        match &obj {
+            Value::Object(o) => self.set_prop_object(*o, &key, val),
+            Value::Null | Value::Undefined => Err(format!(
+                "TypeError: set_prop of {obj:?}: cannot set property of null/undefined"
+            )),
+            _ => Ok(true), // sloppy-mode primitive write: silently ignored
+        }
+    }
+
+    pub(crate) fn set_prop_object(&mut self, o: ObjectRef, key: &PropKey, val: Value) -> Result<bool, String> {
+        // Resolve the live object header and its shape ONCE, and answer the
+        // module-namespace and string-exotic receiver predicates from that
+        // same borrow. The former path called `is_module_namespace` and
+        // `string_exotic_own` first — each re-resolving the header AND the
+        // shape — and then resolved both a third time below: three header
+        // resolutions and three shape lookups per ordinary property write.
+        // Both predicates are pure reads of the shape name and the first
+        // field, so folding them here changes no answer and no ordering
+        // (namespace still rejects before the string-exotic check, exactly
+        // as before). `prop_key_name` — which allocates for an Index key —
+        // still runs only for a real string exotic: the «prim» first-field
+        // test short-circuits first, as `string_exotic_own` already did.
+        let (shape_id, shape_flags, typed_shape, module_ns, string_own) = {
+            let h = heap_get(&self.heap, o)?;
+            let sh = self.heap.get_shape(h.shape_id);
+            let flags = sh.map(|s| s.flags).unwrap_or(0);
+            // Ordinary-object writes must not allocate a cloned shape-name
+            // String merely to discover that this is *not* a typed array.
+            // Preserve the owned name only on the uncommon typed-array branch,
+            // which mutates the heap and cannot retain a borrowed shape string.
+            let typed = sh.and_then(|s|
+                crate::vm::helpers::is_typed_array_name(&s.name).then(|| s.name.clone()));
+            let module_ns = sh.is_some_and(|s| s.name == "ModuleNamespace");
+            let string_own = sh
+                .filter(|s| s.field_names.first().map(String::as_str) == Some("«prim»"))
+                .and_then(|_| h.fields.first())
+                .filter(|v| matches!(v, Value::String(_) | Value::Utf16String(_)))
+                .and_then(|v| crate::runtime::string::string_exotic_descriptor(
+                    v,
+                    &crate::vm::helpers::prop_key_name(key),
+                ));
+            (h.shape_id, flags, typed, module_ns, string_own)
+        };
+        if module_ns {
+            // Module-namespace [[Set]] returns false without GetModuleExportsList.
+            // Even a string-keyed Set on `import defer` must not evaluate it.
+            if self.cur_strict(){return Err("TypeError: module namespace is read-only".into());}
+            return Ok(false);
+        }
+        if string_own.is_some(){
+            if self.cur_strict(){return Err("TypeError: read-only string exotic property".into());}
+            return Ok(false);
+        }
+        if let Some(sn)=typed_shape{
+            let name=crate::vm::helpers::prop_key_name(key);
+            if let Some(n)=crate::runtime::property_key::canonical_numeric_index(&name){
+                let i=crate::runtime::property_key::valid_integer_index(n,self.ta_length(o)).unwrap_or(usize::MAX);
+                self.ta_set_elem(&sn,o,i,val)?;
+                return Ok(true);
+            }
+            let old=self.heap.array_named_property(o,&name);
+            if old.is_some_and(|d|d.accessor()){return Err("TypeError: typed array setter requires callback dispatch".into());}
+            if old.is_some_and(|d|d.writable==Some(false))||
+                (old.is_none()&&matches!(name.as_str(),"length"|"byteLength"|"byteOffset"|"buffer"|"BYTES_PER_ELEMENT")){
+                if self.cur_strict(){return Err("TypeError: read-only typed array property".into());}
+                return Ok(false);
+            }
+            let d=if old.is_some(){crate::runtime::object::PropertyDesc{value:Some(val),..Default::default()}}
+                else{crate::runtime::object::PropertyDesc{value:Some(val),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default()}};
+            let ok=self.apply_array_named_descriptor(o,&name,&d)?;
+            if !ok&&self.cur_strict(){return Err("TypeError: typed array write rejected".into());}
+            return Ok(ok);
+        }
+        let flags = shape_flags;
+        if flags & crate::vm::helpers::FLAG_ARRAY != 0 {
+            // A string key that is a canonical array index writes the backing
+            // store: `a["1"] = v` === `a[1] = v` (ES §10.4.2.1).
+            let idx = match key {
+                PropKey::Index(i) if (0..4_294_967_295).contains(i) => Some(*i),
+                PropKey::Name(n) => crate::vm::helpers::canonical_array_index(n),
+                _ => None,
+            };
+            if let Some(i) = idx {
+                return crate::vm::ops_arrays::vm_set_elem_index(self, o, i, val);
+            }
+            if let PropKey::Name(n) = &key {
+                if n == "length" {
+                    return self.set_array_length(o, &val);
+                }
+            }
+            let name=crate::vm::helpers::prop_key_name(key);
+            if !name.starts_with('«') && !crate::vm::helpers::is_private_key(&name) &&
+                self.heap.get_shape(heap_get(&self.heap,o)?.shape_id).is_some_and(|s|s.name=="Array" && s.field_names.is_empty()) {
+                let old=self.heap.array_named_property(o,&name);
+                if old.is_some_and(|d|d.accessor()){
+                    return Err("TypeError: named array setter requires callback dispatch".into());
+                }
+                let d=if old.is_some(){
+                    crate::runtime::object::PropertyDesc{value:Some(val),..Default::default()}
+                }else{
+                    crate::runtime::object::PropertyDesc{value:Some(val),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default()}
+                };
+                if old.is_some_and(|d|d.writable==Some(false)) || !self.apply_array_named_descriptor(o,&name,&d)?{
+                    if self.cur_strict(){return Err("TypeError: array property write rejected".into());}
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+        }
+        // A canonical-index key on a plain object takes the O(1) dense-index
+        // path when the object holds nothing but indices. Everything else — a
+        // jump past the end, a recorded attribute, an inherited setter, a
+        // non-extensible receiver — declines here and lands on the generic
+        // path below, which produces the same shape, slot and value.
+        if self.try_index_object_set(o, key, &val)? { return Ok(true); }
+        // An array-index key on an ordinary object IS the canonical string
+        // key: `o[1] = v` writes the own property "1" (ES §10.4.2.1), and a
+        // negative index is the string "-1". Arrays consumed `Index` above,
+        // against their backing store.
+        // Normalize the key ONCE, borrowed: an Index key materializes its
+        // canonical string ("-1" for a negative index); a Name key is used
+        // in place. The former code cloned the key String here and then
+        // cloned it a second time in the engine-define match below — two
+        // heap allocations per ordinary property write.
+        let owned_key: Option<String> = match &key {
+            PropKey::Index(i) => Some(i.to_string()),
+            PropKey::Name(_) => None,
+        };
+        let key_name: &str = match &key {
+            PropKey::Name(n) => n.as_str(),
+            PropKey::Index(_) => owned_key.as_deref().unwrap_or(""),
+        };
+        // Private names are own-only (spec PrivateSet): write in place when the
+        // receiver carries the key, otherwise fail the brand check with a
+        // TypeError. A shape transition here would silently install the field
+        // on a foreign object, which is a wrong answer, not a fallback.
+        if crate::vm::helpers::is_private_key(key_name) {
+            // Borrowed, not cloned: only the slot index is needed.
+            let slot = self
+                .heap
+                .get_shape(shape_id)
+                .and_then(|s| cached_own_field_slot(&self.heap,s,key_name));
+            if let Some(idx) = slot {
+                heap_get_mut(&mut self.heap, o)?.fields[idx] = val;
+                return Ok(true);
+            }
+            return Err(format!(
+                "TypeError: Cannot write private member {key_name} to an object whose class did not declare it"
+            ));
+        }
+        // The lowerer marks engine-defined properties with key prefixes:
+        //   `«m»`    — non-enumerable, writable (ES methods, static fields,
+        //              `proto.constructor`)
+        //   `«nw»`   — non-enumerable, NON-writable (a class object's own
+        //              `length`/`name`, which ES creates non-writable —
+        //              `C.name = "x"` is a silent no-op in sloppy code and a
+        //              TypeError in strict code; both stay configurable)
+        //   `«sf»`   — a public static FIELD: enumerable, writable,
+        //              configurable, and an engine define so it can
+        //              REDEFINE a class built-in in place (`class C {
+        //              static name = 1 }` replaces the non-writable
+        //              built-in `name` — node: `C.name` → 1,
+        //              `Object.keys(C)` → ["name"])
+        //   `«nc»`   — non-enumerable, NON-writable AND NON-configurable (a
+        //              class object's own `prototype`: ES creates it
+        //              {writable: false, enumerable: false, configurable:
+        //              false}, so `delete C.prototype` is false and
+        //              `Object.defineProperty(C, 'prototype', …)` throws)
+        //   `«cget»`/`«cset»` — class accessors (non-enumerable), stored in the
+        //              `«get»`/`«set»` slots the accessor walk reads
+        // All of them are engine defines, so they bypass the user-level
+        // writability check: a static member may redefine a class object's
+        // built-in `name`/`length`/`prototype` in place (ES
+        // OrdinaryDefineOwnProperty on an existing configurable property),
+        // which is what makes `class C { static name() {} }` shadow the
+        // built-in. User assignments arrive unprefixed and are still checked.
+        let mut engine_define = false;
+        // For an engine define: the attrs to record and the PLAIN name they
+        // belong to (an accessor stores under `«get»`/`«set»` but its
+        // descriptor belongs to the plain name).
+        let mut define_attrs: (bool, bool, bool) = (false, false, false);
+        let mut attr_name: Option<String> = None;
+        // Engine-defined keys rewrite the storage slot («sf»x stores as x,
+        // «cget»x stores as «get»x); a plain key stores under its own name.
+        // The plain case borrows `key_name` — no allocation at all.
+        let derived: Option<String> = if let Some(plain) = key_name.strip_prefix("«sf»") {
+            let plain = plain.to_string();
+            define_attrs = (true, true, true);
+            attr_name = Some(plain.clone());
+            engine_define = true;
+            Some(plain)
+        } else if let Some(plain) = key_name.strip_prefix("«nc»") {
+            let plain = plain.to_string();
+            define_attrs = (false, false, false);
+            attr_name = Some(plain.clone());
+            engine_define = true;
+            Some(plain)
+        } else if let Some(plain) = key_name.strip_prefix("«nw»") {
+            let plain = plain.to_string();
+            define_attrs = (false, false, true);
+            attr_name = Some(plain.clone());
+            engine_define = true;
+            Some(plain)
+        } else if key_name.starts_with("«m»") {
+            // "«m»" is 3 Unicode chars but 6 bytes in UTF-8; use char-based slicing.
+            let plain: String = key_name.chars().skip(3).collect();
+            define_attrs = (true, false, true);
+            attr_name = Some(plain.clone());
+            engine_define = true;
+            Some(plain)
+        } else if let Some(rest) = key_name.strip_prefix("«cget»") {
+            // `«cget»`/`«cset»` are 3-char prefixes but 7 bytes in UTF-8:
+            // match on the whole prefix and rebuild the storage slot.
+            define_attrs = (true, false, true);
+            attr_name = Some(rest.to_string());
+            engine_define = true;
+            Some(format!("«get»{rest}"))
+        } else if let Some(rest) = key_name.strip_prefix("«cset»") {
+            define_attrs = (true, false, true);
+            attr_name = Some(rest.to_string());
+            engine_define = true;
+            Some(format!("«set»{rest}"))
+        } else {
+            None
+        };
+        let storage: &str = derived.as_deref().unwrap_or(key_name);
+        // ES §10.1.9 ValidateAndApplyPropertyDescriptor: an engine define that
+        // REDEFINES an existing own NON-configurable property with an
+        // incompatible descriptor is a TypeError. This is what makes
+        // `class C { static ['prototype']() {} }` throw — the class object's
+        // own `prototype` is {writable:false, enumerable:false,
+        // configurable:false} and a method define wants {writable:true, …,
+        // configurable:true} (node: "Classes may not have a static property
+        // named 'prototype'"). The class built-ins `name`/`length` are
+        // configurable, so `static name() {}` / `static name = 1` still
+        // shadow them, and an identical re-define (the lowerer's own
+        // idempotent `«nc»prototype`) is accepted.
+        if engine_define && !crate::runtime::object::is_extensible(heap_get(&self.heap,o)?) {
+            let exists=self.heap.get_shape(heap_get(&self.heap,o)?.shape_id)
+                .is_some_and(|s|s.field_names.iter().any(|f| f==storage));
+            if !exists {return Err("TypeError: cannot add property to non-extensible object".into());}
+        }
+        if engine_define {
+            if let Some(n) = &attr_name {
+                if let Some(&(w, e, c)) = self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, &n)) {
+                    if !c {
+                        let (nw, ne, nc) = define_attrs;
+                        if nc || nw != w || ne != e {
+                            return Err(format!(
+                                "TypeError: Cannot redefine property: {n}"
+                            ));
+                        }
+                    }
+                }
+                self.property_attrs
+                    .insert((o.0, n.clone()), define_attrs);
+            }
+        }
+        // ES §10.1.9 / §9.1.9.2: a write to an existing own non-writable data
+        // property is a TypeError in strict code and a silent no-op in sloppy
+        // code. The lowerer's `«m»` marker and the function `name`/`length`
+        // properties are recorded non-writable, so this is what makes
+        // `f.name = "x"` throw inside a strict function / class body.
+        if !engine_define
+            && matches!(
+                self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, storage)).copied(),
+                Some((false, _, _))
+            )
+        {
+            if self.cur_strict() {
+                return Err(format!(
+                    "TypeError: Cannot assign to read only property '{storage}' of object"
+                ));
+            }
+            return Ok(false);
+        }
+        // Own named property: write in place or transition the shape.
+        //
+        // The shape is only READ here — to find the slot index for `n` — so
+        // it is borrowed, never cloned. `Shape::clone` allocates the `name`
+        // String plus the `field_names`/`field_types` Vecs, and this runs on
+        // EVERY property write (a top-level loop writing a global pays it
+        // per iteration). Resolve the index while the borrow is alive, then
+        // take the mutable borrow for the store. The shape id was resolved
+        // once at entry above.
+        {
+            let slot = self
+                .heap
+                .get_shape(shape_id)
+                .and_then(|s| cached_own_field_slot(&self.heap,s,storage));
+            if let Some(idx) = slot {
+                if self.heap.arguments_map(o).is_some() { self.heap.set_mapped_argument_value(o, storage, &val); }
+                heap_get_mut(&mut self.heap, o)?.fields[idx] = val;
+                return Ok(true);
+            }
+        }
+        if !crate::runtime::object::is_extensible(heap_get(&self.heap,o)?) {
+            if self.cur_strict() || engine_define {
+                return Err("TypeError: cannot add property to non-extensible object".into());
+            }
+            return Ok(false);
+        }
+        self.shape_transition_add(o, storage, val)?;
+        Ok(true)
+    }
+
+    /// The dense-index-object shape for `k` own index properties. Interned,
+    /// so repeated calls with the same `k` return the same id — two objects
+    /// that grew the same index sequence share one shape, exactly as the
+    /// incremental path shared them.
+    fn index_object_shape(&mut self, k: usize) -> u32 {
+        self.heap.create_shape(
+            format!("{INDEX_SHAPE_PREFIX}{k}»"),
+            vec![],
+            vec![],
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        )
+    }
+
+    /// The canonical array index a property key names, if any. A `Name` key
+    /// must be the canonical decimal spelling: `o["007"]` is the string key
+    /// "007", never index 7 (ES §10.4.2.1).
+    #[inline]
+    fn canonical_index_key(key: &PropKey) -> Option<usize> {
+        match key {
+            PropKey::Index(i) => {
+                if *i >= 0 && *i < 4_294_967_295 { Some(*i as usize) } else { None }
+            }
+            PropKey::Name(n) => crate::runtime::property_key::canonical_index(n),
+        }
+    }
+
+    /// Materialise a dense index object's implied key list into a real shape:
+    /// `field_names` becomes ["0", …, "k-1"] (plus `extra` when a key is being
+    /// added), named `shape+<last key>` — byte-for-byte the shape the
+    /// incremental transition path would have built. O(k), once.
+    fn materialize_index_object(&mut self, o: ObjectRef, extra: Option<&str>) -> Result<u32, String> {
+        let k = heap_get(&self.heap, o)?.fields.len();
+        if k == 0 && extra.is_none() {
+            // Nothing is implied: an empty dense index object IS a pristine
+            // `Object`.
+            let id = self.object_shape();
+            heap_get_mut(&mut self.heap, o)?.shape_id = id;
+            return Ok(id);
+        }
+        let mut names: Vec<String> = Vec::with_capacity(k + extra.is_some() as usize);
+        for i in 0..k {
+            names.push(i.to_string());
+        }
+        let last = match extra {
+            Some(key) => {
+                names.push(key.to_string());
+                key.to_string()
+            }
+            None => (k - 1).to_string(),
+        };
+        let types = vec![crate::vm::helpers::dynamic_field_type(); names.len()];
+        let new_id = self.heap.create_shape(
+            format!("shape+{last}"),
+            names,
+            types,
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        heap_get_mut(&mut self.heap, o)?.shape_id = new_id;
+        Ok(new_id)
+    }
+
+    /// May a NEW own index property be created on `o` without consulting the
+    /// prototype chain? Mirrors the dense-array append proof: an inherited
+    /// accessor, or any own numeric property on a prototype link, sends the
+    /// write back to the generic [[Set]] path. Every link is re-checked on
+    /// every write — guest code may mutate a prototype between writes.
+    fn index_append_chain_ok(&self, o: ObjectRef) -> Result<bool, String> {
+        let mut p = proto_of(heap_get(&self.heap, o)?);
+        let mut hops = 0usize;
+        while let Some(parent) = p {
+            hops += 1;
+            if hops > 256 {
+                return Ok(false);
+            }
+            let h = heap_get(&self.heap, parent)?;
+            let Some(sh) = self.heap.get_shape(h.shape_id) else { return Ok(false) };
+            if h.flags & crate::runtime::object::PROXY_INSTANCE != 0
+                || !matches!(sh.name.as_str(), "ObjectPrototype" | "Object")
+                || crate::runtime::object::has_indexed_descriptors(h)
+                || sh.field_names.iter().any(|name| {
+                    let name = name
+                        .strip_prefix("«get»")
+                        .or_else(||name.strip_prefix("«set»"))
+                        .unwrap_or(name);
+                    name.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+                        && crate::runtime::property_key::canonical_index(name).is_some()
+                })
+                || self.heap.array_named(parent).is_some_and(|entries| {
+                    entries.iter().any(|(name, _)| {
+                        name.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+                            && crate::runtime::property_key::canonical_index(name).is_some()
+                    })
+                })
+            {
+                return Ok(false);
+            }
+            p = proto_of(h);
+        }
+        Ok(true)
+    }
+
+    /// O(1) canonical-index write on a plain object: append the next index, or
+    /// overwrite an existing one. Returns Ok(false) when the caller must take
+    /// the generic path — declining is always sound, and the generic path
+    /// produces exactly the same shape, slot and value.
+    ///
+    /// `define` selects [[DefineOwnProperty]] semantics (no prototype
+    /// consultation, no brand check); otherwise this is a plain [[Set]].
+    fn try_index_object_write(
+        &mut self,
+        o: ObjectRef,
+        i: usize,
+        key_name: &str,
+        val: &Value,
+        define: bool,
+    ) -> Result<bool, String> {
+        let (shape_id, nfields, obj_flags) = {
+            let h = heap_get(&self.heap, o)?;
+            (h.shape_id, h.fields.len(), h.flags)
+        };
+        // A pristine `Object` takes its first index here; an existing dense
+        // index object appends or overwrites. Every other shape — arrays,
+        // typed arrays, closures, class objects, branded natives,
+        // environments, Proxies — keeps the generic path.
+        let (entering, count) = {
+            let Some(shape) = self.heap.get_shape(shape_id) else { return Ok(false) };
+            let entering =
+                shape.name == "Object" && shape.field_names.is_empty() && nfields == 0;
+            (entering, index_shape_count(shape))
+        };
+        if !entering && count.is_none() {
+            return Ok(false);
+        }
+        {
+            let Some(shape) = self.heap.get_shape(shape_id) else { return Ok(false) };
+            if shape.flags != 0 || shape.elem_kind != crate::vm::helpers::object_elem_kind() {
+                return Ok(false);
+            }
+        }
+        if obj_flags
+            & (crate::runtime::object::PROXY_INSTANCE
+                | crate::runtime::object::ARRAY_LENGTH_OVERRIDE
+                | crate::runtime::object::ARRAY_NAMED_PROPERTIES)
+            != 0
+            || crate::runtime::object::has_indexed_descriptors(heap_get(&self.heap, o)?)
+        {
+            return Ok(false);
+        }
+        // A recorded attribute (non-writable, non-enumerable, an accessor)
+        // makes this a descriptor write, not a plain store.
+        if self
+            .property_attrs
+            .get(&crate::vm::fast_hash::attr_key(o.0, key_name))
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(k) = count {
+            if i < k {
+                // Own data property: shadows any inherited accessor.
+                heap_get_mut(&mut self.heap, o)?.fields[i] = val.clone();
+                return Ok(true);
+            }
+            if i != k {
+                // A jump past the end keeps the generic path, which stores a
+                // far index as an ordinary named field.
+                return Ok(false);
+            }
+        } else if i != 0 {
+            return Ok(false);
+        }
+        if !crate::runtime::object::is_extensible(heap_get(&self.heap, o)?) {
+            return Ok(false);
+        }
+        // A NEW own index property must not be intercepted by an inherited
+        // setter or an own numeric property on the prototype chain.
+        if !define && !self.index_append_chain_ok(o)? {
+            return Ok(false);
+        }
+        let next = match count {
+            Some(k) => self.index_object_shape(k + 1),
+            None => self.index_object_shape(1),
+        };
+        let h = heap_get_mut(&mut self.heap, o)?;
+        h.shape_id = next;
+        h.fields.push(val.clone());
+        Ok(true)
+    }
+
+    /// [[Set]] fast path for a canonical-index key on a plain object.
+    #[inline]
+    fn try_index_object_set(
+        &mut self,
+        o: ObjectRef,
+        key: &PropKey,
+        val: &Value,
+    ) -> Result<bool, String> {
+        let Some(i) = Self::canonical_index_key(key) else { return Ok(false) };
+        let owned;
+        let key_name: &str = match key {
+            PropKey::Name(n) => n.as_str(),
+            PropKey::Index(_) => {
+                owned = i.to_string();
+                &owned
+            }
+        };
+        self.try_index_object_write(o, i, key_name, val, false)
+    }
+
+    /// Shape transition: add one field (new shape id, extended field list),
+    /// then store `val` in the new slot.
+    ///
+    /// This is the ONLY place a shape descriptor is cloned, and it runs only
+    /// when the key is genuinely new (a write to an existing field never gets
+    /// here). The field Vecs are MOVED out of that one clone instead of being
+    /// cloned a second time, and the parent's `name` comes along so the
+    /// "Class" preservation below needs no second lookup.
+    pub fn shape_transition_add(&mut self, o: ObjectRef, name: &str, val: Value) -> Result<(), String> {
+        let use_transition_ic=property_transition_ic_enabled();
+        let old_id=heap_get(&self.heap,o)?.shape_id;
+        // A dense index object's keys are implied by position: materialise the
+        // implied list PLUS this key — byte-for-byte the shape the incremental
+        // transition would have built — and store the value in the new slot.
+        // Retiring is not a concern: that shape holds no field storage.
+        if self.heap.get_shape(old_id).and_then(|s|index_shape_count(s)).is_some(){
+            self.materialize_index_object(o,Some(name))?;
+            heap_get_mut(&mut self.heap,o)?.fields.push(val);
+            return Ok(());
+        }
+        if use_transition_ic {
+            if let Some(new_id)=cached_shape_transition(&self.heap,old_id,name){
+                let h=heap_get_mut(&mut self.heap,o)?;
+                h.shape_id=new_id;
+                h.fields.push(val);
+                return Ok(());
+            }
+        }
+        let (old_id, flags, elem_kind, old_name, mut names, mut types) = {
+            let h = heap_get(&self.heap, o)?;
+            let s = self
+                .heap
+                .get_shape(h.shape_id)
+                .ok_or_else(|| format!("shape {} not found", h.shape_id))?
+                .clone();
+            (
+                s.id,
+                obj_flags(&self.heap, o)?,
+                s.elem_kind,
+                s.name,
+                s.field_names,
+                s.field_types,
+            )
+        };
+        if types.len()!=names.len() {types=vec![crate::vm::helpers::dynamic_field_type();names.len()];}
+        names.push(name.to_string());
+        types.push(crate::vm::helpers::dynamic_field_type());
+        // A shape transition must not erase an object's *internal brand*.
+        // Number/String/Boolean/BigInt/Symbol wrapper instances carry the
+        // [[NumberData]]/[[StringData]]/... primitive in the reserved «prim»
+        // field. If a guest adds a method such as valueOf or toString, the
+        // old shape+<name> rename loses that brand and ToPrimitive / JSON
+        // serialization can silently treat the wrapper as an ordinary
+        // object. Keep the brand across own-property additions, just as we
+        // preserve Class, Arguments, Promise and other exotic shapes.
+        let new_name = if matches!(old_name.as_str(),
+            "Class" | "Arguments" | "Generator" | "AsyncGenerator" | "Promise" |
+            "WeakRef" | "FinalizationRegistry" | "NumberObj" | "StringObj" |
+            "BooleanObj" | "BigIntObj" | "SymbolObj")
+            || Self::integrity_native_brand(&old_name) {
+            old_name
+        } else {
+            format!("shape+{}", name)
+        };
+        let new_id = self.heap.create_shape(
+            new_name,
+            names,
+            types,
+            flags,
+            elem_kind,
+        );
+        if use_transition_ic {remember_shape_transition(&self.heap,old_id,name,new_id);}
+        // Reclaim the predecessor's field storage when this object was its
+        // last user. Without this, an object that grows N properties makes
+        // the shape table retain 1+2+…+N field entries (O(N²) memory), which
+        // aborted the process on test262's `start-unicode-*` files (each
+        // declares thousands of global `var`s). The scan is the ground truth
+        // for exclusivity, so this can never reclaim a shape another object
+        // still uses; it is skipped while the predecessor is small (retaining
+        // a short field list is cheap) or the object table is large enough
+        // that scanning it would cost more than the memory reclaimed.
+        if new_id != old_id {
+            let worth = self
+                .heap
+                .get_shape(old_id)
+                .is_some_and(|s| s.field_names.len() >= SHAPE_RETIRE_MIN_FIELDS);
+            if worth && self.heap.object_count() <= SHAPE_RETIRE_SCAN_LIMIT
+                && !self.heap.shape_has_other_user(old_id, o)
+            {
+                self.heap.retire_shape(old_id);
+            }
+        }
+        let h = heap_get_mut(&mut self.heap, o)?;
+        h.shape_id = new_id;
+        h.fields.push(val);
+        Ok(())
+    }
+
+    /// Dense ArraySetLength, with descending deletion and blocked-shrink
+    /// semantics. Sparse/observable coercion paths still require dispatch.
+    fn set_array_length(&mut self, o: ObjectRef, val: &Value) -> Result<bool, String> {
+        use crate::runtime::object::PropertyDesc;
+        if !self.array_length_writable(o) {
+            if self.cur_strict(){return Err("TypeError: read-only array length".into());}
+            return Ok(false);
+        }
+        let d=PropertyDesc{value:Some(val.clone()),..Default::default()};
+        let ok=self.apply_dense_array_length(o,&d)?;
+        if !ok && self.cur_strict(){return Err("TypeError: blocked array length shrink".into());}
+        Ok(ok)
+    }
+
+    pub(crate) fn array_length_writable(&self,o:ObjectRef)->bool {
+        self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, "length")).map_or(true,|a|a.0)
+    }
+
+    pub(crate) fn apply_array_named_descriptor(&mut self,o:ObjectRef,key:&str,d:&crate::runtime::object::PropertyDesc)->Result<bool,String>{
+        use crate::runtime::object::{property_compatible,property_merge,is_extensible};
+        let old=self.heap.array_named_property(o,key).cloned();
+        if !property_compatible(is_extensible(heap_get(&self.heap,o)?),d,old.as_ref(),|a,b|crate::vm::helpers::same_value_heap(&self.heap,a,b)){
+            return Ok(false);
+        }
+        let next=property_merge(d,old);
+        self.heap.set_array_named_property(o,key.into(),next);
+        Ok(true)
+    }
+
+    fn dense_array_current(&self,o:ObjectRef,key:&str)->Result<Option<crate::runtime::object::PropertyDesc>,String>{
+        use crate::runtime::object::PropertyDesc;
+        let h=heap_get(&self.heap,o)?;
+        if key=="length" {
+            return Ok(Some(PropertyDesc{value:Some(crate::vm::helpers::int_or_float(self.heap.array_length(o) as i64)),
+                writable:Some(self.array_length_writable(o)),enumerable:Some(false),configurable:Some(false),..Default::default()}));
+        }
+        let Some(i)=crate::runtime::property_key::canonical_index(key) else{return Ok(self.heap.array_named_property(o,key).cloned());};
+        if let Some(d)=self.heap.array_named_property(o,key){return Ok(Some(d.clone()));}
+        let (w,e,c)=self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, key)).copied().unwrap_or((true,true,true));
+        if let Some(pair)=self.heap.indexed_accessor(o,i){
+            return Ok(Some(PropertyDesc{get:Some(pair.get.clone()),set:Some(pair.set.clone()),
+                enumerable:Some(e),configurable:Some(c),..Default::default()}));
+        }
+        let Some(v)=h.fields.get(i).filter(|v|!matches!(v,Value::TdzSentinel)) else{return Ok(None);};
+        Ok(Some(PropertyDesc{value:Some(v.clone()),writable:Some(w),enumerable:Some(e),configurable:Some(c),..Default::default()}))
+    }
+
+    fn apply_dense_array_length(&mut self,o:ObjectRef,d:&crate::runtime::object::PropertyDesc)->Result<bool,String>{
+        use crate::runtime::object::{property_compatible,mark_indexed_descriptors};
+        let mut next=d.clone();
+        let old_len=self.heap.array_length(o);
+        let requested=if let Some(v)=&d.value {
+            // Only primitive conversion is callback-free.
+            let n=crate::runtime::coercion::primitive_to_number(v)
+                .ok_or("TypeError: array length coercion continuation required")??;
+            if !n.is_finite() || n<0.0 || n>4294967295.0 || n.fract()!=0.0 {
+                return Err("RangeError: invalid array length".into());
+            }
+            next.value=Some(crate::vm::helpers::int_or_float(n as i64));
+            n as usize
+        } else {old_len};
+        let old=self.dense_array_current(o,"length")?;
+        if !property_compatible(true,&next,old.as_ref(),|a,b|crate::vm::helpers::same_value_heap(&self.heap,a,b)){
+            return Ok(false);
+        }
+        let writable=d.writable.unwrap_or(self.array_length_writable(o));
+        // Match the reference interpreter's small-growth policy. Sparse
+        // length changes never allocate or visit billions of absent indices.
+        let dense=heap_get(&self.heap,o)?.fields.len();
+        let custom=crate::runtime::object::has_indexed_descriptors(heap_get(&self.heap,o)?);
+        let mut actual=requested;
+        if requested<old_len {
+            let mut sparse:Vec<_>=self.heap.array_named(o).into_iter().flatten()
+                .filter_map(|(k,_)|crate::runtime::property_key::canonical_index(k))
+                .filter(|&i|i>=requested && i<old_len).collect();
+            sparse.sort_unstable();
+            for i in sparse.into_iter().rev(){
+                let key=i.to_string();
+                if self.heap.array_named_property(o,&key).is_some_and(|d|d.configurable==Some(false)){
+                    actual=i+1;break;
+                }
+                self.heap.remove_array_named_property(o,&key);
+            }
+            if custom && actual<dense {
+                for i in (actual..dense).rev(){
+                    let k=(o.0,i.to_string());
+                    if self.property_attrs.get(&k).is_some_and(|a|!a.2){actual=i+1;break;}
+                    self.property_attrs.remove(&k);
+                    self.heap.remove_indexed_accessor(o,i);
+                }
+            }
+        }
+        let grow_dense=actual>dense && old_len==dense && actual-dense<=16384;
+        let h=heap_get_mut(&mut self.heap,o)?;
+        if grow_dense {
+            h.fields.try_reserve(actual-dense).map_err(|_|"RangeError: array allocation failed".to_string())?;
+            h.fields.resize(actual,Value::TdzSentinel);
+        } else if actual<dense {h.fields.truncate(actual);}
+        if !writable || custom || d.writable.is_some() {
+            mark_indexed_descriptors(h);
+            self.property_attrs.insert((o.0,"length".into()),(writable,false,false));
+        }
+        self.heap.set_array_logical_length(o,actual);
+        Ok(actual==requested)
+    }
+
+    fn apply_dense_array_descriptor(&mut self,o:ObjectRef,key:&str,d:&crate::runtime::object::PropertyDesc)->Result<bool,String>{
+        use crate::runtime::object::{property_compatible,property_merge,mark_indexed_descriptors,is_extensible};
+        if key=="length"{return self.apply_dense_array_length(o,d);}
+        let Some(i)=crate::runtime::property_key::canonical_index(key) else{return self.apply_array_named_descriptor(o,key,d);};
+        let h=heap_get(&self.heap,o)?;
+        let dense=h.fields.len();
+        let len=self.heap.array_length(o);
+        let old=self.dense_array_current(o,key)?;
+        if !property_compatible(is_extensible(h),d,old.as_ref(),|a,b|crate::vm::helpers::same_value_heap(&self.heap,a,b)){
+            return Ok(false);
+        }
+        let next=property_merge(d,old);
+        if i>=len && !self.array_length_writable(o){return Ok(false);}
+        if i>=dense && (self.heap.array_length_override(o).is_some() || i-dense>16384) {
+            self.heap.set_array_named_property(o,key.into(),next);
+            self.heap.set_array_logical_length(o,len.max(i+1));
+            return Ok(true);
+        }
+        let h=heap_get_mut(&mut self.heap,o)?;
+        if i>=dense {
+            h.fields.try_reserve(i+1-dense).map_err(|_|"RangeError: array allocation failed".to_string())?;
+            h.fields.resize(i+1,Value::TdzSentinel);
+        }
+        let accessor=next.accessor();
+        h.fields[i]=if accessor {Value::TdzSentinel}else{next.value.unwrap_or(Value::Undefined)};
+        mark_indexed_descriptors(h);
+        if accessor {
+            self.heap.set_indexed_accessor(o,i,crate::runtime::value::IndexedAccessor{
+                get:next.get.unwrap_or(Value::Undefined),set:next.set.unwrap_or(Value::Undefined)});
+        } else {self.heap.remove_indexed_accessor(o,i);}
+        self.property_attrs.insert((o.0,key.into()),(next.writable.unwrap_or(false),next.enumerable.unwrap_or(false),next.configurable.unwrap_or(false)));
+        Ok(true)
+    }
+
+    /// `del_prop rd, ro, rk`: remove an own property (shape transition that
+    /// drops the field). Deleting a non-existent property returns true.
+    /// Remove one own shape field (by its exact storage-slot name) and its
+    /// recorded attributes. Shared by `vm_del_prop`'s plain-key and
+    /// accessor-slot paths.
+    pub(crate) fn del_shape_field(&mut self, o: ObjectRef, slot: &str) -> Result<(), String> {
+        // A dense index object's keys are implied by position: materialise the
+        // list first so the named slot exists to delete.
+        if self.heap.get_shape(heap_get(&self.heap,o)?.shape_id).and_then(|s|index_shape_count(s)).is_some(){
+            self.materialize_index_object(o,None)?;
+        }
+        let shape_id = heap_get(&self.heap, o)?.shape_id;
+        let Some(shape) = self.heap.get_shape(shape_id).cloned() else {
+            return Ok(());
+        };
+        let Some(idx) = shape.field_names.iter().position(|f| f == slot) else {
+            return Ok(());
+        };
+        // One clone per actual deletion; the field Vecs are MOVED out of it.
+        let elem_kind = shape.elem_kind;
+        let mut names = shape.field_names;
+        let mut types = shape.field_types;
+        if types.len()!=names.len() {types=vec![crate::vm::helpers::dynamic_field_type();names.len()];}
+        names.remove(idx);
+        types.remove(idx);
+        let new_id = self.heap.create_shape(
+            if matches!(shape.name.as_str(),"Arguments"|"Generator"|"AsyncGenerator"|"Promise") || Self::integrity_native_brand(&shape.name) { shape.name } else { format!("shape-{slot}") },
+            names,
+            types,
+            obj_flags(&self.heap, o)?,
+            elem_kind,
+        );
+        let h = heap_get_mut(&mut self.heap, o)?;
+        h.shape_id = new_id;
+        h.fields.remove(idx);
+        self.property_attrs.remove(&(o.0, slot.to_string()));
+        Ok(())
+    }
+
+    pub fn vm_del_prop(&mut self, obj: Value, key: Value) -> Result<bool, String> {
+        let key = prop_key(&key)?;
+        if let Some(o)=self.native_static_storage(&obj,&key)?{
+            return self.vm_del_prop(Value::Object(o),Value::String(crate::vm::helpers::prop_key_name(&key).into()));
+        }
+        if matches!(&obj,Value::BuiltinMethod{method,..} if method=="Object") &&
+            Self::object_static_key(&crate::vm::helpers::prop_key_name(&key)){
+            let o=self.object_static_properties()?;
+            return self.vm_del_prop(Value::Object(o),Value::String(crate::vm::helpers::prop_key_name(&key).into()));
+        }
+
+        if let Value::BuiltinMethod{method,..}=&obj {
+            // Number's numerical constants are non-configurable own data
+            // properties. A successful delete must return false, including
+            // under strict syntax, without modifying the property.
+            if method=="Number" && matches!(&key,PropKey::Name(n) if matches!(n.as_str(),
+                "EPSILON"|"MAX_VALUE"|"MIN_VALUE"|"MAX_SAFE_INTEGER"|"MIN_SAFE_INTEGER"
+                |"NaN"|"POSITIVE_INFINITY"|"NEGATIVE_INFINITY")) {return Ok(false);}
+            if matches!(&key,PropKey::Name(n) if n=="prototype") && matches!(method.as_str(),
+                "Temporal.Duration"|"Temporal.PlainDate"|"Temporal.PlainTime"|
+                "Temporal.PlainDateTime"|"Temporal.PlainYearMonth"|
+                "Temporal.PlainMonthDay"|"Temporal.Instant"|"Temporal.ZonedDateTime") {return Ok(false);}
+            if method=="Date"&&matches!(&key,PropKey::Name(n) if n=="prototype"){return Ok(false);}
+            if crate::vm::helpers::is_typed_array_name(method)&&matches!(&key,PropKey::Name(n) if n=="BYTES_PER_ELEMENT"){return Ok(false);}
+            // A native function's own `name`/`length` are virtual metadata
+            // served from the arity table, so a plain `Ok(true)` here would
+            // report a successful delete while the next read re-materialises
+            // the value. Record the deletion instead: [[Get]] and
+            // [[GetOwnProperty]] both consult `temporal_builtin_deleted`, so
+            // the property really disappears (ES 20.2.4.6 / 20.2.4.7 make
+            // both configurable, hence always deletable). The eligibility
+            // test is exactly the one [[Get]] uses, so a builtin whose
+            // name/length are not served virtually is untouched.
+            if let PropKey::Name(n)=&key {
+                if matches!(n.as_str(),"name"|"length")
+                    && (crate::runtime::temporal::function_metadata(method).is_some()
+                        || (builtin_fn_name(method).is_some()
+                            && builtin_fn_length(method).is_some()))
+                {
+                    self.temporal_builtin_deleted.insert((method.clone(),n.clone()));
+                    return Ok(true);
+                }
+            }
+            if crate::runtime::temporal::function_metadata(method).is_some() || collection_function_metadata(method).is_some() ||
+                ((method.starts_with("BigInt.")||method.starts_with("Number."))
+                    && builtin_fn_length(method).is_some()) ||
+                (method.starts_with("Reflect.") && builtin_fn_length(method).is_some()) ||object_function_metadata(method) {
+                if let PropKey::Name(n)=&key {
+                    if matches!(n.as_str(),"name"|"length") {
+                        self.temporal_builtin_deleted.insert((method.clone(),n.clone()));
+                    }
+                }
+                return Ok(true);
+            }
+        }
+        match &obj {
+            Value::Object(o) => {
+                let mut o = *o;
+                let name=crate::vm::helpers::prop_key_name(&key);
+                if self.is_module_namespace(o){
+                    o=self.defer_namespace_trigger(o,Some(&key))?;
+                    return Ok(!self.heap.get_shape(heap_get(&self.heap,o)?.shape_id).is_some_and(|s|s.field_names.contains(&name)));
+                }
+                if self.string_exotic_own(o,&key).is_some(){return Ok(false);}
+                if crate::vm::helpers::shape_name_of(&self.heap,o).is_some_and(|s|crate::vm::helpers::is_typed_array_name(&s)){
+                    if let Some(n)=crate::runtime::property_key::canonical_numeric_index(&name){
+                        return Ok(crate::runtime::property_key::valid_integer_index(n,self.ta_length(o)).is_none());
+                    }
+                }
+                if let Some(d)=self.heap.array_named_property(o,&name){
+                    if d.configurable==Some(false){return Ok(false);}
+                    self.heap.remove_array_named_property(o,&name);
+                    return Ok(true);
+                }
+
+                if self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, &name)).is_some_and(|&(_,_,c)|!c){return Ok(false);}
+                if name=="length" && obj_flags(&self.heap,o)? & crate::vm::helpers::FLAG_ARRAY != 0 {return Ok(false);}
+                // An array index deletes the element (leaving a hole), not a
+                // named field: `delete a[1]` keeps `a.length` and makes
+                // `1 in a` false (ES §10.4.2.2).
+                let flags = obj_flags(&self.heap, o)?;
+                if flags & crate::vm::helpers::FLAG_ARRAY != 0 {
+                    let idx = match &key {
+                        PropKey::Index(i) if (0..4_294_967_295).contains(i) => Some(*i),
+                        PropKey::Name(n) => crate::vm::helpers::canonical_array_index(n),
+                        _ => None,
+                    };
+                    if let Some(i) = idx {
+                        if i >= 0 {
+                            let h = heap_get_mut(&mut self.heap, o)?;
+                            if (i as usize) < h.fields.len() {
+                                h.fields[i as usize] = Value::TdzSentinel;
+                                self.property_attrs.remove(&(o.0,i.to_string()));
+                                self.heap.remove_indexed_accessor(o,i as usize);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                // An array-index key on an ordinary object IS the canonical
+                // string key (`delete o[1]` deletes the own property "1").
+                let key = PropKey::Name(crate::vm::helpers::prop_key_name(&key));
+                let PropKey::Name(n) = &key else {
+                    return Ok(true);
+                };
+                // A dense index object's keys are implied by position:
+                // materialise the list first so the slot scan below finds the
+                // field to delete.
+                if self.heap.get_shape(heap_get(&self.heap,o)?.shape_id)
+                    .and_then(|s|index_shape_count(s)).is_some(){
+                    self.materialize_index_object(o,None)?;
+                }
+                let shape_id = heap_get(&self.heap, o)?.shape_id;
+                // The shape is only READ here (slot scan + shape name), so
+                // borrow it: `del_shape_field` and `create_shape` need
+                // `&mut self.heap` and cannot run under the borrow.
+                let (slots, shape_name) = match self.heap.get_shape(shape_id) {
+                    Some(shape) => {
+                        // An accessor lives in the `«get»<n>`/`«set»<n>` storage
+                        // slots, so `delete o.x` must remove those (both, when the
+                        // property has a getter AND a setter) — otherwise the
+                        // property survives and `isConfigurable` (which deletes and
+                        // re-checks) reports a configurable accessor as
+                        // non-configurable.
+                        let mut slots: Vec<String> = Vec::new();
+                        for pfx in [GETTER_PREFIX, SETTER_PREFIX] {
+                            if shape.field_names.iter().any(|f| slot_matches(f, pfx, n)) {
+                                slots.push(format!("{pfx}{n}"));
+                            }
+                        }
+                        (slots, Some(shape.name.clone()))
+                    }
+                    None => (Vec::new(), None),
+                };
+                if !slots.is_empty() {
+                    for s in &slots {
+                        self.del_shape_field(o, s)?;
+                    }
+                    // The plain name's recorded attributes go too.
+                    self.property_attrs.remove(&(o.0, n.clone()));
+                }
+                let current_shape_id = heap_get(&self.heap, o)?.shape_id;
+                if let Some(s) = self.heap.get_shape(current_shape_id).cloned() {
+                    let elem_kind = s.elem_kind;
+                    if let Some(idx) = s.field_names.iter().position(|f| f == n) {
+                        let mut names = s.field_names;
+                        let mut types = s.field_types;
+                        if types.len()!=names.len() {types=vec![crate::vm::helpers::dynamic_field_type();names.len()];}
+                        names.remove(idx);
+                        types.remove(idx);
+                        let new_id = self.heap.create_shape(
+                            if matches!(s.name.as_str(),"Arguments"|"Generator"|"AsyncGenerator"|"Promise") || Self::integrity_native_brand(&s.name) { s.name } else { format!("shape-{n}") },
+                            names,
+                            types,
+                            obj_flags(&self.heap, o)?,
+                            elem_kind,
+                        );
+                        let h = heap_get_mut(&mut self.heap, o)?;
+                        h.shape_id = new_id;
+                        h.fields.remove(idx);
+                        // Drop the recorded attributes for the deleted key.
+                        self.property_attrs.remove(&(o.0, n.clone()));
+                    }
+                }
+                self.heap.unmap_argument(o, n);
+                // Record the deletion when the key is one the builtin
+                // fast path (`builtin_method_for`) would re-serve from
+                // this shape — e.g. `delete Array.prototype
+                // [Symbol.iterator]`. Without this the fast path
+                // re-materialises the builtin on the next read; with it,
+                // `get_prop_object` suppresses the fast path and the read
+                // returns `undefined`, matching node.
+                if let Some(sn) = shape_name {
+                    if crate::vm::ops_objects::builtin_method_for(&sn, n, &Value::Object(o)).is_some() {
+                        self.deleted_builtin_props.insert((o.0, n.clone()));
+                    }
+                }
+                Ok(true)
+            }
+            Value::Null | Value::Undefined => Err(format!(
+                "TypeError: del_prop of {obj:?}"
+            )),
+            _ => Ok(true),
+        }
+    }
+
+    /// `has_prop rd, ro, rk` — the `in` operator: own + prototype chain.
+    pub fn vm_has_prop(&mut self, obj: Value, key: Value) -> Result<bool, String> {
+        self.vm_has_prop_walk::<false>(obj,&key).map(|r|r.unwrap_or(false))
+    }
+    pub(crate) fn vm_has_prop_until_proxy(&mut self,obj:Value,key:&Value)->Result<Result<bool,ObjectRef>,String>{
+        self.vm_has_prop_walk::<true>(obj,key)
+    }
+    fn vm_has_prop_walk<const DISPATCH:bool>(&mut self,obj:Value,key:&Value)->Result<Result<bool,ObjectRef>,String>{
+        let normalized_key = prop_key(key)?;
+        if let Some(o)=self.native_static_storage(&obj,&normalized_key)?{
+            // Recursive lookup takes a guest Value, not the converted PropKey.
+            return self.vm_has_prop_walk::<DISPATCH>(Value::Object(o),key);
+        }
+        // An array-index key is the canonical string key for ordinary
+        // objects (`1 in {1: 1}` → true), and a string that is a canonical
+        // array index reads an array's backing store.
+        let key = PropKey::Name(crate::vm::helpers::prop_key_name(&normalized_key));
+        match &obj {
+            Value::Object(o) => {
+                let mut cur = *o;
+                loop {
+                    if self.is_module_namespace(cur){
+                        cur=self.defer_namespace_trigger(cur,Some(&key))?;
+                    }
+                    let (shape_id, flags, nfields) = {
+                        let h = heap_get(&self.heap, cur)?;
+                        if DISPATCH && h.flags&crate::runtime::object::PROXY_INSTANCE!=0{return Ok(Err(cur));}
+                        // Preserve the effective shape flags, without a
+                        // second heap_get for obj_flags on every prototype hop.
+                        let flags = self.heap.get_shape(h.shape_id)
+                            .map(|shape| shape.flags).unwrap_or(0);
+                        (h.shape_id, flags, h.fields.len())
+                    };
+                    if self.is_module_namespace(cur){
+                        let name=crate::vm::helpers::prop_key_name(&key);
+                        return Ok(Ok(self.heap.get_shape(shape_id).is_some_and(|s|s.field_names.contains(&name))));
+                    }
+                    if self.string_exotic_own(cur,&key).is_some(){return Ok(Ok(true));}
+                    if self.heap.get_shape(shape_id).is_some_and(|s|crate::vm::helpers::is_typed_array_name(&s.name)){
+                        if let PropKey::Name(n)=&key{
+                            if self.heap.array_named_property(cur,n).is_some(){return Ok(Ok(true));}
+                            if let Some(i)=crate::runtime::property_key::canonical_numeric_index(n){
+                                return Ok(Ok(crate::runtime::property_key::valid_integer_index(i,self.ta_length(cur)).is_some()));
+                            }
+                            if matches!(n.as_str(),"length"|"byteLength"|"byteOffset"|"buffer"|"BYTES_PER_ELEMENT"|"constructor"){return Ok(Ok(true));}
+                        }
+                    }
+                    if flags & crate::vm::helpers::FLAG_ARRAY != 0 {
+                        if let PropKey::Name(n) = &key {
+                            if self.heap.array_named_property(cur,n).is_some(){return Ok(Ok(true));}
+
+                            if n == "length" {
+                                return Ok(Ok(true));
+                            }
+                            if let Some(i) = crate::vm::helpers::canonical_array_index(n) {
+                                if self.heap.indexed_accessor(cur,i as usize).is_some(){return Ok(Ok(true));}
+
+                                if i >= 0 && (i as usize) < nfields {
+                                    let v = heap_get(&self.heap, cur)?.fields[i as usize].clone();
+                                    if !matches!(v, Value::TdzSentinel) {
+                                        return Ok(Ok(true));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Borrowed, not cloned: `in` only looks for the slot.
+                    if let (PropKey::Name(n), Some(shape)) =
+                        (&key, self.heap.get_shape(shape_id))
+                    {
+                        // A dense index object's own properties are exactly
+                        // the canonical indices 0..k.
+                        if let Some(k)=index_shape_count(shape){
+                            if crate::runtime::property_key::canonical_index(n).is_some_and(|i|i<k){
+                                return Ok(Ok(true));
+                            }
+                        }
+                        if shape.field_names.iter().any(|f| f == n) {
+                            return Ok(Ok(true));
+                        }
+                        // accessor slots («get»<n> / «set»<n>) also make the
+                        // property present for `in` (node: `"x" in {get x(){}}` → true)
+                        if shape
+                            .field_names
+                            .iter()
+                            .any(|f| slot_matches(f, GETTER_PREFIX, n) || slot_matches(f, SETTER_PREFIX, n))
+                        {
+                            return Ok(Ok(true));
+                        }
+                    }
+                    match proto_of(heap_get(&self.heap, cur)?) {
+                        Some(p) => cur = p,
+                        None => return Ok(Ok(false)),
+                    }
+                }
+            }
+            Value::Null | Value::Undefined => Err(format!(
+                "TypeError: has_prop of {obj:?}"
+            )),
+            _ => Ok(Ok(false)),
+        }
+    }
+
+    /// `get_proto rd, ro` — [[GetPrototypeOf]]: Object or Null.
+    pub fn vm_get_proto(&mut self, obj: Value) -> Result<Value, String> {
+        match &obj {
+            Value::Object(o) => {
+                // A class object's [[Prototype]] IS its superclass
+                // constructor (ES ClassDefinitionEvaluation sets `ctorParent`
+                // to the superclass), and a BUILTIN superclass is a callable
+                // Value the heap link cannot express — `vm_new_class` leaves
+                // the link at %Function.prototype% and records the real
+                // superclass in the «super» slot, which `vm_set_proto` keeps
+                // in sync with every retarget. Reading it here is what makes
+                // `super.m` inside a STATIC member of `class C extends
+                // Uint8Array` resolve on the superclass instead of on
+                // %Function.prototype%.
+                let h = heap_get(&self.heap, *o)?;
+                if proto_of(h).is_none() { return Ok(Value::Null); }
+                if crate::vm::helpers::shape_name_of(&self.heap,*o).as_deref()==Some("Class") {
+                    if let Some(v@Value::BuiltinMethod{..}) = h.fields.get(2) { return Ok(v.clone()); }
+                }
+                Ok(match proto_of(h) { Some(p) => Value::Object(p), None => Value::Null })
+            }
+            Value::Null | Value::Undefined => {
+                Err(format!("TypeError: get_proto of {obj:?}"))
+            }
+            _ => Ok(Value::Null), // primitives: wrapper prototype (skeleton: null)
+        }
+    }
+
+    /// `set_proto ro, rp` — [[SetPrototypeOf]]; proto must be Object or Null.
+    pub fn vm_set_proto(&mut self, obj: Value, proto: Value) -> Result<(), String> {
+        match (&obj, &proto) {
+            (Value::Object(o), Value::Object(p)) => {
+                let h=heap_get(&self.heap,*o)?;
+                if proto_of(h)==Some(*p) {return Ok(());}
+                if !crate::runtime::object::is_extensible(h) {return Err("TypeError: non-extensible object prototype".into());}
+                if !crate::runtime::object::ordinary_proto_change_is_acyclic(&self.heap, *o, Some(*p)) {
+                    return Err("TypeError: cyclic prototype value".into());
+                }
+                set_proto_link(heap_get_mut(&mut self.heap, *o)?, Some(*p));
+                // A class object records its superclass in the «super» slot
+                // as well as the heap link, and ES GetSuperConstructor reads
+                // the [[Prototype]] — so a retarget to a real object must
+                // move the slot too, or `super()` would still construct the
+                // old superclass and the accessors would report a stale one.
+                if crate::vm::helpers::shape_name_of(&self.heap,*o).as_deref()==Some("Class") {
+                    if let Some(s)=heap_get_mut(&mut self.heap,*o)?.fields.get_mut(2) { *s = Value::Object(*p); }
+                }
+                Ok(())
+            }
+            (Value::Object(o), Value::Null) => {
+                let h=heap_get(&self.heap,*o)?;
+                if proto_of(h).is_none() {return Ok(());}
+                if !crate::runtime::object::is_extensible(h) {return Err("TypeError: non-extensible object prototype".into());}
+                set_proto_link(heap_get_mut(&mut self.heap, *o)?, None);
+                // A class object records its superclass in the «super» slot
+                // as well as the heap link; ES GetSuperConstructor reads the
+                // [[Prototype]], so a null retarget must clear the slot too
+                // or `super()` would still construct the old superclass.
+                if crate::vm::helpers::shape_name_of(&self.heap,*o).as_deref()==Some("Class") {
+                    if let Some(s)=heap_get_mut(&mut self.heap,*o)?.fields.get_mut(2) { *s = Value::Null; }
+                }
+                Ok(())
+            }
+            (Value::Object(o), Value::BuiltinMethod{..}) => {
+                // ES SetPrototypeOf only requires the new prototype to be an
+                // Object, and a builtin function IS an Object — so
+                // `Object.setPrototypeOf(C, parseInt)` must succeed, not
+                // refuse. `proto_of` encodes a prototype as a heap index and
+                // therefore cannot represent a callable Value. For a CLASS
+                // object the superclass constructor already lives in the
+                // «super» slot, and that slot is exactly what the property
+                // walk and GetSuperConstructor read, so retargeting it is
+                // both sufficient and keeps the two views consistent.
+                if crate::vm::helpers::shape_name_of(&self.heap,*o).as_deref()!=Some("Class") {
+                    // A callable prototype is legal per ES, but only a class
+                    // object has a slot that can hold one. Refusing here (an
+                    // Err that is NOT a TypeError) lets the driver answer with
+                    // the reference interpreter instead of reporting a
+                    // spec-violating failure.
+                    return Err("callable prototype storage requires dispatch".into());
+                }
+                if !crate::runtime::object::is_extensible(heap_get(&self.heap,*o)?) {
+                    return Err("TypeError: non-extensible object prototype".into());
+                }
+                if let Some(s)=heap_get_mut(&mut self.heap,*o)?.fields.get_mut(2) { *s = proto.clone(); }
+                Ok(())
+            }
+            (Value::Object(_), other) => {
+                Err(format!("TypeError: set_proto to non-object {other:?}"))
+            }
+            (Value::Null | Value::Undefined, _) => {
+                Err(format!("TypeError: set_proto of {obj:?}"))
+            }
+            _ => Ok(()), // primitive receiver: no-op (sloppy),
+        }
+    }
+
+    /// `Object.getOwnPropertyDescriptor(obj, prop)` — returns a property
+    /// descriptor object or undefined. Guard recipe: GuardNotNull → GuardShape
+    /// → GuardOwnProperty → LoadDescriptor.
+    pub(crate) fn vm_has_own_prop(
+        &mut self, obj: Value, key: Value
+    ) -> Result<bool, String> {
+        let desc = self.vm_object_get_own_property_descriptor(obj, key)?;
+        Ok(!matches!(desc, Value::Undefined))
+    }
+
+    pub(crate) fn vm_prop_is_enumerable(
+        &mut self, obj: Value, key: Value
+    ) -> Result<bool, String> {
+        let desc = self.vm_object_get_own_property_descriptor(obj, key)?;
+        if matches!(desc, Value::Undefined) {
+            return Ok(false);
+        }
+        let value = self.vm_get_prop(desc, Value::String("enumerable".into()))?;
+        Ok(matches!(value, Value::Bool(true)))
+    }
+
+    pub fn vm_object_get_own_property_descriptor(
+        &mut self,
+        obj: Value,
+        prop: Value,
+    ) -> Result<Value, String> {
+        let key = prop_key(&prop)?;
+        if let Some(o)=self.native_static_storage(&obj,&key)?{
+            return self.vm_object_get_own_property_descriptor(Value::Object(o),
+                Value::String(crate::vm::helpers::prop_key_name(&key).into()));
+        }
+        // An array-index key is the canonical string key for ordinary
+        // objects (`Object.getOwnPropertyDescriptor(o, 1)` describes "1").
+        let key = PropKey::Name(crate::vm::helpers::prop_key_name(&key));
+        if matches!(obj,Value::String(_)|Value::Utf16String(_)){
+            if let Some(d)=crate::runtime::string::string_exotic_descriptor(&obj,&crate::vm::helpers::prop_key_name(&key)){
+                let ds=self.heap.create_shape("PropertyDescriptor".into(),vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                    vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                let r=self.heap.allocate(ds,4);
+                heap_get_mut(&mut self.heap,r)?.fields=vec![d.value.unwrap_or(Value::Undefined),Value::Bool(false),Value::Bool(d.enumerable.unwrap_or(false)),Value::Bool(false)];
+                return Ok(Value::Object(r));
+            }
+        }
+        if let Value::BuiltinMethod { method, .. }=&obj {
+            if let PropKey::Name(k)=&key {
+                if method=="Object" && Self::object_static_key(k){
+                    let o=self.object_static_properties()?;
+                    return self.vm_object_get_own_property_descriptor(Value::Object(o),Value::String(k.clone().into()));
+                }
+
+                if self.temporal_builtin_deleted.contains(&(method.clone(),k.clone())) {
+                    return Ok(Value::Undefined);
+                }
+                if method=="Reflect" && (reflect_method(k)||k==&format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("toStringTag").unwrap())){
+                    let tag=!reflect_method(k);
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let r=self.heap.allocate(ds,4);
+                    let value=if tag{Value::String("Reflect".into())}else{Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Reflect.{k}")}};
+                    heap_get_mut(&mut self.heap,r)?.fields=vec![value,Value::Bool(!tag),Value::Bool(false),Value::Bool(true)];
+                    return Ok(Value::Object(r));
+                }
+                if method=="Uint8Array"&&matches!(k.as_str(),"fromBase64"|"fromHex"){
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let r=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,r)?.fields=vec![Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Uint8Array.{k}")},Value::Bool(true),Value::Bool(false),Value::Bool(true)];
+                    return Ok(Value::Object(r));
+                }
+                if crate::vm::helpers::is_typed_array_name(method)&&k=="BYTES_PER_ELEMENT"{
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let r=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,r)?.fields=vec![Value::Int(crate::vm::helpers::typed_array_bpe(method) as i32),Value::Bool(false),Value::Bool(false),Value::Bool(false)];
+                    return Ok(Value::Object(r));
+                }
+                // Number's own numeric constants are real read-only,
+                // non-enumerable, non-configurable properties (ES 21.1.2).
+                if method=="Number" && matches!(k.as_str(),
+                    "EPSILON"|"MAX_VALUE"|"MIN_VALUE"|"MAX_SAFE_INTEGER"|"MIN_SAFE_INTEGER"
+                    |"NaN"|"POSITIVE_INFINITY"|"NEGATIVE_INFINITY")
+                {
+                    let value=self.vm_get_prop(obj.clone(), Value::String(k.clone().into()))?;
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],
+                        0,crate::ir::types::ElemKind::PackedObject);
+                    let d=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,d)?.fields=vec![
+                        value,Value::Bool(false),Value::Bool(false),Value::Bool(false)
+                    ];
+                    return Ok(Value::Object(d));
+                }
+                // Temporal constructors expose a non-writable, non-enumerable,
+                // non-configurable own `prototype` data property, just like
+                // other intrinsic constructors. The ordinary property getter
+                // already materializes the exact realm-local prototype; use
+                // that same identity rather than creating a fresh object.
+                if k=="prototype" && matches!(method.as_str(),
+                    "Temporal.Duration"|"Temporal.PlainDate"|"Temporal.PlainTime"|
+                    "Temporal.PlainDateTime"|"Temporal.PlainYearMonth"|
+                    "Temporal.PlainMonthDay"|"Temporal.Instant"|"Temporal.ZonedDateTime") {
+                    let prototype=self.vm_get_prop(obj.clone(),Value::String("prototype".into()))?;
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,
+                        crate::ir::types::ElemKind::PackedObject);
+                    let desc=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,desc)?.fields=vec![prototype,Value::Bool(false),Value::Bool(false),Value::Bool(false)];
+                    return Ok(Value::Object(desc));
+                }
+                // Constructor `.prototype` is an own frozen data property,
+                // not merely a virtual lookup. Report the same cached
+                // prototype identity as `Constructor.prototype`.
+                if k=="prototype" && (matches!(method.as_str(),
+                    "Object"|"Function"|"Array"|"String"|"Boolean"|"Number"|
+                    "Symbol"|"BigInt"|"RegExp"|"Map"|"Set"|"WeakMap"|
+                    "WeakSet"|"Promise"|"ArrayBuffer"|"SharedArrayBuffer"|
+                    "GeneratorFunction"|"AsyncFunction"|"AsyncGeneratorFunction"|
+                    "DataView"|"Error"|"EvalError"|"RangeError"|
+                    "ReferenceError"|"SyntaxError"|"TypeError"|"URIError")
+                    || crate::vm::helpers::is_typed_array_name(method)) {
+                    let p=if method=="Object"{self.object_prototype()}
+                        else{self.builtin_proto_for(method)};
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],
+                        0,crate::ir::types::ElemKind::PackedObject);
+                    let desc=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,desc)?.fields=vec![
+                        Value::Object(p),Value::Bool(false),Value::Bool(false),Value::Bool(false)
+                    ];
+                    return Ok(Value::Object(desc));
+                }
+                if matches!(method.as_str(),"Iterator"|"Map"|"Set"|"WeakMap"|"WeakSet")&&k=="prototype"{
+                    let proto=self.builtin_proto_for(method);
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let d=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,d)?.fields=vec![Value::Object(proto),
+                        Value::Bool(false),Value::Bool(false),Value::Bool(false)];
+                    return Ok(Value::Object(d));
+                }
+                if method=="Iterator"&&matches!(k.as_str(),"from"|"concat"|"zip"|"zipKeyed"){
+                    let shape=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,
+                        crate::ir::types::ElemKind::PackedObject);
+                    let d=self.heap.allocate(shape,4);
+                    heap_get_mut(&mut self.heap,d)?.fields=vec![
+                        Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Iterator.{k}")},
+                        Value::Bool(true),Value::Bool(false),Value::Bool(true)];
+                    return Ok(Value::Object(d));
+                }
+                if method=="Date"&&k=="prototype"{
+                    let proto=self.builtin_proto_for("Date");
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let desc=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,desc)?.fields=vec![Value::Object(proto),Value::Bool(false),Value::Bool(false),Value::Bool(false)];
+                    return Ok(Value::Object(desc));
+                }
+                if method=="Date"&&matches!(k.as_str(),"now"|"parse"|"UTC"){
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let desc=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,desc)?.fields=vec![
+                        Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Date.{k}")},
+                        Value::Bool(true),Value::Bool(false),Value::Bool(true),
+                    ];
+                    return Ok(Value::Object(desc));
+                }
+                if method=="Array"&&matches!(k.as_str(),"from"|"of"|"isArray"){
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let r=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,r)?.fields=vec![Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Array.{k}")},Value::Bool(true),Value::Bool(false),Value::Bool(true)];
+                    return Ok(Value::Object(r));
+                }
+                if method=="Proxy"&&k=="revocable"{
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let r=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,r)?.fields=vec![Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Proxy.revocable".into()},Value::Bool(true),Value::Bool(false),Value::Bool(true)];
+                    return Ok(Value::Object(r));
+                }
+                if matches!(k.as_str(),"name"|"length") {
+                    if let Some((native_name,native_length))=
+                        crate::runtime::temporal::function_metadata(method)
+                        .or_else(||collection_function_metadata(method))
+                        .or_else(||crate::vm::intl_support::intl_function_metadata(method)
+                            .map(|(name,length)|(name,length as u32)))
+                        .or_else(|| {
+                            // Every recognized builtin function has own name/length
+                            // descriptors, even when it is not an Object/Reflect method.
+                            let arity=builtin_fn_length(method)?;
+                            Some((builtin_fn_name(method)?,arity as u32))
+                        })
+                    {
+                        let desc_shape=self.heap.create_shape(
+                            "PropertyDescriptor".into(),
+                            vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                            vec![crate::vm::helpers::dynamic_field_type();4],0,
+                            crate::ir::types::ElemKind::PackedObject,
+                        );
+                        let desc=self.heap.allocate(desc_shape,4);
+                        let h=heap_get_mut(&mut self.heap,desc)?;
+                        h.fields[0]=if k=="name" {Value::String(native_name.into())} else {Value::Number(native_length as f64)};
+                        h.fields[1]=Value::Bool(false);
+                        h.fields[2]=Value::Bool(false);
+                        h.fields[3]=Value::Bool(true);
+                        return Ok(Value::Object(desc));
+                    }
+                }
+            }
+        }
+        match &obj {
+            Value::Object(o) => {
+                let o = *o;
+                if self.is_module_namespace(o){
+                    let Some(value)=self.module_namespace_value(o,&key)? else{return Ok(Value::Undefined);};
+                    let tag=crate::vm::helpers::prop_key_name(&key).starts_with("@@symbol:");
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let r=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,r)?.fields=vec![value,Value::Bool(!tag),Value::Bool(!tag),Value::Bool(false)];
+                    return Ok(Value::Object(r));
+                }
+                if let Some(d)=self.string_exotic_own(o,&key){
+                    let ds=self.heap.create_shape("PropertyDescriptor".into(),vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                    let r=self.heap.allocate(ds,4);
+                    heap_get_mut(&mut self.heap,r)?.fields=vec![d.value.unwrap_or(Value::Undefined),Value::Bool(false),Value::Bool(d.enumerable.unwrap_or(false)),Value::Bool(false)];
+                    return Ok(Value::Object(r));
+                }
+                let shape_id = heap_get(&self.heap, o)?.shape_id;
+                // A dense index object's own properties are exactly the
+                // canonical indices 0..k, all default data properties.
+                if let Some(k)=self.heap.get_shape(shape_id).and_then(|s|index_shape_count(s)){
+                    if let Some(i)=Self::canonical_index_key(&key).filter(|&i|i<k){
+                        let v=heap_get(&self.heap,o)?.fields[i].clone();
+                        // A recorded attribute (freeze/seal/defineProperty)
+                        // overrides the default descriptor.
+                        let (w,e,c)=if let PropKey::Name(n)=&key{
+                            self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, n))
+                                .copied().unwrap_or((true,true,true))
+                        }else{(true,true,true)};
+                        let ds=self.heap.create_shape("PropertyDescriptor".into(),
+                            vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                            vec![crate::vm::helpers::dynamic_field_type();4],0,
+                            crate::ir::types::ElemKind::PackedObject);
+                        let r=self.heap.allocate(ds,4);
+                        heap_get_mut(&mut self.heap,r)?.fields=
+                            vec![v,Value::Bool(w),Value::Bool(e),Value::Bool(c)];
+                        return Ok(Value::Object(r));
+                    }
+                    return Ok(Value::Undefined);
+                }
+                let shape = self
+                    .heap
+                    .get_shape(shape_id)
+                    .ok_or_else(|| format!("shape {} not found", shape_id))?;
+                if let PropKey::Name(n) = &key {
+                    if (shape.name=="Array" && shape.field_names.is_empty())||crate::vm::helpers::is_typed_array_name(&shape.name) {
+                        let d=if crate::vm::helpers::is_typed_array_name(&shape.name){
+                            if let Some(i)=crate::runtime::property_key::canonical_numeric_index(n){
+                                if let Some(i)=crate::runtime::property_key::valid_integer_index(i,self.ta_length(o)){
+                                    Some(crate::runtime::object::PropertyDesc{value:Some(self.ta_get_elem(o,i)?),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default()})
+                                }else{None}
+                            }else{self.heap.array_named_property(o,n).cloned()}
+                        }else{self.dense_array_current(o,n)?};
+                        let Some(d)=d else{return Ok(Value::Undefined);};
+                        let (names,v0,v1)=if d.accessor(){
+                            (vec!["get".into(),"set".into(),"enumerable".into(),"configurable".into()],
+                             d.get.unwrap_or(Value::Undefined),d.set.unwrap_or(Value::Undefined))
+                        }else{
+                            (vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                             d.value.unwrap_or(Value::Undefined),Value::Bool(d.writable.unwrap_or(false)))
+                        };
+                        let ds=self.heap.create_shape("PropertyDescriptor".into(),names,
+                            vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+                        let r=self.heap.allocate(ds,4);
+                        heap_get_mut(&mut self.heap,r)?.fields=vec![v0,v1,
+                            Value::Bool(d.enumerable.unwrap_or(false)),Value::Bool(d.configurable.unwrap_or(false))];
+                        return Ok(Value::Object(r));
+                    }
+                    // Virtualize only Temporal properties that do NOT
+                    // exist as real own slots. Materialized prototype methods
+                    // must report their exact stored identity and descriptor
+                    // attributes (otherwise d.value !== p.toString).
+                    if !shape.field_names.iter().any(|f|
+                        f==n || f==&format!("«get»{n}") || f==&format!("«set»{n}")){
+                    if let Some(typ)=shape.name.strip_prefix("Temporal.")
+                        .and_then(|s|s.strip_suffix("Prototype"))
+                    {
+                        if let Some(getter)=crate::runtime::temporal::prototype_field_kind(typ,n) {
+                            let fields=if getter {
+                                vec!["get".into(),"set".into(),"enumerable".into(),"configurable".into()]
+                            } else {
+                                vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()]
+                            };
+                            let native=Value::BuiltinMethod{
+                                receiver:Box::new(if getter {Value::Null}else{Value::Object(o)}),
+                                method:if getter {format!("TemporalGetter.{typ}.{n}")}else{format!("Temporal.{typ}.{n}")},
+                            };
+                            let ds=self.heap.create_shape(
+                                "PropertyDescriptor".into(),fields,
+                                vec![crate::vm::helpers::dynamic_field_type();4],0,
+                                crate::ir::types::ElemKind::PackedObject,
+                            );
+                            let desc=self.heap.allocate(ds,4);
+                            let value=heap_get_mut(&mut self.heap,desc)?;
+                            value.fields[0]=native;
+                            value.fields[1]=if getter {Value::Undefined}else{Value::Bool(true)};
+                            value.fields[2]=Value::Bool(false);
+                            value.fields[3]=Value::Bool(true);
+                            return Ok(Value::Object(desc));
+                        }
+                    }
+                    }
+                    // Accessor slots first: a `«get»<n>`/`«set»<n>` pair is an
+                    // accessor property even when no plain data field `n`
+                    // exists (class accessors install only the slots).
+                    let getter_name = format!("«get»{n}");
+                    let setter_name = format!("«set»{n}");
+                    let gi = shape.field_names.iter().position(|f| *f == getter_name);
+                    let si = shape.field_names.iter().position(|f| *f == setter_name);
+                    if gi.is_some() || si.is_some() {
+                        let getter = match gi {
+                            Some(i) => h_get_field(&self.heap, o, i)?,
+                            None => Value::Undefined,
+                        };
+                        let setter = match si {
+                            Some(i) => h_get_field(&self.heap, o, i)?,
+                            None => Value::Undefined,
+                        };
+                        let desc_shape = self.heap.create_shape(
+                            "PropertyDescriptor".into(),
+                            vec![
+                                "get".into(),
+                                "set".into(),
+                                "enumerable".into(),
+                                "configurable".into(),
+                            ],
+                            vec![crate::vm::helpers::dynamic_field_type(); 4],
+                            0,
+                            crate::ir::types::ElemKind::PackedObject,
+                        );
+                        let desc_obj = self.heap.allocate(desc_shape, 4);
+                        {
+                            // Enumerability: a class accessor records
+                            // {enumerable: false} (the `«cget»` marker), an
+                            // object-literal accessor records nothing and is
+                            // enumerable, and `Object.defineProperty` records
+                            // its descriptor's flags.
+                            let enumerable = self
+                                .property_attrs
+                                .get(&(o.0, n.clone()))
+                                .map(|a| a.1)
+                                .unwrap_or(true);
+                            let configurable = self
+                                .property_attrs
+                                .get(&(o.0, n.clone()))
+                                .map(|a| a.2)
+                                .unwrap_or(true);
+                            let h = heap_get_mut(&mut self.heap, desc_obj)?;
+                            h.fields[0] = getter;
+                            h.fields[1] = setter;
+                            h.fields[2] = Value::Bool(enumerable);
+                            h.fields[3] = Value::Bool(configurable);
+                        }
+                        return Ok(Value::Object(desc_obj));
+                    }
+                    if let Some(idx) = shape.field_names.iter().position(|f| f == n) {
+                        let h = heap_get(&self.heap, o)?;
+                        let value = if shape.name == "Arguments" {
+                            self.heap.mapped_argument_value(o, n).unwrap_or_else(|| h.fields[idx].clone())
+                        } else { h.fields[idx].clone() };
+                        // Attributes: methods (the lowerer's `«m»` marker) are
+                        // recorded non-enumerable.
+                        let is_standard_global_builtin = matches!(
+                            self.global_env.as_ref(), Some(Value::Object(global)) if *global == o
+                        ) && matches!(
+                            &value,
+                            Value::BuiltinMethod { method, .. }
+                                if method == n && matches!(n.as_str(),
+                                    "eval" | "parseInt" | "parseFloat" | "isNaN" | "isFinite"
+                                    | "encodeURI" | "encodeURIComponent" | "decodeURI"
+                                    | "decodeURIComponent" | "escape" | "unescape"
+                                )
+                        );
+                        let attrs = self
+                            .property_attrs
+                            .get(&(o.0, n.clone()))
+                            .copied()
+                            .unwrap_or(if is_standard_global_builtin {
+                                (true, false, true)
+                            } else {
+                                (true, true, true)
+                            });
+                        // Build descriptor object: { value, writable, enumerable, configurable }
+                        let desc_shape = self.heap.create_shape(
+                            "PropertyDescriptor".into(),
+                            vec!["value".into(), "writable".into(), "enumerable".into(), "configurable".into()],
+                            vec![crate::vm::helpers::dynamic_field_type(); 4],
+                            0,
+                            crate::ir::types::ElemKind::PackedObject,
+                        );
+                        let desc_obj = self.heap.allocate(desc_shape, 4);
+                        {
+                            let h = heap_get_mut(&mut self.heap, desc_obj)?;
+                            h.fields[0] = value;
+                            h.fields[1] = Value::Bool(attrs.0);
+                            h.fields[2] = Value::Bool(attrs.1);
+                            h.fields[3] = Value::Bool(attrs.2);
+                        }
+                        return Ok(Value::Object(desc_obj));
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            Value::Null | Value::Undefined => Err(format!(
+                "TypeError: Object.getOwnPropertyDescriptor of {obj:?}"
+            )),
+            _ => Ok(Value::Undefined), // primitives have no own properties
+        }
+    }
+
+    /// Materialized ordinary properties, including symbol and accessor slots.
+    /// Exotic objects and virtual intrinsics need their own dispatch.
+    // These ordinary objects have native internal slots, not exotic
+    // property semantics. Keep the brand across public shape changes.
+    pub(crate) fn integrity_native_brand(name:&str)->bool{
+        matches!(name,"Date"|"Map"|"Set"|"WeakMap"|"WeakSet"|"ArrayBuffer"|"SharedArrayBuffer"|"DataView"|"RegExp")
+            || crate::vm::helpers::is_error_ctor(name)
+            // Intl instances carry canonical [[Initialized*]] slots in their
+            // hidden fields. A public shape change (extra property, delete,
+            // defineProperty, freeze) must not erase this native brand.
+            // Restrict preservation to the ten genuine Intl constructor
+            // shapes; proto-only imitators never acquire their internal slots.
+            || crate::vm::intl_support::is_intl_constructor(name)
+    }
+    fn ordinary_integrity_keys(&self,o:ObjectRef)->Result<Vec<(String,bool)>,String>{
+        let h=heap_get(&self.heap,o)?;
+        let sh=self.heap.get_shape(h.shape_id).ok_or("missing integrity shape")?;
+        if sh.name=="Array" && sh.field_names.is_empty() {
+            let mut keys:Vec<_>=h.fields.iter().enumerate()
+                .filter(|(i,v)|!matches!(v,Value::TdzSentinel)||self.heap.indexed_accessor(o,*i).is_some())
+                .map(|(i,_)|(i.to_string(),self.heap.indexed_accessor(o,i).is_some())).collect();
+            keys.push(("length".into(),false));
+            if let Some(entries)=self.heap.array_named(o){keys.extend(entries.iter().map(|(k,d)|(k.clone(),d.accessor())));}
+            return Ok(keys);
+        }
+        let closure=sh.flags==crate::vm::helpers::FLAG_CLOSURE;
+        // A dense index object's own properties are exactly the canonical
+        // indices 0..k, all default data properties: no accessors, no
+        // per-key attributes.
+        if let Some(k)=index_shape_count(sh){
+            return Ok((0..k).map(|i|(i.to_string(),false)).collect());
+        }
+        let boxed=matches!(sh.name.as_str(),"StringObj"|"NumberObj"|"BooleanObj"|"SymbolObj");
+        if (sh.flags!=0 && !closure) || h.fields.len()!=sh.field_names.len()
+            || !(closure || boxed || Self::integrity_native_brand(&sh.name) || sh.name=="Object" || sh.name=="Arguments" || sh.name.starts_with("shape+") || sh.name.starts_with("shape-") || sh.name=="PropertyDescriptor" || sh.name=="RawJSON")
+            || self.builtin_protos.values().any(|r|*r==o) {
+            return Err("TypeError: integrity operation requires exotic object dispatch".into());
+        }
+        let mut keys:Vec<(String,bool)>=Vec::new();
+        // `pos` maps each distinct key to its index in `keys`, so merging a
+        // getter/setter pair is O(1) instead of an O(fields) `keys` rescan
+        // that made freeze/seal/isFrozen key enumeration O(N^2). It records
+        // the first insertion of a key — exactly matching the original
+        // `iter().find` (first match) — and the accessor flag is OR-merged
+        // into that same entry.
+        let mut pos:crate::vm::fast_hash::FxHashMap<String,usize>=crate::vm::fast_hash::FxHashMap::default();
+        for slot in &sh.field_names {
+            if closure && matches!(slot.as_str(),"fid"|"env"){continue;}
+            let (key,accessor)=if let Some(k)=slot.strip_prefix("«get»").or_else(||slot.strip_prefix("«set»")) {
+                (k,true)
+            } else if let Some(k)=slot.strip_prefix("«m»") {(k,false)}
+            else if slot.starts_with('«') || crate::vm::helpers::is_private_key(slot) {continue;}
+            else {(slot.as_str(),false)};
+            if let Some(&i)=pos.get(key) {keys[i].1|=accessor;}
+            else {pos.insert(key.into(),keys.len());keys.push((key.into(),accessor));}
+        }
+        Ok(keys)
+    }
+
+    pub(crate) fn vm_object_integrity(&mut self,obj:Value,op:&str)->Result<Value,String>{
+        use crate::runtime::object::{is_extensible,prevent_extensions};
+        if matches!(&obj,Value::BuiltinMethod{method,..} if method=="ThrowTypeError"){
+            return Ok(match op{"isExtensible"=>Value::Bool(false),"isFrozen"|"isSealed"=>Value::Bool(true),_=>obj});
+        }
+        let o=match &obj {
+            Value::Object(o) if crate::vm::helpers::bigint_digits(&self.heap,&obj).is_none()=>*o,
+            Value::BuiltinMethod{..}|Value::Closure{..}=>return match op {
+                "isExtensible"=>Ok(Value::Bool(true)),
+                "isSealed"|"isFrozen"=>Ok(Value::Bool(false)),
+                _=>Err("TypeError: intrinsic integrity dispatch pending".into()),
+            },
+            _=>return Ok(match op {
+                "isExtensible"=>Value::Bool(false),
+                "isSealed"|"isFrozen"=>Value::Bool(true),
+                _=>obj,
+            }),
+        };
+        if self.is_module_namespace(o){
+            let names=self.own_string_names(o,false)?;
+            if matches!(op,"isSealed"|"isFrozen"|"seal"|"freeze"){
+                for name in &names{self.module_namespace_value(o,&PropKey::Name(name.clone()))?;}
+            }
+            return match op{
+                "isExtensible"=>Ok(Value::Bool(false)),"isSealed"=>Ok(Value::Bool(true)),
+                "isFrozen"=>Ok(Value::Bool(names.is_empty())),
+                "freeze" if !names.is_empty()=>Err("TypeError: cannot freeze module namespace".into()),
+                _=>Ok(obj)
+            };
+        }
+        let extensible=is_extensible(heap_get(&self.heap,o)?);
+        // Queries on still-extensible objects do not need own-key enumeration.
+        // Mutating exotic objects remains explicitly unsupported.
+        if op=="isExtensible" {return Ok(Value::Bool(extensible));}
+        if extensible && matches!(op,"isSealed"|"isFrozen") {return Ok(Value::Bool(false));}
+        // The currently supported TypedArrays have fixed inline lengths.
+        // PreventExtensions does not enumerate or rewrite element slots.
+        // Do not use ordinary seal/freeze for integer-indexed elements.
+        if crate::vm::helpers::shape_name_of(&self.heap,o).is_some_and(|s|crate::vm::helpers::is_typed_array_name(&s)){
+            if op=="preventExtensions"{
+                prevent_extensions(heap_get_mut(&mut self.heap,o)?);
+                return Ok(obj);
+            }
+            if self.ta_length(o)==0{
+                let keys:Vec<_>=self.heap.array_named(o).unwrap_or_default().to_vec();
+                if matches!(op,"isSealed"|"isFrozen"){
+                    let frozen=op=="isFrozen";
+                    return Ok(Value::Bool(!extensible && keys.iter().all(|(_,d)|d.configurable==Some(false)&&(!frozen||d.accessor()||d.writable==Some(false)))));
+                }
+                if matches!(op,"seal"|"freeze"){
+                    prevent_extensions(heap_get_mut(&mut self.heap,o)?);
+                    for (key,mut d) in keys{
+                        d.configurable=Some(false);
+                        if op=="freeze"&&!d.accessor(){d.writable=Some(false);}
+                        self.heap.set_array_named_property(o,key,d);
+                    }
+                    return Ok(obj);
+                }
+            }
+        }
+        // Promise [[PromiseState]] and [[PromiseResult]] are internal slots,
+        // not ordinary ECMAScript own properties.  An untouched Promise has
+        // no own keys: sealing/freezing it must preserve both mutable slots
+        // (settlement is still observable after Object.freeze(p)).  This
+        // optimized path is valid only for the exact original shape; promises
+        // with user-added properties use ordinary descriptor semantics.
+        if self.promise_shape_id == Some(heap_get(&self.heap,o)?.shape_id) {
+            return match op {
+                "isSealed" | "isFrozen" => Ok(Value::Bool(!extensible)),
+                "preventExtensions" | "seal" | "freeze" => {
+                    prevent_extensions(heap_get_mut(&mut self.heap,o)?);
+                    Ok(obj)
+                }
+                _ => Err("unknown Promise integrity operation".into()),
+            };
+        }
+        let keys=self.ordinary_integrity_keys(o)?;
+        // A dense index object's keys are implied by position: materialise the
+        // list first so the per-key attribute records written below name real
+        // fields (and every later read observes them through the ordinary
+        // path).
+        if self.heap.get_shape(heap_get(&self.heap,o)?.shape_id)
+            .and_then(|s|index_shape_count(s)).is_some(){
+            self.materialize_index_object(o,None)?;
+        }
+        match op {
+            "isSealed"|"isFrozen"=>{
+                let frozen=op=="isFrozen";
+                Ok(Value::Bool(!extensible && keys.iter().all(|(k,accessor)|{
+                    if let Some(d)=self.heap.array_named_property(o,k){
+                        return d.configurable==Some(false) && (!frozen || d.accessor() || d.writable==Some(false));
+                    }
+                    let default=if k=="length" && crate::vm::helpers::is_array(&self.heap,o){(true,false,false)}else{(true,true,true)};
+                    let (w,_,c)=self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, &k)).copied().unwrap_or(default);
+                    !c && (!frozen || *accessor || !w)
+                })))
+            }
+            "preventExtensions"|"seal"|"freeze"=>{
+                prevent_extensions(heap_get_mut(&mut self.heap,o)?);
+                let array=crate::vm::helpers::is_array(&self.heap,o);
+                if array {crate::runtime::object::mark_indexed_descriptors(heap_get_mut(&mut self.heap,o)?);}
+                if op!="preventExtensions" {
+                    for (k,accessor) in keys {
+                        if let Some(mut d)=self.heap.array_named_property(o,&k).cloned(){
+                            d.configurable=Some(false);
+                            if op=="freeze" && !d.accessor(){d.writable=Some(false);}
+                            self.heap.set_array_named_property(o,k,d);
+                            continue;
+                        }
+                        if op=="freeze" && !accessor {
+                            if let Some(value)=self.heap.mapped_argument_value(o,&k) {
+                                let h=heap_get(&self.heap,o)?;
+                                let slot=self.heap.get_shape(h.shape_id).and_then(|sh|sh.field_names.iter().position(|n|n==&k));
+                                if let Some(i)=slot {heap_get_mut(&mut self.heap,o)?.fields[i]=value;}
+                                self.heap.unmap_argument(o,&k);
+                            }
+                        }
+                        let default=if array && k=="length"{(true,false,false)}else{(true,true,true)};
+                        let attrs=self.property_attrs.entry((o.0,k)).or_insert(default);
+                        attrs.2=false;
+                        if op=="freeze" && !accessor {attrs.0=false;}
+                    }
+                }
+                Ok(obj)
+            }
+            _=>Err("unknown integrity operation".into()),
+        }
+    }
+
+    /// Callback-free descriptor acquisition and ordinary named property
+    /// definition. The caller owns callback continuations; None means the
+    /// existing VM dispatch must handle an exotic target or callback.
+    pub(crate) fn vm_try_ordinary_define_property(&mut self, obj: &Value, prop: &Value, desc: &Value) -> Result<Option<Value>, String> {
+        match self.vm_try_define_boolean(obj,prop,desc)?{
+            Some(true)=>Ok(Some(obj.clone())),
+            Some(false)=>Err("TypeError: Cannot redefine property".into()),
+            None=>Ok(None),
+        }
+    }
+
+    pub(crate) fn vm_try_define_boolean(&mut self,obj:&Value,prop:&Value,desc:&Value)->Result<Option<bool>,String>{
+        use crate::runtime::object::PropertyDesc;
+        use crate::vm::ops_classes::PropOutcome;
+        let Value::Object(o) = obj else { return Ok(None); };
+        let Value::Object(dobj) = desc else { return Err("TypeError: property descriptor must be an object".into()); };
+        if crate::vm::helpers::bigint_digits(&self.heap, desc).is_some() {
+            return Err("TypeError: property descriptor must be an object".into());
+        }
+        let key = crate::vm::helpers::prop_key_name(&prop_key(prop)?);
+        // A dense index object's keys are implied by position: materialise the
+        // list first so the ordinary merge path below finds the existing field
+        // and inherits its descriptor (ES ValidateAndApplyPropertyDescriptor),
+        // instead of treating the key as absent and resetting it to defaults.
+        if self.heap.get_shape(heap_get(&self.heap,*o)?.shape_id)
+            .and_then(|s|index_shape_count(s)).is_some(){
+            self.materialize_index_object(*o,None)?;
+        }
+        let h = heap_get(&self.heap,*o)?;
+        let sh = self.heap.get_shape(h.shape_id).ok_or("missing target shape")?;
+        // A class object carries FLAG_CLASS and stores its own `name`/`length`
+        // as plain fields (the lowerer's `«nw»` define records the attrs under
+        // the plain name). `Object.defineProperty(C,"name",{value:"ZZ"})` must
+        // therefore take the ordinary merge path — missing descriptor fields
+        // inherit from the CURRENT descriptor (ES ValidateAndApply…) — instead
+        // of the generic continuation, which reset them to defaults.
+        let class_metadata = sh.flags & crate::vm::helpers::FLAG_CLASS != 0
+            && !key.starts_with('«') && !key.starts_with('#');
+        // Do not interpret dense elements, internal slots or virtual
+        // intrinsic properties as ordinary shape fields.
+        let dense=sh.name=="Array" && sh.field_names.is_empty() && !key.starts_with('«') && !crate::vm::helpers::is_private_key(&key);
+        if !dense && !crate::vm::helpers::is_typed_array_name(&sh.name) && ((sh.flags != 0 && !class_metadata) || h.fields.len()!=sh.field_names.len()
+            || !(sh.name=="Object" || sh.name=="Class" || sh.name=="Arguments" || Self::integrity_native_brand(&sh.name) || typed_array_prototype_shape(&sh.name) || matches!(sh.name.as_str(),"StringObj"|"NumberObj"|"BooleanObj"|"SymbolObj") || sh.name.starts_with("shape+") || sh.name.starts_with("shape-"))
+            || key.starts_with('«') || key.starts_with('#')) {
+            return Ok(None);
+        }
+        if self.builtin_protos.values().any(|p|p==o) && builtin_method_for(&sh.name,&key,&obj).is_some() {
+            return Ok(None);
+        }
+        let dh=heap_get(&self.heap,*dobj)?;
+        let ds=self.heap.get_shape(dh.shape_id).ok_or("missing descriptor shape")?;
+        if ds.flags!=0 || !(ds.name=="Object" || ds.name.starts_with("shape+") || ds.name.starts_with("shape-")) {
+            return Ok(None);
+        }
+        let mut d=PropertyDesc::default();
+        for k in ["enumerable","configurable","value","writable","get","set"] {
+            let kv=Value::String(k.into());
+            match self.vm_has_prop_until_proxy(desc.clone(),&kv)?{
+                Ok(false)=>continue,
+                Ok(true)=>{},
+                Err(_)=>return Ok(None),
+            }
+            let v=match self.vm_get_until_proxy(desc.clone(),&kv,desc.clone())?{
+                Ok(PropOutcome::Value(v))=>v,
+                Ok(PropOutcome::Getter(..))|Err(_)=>return Ok(None),
+            };
+            match k {
+                "enumerable"=>d.enumerable=Some(crate::vm::helpers::to_boolean_heap(&self.heap,&v)),
+                "configurable"=>d.configurable=Some(crate::vm::helpers::to_boolean_heap(&self.heap,&v)),
+                "value"=>d.value=Some(v),
+                "writable"=>d.writable=Some(crate::vm::helpers::to_boolean_heap(&self.heap,&v)),
+                "get"|"set"=>{
+                    let callable=matches!(&v,Value::Closure{..}) ||
+                        matches!(&v,Value::Object(r) if crate::vm::helpers::is_closure(&self.heap,*r));
+                    if !callable && !matches!(v,Value::Undefined) {
+                        // The current continuation only supports VM closures;
+                        // defer callable builtin/bound/class cases to dispatch.
+                        if matches!(&v,Value::BuiltinMethod{method,..} if builtin_fn_name(method).is_some())
+                            || matches!(&v,Value::Object(r) if crate::vm::helpers::is_class(&self.heap,*r) || crate::vm::helpers::has_bound_function_fields(&self.heap,*r)) { return Ok(None); }
+                        return Err(format!("TypeError: descriptor {k} is not callable"));
+                    }
+                    if k=="get" {d.get=Some(v);} else {d.set=Some(v);}
+                }
+                _=>unreachable!(),
+            }
+        }
+        if d.accessor() && d.data() {return Err("TypeError: invalid property descriptor".into());}
+        self.vm_apply_normalized_descriptor(*o,&key,&d)
+    }
+
+    /// Callback-free [[DefineOwnProperty]], shared by Object and Reflect.
+    pub(crate) fn vm_apply_normalized_descriptor(&mut self,o:ObjectRef,key:&str,d:&crate::runtime::object::PropertyDesc)->Result<Option<bool>,String>{
+        use crate::runtime::object::{PropertyDesc,property_compatible,property_merge};
+        if self.is_module_namespace(o){
+            let Some(value)=self.module_namespace_value(o,&PropKey::Name(key.into()))? else{return Ok(Some(false));};
+            let tag=key.starts_with("@@symbol:");
+            let old=PropertyDesc{value:Some(value),writable:Some(!tag),enumerable:Some(!tag),configurable:Some(false),..Default::default()};
+            let same=|a:&Value,b:&Value|crate::vm::helpers::same_value_heap(&self.heap,a,b);
+            return Ok(Some(property_compatible(false,d,Some(&old),same)&&
+                (tag||(!d.accessor()&&d.writable!=Some(false)&&d.value.as_ref().is_none_or(|v|same(v,old.value.as_ref().unwrap()))))));
+        }
+        // A descriptor write is not a plain index store: materialise the
+        // implied key list first so the descriptor applies to a real field,
+        // exactly as the incremental path would have built it.
+        if self.heap.get_shape(heap_get(&self.heap,o)?.shape_id)
+            .and_then(|s|index_shape_count(s)).is_some(){
+            self.materialize_index_object(o,None)?;
+        }
+        let obj=Value::Object(o);
+        let o=&o;
+        let key=key.to_string();
+        if let Some(old)=self.string_exotic_own(*o,&PropKey::Name(key.clone())){
+            return Ok(Some(property_compatible(false,d,Some(&old),|a,b|crate::vm::helpers::same_value_heap(&self.heap,a,b))));
+        }
+        let h=heap_get(&self.heap,*o)?;
+        let sh=self.heap.get_shape(h.shape_id).ok_or("missing target shape")?;
+        let dense=sh.name=="Array" && sh.field_names.is_empty() && !key.starts_with('«') && !crate::vm::helpers::is_private_key(&key);
+        if dense {return Ok(Some(self.apply_dense_array_descriptor(*o,&key,d)?));}
+        if crate::vm::helpers::is_typed_array_name(&sh.name){
+            let sn=sh.name.clone();
+            if let Some(n)=crate::runtime::property_key::canonical_numeric_index(&key){
+                let Some(i)=crate::runtime::property_key::valid_integer_index(n,self.ta_length(*o)) else{return Ok(Some(false));};
+                if d.accessor()||d.configurable==Some(false)||d.enumerable==Some(false)||d.writable==Some(false){return Ok(Some(false));}
+                if let Some(v)=&d.value{self.ta_set_elem(&sn,*o,i,v.clone())?;}
+                return Ok(Some(true));
+            }
+            return Ok(Some(self.apply_array_named_descriptor(*o,&key,d)?));
+        }
+        let closure_metadata=sh.flags==crate::vm::helpers::FLAG_CLOSURE && !matches!(key.as_str(),"fid"|"env");
+        // Class objects (FLAG_CLASS) own plain `name`/`length` fields; their
+        // partial descriptors must merge with the current descriptor here
+        // rather than fall through to the defaulting continuation.
+        let class_metadata=sh.flags & crate::vm::helpers::FLAG_CLASS != 0
+            && !key.starts_with('«') && !key.starts_with('#');
+        if (sh.flags!=0 && !closure_metadata && !class_metadata) || h.fields.len()!=sh.field_names.len() ||
+            !(closure_metadata||class_metadata||sh.name=="FunctionPrototype"||sh.name=="Object"||sh.name=="Class"||Self::integrity_native_brand(&sh.name)||matches!(sh.name.as_str(),"Arguments"|"Generator"|"AsyncGenerator"|"Promise"|"AsyncGeneratorPrototype"|"AsyncGeneratorFunctionPrototype"|"AsyncIteratorPrototype"|"BigIntPrototype"|"SymbolPrototype"|"PromisePrototype"|"ArrayIteratorPrototype"|"StringIteratorPrototype"|"TAIteratorPrototype"|"GeneratorPrototype"|"GeneratorFunctionPrototype"|"AsyncFunctionPrototype")||typed_array_prototype_shape(&sh.name)||matches!(sh.name.as_str(),"StringObj"|"NumberObj"|"BooleanObj"|"SymbolObj")||sh.name.starts_with("shape+")||sh.name.starts_with("shape-")||sh.name=="PropertyDescriptor")
+            || key.starts_with('«') || key.starts_with('#') {return Ok(None);}
+        if sh.name!="FunctionPrototype" && self.builtin_protos.values().any(|p|p==o) && builtin_method_for(&sh.name,&key,&obj).is_some(){return Ok(None);}
+
+
+        let h=heap_get(&self.heap,*o)?;
+        let sh=self.heap.get_shape(h.shape_id).ok_or("missing target shape")?;
+        let getter=format!("«get»{key}");
+        let setter=format!("«set»{key}");
+        let method=format!("«m»{key}");
+        let pos=|k:&str|sh.field_names.iter().position(|n|n==k);
+        let (di,gi,si)=(pos(&key).or_else(||pos(&method)),pos(&getter),pos(&setter));
+        let (w,e,c)=self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, &key)).copied().unwrap_or((true,true,true));
+        let old=if gi.is_some()||si.is_some(){
+            Some(PropertyDesc{enumerable:Some(e),configurable:Some(c),
+                get:Some(gi.map(|i|h.fields[i].clone()).unwrap_or(Value::Undefined)),
+                set:Some(si.map(|i|h.fields[i].clone()).unwrap_or(Value::Undefined)),..Default::default()})
+        }else{di.map(|i|PropertyDesc{enumerable:Some(e),configurable:Some(c),writable:Some(w),value:Some(if sh.name=="Arguments" { self.heap.mapped_argument_value(*o,&key).unwrap_or_else(||h.fields[i].clone()) } else {h.fields[i].clone()}),..Default::default()})};
+        if !property_compatible(crate::runtime::object::is_extensible(h),&d,old.as_ref(),|a,b|crate::vm::helpers::same_value_heap(&self.heap,a,b)) {
+            return Ok(Some(false));
+        }
+        let next=property_merge(&d,old);
+        let attrs=(next.writable.unwrap_or(false),next.enumerable.unwrap_or(false),next.configurable.unwrap_or(false));
+        // For unchanged data layouts do not clone the entire object.
+        if !next.accessor() && gi.is_none() && si.is_none() {
+            if let Some(i)=di {
+                heap_get_mut(&mut self.heap,*o)?.fields[i]=next.value.unwrap_or(Value::Undefined);
+                if self.heap.arguments_map(*o).is_some() {
+                    if let Some(v)=&d.value { self.heap.set_mapped_argument_value(*o,&key,v); }
+                    if d.writable==Some(false) { self.heap.unmap_argument(*o,&key); }
+                }
+                self.property_attrs.insert((o.0,key),attrs);
+                return Ok(Some(true));
+            }
+        }
+        // Preserve the creation position across descriptor-kind changes.
+        let mut shape=sh.clone();
+        let mut fields=h.fields.clone();
+        if shape.field_types.len()!=shape.field_names.len() {
+            shape.field_types=vec![crate::vm::helpers::dynamic_field_type();shape.field_names.len()];
+        }
+        let mut indices:Vec<_>=[pos(&key),pos(&method),gi,si].into_iter().flatten().collect();
+        indices.sort_unstable();indices.dedup();
+        let insert=indices.first().copied().unwrap_or(fields.len());
+        for i in indices.into_iter().rev() {shape.field_names.remove(i);shape.field_types.remove(i);fields.remove(i);}
+        let slots=if next.accessor() {
+            vec![(getter,next.get.unwrap_or(Value::Undefined)),(setter,next.set.unwrap_or(Value::Undefined))]
+        } else {vec![(key.clone(),next.value.unwrap_or(Value::Undefined))]};
+        for (offset,(name,val)) in slots.into_iter().enumerate() {
+            let i=insert+offset;shape.field_names.insert(i,name);shape.field_types.insert(i,crate::vm::helpers::dynamic_field_type());fields.insert(i,val);
+        }
+        let sid=self.heap.create_shape(shape.name,shape.field_names,shape.field_types,shape.flags,shape.elem_kind);
+        let h=heap_get_mut(&mut self.heap,*o)?;
+        h.shape_id=sid;h.fields=fields;
+        if self.heap.arguments_map(*o).is_some() {
+            if let Some(v)=&d.value { self.heap.set_mapped_argument_value(*o,&key,v); }
+            if d.accessor() || d.writable==Some(false) { self.heap.unmap_argument(*o,&key); }
+        }
+        self.property_attrs.insert((o.0,key),attrs);
+        Ok(Some(true))
+    }
+
+    /// `Object.defineProperty(obj, prop, desc)` — defines or modifies an own
+    /// property. Guard recipe: GuardNotNull → GuardShape → GuardWritable → StoreDescriptor.
+    pub fn vm_object_define_property(
+        &mut self,
+        obj: Value,
+        prop: Value,
+        desc: Value,
+    ) -> Result<Value, String> {
+        let key = prop_key(&prop)?;
+        if let Some(o)=self.native_static_storage(&obj,&key)?{
+            // DefineOwnProperty on a native constructor's visible own
+            // properties changes the shared canonical heap descriptor.
+            // Return the *original* function, never the sidecar storage.
+            self.vm_object_define_property(Value::Object(o),prop,desc)?;
+            return Ok(obj);
+        }
+        match &obj {
+            Value::Object(o) => {
+                let o = *o;
+                let desc_obj = match &desc {
+                    Value::Object(d) => *d,
+                    _ => return Err("TypeError: Property descriptor must be an object".into()),
+                };
+                // Extract descriptor fields
+                let (value, writable, enumerable, configurable) = {
+                    let h = heap_get(&self.heap, desc_obj)?;
+                    let shape_id = h.shape_id;
+                    let shape = self.heap.get_shape(shape_id).ok_or("descriptor shape not found")?;
+                    let get_field = |name: &str| -> Result<Value, String> {
+                        shape
+                            .field_names
+                            .iter()
+                            .position(|f| f == name)
+                            .map(|idx| h.fields[idx].clone())
+                            .ok_or_else(|| format!("descriptor missing field: {name}"))
+                    };
+                    (
+                        get_field("value")?,
+                        get_field("writable").and_then(|v| match v {
+                            Value::Bool(b) => Ok(b),
+                            _ => Ok(true),
+                        })?,
+                        get_field("enumerable").and_then(|v| match v {
+                            Value::Bool(b) => Ok(b),
+                            _ => Ok(true),
+                        })?,
+                        get_field("configurable").and_then(|v| match v {
+                            Value::Bool(b) => Ok(b),
+                            _ => Ok(true),
+                        })?,
+                    )
+                };
+                // For now, we only support data properties with writable=true
+                if !writable {
+                    return Err("defineProperty: non-writable properties not supported in skeleton".into());
+                }
+                if !configurable {
+                    return Err("defineProperty: non-configurable properties not supported in skeleton".into());
+                }
+                // Write the property (shape transition if new)
+                if let PropKey::Name(n) = &key {
+                    let shape_id = heap_get(&self.heap, o)?.shape_id;
+                    // Borrowed, not cloned: only the slot index is read.
+                    let slot = self
+                        .heap
+                        .get_shape(shape_id)
+                        .and_then(|s| s.field_names.iter().position(|f| f == n));
+                    if let Some(idx) = slot {
+                        heap_get_mut(&mut self.heap, o)?.fields[idx] = value;
+                        return Ok(obj);
+                    }
+                    self.shape_transition_add(o, n, value)?;
+                }
+                Ok(obj)
+            }
+            Value::Null | Value::Undefined => Err(format!(
+                "TypeError: Object.defineProperty of {obj:?}"
+            )),
+            _ => Err("TypeError: Object.defineProperty called on non-object".into()),
+        }
+    }
+
+    /// Own string keys of `o`, in shape order, as a fresh Vec.
+    ///
+    /// A `«get»<n>`/`«set»<n>` accessor slot stands for the property `<n>`.
+    /// Internal «…» / symbol / private slots never appear. With
+    /// `enumerable_only`, non-enumerable data properties (methods, class
+    /// accessors, `Object.defineProperty` defaults) are skipped. Array
+    /// elements follow the named fields in index order, holes excluded.
+    /// Own string names of a Proxy's TARGET, answered only when the handler
+    /// provably carries no `ownKeys` trap.
+    ///
+    /// A Proxy owns no ordinary shape slots — its only fields are the internal
+    /// `«proxyTarget»/`«proxyHandler»` pair — so the generic scan in
+    /// `own_string_names` answers the empty list for one. ES
+    /// [[OwnPropertyKeys]] on a Proxy first runs `GetMethod(handler,
+    /// "ownKeys")`; when that trap is ABSENT the operation forwards to the
+    /// target, so the target's own names are the exact spec answer.
+    ///
+    /// `None` is returned for every non-Proxy object and for every Proxy whose
+    /// trap presence cannot be proven without running guest code (a trap is
+    /// present, an accessor shadows the name, the handler or the target is
+    /// itself a Proxy, or the chain is too deep). In every one of those cases
+    /// the caller keeps its previous answer unchanged, so no existing result
+    /// moves: only the provably-trap-free Proxy gains the target's names.
+    fn proxy_forwarded_own_names(
+        &self,
+        o: ObjectRef,
+        enumerable_only: bool,
+    ) -> Option<Vec<String>> {
+        let h = heap_get(&self.heap, o).ok()?;
+        if h.flags & crate::runtime::object::PROXY_INSTANCE == 0 {
+            return None;
+        }
+        let target = h.fields.first().cloned()?;
+        let handler = h.fields.get(1).cloned()?;
+        let Value::Object(t) = &target else { return None };
+        // A nested Proxy target needs its own trap, which this synchronous
+        // `&self` reader must not run.
+        if heap_get(&self.heap, *t)
+            .ok()?
+            .flags & crate::runtime::object::PROXY_INSTANCE
+            != 0
+        {
+            return None;
+        }
+        if self.handler_chain_may_have_trap(&handler, "ownKeys") {
+            return None;
+        }
+        self.own_string_names(*t, enumerable_only).ok()
+    }
+
+    /// May `name` resolve to a property anywhere on `handler`'s prototype
+    /// chain? A pure shape walk that never runs guest code: an own data field,
+    /// an own `«get»`/`«set»` accessor slot, a named sidecar entry, or a Proxy
+    /// anywhere on the chain all answer `true`, because each can make
+    /// `GetMethod(handler, name)` return a callable this `&self` reader is not
+    /// allowed to invoke. A chain that ends in `null` with no such slot answers
+    /// `false`.
+    fn handler_chain_may_have_trap(&self, handler: &Value, name: &str) -> bool {
+        let get = format!("«get»{name}");
+        let set = format!("«set»{name}");
+        let mut cur = match handler {
+            Value::Object(o) => Some(*o),
+            // A non-object handler cannot own the trap, but `GetMethod` on it
+            // is not this function's question: stay conservative.
+            _ => return true,
+        };
+        for _ in 0..256 {
+            let Some(o) = cur else { return false };
+            let Ok(h) = heap_get(&self.heap, o) else { return true };
+            if h.flags & crate::runtime::object::PROXY_INSTANCE != 0 {
+                return true;
+            }
+            if let Some(shape) = self.heap.get_shape(h.shape_id) {
+                if shape
+                    .field_names
+                    .iter()
+                    .any(|f| f == name || f == &get || f == &set)
+                {
+                    return true;
+                }
+            }
+            if self
+                .heap
+                .array_named(o)
+                .is_some_and(|entries| entries.iter().any(|(k, _)| k == name))
+            {
+                return true;
+            }
+            cur = proto_of(h);
+        }
+        true
+    }
+
+    pub(crate) fn own_string_names(
+        &self,
+        o: ObjectRef,
+        enumerable_only: bool,
+    ) -> Result<Vec<String>, String> {
+        // A Proxy's own names come from its target when the handler has no
+        // `ownKeys` trap (see `proxy_forwarded_own_names`). This is what makes
+        // `{...proxy}` and `JSON.stringify(proxy)` observe the target's keys
+        // exactly as node does; the value reads that follow already dispatch
+        // the `get` trap through the resumable [[Get]] path.
+        if let Some(names) = self.proxy_forwarded_own_names(o, enumerable_only) {
+            return Ok(names);
+        }
+        let shape_id = heap_get(&self.heap, o)?.shape_id;
+        let shape = self
+            .heap
+            .get_shape(shape_id)
+            .ok_or_else(|| format!("shape {shape_id} not found"))?;
+        if shape.name=="ModuleNamespace"{
+            return Ok(shape.field_names.iter().take(shape.field_names.len().saturating_sub(1)).cloned().collect());
+        }
+        let nfields = heap_get(&self.heap, o)?.fields.len();
+        // A dense index object's own properties are exactly the canonical
+        // indices 0..k — all default-enumerable data properties — so the key
+        // list is generated, never stored.
+        if let Some(k)=index_shape_count(shape){
+            let mut out:Vec<String>=Vec::with_capacity(k);
+            for i in 0..k {
+                let name=i.to_string();
+                // A recorded attribute (freeze/seal/defineProperty) can make
+                // an index non-enumerable; the default is enumerable.
+                if enumerable_only && self.property_attrs
+                    .get(&crate::vm::fast_hash::attr_key(o.0, &name)).is_some_and(|a|!a.1){
+                    continue;
+                }
+                out.push(name);
+            }
+            crate::vm::ops_iter::order_own_keys(&mut out);
+            return Ok(out);
+        }
+        let is_closure = obj_flags(&self.heap, o)? & crate::vm::helpers::FLAG_CLOSURE != 0;
+        let mut out: Vec<String> = Vec::new();
+        // `seen` mirrors the exact set of names already in `out`, so the
+        // per-field de-duplication is O(1) instead of an O(fields) `out`
+        // rescan that made Object.keys / getOwnPropertyNames O(N^2). It is
+        // kept in lockstep with every `out.push`, so it answers identically
+        // to `out.contains` at each point (only names actually pushed are
+        // recorded, matching the original check exactly).
+        let mut seen: crate::vm::fast_hash::FxHashSet<String> = crate::vm::fast_hash::FxHashSet::default();
+        let typed=crate::vm::helpers::is_typed_array_name(&shape.name);
+        if typed{
+            for i in 0..self.ta_length(o) {
+                let s=i.to_string();
+                seen.insert(s.clone());
+                out.push(s);
+            }
+        }
+        if let Some(n)=self.string_exotic_primitive(o).and_then(crate::runtime::string::string_exotic_len){
+            for i in 0..n {
+                let s=i.to_string();
+                seen.insert(s.clone());
+                out.push(s);
+            }
+            if !enumerable_only{out.push("length".into());seen.insert("length".to_string());}
+        }
+        for (idx, n) in shape.field_names.iter().enumerate() {
+            if idx >= nfields {
+                break;
+            }
+            // Internal closure slots (the function id and the captured env)
+            // are not properties: node's getOwnPropertyNames(f) is
+            // ["length", "name", "prototype"].
+            if is_closure && (n == "fid" || n == "env") {
+                continue;
+            }
+            let name = match accessor_slot_key(n) {
+                Some(plain) => plain,
+                None => {
+                    if n.starts_with('«')
+                        || n.starts_with("@@symbol:")
+                        || n.starts_with("@@sym:")
+                        || n.starts_with('#')
+                    {
+                        continue;
+                    }
+                    n.clone()
+                }
+            };
+            if seen.contains(&name) {
+                continue;
+            }
+            let enumerable = self
+                .property_attrs
+                .get(&(o.0, name.clone()))
+                .map(|a| a.1)
+                .unwrap_or(true);
+            if enumerable || !enumerable_only {
+                seen.insert(name.clone());
+                out.push(name);
+            }
+        }
+        let flags = obj_flags(&self.heap, o)?;
+        if flags & crate::vm::helpers::FLAG_ARRAY != 0 {
+            let fields = heap_get(&self.heap, o)?.fields.clone();
+            for (i, f) in fields.iter().enumerate() {
+                if matches!(f, Value::TdzSentinel) && self.heap.indexed_accessor(o,i).is_none() {
+                    continue; // hole: not an own key
+                }
+                let k = i.to_string();
+                if enumerable_only && self.property_attrs.get(&crate::vm::fast_hash::attr_key(o.0, &k)).is_some_and(|a|!a.1) {continue;}
+                if !seen.contains(&k) {
+                    seen.insert(k.clone());
+                    out.push(k);
+                }
+            }
+        }
+        if flags & crate::vm::helpers::FLAG_ARRAY != 0 || typed {
+            if !typed && !enumerable_only && !seen.contains("length"){out.push("length".into());seen.insert("length".to_string());}
+            if let Some(entries)=self.heap.array_named(o){
+                for (k,d) in entries{
+                    if k.starts_with("@@symbol:")||k.starts_with("@@sym:"){continue;}
+                    if (!enumerable_only||d.enumerable==Some(true)) && !seen.contains(k){seen.insert(k.clone());out.push(k.clone());}
+                }
+            }
+        }
+        crate::vm::ops_iter::order_own_keys(&mut out);
+        Ok(out)
+    }
+
+    /// Own enumerable string keys of `o`, in shape order, as a fresh Vec.
+    ///
+    /// A `«get»<n>`/`«set»<n>` accessor slot stands for the property `<n>`
+    /// and is enumerated when `property_attrs` marks `<n>` enumerable (an
+    /// object-literal accessor is; a class accessor and an
+    /// `Object.defineProperty` accessor default are not). Internal «…» /
+    /// symbol / private slots never appear, and non-enumerable data
+    /// properties (methods) are skipped. Array elements follow the named
+    /// fields in index order, holes excluded.
+    pub(crate) fn own_enumerable_names(&self, o: ObjectRef) -> Result<Vec<String>, String> {
+        self.own_string_names(o, true)
+    }
+
+    /// `Object.keys(obj)` — returns an array of own enumerable property names.
+    /// Guard recipe: GuardNotNull → GuardShape → EnumerateOwnKeys.
+    // String exotic own indices are UTF-16 code-unit indices, not bytes
+    // or Unicode scalar indices. Enumerate without allocating a wrapper.
+    pub(crate) fn primitive_string_names(obj:&Value,enumerable_only:bool)->Option<Vec<String>>{
+        let len=match obj{
+            Value::String(s)=>s.len_units(),
+            Value::Utf16String(s)=>s.len(),
+            _=>return None,
+        };
+        let mut names:Vec<String>=(0..len).map(|i|i.to_string()).collect();
+        if !enumerable_only{names.push("length".into());}
+        Some(names)
+    }
+    pub fn vm_object_keys(&mut self, obj: Value) -> Result<Value, String> {
+        if let Value::BuiltinMethod{method,..}=&obj {
+            // Enumeration of native functions must use the same physical
+            // property owner as [[GetOwnProperty]], [[Set]], and [[Delete]].
+            // Only known descriptor-backed intrinsic families opt into this;
+            // unknown builtin methods retain their existing exotic path.
+            let sidecar_intrinsic=method=="ThrowTypeError" || method=="Promise" || method.starts_with("Promise.")
+                || method=="Symbol"
+                || matches!(method.as_str(),"PromiseInternal.capability"|"PromiseInternal.resolve"|"PromiseInternal.reject"|"PromiseInternal.combineElementFulfill"|"PromiseInternal.combineElementReject")
+                || method.starts_with("Atomics.")
+                || matches!(method.as_str(),"WeakRef"|"WeakRefProto.deref"|"FinalizationRegistry"|"FinalizationRegistryProto.register"|"FinalizationRegistryProto.unregister"|"DisposableStack"|"AsyncDisposableStack"|"SuppressedError")
+                || method.starts_with("DisposableStackProto.")
+                || method.starts_with("AsyncDisposableStackProto.");
+            if sidecar_intrinsic || crate::vm::intl_support::intl_function_metadata(method).is_some() {
+                if let Some(o)=self.native_static_storage(&obj,&PropKey::Name("length".into()))?{
+                    return self.vm_object_keys(Value::Object(o));
+                }
+            }
+        }
+        if let Some(names)=Self::primitive_string_names(&obj,true){
+            return self.vm_array_from_values(names.into_iter().map(|s| Value::String(s.into())).collect());
+        }
+
+        match &obj {
+            Value::Object(o) => {
+                let mut o = *o;
+                if self.is_module_namespace(o){o=self.defer_namespace_trigger(o,None)?;}
+                let mut names = self.own_enumerable_names(o)?;
+                if self.is_module_namespace(o){for name in &names{self.module_namespace_value(o,&PropKey::Name(name.clone()))?;}}
+                let classy = obj_flags(&self.heap, o)
+                    .map(|f| f & crate::vm::helpers::FLAG_CLASS != 0)
+                    .unwrap_or(false);
+                order_class_names(classy, &mut names);
+                // Create array with the names
+                let array_shape = self.array_shape();
+                let array_obj = self.heap.allocate(array_shape, names.len());
+                {
+                    let h = heap_get_mut(&mut self.heap, array_obj)?;
+                    for (i, name) in names.into_iter().enumerate() {
+                        h.fields[i] = Value::String(name.into());
+                    }
+                }
+                Ok(Value::Object(array_obj))
+            }
+            Value::Null | Value::Undefined => Err(format!("TypeError: Object.keys of {obj:?}")),
+            _ => {
+                let array_shape = self.array_shape();
+                Ok(Value::Object(self.heap.allocate(array_shape, 0))) // primitives: empty array
+            }
+        }
+    }
+
+    /// `Object.getPrototypeOf(obj)` — returns the prototype of the object.
+    /// Guard recipe: GuardNotNull → LoadPrototype.
+    /// `Object.getOwnPropertyNames(obj)` — own string-keyed property names
+    /// (enumerable and not), skipping internal «…» slots, symbol keys and
+    /// private «priv»… names; arrays also list their element indices.
+    pub(crate) fn vm_reflect_own_keys(&mut self,target:Value)->Result<Value,String>{
+        if let Value::BuiltinMethod{method,..}=&target {
+            // Enumeration of native functions must use the same physical
+            // property owner as [[GetOwnProperty]], [[Set]], and [[Delete]].
+            // Only known descriptor-backed intrinsic families opt into this;
+            // unknown builtin methods retain their existing exotic path.
+            let sidecar_intrinsic=method=="ThrowTypeError" || method=="Promise" || method.starts_with("Promise.")
+                || method=="Symbol"
+                || matches!(method.as_str(),"PromiseInternal.capability"|"PromiseInternal.resolve"|"PromiseInternal.reject"|"PromiseInternal.combineElementFulfill"|"PromiseInternal.combineElementReject")
+                || method.starts_with("Atomics.")
+                || matches!(method.as_str(),"WeakRef"|"WeakRefProto.deref"|"FinalizationRegistry"|"FinalizationRegistryProto.register"|"FinalizationRegistryProto.unregister"|"DisposableStack"|"AsyncDisposableStack"|"SuppressedError")
+                || method.starts_with("DisposableStackProto.")
+                || method.starts_with("AsyncDisposableStackProto.");
+            if sidecar_intrinsic || crate::vm::intl_support::intl_function_metadata(method).is_some() {
+                if let Some(o)=self.native_static_storage(&target,&PropKey::Name("length".into()))?{
+                    return self.vm_reflect_own_keys(Value::Object(o));
+                }
+            }
+        }
+        let mut keys=Vec::new();
+        if let Value::Object(mut o)=target{
+            if self.is_module_namespace(o){o=self.defer_namespace_trigger(o,None)?;}
+            keys.extend(self.own_string_names(o,false)?.into_iter().map(|s| Value::String(s.into())));
+            let h=heap_get(&self.heap,o)?;
+            let sh=self.heap.get_shape(h.shape_id).ok_or("missing ownKeys shape")?;
+            let mut symbols=Vec::new();
+            for n in sh.field_names.iter().map(|n|{
+                // Symbol-keyed accessor slots use the same internal get/set
+                // names as string accessors. Expose one symbol own key,
+                // rather than leaking/hiding the internal slot name.
+                n.strip_prefix("«get»").or_else(||n.strip_prefix("«set»"))
+                    .unwrap_or(n).to_string()
+            }).chain(self.heap.array_named(o).into_iter().flatten().map(|(k,_)|k.clone())){
+                if let Some(id)=n.strip_prefix("@@symbol:").or_else(||n.strip_prefix("@@sym:")).and_then(|s|s.parse().ok()){
+                    let sym=Value::Symbol(id);
+                    if !symbols.contains(&sym){symbols.push(sym);}
+                }
+            }
+            keys.extend(symbols);
+        }else if matches!(&target,Value::BuiltinMethod{method,..} if method=="Reflect"){
+            keys.extend(["apply","construct","defineProperty","deleteProperty","get","getOwnPropertyDescriptor","getPrototypeOf","has","isExtensible","ownKeys","preventExtensions","set","setPrototypeOf"].into_iter().map(|s|Value::String(s.into())));
+            keys.push(Value::Symbol(crate::runtime::symbol::well_known_symbol("toStringTag").unwrap()));
+        }else if let Value::BuiltinMethod{method,..}=&target{
+            if !method.starts_with("Reflect."){return Err("TypeError: Reflect.ownKeys exotic target requires dispatch".into());}
+            keys.extend(["length","name"].into_iter().filter(|k|!self.temporal_builtin_deleted.contains(&(method.clone(),(*k).into()))).map(|k|Value::String(k.into())));
+        }else{return Err("TypeError: Reflect.ownKeys exotic target requires dispatch".into());}
+        self.vm_array_from_values(keys)
+    }
+
+    pub fn vm_object_get_own_property_names(&mut self, obj: Value) -> Result<Value, String> {
+        if let Value::BuiltinMethod{method,..}=&obj {
+            // Enumeration of native functions must use the same physical
+            // property owner as [[GetOwnProperty]], [[Set]], and [[Delete]].
+            // Only known descriptor-backed intrinsic families opt into this;
+            // unknown builtin methods retain their existing exotic path.
+            let sidecar_intrinsic=method=="ThrowTypeError" || method=="Promise" || method.starts_with("Promise.")
+                || method=="Symbol"
+                || matches!(method.as_str(),"PromiseInternal.capability"|"PromiseInternal.resolve"|"PromiseInternal.reject"|"PromiseInternal.combineElementFulfill"|"PromiseInternal.combineElementReject")
+                || method.starts_with("Atomics.")
+                || matches!(method.as_str(),"WeakRef"|"WeakRefProto.deref"|"FinalizationRegistry"|"FinalizationRegistryProto.register"|"FinalizationRegistryProto.unregister"|"DisposableStack"|"AsyncDisposableStack"|"SuppressedError")
+                || method.starts_with("DisposableStackProto.")
+                || method.starts_with("AsyncDisposableStackProto.");
+            if sidecar_intrinsic || crate::vm::intl_support::intl_function_metadata(method).is_some() {
+                if let Some(o)=self.native_static_storage(&obj,&PropKey::Name("length".into()))?{
+                    return self.vm_object_get_own_property_names(Value::Object(o));
+                }
+            }
+        }
+        if let Some(names)=Self::primitive_string_names(&obj,false){
+            return self.vm_array_from_values(names.into_iter().map(|s| Value::String(s.into())).collect());
+        }
+
+        let mut names: Vec<String> = Vec::new();
+        match &obj {
+            Value::Object(o) => {
+                let mut o = *o;
+                if self.is_module_namespace(o){o=self.defer_namespace_trigger(o,None)?;}
+                // Accessor slots (`«get»x`/`«set»x`) stand for the property
+                // `x`, so a class or object-literal accessor IS an own
+                // property name (node: getOwnPropertyNames({get x(){}}) →
+                // ["x"]); every other internal «…» slot is skipped.
+                names = self.own_string_names(o, false)?;
+                let flags = obj_flags(&self.heap, o)?;
+                if flags & crate::vm::helpers::FLAG_ARRAY != 0 {
+                    if !names.contains(&"length".to_string()) {
+                        names.push("length".to_string());
+                    }
+                }
+            }
+            Value::Null | Value::Undefined => {
+                return Err(format!("TypeError: Object.getOwnPropertyNames of {obj:?}"))
+            }
+            _ => {} // primitives: empty list
+        }
+        if let Value::Object(o) = &obj {
+            let classy = obj_flags(&self.heap, *o).map(|f| f & crate::vm::helpers::FLAG_CLASS != 0).unwrap_or(false);
+            order_class_names(classy, &mut names);
+            let fnny = obj_flags(&self.heap, *o).map(|f| f & crate::vm::helpers::FLAG_CLOSURE != 0).unwrap_or(false);
+            order_fn_names(fnny, &mut names);
+        }
+        Ok(self.make_array_value(names.into_iter().map(|s| Value::String(s.into())).collect()))
+    }
+
+    /// `JSON.stringify(value)` (ES §24.5.2) for the values the VM produces:
+    /// arrays serialize element-wise (holes/undefined → null), objects skip
+    /// internal/symbol/private keys and undefined/function values, strings
+    /// are quoted, non-finite numbers become null.
+    pub fn vm_json_stringify(
+        &mut self,
+        v: &Value,
+        _replacer: Option<Value>,
+        _space: Option<Value>,
+        depth: usize,
+    ) -> Result<String, String> {
+        if depth > 32 {
+            return Err("TypeError: Converting circular structure to JSON".into());
+        }
+        Ok(match v {
+            Value::Undefined => return Ok("undefined".to_string()),
+            Value::Null => "null".to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Int(i) => i.to_string(),
+            Value::Float(f) => if f.is_finite(){crate::vm::helpers::js_number_to_string(*f)}else{"null".into()},
+            Value::Number(n) => {
+                if n.is_finite() {
+                    crate::vm::helpers::js_number_to_string(*n)
+                } else {
+                    "null".to_string()
+                }
+            }
+            Value::String(s) => crate::vm::helpers::json_quote(s),
+            Value::Utf16String(u)=>crate::runtime::string::json_quote_units(u),
+            Value::Symbol(_) => return Ok("undefined".to_string()),
+            Value::Closure { .. } | Value::BuiltinMethod { .. } => {
+                return Ok("undefined".to_string())
+            }
+            Value::TdzSentinel => "null".to_string(),
+            Value::Object(o) => {
+                let o = *o;
+                // Callable objects (closures, bound functions, class objects)
+                // have no JSON representation: SerializeJSONProperty returns
+                // undefined for them (ES §24.5.2), so `JSON.stringify(C)`,
+                // `JSON.stringify(function(){})` and `JSON.stringify([f])`
+                // (→ `[null]`) all agree with node. The unquoted sentinel
+                // "undefined" is unambiguous: a real string value is always
+                // emitted quoted by `json_quote`.
+                if crate::vm::helpers::is_closure(&self.heap, o)
+                    || crate::vm::helpers::is_class(&self.heap, o)
+                    || crate::vm::helpers::has_bound_function_fields(&self.heap, o)
+                {
+                    return Ok("undefined".to_string());
+                }
+                if crate::vm::helpers::is_array(&self.heap, o) {
+                    let fields = heap_get(&self.heap, o)?.fields.clone();
+                    let parts: Vec<String> = fields
+                        .iter()
+                        .map(|f| match f {
+                            Value::Undefined | Value::Null | Value::TdzSentinel => {
+                                "null".to_string()
+                            }
+                            other => self
+                                .vm_json_stringify(other, None, None, depth + 1)
+                                .unwrap_or_else(|_| "null".to_string()),
+                        })
+                        // A callable element serializes to undefined, which
+                        // an ARRAY renders as null (an object would skip it).
+                        .map(|s| if s == "undefined" { "null".to_string() } else { s })
+                        .collect();
+                    format!("[{}]", parts.join(","))
+                } else {
+                    // Own enumerable string keys (accessor slots included, so
+                    // a getter is invoked and its result serialized — node
+                    // does the same); undefined/function values are skipped.
+                    let names = self.own_enumerable_names(o)?;
+                    let mut parts = Vec::new();
+                    for n in names {
+                        let val = self.vm_get_prop(v.clone(), Value::String(n.clone().into()))?;
+                        if matches!(
+                            val,
+                            Value::Undefined
+                                | Value::Closure { .. }
+                                | Value::BuiltinMethod { .. }
+                                | Value::Symbol(_)
+                        ) {
+                            continue;
+                        }
+                        let vs = self.vm_json_stringify(&val, None, None, depth + 1)?;
+                        if vs != "undefined" {
+                            parts.push(format!("{}:{}", crate::vm::helpers::json_quote(&n), vs));
+                        }
+                    }
+                    format!("{{{}}}", parts.join(","))
+                }
+            }
+        })
+    }
+
+    pub fn vm_object_get_prototype_of(&mut self, obj: Value) -> Result<Value, String> {
+        let wrapper = match &obj {
+            Value::Int(_) | Value::Float(_) | Value::Number(_) => Some("Number"),
+            Value::Bool(_) => Some("Boolean"),
+            Value::String(_) | Value::Utf16String(_) => Some("String"),
+            Value::Symbol(_) => Some("Symbol"),
+            Value::Object(_) if crate::vm::helpers::bigint_digits(&self.heap, &obj).is_some() => Some("BigInt"),
+            _ => None,
+        };
+        if let Some(name) = wrapper {
+            return Ok(Value::Object(self.builtin_proto_for(name)));
+        }
+        if let Value::BuiltinMethod { method, .. } = &obj {
+            if let Some((home,base))=crate::vm::realms::split_realm_builtin(method){
+                if matches!(base,"Math"|"JSON"|"Reflect"|"Atomics"|"Temporal"|"Intl"){
+                    return Ok(Value::Object(self.vm_realm_prototype(home,"Object")?));
+                }
+                if crate::vm::helpers::is_error_ctor(base) && base!="Error" {
+                    return Ok(Value::BuiltinMethod{
+                        receiver:Box::new(Value::Null),
+                        method:crate::vm::realms::realm_builtin_name(home,"Error"),
+                    });
+                }
+                return Ok(Value::Object(self.vm_realm_prototype(home,"Function")?));
+            }
+            if matches!(method.as_str(), "Math" | "JSON" | "Reflect" | "Atomics" | "Temporal" | "Intl") {
+                return Ok(Value::Object(self.object_prototype()));
+            }
+            if matches!(method.as_str(), "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError" | "URIError" | "AggregateError" | "SuppressedError") {
+                return Ok(Value::BuiltinMethod { receiver: Box::new(Value::Null), method: "Error".into() });
+            }
+            if crate::vm::helpers::is_typed_array_name(method){
+                return Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"TypedArray".into()});
+            }
+            // %GeneratorFunction%, %AsyncFunction% and
+            // %AsyncGeneratorFunction% inherit the *Function constructor*
+            // (not %Function.prototype%), per their intrinsic constructor
+            // chains. Individual function *instances* inherit their own
+            // specialized FunctionPrototype object instead.
+            if matches!(method.as_str(),"GeneratorFunction"|"AsyncFunction"|"AsyncGeneratorFunction"){
+                return Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Function".into()});
+            }
+            if crate::runtime::temporal::function_metadata(method).is_some() || builtin_fn_name(method).is_some() {
+                return Ok(Value::Object(self.builtin_proto_for("Function")));
+            }
+        }
+        match &obj {
+            Value::Object(o) => {
+                // A class object's [[Prototype]] IS its superclass
+                // constructor (ES ClassDefinitionEvaluation sets `ctorParent`
+                // to the superclass), and a BUILTIN superclass is a callable
+                // Value that `proto_of` cannot encode — the heap link points
+                // at %Function.prototype% instead. Read the real superclass
+                // out of the «super» slot so this accessor agrees with the
+                // property walk, which delegates to the very same slot. An
+                // explicit `Object.setPrototypeOf(C, null)` still wins: the
+                // heap link is the only record of a null [[Prototype]].
+                let h = heap_get(&self.heap,*o)?;
+                if proto_of(h).is_none() { return Ok(Value::Null); }
+                if crate::vm::helpers::shape_name_of(&self.heap,*o).as_deref()==Some("Class") {
+                    if let Some(v@Value::BuiltinMethod{..}) = h.fields.get(2) { return Ok(v.clone()); }
+                }
+                Ok(proto_of(h).map(Value::Object).unwrap_or(Value::Null))
+            }
+            Value::Null | Value::Undefined => Err(format!("TypeError: Object.getPrototypeOf of {obj:?}")),
+            _ => Ok(Value::Null),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reference::interpreter::Value;
+    use crate::vm::interpreter::Interpreter;
+
+    fn make_interpreter() -> Interpreter {
+        Interpreter::new()
+    }
+
+    /// The stack-buffer marker probe must answer exactly what the two
+    /// `format!("«get»{n}")` / `format!("«set»{n}")` lookups it replaces
+    /// answered — for a present marker, an absent one, and a name whose
+    /// length would once have overflowed the fixed buffer.
+    #[test]
+    fn accessor_marker_probe_matches_the_allocating_form() {
+        let mut vm = make_interpreter();
+        let keys: Vec<String> = vec![
+            "«get»alpha".into(),
+            "«set»beta".into(),
+            "plain".into(),
+            "«m»gamma".into(),
+        ];
+        let shape = vm.heap.create_shape(
+            "Object".into(),
+            keys.clone(),
+            vec![crate::vm::helpers::dynamic_field_type(); keys.len()],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        let o = vm.heap.allocate(shape, keys.len());
+        for (i, k) in keys.iter().enumerate() {
+            vm.heap.get_mut(o).fields[i] = Value::String(k.clone().into());
+        }
+        let sh = vm.heap.get_shape(shape).unwrap();
+        for name in ["alpha", "beta", "gamma", "plain", "missing"] {
+            let expected = {
+                let get = format!("«get»{name}");
+                let set = format!("«set»{name}");
+                cached_own_field_slot(&vm.heap, sh, &get).is_some()
+                    || cached_own_field_slot(&vm.heap, sh, &set).is_some()
+            };
+            assert_eq!(
+                shape_has_accessor_marker(&vm.heap, sh, name),
+                expected,
+                "marker probe disagreed for {name}"
+            );
+        }
+        // A long name must not panic and must agree with the allocating form.
+        let long = "z".repeat(60);
+        let expected = {
+            let get = format!("«get»{long}");
+            cached_own_field_slot(&vm.heap, sh, &get).is_some()
+        };
+        assert_eq!(shape_has_accessor_marker(&vm.heap, sh, &long), expected);
+    }
+
+    /// `clone_value` must be observationally identical to `Value::clone`
+    /// for every variant, allocating ones included.
+    #[test]
+    fn clone_value_matches_value_clone() {
+        let samples: Vec<Value> = vec![
+            Value::Undefined,
+            Value::Null,
+            Value::Bool(true),
+            Value::Int(-7),
+            Value::Float(1.5),
+            Value::Number(2.5),
+            Value::String("hello".into()),
+            Value::Utf16String(vec![0xd83d, 0xde00]),
+            Value::Object(crate::reference::interpreter::ObjectRef(3)),
+            Value::Symbol(99),
+            Value::Closure { func: 1, env: 2 },
+            Value::BuiltinMethod {
+                receiver: Box::new(Value::Int(1)),
+                method: "ArrayProto.push".into(),
+            },
+            Value::TdzSentinel,
+        ];
+        for v in &samples {
+            assert_eq!(&clone_value(v), v);
+            // The source must be untouched (no double-owner aliasing).
+            assert_eq!(v, &samples[samples.iter().position(|x| x == v).unwrap()]);
+        }
+        // A String clone must be an independent allocation.
+        let orig = Value::String("mutate".into());
+        let copy = clone_value(&orig);
+        if let (Value::String(a), Value::String(b)) = (&orig, &copy) {
+            assert_eq!(a, b);
+        } else {
+            panic!("expected strings");
+        }
+    }
+
+    /// The ordinary-shape predicate must accept exactly "Object" and
+    /// "shape+*", and reject every exotic family by its first byte.
+    #[test]
+    fn ordinary_shape_name_predicate_is_exact() {
+        let mk = |name: &str| {
+            let mut vm = make_interpreter();
+            let shape = vm.heap.create_shape(
+                name.into(),
+                vec!["a".into()],
+                vec![crate::vm::helpers::dynamic_field_type(); 1],
+                0,
+                crate::ir::types::ElemKind::PackedObject,
+            );
+            let o = vm.heap.allocate(shape, 1);
+            vm.heap.get_mut(o).fields[0] = Value::Int(1);
+            (vm, o)
+        };
+        for ok in ["Object", "shape+a", "shape+a+b+c"] {
+            let (vm, o) = mk(ok);
+            let got = vm.try_fast_ordinary_own_load_name(o, "a");
+            assert_eq!(got, Some(Value::Int(1)), "{ok} must serve the direct lane");
+        }
+        for bad in [
+            "ArrayBuffer", "SharedArrayBuffer", "Uint8Array", "Float64Array",
+            "DataView", "Arguments", "Closure", "Class", "ModuleNamespace",
+            "Intl.Locale", "ObjectX", "shape", "shapes+", "object",
+        ] {
+            let (vm, o) = mk(bad);
+            assert_eq!(
+                vm.try_fast_ordinary_own_load_name(o, "a"),
+                None,
+                "{bad} must keep the generic path"
+            );
+        }
+    }
+
+    #[test]
+    fn test_object_keys() {
+        let mut vm = make_interpreter();
+        // Create an object with properties
+        let obj_shape = vm.heap.create_shape(
+            "TestObj".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            vec![crate::vm::helpers::dynamic_field_type(); 3],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        let obj = vm.heap.allocate(obj_shape, 3);
+        {
+            let h = vm.heap.get_mut(obj);
+            h.fields[0] = Value::Int(1);
+            h.fields[1] = Value::Int(2);
+            h.fields[2] = Value::Int(3);
+        }
+        let result = vm.vm_object_keys(Value::Object(obj)).unwrap();
+        match result {
+            Value::Object(arr) => {
+                let h = vm.heap.get(arr);
+                assert_eq!(h.fields.len(), 3);
+                assert_eq!(h.fields[0], Value::String("a".into()));
+                assert_eq!(h.fields[1], Value::String("b".into()));
+                assert_eq!(h.fields[2], Value::String("c".into()));
+            }
+            _ => panic!("Expected array"),
+        }
+    }
+
+    #[test]
+    fn test_object_get_own_property_descriptor() {
+        let mut vm = make_interpreter();
+        let obj_shape = vm.heap.create_shape(
+            "TestObj".into(),
+            vec!["x".into()],
+            vec![crate::vm::helpers::dynamic_field_type()],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        let obj = vm.heap.allocate(obj_shape, 1);
+        {
+            let h = vm.heap.get_mut(obj);
+            h.fields[0] = Value::Int(42);
+        }
+        let result = vm.vm_object_get_own_property_descriptor(Value::Object(obj), Value::String("x".into())).unwrap();
+        match result {
+            Value::Object(desc) => {
+                let h = vm.heap.get(desc);
+                assert_eq!(h.fields.len(), 4);
+                assert_eq!(h.fields[0], Value::Int(42)); // value
+                assert_eq!(h.fields[1], Value::Bool(true)); // writable
+                assert_eq!(h.fields[2], Value::Bool(true)); // enumerable
+                assert_eq!(h.fields[3], Value::Bool(true)); // configurable
+            }
+            _ => panic!("Expected descriptor object"),
+        }
+    }
+
+    #[test]
+    fn test_object_define_property() {
+        let mut vm = make_interpreter();
+        let obj_shape = vm.heap.create_shape(
+            "TestObj".into(),
+            vec![],
+            vec![],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        let obj = vm.heap.allocate(obj_shape, 0);
+        // Create descriptor
+        let desc_shape = vm.heap.create_shape(
+            "PropertyDescriptor".into(),
+            vec!["value".into(), "writable".into(), "enumerable".into(), "configurable".into()],
+            vec![crate::vm::helpers::dynamic_field_type(); 4],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        let desc = vm.heap.allocate(desc_shape, 4);
+        {
+            let h = vm.heap.get_mut(desc);
+            h.fields[0] = Value::Int(100);
+            h.fields[1] = Value::Bool(true);
+            h.fields[2] = Value::Bool(true);
+            h.fields[3] = Value::Bool(true);
+        }
+        let result = vm.vm_object_define_property(Value::Object(obj), Value::String("y".into()), Value::Object(desc)).unwrap();
+        match result {
+            Value::Object(o) => {
+                let h = vm.heap.get(o);
+                assert_eq!(h.fields.len(), 1);
+                assert_eq!(h.fields[0], Value::Int(100));
+            }
+            _ => panic!("Expected object"),
+        }
+    }
+
+    #[test]
+    fn test_object_get_prototype_of() {
+        let mut vm = make_interpreter();
+        let obj_shape = vm.heap.create_shape(
+            "TestObj".into(),
+            vec![],
+            vec![],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        let obj = vm.heap.allocate(obj_shape, 0);
+        let result = vm.vm_object_get_prototype_of(Value::Object(obj)).unwrap();
+        assert_eq!(result, Value::Null);
+    }
+
+    /// A lexical ENVIRONMENT RECORD (`«outer»`-first, NULL [[Prototype]] —
+    /// see `detach_env_proto`) must not answer a routed read of the five
+    /// `ObjectProto.*` names that `builtin_method_for` synthesizes for
+    /// `shape+*` objects. The record is an internal compiler structure that
+    /// inherits nothing, so the read has to miss and let the caller keep
+    /// walking the `«outer»` chain (a captured binding named `valueOf`, …).
+    #[test]
+    fn env_record_does_not_synthesize_object_proto_methods() {
+        let mut vm = make_interpreter();
+        // The record owns only its `«outer»` link, exactly like a
+        // lowerer-built captured-local environment.
+        let shape = vm.heap.create_shape(
+            "Object".into(),
+            vec!["«outer»".into()],
+            vec![crate::vm::helpers::dynamic_field_type()],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        let env = vm.heap.allocate(shape, 1);
+        vm.heap.get_mut(env).fields[0] = Value::Null;
+        // NULL [[Prototype]], as `detach_env_proto` installs.
+        crate::runtime::object::set_proto_link(vm.heap.get_mut(env), None);
+        assert!(vm.env_is_record(env, vm.heap.get_shape(
+            vm.heap.get(env).shape_id).unwrap()));
+
+        for name in [
+            "valueOf",
+            "hasOwnProperty",
+            "isPrototypeOf",
+            "propertyIsEnumerable",
+            "toLocaleString",
+        ] {
+            let got = vm
+                .vm_get_prop(Value::Object(env), Value::String(name.into()))
+                .unwrap();
+            assert_eq!(
+                got,
+                Value::Undefined,
+                "env record must not serve ObjectProto.{name}"
+            );
+        }
+        // `toString` was never synthesized for `shape+*`; unchanged.
+        assert_eq!(
+            vm.vm_get_prop(Value::Object(env), Value::String("toString".into()))
+                .unwrap(),
+            Value::Undefined
+        );
+    }
+
+    /// An ordinary `shape+*` object still inherits the real
+    /// `Object.prototype` methods: the widened escape is env-record-only.
+    #[test]
+    fn ordinary_shape_plus_object_still_inherits_object_proto_methods() {
+        let mut vm = make_interpreter();
+        let shape = vm.heap.create_shape(
+            "shape+plain".into(),
+            vec!["a".into()],
+            vec![crate::vm::helpers::dynamic_field_type()],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        let obj = vm.heap.allocate(shape, 1);
+        vm.heap.get_mut(obj).fields[0] = Value::Int(1);
+        for name in ["valueOf", "hasOwnProperty", "isPrototypeOf"] {
+            let got = vm
+                .vm_get_prop(Value::Object(obj), Value::String(name.into()))
+                .unwrap();
+            assert!(
+                matches!(&got, Value::BuiltinMethod { method, .. }
+                    if method == &format!("ObjectProto.{name}")),
+                "ordinary object must still inherit ObjectProto.{name}, got {got:?}"
+            );
+        }
+    }
+}

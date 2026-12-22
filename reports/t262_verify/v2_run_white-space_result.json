@@ -1,0 +1,27 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/white-space",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 67,
+ "skipped": 0,
+ "run": 67,
+ "passed": 65,
+ "failed": 2,
+ "overall_pct": 97.01,
+ "overall_incl_skips_pct": 97.01,
+ "positive": {
+  "run": 61,
+  "passed": 59,
+  "pct": 96.72
+ },
+ "negative": {
+  "run": 6,
+  "passed": 6,
+  "pct": 100.0
+ },
+ "time_s": 0.1,
+ "categories": {
+  "parse": 1,
+  "fallback": 1
+ }
+}

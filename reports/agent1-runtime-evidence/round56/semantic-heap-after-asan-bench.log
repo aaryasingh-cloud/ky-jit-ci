@@ -1,0 +1,1 @@
+ALLOCATION_WORKLOAD_PASS allocations=500000 checksum=250000 compact=4 ms=1394.863 current_objects=41253 physical_objects=41253 field_capacity_bytes=1320096 native_used_bytes=2640192 native_allocated_bytes=0 native_collections=2 physical_root_count=41253 record_bytes=40 value_bytes=32

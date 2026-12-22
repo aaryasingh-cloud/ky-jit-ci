@@ -1,0 +1,225 @@
+{
+  "old": {
+    "counts": {
+      "pass": 3650,
+      "fail": 349,
+      "unverified": 75
+    },
+    "binary_sha256": "50595fca7ab45a73d29dae3b2239afaf3f1f33cce355683717c5b7f1d919df3f",
+    "complete": true
+  },
+  "new": {
+    "counts": {
+      "pass": 3676,
+      "fail": 323,
+      "unverified": 75
+    },
+    "binary_sha256": "71b6a1f6457a0135e178051d7c097b383e0c110ec0726e21c46a98e2360f71dc",
+    "complete": true
+  },
+  "transitions": {
+    "pass -> pass": 3650,
+    "fail -> fail": 323,
+    "unverified -> unverified": 75,
+    "fail -> pass": 26
+  },
+  "groups": {
+    "Array/length": {
+      "pass -> pass": 48,
+      "fail -> fail": 10,
+      "unverified -> unverified": 2
+    },
+    "Object/defineProperty": {
+      "pass -> pass": 2102,
+      "fail -> fail": 148
+    },
+    "Object/freeze": {
+      "pass -> pass": 94,
+      "fail -> fail": 10
+    },
+    "Object/getOwnPropertyNames": {
+      "pass -> pass": 84,
+      "fail -> fail": 6
+    },
+    "Object/isExtensible": {
+      "pass -> pass": 72,
+      "fail -> fail": 4
+    },
+    "Object/isFrozen": {
+      "pass -> pass": 116,
+      "fail -> fail": 2
+    },
+    "Object/isSealed": {
+      "pass -> pass": 64,
+      "fail -> fail": 2
+    },
+    "Object/keys": {
+      "pass -> pass": 114,
+      "fail -> fail": 4
+    },
+    "Object/preventExtensions": {
+      "pass -> pass": 64,
+      "fail -> fail": 14
+    },
+    "Object/seal": {
+      "pass -> pass": 126,
+      "fail -> fail": 60
+    },
+    "Object/setPrototypeOf": {
+      "pass -> pass": 18,
+      "fail -> fail": 6
+    },
+    "Proxy": {
+      "unverified -> unverified": 73,
+      "pass -> pass": 450,
+      "fail -> fail": 57,
+      "fail -> pass": 26
+    },
+    "Reflect/apply": {
+      "pass -> pass": 18
+    },
+    "Reflect/construct": {
+      "pass -> pass": 20
+    },
+    "Reflect/defineProperty": {
+      "pass -> pass": 24
+    },
+    "Reflect/deleteProperty": {
+      "pass -> pass": 22
+    },
+    "Reflect/get": {
+      "pass -> pass": 22
+    },
+    "Reflect/getOwnPropertyDescriptor": {
+      "pass -> pass": 26
+    },
+    "Reflect/getPrototypeOf": {
+      "pass -> pass": 20
+    },
+    "Reflect/has": {
+      "pass -> pass": 20
+    },
+    "Reflect/isExtensible": {
+      "pass -> pass": 16
+    },
+    "Reflect/ownKeys": {
+      "pass -> pass": 26
+    },
+    "Reflect/preventExtensions": {
+      "pass -> pass": 20
+    },
+    "Reflect/set": {
+      "pass -> pass": 36
+    },
+    "Reflect/setPrototypeOf": {
+      "pass -> pass": 28
+    }
+  },
+  "losses": [],
+  "gains": [
+    [
+      "test/built-ins/Proxy/get/trap-is-missing-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/get/trap-is-missing-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/get/trap-is-null-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/get/trap-is-null-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/get/trap-is-undefined-receiver.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/get/trap-is-undefined-receiver.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/get/trap-is-undefined-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/get/trap-is-undefined-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/has/call-in-prototype-index.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/has/call-in-prototype-index.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/has/call-in-prototype.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/has/call-in-prototype.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/has/call-object-create.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/has/call-object-create.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/has/trap-is-null-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/has/trap-is-null-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/has/trap-is-undefined-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/has/trap-is-undefined-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/set/call-parameters-prototype-dunder-proto.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/set/call-parameters-prototype-dunder-proto.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/set/call-parameters-prototype-index.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/set/call-parameters-prototype-index.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/set/call-parameters-prototype.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/set/call-parameters-prototype.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/set/trap-is-null-receiver.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/set/trap-is-null-receiver.js",
+      "strict mode"
+    ]
+  ]
+}

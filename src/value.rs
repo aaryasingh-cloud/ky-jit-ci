@@ -1,0 +1,2013 @@
+//! Canonical semantic values and current indexed object arena.
+//! Extracted from the reference interpreter without a representation change.
+//! Ordinary shapes now use the existing physical generational GC allocation
+//! owner, with the VM ObjectRef remaining a semantic *handle-table index*.
+//! Other object families remain in explicitly legacy storage until their
+//! semantic layout/trace contracts are integrated. Do not cast ObjectRef into
+//! a native pointer, or CanonicalRoot into GcHandle.
+use crate::ir::types::{Type, ElemKind};
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Isolate-local semantic payload owner ID. Not a second heap or GC.
+static NEXT_SEMANTIC_HEAP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// JS runtime value. Mirrors the type lattice at the value level.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i32),        // 32-bit signed integer (for bytecode/VM compatibility)
+    Float(f64),      // IEEE 754 double (for bytecode/VM compatibility)
+    Number(f64),     // IEEE 754 double — exact integers up to 2^53-1 (generic path)
+    String(String),
+    /// Ill-formed ECMAScript String, retaining every original code unit.
+    Utf16String(Vec<u16>),
+    Object(ObjectRef),
+    Symbol(u64),
+    /// A closure: a function together with the environment it was created in.
+    /// `env` indexes the interpreter's environment arena; the VM (which has no
+    /// environment model) always uses 0.
+    Closure { func: usize, env: usize },
+    /// Builtin method bound to a receiver (e.g., "foo".toUpperCase)
+    BuiltinMethod { receiver: Box<Value>, method: String },
+    /// TDZ sentinel — the marker for an uninitialized `let`/`const` binding
+    /// (pc_ssa.md §5.3, erratum E; `ir/pcssa/tdz.rs` `TDZ_SENTINEL_DESC`).
+    /// Never a normal JavaScript value: the VM's `CheckTDZ` opcode throws a
+    /// `ReferenceError` on it and the bytecode lowerer guards every lexical
+    /// read with `CheckTDZ`, so it is never observable. The reference
+    /// interpreter never constructs it (it does not implement TDZ); the
+    /// match arms below that mention it are unreachable there.
+    TdzSentinel,
+}
+
+impl Value {
+    pub fn from_utf16_units(units:Vec<u16>)->Self{
+        match String::from_utf16(&units){Ok(s)=>Self::String(s),Err(_)=>Self::Utf16String(units)}
+    }
+    pub(crate) fn string_units(&self)->Option<Vec<u16>>{
+        match self{Self::String(s)=>Some(s.encode_utf16().collect()),Self::Utf16String(u)=>Some(u.clone()),_=>None}
+    }
+    /// Visit directly embedded heap references, including bound receivers.
+    /// Closure environment arenas and suspended frames are backend roots.
+    pub fn visit_object_refs(&self, visit: &mut impl FnMut(ObjectRef)) {
+        // A bound BuiltinMethod has one receiver, not a branching tree.
+        // Follow the chain iteratively so deep guest-created wrappers cannot
+        // exhaust the native stack during GC root enumeration.
+        let mut value = self;
+        loop {
+            match value {
+                Self::Object(o) => { visit(*o); return; }
+                Self::BuiltinMethod { receiver, .. } => value = receiver,
+                _ => return,
+            }
+        }
+    }
+
+    /// Rewrite embedded references after a successful relocation plan.
+    pub fn remap_object_refs(&mut self, remap: &[usize]) -> bool {
+        let mut value = self;
+        loop {
+            match value {
+                Self::Object(o) => {
+                    let Some(&next) = remap.get(o.0) else { return false; };
+                    if next == usize::MAX { return false; }
+                    o.0 = next;
+                    return true;
+                }
+                Self::BuiltinMethod { receiver, .. } => value = receiver,
+                _ => return true,
+            }
+        }
+    }
+
+    /// Returns `Some(ObjectRef)` if this value is an `Object`, `None` otherwise.
+    pub fn as_object(&self) -> Option<ObjectRef> {
+        match self {
+            Value::Object(o) => Some(*o),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ObjectRef(pub usize); // Index into heap
+
+/// Stable, strong, generation-checked reference to an object ALREADY owned by
+/// the indexed semantic Heap. Unlike ObjectRef, its identity survives moving
+/// compaction. Not interchangeable with generational::GcHandle: those handles
+/// still address the separate physical native GC until the actual migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CanonicalRoot {
+    heap_id: u64,
+    slot: usize,
+    generation: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CanonicalRootSlot {
+    object: Option<ObjectRef>,
+    generation: u64,
+}
+
+
+#[derive(Debug, Clone)]
+pub struct HeapObject {
+    pub shape_id: u32,
+    pub flags: u16,
+    pub aux: u32,
+    pub fields: Vec<Value>, // Inline fields, unboxed where possible
+}
+
+/// Sparse storage for accessor pairs, separate from dense element values.
+#[derive(Debug, Clone)]
+pub struct IndexedAccessor {
+    pub get: Value,
+    pub set: Value,
+}
+
+/// A mapped arguments object retains its parameter environment even after
+/// the original activation returns. Keys are canonical argument indices.
+#[derive(Clone, Debug)]
+pub struct MappedArguments {
+    pub env: ObjectRef,
+    pub names: std::collections::HashMap<usize, String>,
+}
+
+/// The arena size at which the FIRST collection runs, and the floor under
+/// every later budget. It is deliberately small: the first collection is the
+/// one that measures the live set, and every slot it admits also costs a
+/// native handle and (for legacy objects) a field buffer. A workload whose
+/// live set turns out to be tiny must not have grown a 131 072-slot arena to
+/// find that out.
+const FIRST_COLLECTION_AT: usize = 1 << 14;
+
+/// Ceiling on the collection budget: the largest batch the arena admits
+/// between two collections, whatever the live set.
+const MAX_COLLECTION_AT: usize = 1 << 17;
+
+/// The next batch is `live * GC_BUDGET_LIVE_FACTOR` slots, clamped to
+/// `[FIRST_COLLECTION_AT, MAX_COLLECTION_AT]`. Sizing from the live set is
+/// what keeps retained memory proportional to what the program actually
+/// keeps alive: Richards holds ~160 objects across 13 M allocations, and a
+/// constant budget would hand it a 131 072-slot batch — and the handles and
+/// field buffers that come with it — on every one of the 101 cycles of a
+/// run. The mark work of a cycle is proportional to the live set either way,
+/// so the total collection work is invariant; only the retained memory is
+/// not. The floor preserves amortisation (a full batch of allocations
+/// between collections); the ceiling bounds a genuinely large live set.
+const GC_BUDGET_LIVE_FACTOR: usize = 4;
+
+/// One authoritative JS HeapObject payload is either in the contiguous legacy
+/// family arena (non-ordinary/exotic) or GcHeap physical memory (ordinary).
+/// This discriminant holds NO shadow field vector or object replica.
+#[derive(Clone, Copy)]
+enum PhysicalObjectSlot {
+    // Physical payload lives in its OWN contiguous family arena. The semantic
+    // index table carries only a 32-bit family-local index + discriminant.
+    Legacy(u32),
+    Gc(u32),
+}
+
+/// A SINGLE boxed physical owner is moveable between the reference VM's
+/// scoped worker threads. The GcHeap contains raw heap-space pointers, so
+/// Rust cannot auto-derive Send; nevertheless transferring EXCLUSIVE mutable
+/// ownership between threads is valid when the heap has a stable address.
+///
+/// SAFETY OF \`unsafe impl Send\`: (1) this wrapper exclusively owns one
+/// Box<NativeHeap>, so moving the VM never relocates its GcHeap or the
+/// background marker's registered raw pointer; (2) it is deliberately NOT
+/// Sync and provides no concurrent guest mutation; (3) the only registered
+/// layout is the private owned opaque JS object shape, with NO installed
+/// external module pointer; (4) GcHeap owns and joins its marker on drop.
+/// An unsafe external NativeHeap pointer/module installation is excluded by
+/// this private wrapper contract.
+struct VmExclusivePhysicalOwner {
+    heap: Box<crate::runtime::heap::Heap>,
+}
+unsafe impl Send for VmExclusivePhysicalOwner {}
+
+impl std::ops::Deref for VmExclusivePhysicalOwner {
+    type Target = crate::runtime::heap::Heap;
+    fn deref(&self) -> &Self::Target { &self.heap }
+}
+impl std::ops::DerefMut for VmExclusivePhysicalOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.heap }
+}
+
+/// Reserved only inside the VM-owned physical GC heap; no compiled module or
+/// independently allocated native shape can be installed into this heap
+/// until the Metal owner agrees on the full object/Value ABI.
+const VM_ORDINARY_PHYSICAL_SHAPE: u16 =
+    crate::gc::generational::INTERNAL_WEAKMAP_SHAPE_ID - 1;
+
+/// Per-collection diagnostic counters for the semantic (index-addressed)
+/// heap. Pure diagnostics: nothing in the collector's policy reads them, and
+/// they cost one comparison per allocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcCounters {
+    /// Total semantic allocations (objects pushed into the index table).
+    pub allocations: u64,
+    /// Semantic collections that ran (`collect_vm_heap`).
+    pub collections: u64,
+    /// Of those, how many compacted the arena.
+    pub compactions: u64,
+    /// Live objects at the most recent collection.
+    pub live_after_last: usize,
+    /// Dead objects at the most recent collection.
+    pub dead_after_last: usize,
+    /// Field-vector slots released by the most recent sweep.
+    pub fields_freed_last: usize,
+    /// Arena length after the most recent collection.
+    pub objects_after_last: usize,
+    /// Collection budget the most recent collection left behind.
+    pub threshold_after_last: usize,
+    /// Largest arena length ever reached.
+    pub peak_objects: usize,
+    /// Largest arena *capacity* ever reached (what the Vec actually reserved).
+    pub peak_objects_capacity: usize,
+}
+
+/// Backing capacity the heap still holds after the most recent collection:
+/// the difference between this and the live set is retention.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetainedCapacity {
+    /// Entries in the semantic index table (8 bytes each, live or dead).
+    pub object_slots: usize,
+    /// Field-vector slots reserved across all objects (16 bytes each).
+    pub field_slots: usize,
+    /// Interned shape descriptors.
+    pub shape_slots: usize,
+    /// Named-property side-table entries.
+    pub named_entries: usize,
+    /// Indexed-accessor side-table entries.
+    pub accessor_entries: usize,
+    /// Mapped-arguments side-table entries.
+    pub arguments_entries: usize,
+}
+
+/// Physical (native GC) footprint snapshot. Reserved sizes are capacity, the
+/// peaks are what was actually touched, and `bytes_allocated` is cumulative
+/// traffic — three different questions that must not be conflated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcFootprint {
+    /// Physical GC heaps created in this process.
+    pub heaps_created: u64,
+    /// One nursery semispace, in bytes.
+    pub nursery_size: usize,
+    /// Old-gen space, in bytes.
+    pub old_gen_size: usize,
+    /// High-water mark of old-gen bytes in use.
+    pub peak_old_gen_used: usize,
+    /// High-water mark of old-gen live bytes (last sweep's live set).
+    pub peak_old_gen_live: usize,
+    /// High-water mark of nursery bytes in use.
+    pub peak_nursery_used: usize,
+    /// High-water mark of persistent handle-table slots.
+    pub peak_handle_slots: usize,
+    /// High-water mark of legacy frame/global roots.
+    pub peak_legacy_roots: usize,
+    /// High-water mark of remembered-set slots.
+    pub peak_remembered_slots: usize,
+    /// Cumulative bytes handed out by the physical allocator.
+    pub bytes_allocated: usize,
+}
+
+pub struct Heap {
+    owner_id: u64,
+    relocation_epoch: u64,
+    objects: Vec<PhysicalObjectSlot>,
+    // Physical payloads live in their own contiguous family arenas; the
+    // semantic index table above carries only 32-bit family-local indices.
+    legacy_objects: Vec<HeapObject>,
+    physical_handles: Vec<crate::gc::generational::GcHandle>,
+    // Lazily initialized: isolated VM heaps that only allocate arrays,
+    // environments, closures, etc. never pay for a native heap.
+    native: Option<VmExclusivePhysicalOwner>,
+    // Strong roots are METADATA in this same Heap; no secondary payload owner.
+    // Slots are never exposed as raw object references or memory addresses.
+    canonical_roots: Vec<CanonicalRootSlot>,
+    free_canonical_roots: Vec<usize>,
+    collection_threshold: usize,
+    shapes: Vec<Shape>,
+    next_shape_id: u32,
+    // Lazily indexed: retain the tiny linear-search fast path for small
+    // heaps; larger heaps use a hash to find a candidate immutable shape.
+    shape_index: Option<HashMap<u64, u32>>,
+    array_logical_lengths: std::collections::HashMap<usize, usize>,
+    array_named: std::collections::HashMap<usize, Vec<(String, crate::runtime::object::PropertyDesc)>>,
+    indexed_accessors: std::collections::HashMap<usize, std::collections::BTreeMap<usize, IndexedAccessor>>,
+    arguments_maps: std::collections::HashMap<usize, MappedArguments>,
+    /// Diagnostic counters; never read by collector policy.
+    counters: GcCounters,
+}
+
+#[derive(Debug, Clone)]
+pub struct Shape {
+    pub id: u32,
+    pub name: String,
+    pub field_names: Vec<String>,
+    pub field_types: Vec<Type>, // For proof carrying
+    pub flags: u16,
+    pub elem_kind: ElemKind,
+}
+
+/// glibc's `M_TRIM_THRESHOLD` (see `malloc.h`): return the free memory at the
+/// top of the main arena to the OS once this many bytes are free there.
+const M_TRIM_THRESHOLD: i32 = -1;
+
+extern "C" {
+    fn mallopt(param: i32, value: i32) -> i32;
+}
+
+/// Ask the system allocator to hand the top of the main arena back promptly.
+///
+/// MEASURED (2026-12-04, `--tier=vm-only`, Richards-250k and a 400-phase
+/// alloc-churn workload): the VM's allocation pattern is millions of small,
+/// short-lived field vectors. glibc's default 128 KiB trim threshold keeps a
+/// whole generation's freed slots resident in `[heap]` forever — the churn
+/// workload held ~54 MiB anonymous PSS against a live set of a few hundred
+/// objects, and Richards held ~52 MiB with 162 live objects. Lowering the
+/// threshold to 64 KiB cut the churn workload's anonymous PSS by ~17.5 MiB
+/// (54.1 -> 36.6 MiB) with no measured slowdown.
+///
+/// `JX_MALLOC_TRIM=0` restores the platform default, which is the A/B control
+/// and the escape hatch if a deployment prefers the allocator's own policy.
+fn tune_malloc_trim() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("JX_MALLOC_TRIM").is_some_and(|v| v == "0") {
+            return;
+        }
+        // 64 KiB: small enough to return a swept generation's top chunk
+        // during the run, large enough that a burst of small allocations
+        // does not thrash the break. A platform without glibc's mallopt
+        // simply keeps its own policy: the call is best-effort.
+        let _ = unsafe { mallopt(M_TRIM_THRESHOLD, 64 * 1024) };
+    });
+}
+
+impl Heap {
+    pub fn new() -> Self {
+        tune_malloc_trim();
+        Self { owner_id: NEXT_SEMANTIC_HEAP_ID.fetch_add(1, Ordering::Relaxed), relocation_epoch: 0, objects: Vec::new(), legacy_objects: Vec::new(), physical_handles: Vec::new(), native: None, canonical_roots: Vec::new(), free_canonical_roots: Vec::new(), collection_threshold: FIRST_COLLECTION_AT, shapes: Vec::new(), next_shape_id: 1, shape_index: None, array_logical_lengths: Default::default(), array_named: Default::default(), indexed_accessors: Default::default(), arguments_maps: Default::default(), counters: GcCounters::default() }
+    }
+
+    /// The ordinary ECMA object family alone uses native GcHeap physical
+    /// ownership. Preserve existing exotic/Array/closure/buffer representation
+    /// until semantic tracing, native slots and continuations are ready.
+    fn is_physically_migrated_shape(&self, shape_id: u32) -> bool {
+        self.get_shape(shape_id).is_some_and(|shape| shape.name == "Object")
+    }
+
+    fn physical_heap(&mut self) -> &mut crate::runtime::heap::Heap {
+        self.native.get_or_insert_with(|| {
+            use crate::runtime::heap::Heap as NativeHeap;
+            use crate::gc::generational::GC_HEADER_SIZE;
+            // Each managed payload is an actual HeapObject, stored at the
+            // native GC object's first byte AFTER ObjectHeader. Its fields
+            // Vec is the original out-of-line JS property storage, NOT a
+            // mirrored copy. The collector must NEVER interpret Rust Vec's
+            // pointer/capacity/length fields as JS object references.
+            let bytes = std::mem::size_of::<HeapObject>();
+            assert_eq!(bytes % 8, 0, "VM HeapObject must occupy native GC slots");
+            assert!(std::mem::align_of::<HeapObject>() <= 8);
+            assert_eq!(GC_HEADER_SIZE % std::mem::align_of::<HeapObject>(), 0);
+            let mut heap = NativeHeap::new();
+            heap.gc_mut().register_native_shape(
+                VM_ORDINARY_PHYSICAL_SHAPE, &vec![false; bytes / 8]);
+            VmExclusivePhysicalOwner { heap: Box::new(heap) }
+        })
+    }
+
+    /// Allocate ONE physical ordinary JS record in the existing generational
+    /// collector. The semantic object table holds only a checked GcHandle;
+    /// no indexed HeapObject remains for the migrated record. Runtime
+    /// properties/descriptors/proto still use the original VM algorithms.
+    fn allocate_physical(
+        &mut self, shape_id: u32, fields: Vec<Value>,
+    ) -> Result<ObjectRef, String> {
+        if self.objects.len() == self.objects.capacity() {
+            self.objects.try_reserve(1)
+                .map_err(|_| "RangeError: heap allocation failed".to_owned())?;
+        }
+        let physical_idx = u32::try_from(self.physical_handles.len())
+            .map_err(|_| "RangeError: physical handle table limit".to_owned())?;
+        self.physical_handles.try_reserve(1)
+            .map_err(|_| "RangeError: physical handle allocation failed".to_owned())?;
+        let native = self.physical_heap();
+        let obj = native.gc_mut().allocate(
+            std::mem::size_of::<HeapObject>(), VM_ORDINARY_PHYSICAL_SHAPE, 0);
+        let ptr = std::ptr::NonNull::new(obj)
+            .ok_or_else(|| "RangeError: native object allocation failed".to_owned())?;
+        // No allocating safepoint between this raw GC pointer and pin_handle.
+        let handle = native.pin_native_object(
+            crate::runtime::heap::ObjectRef(ptr));
+        // Write a single owned Rust payload at the collector's first byte
+        // after its header. GcHeap's copy/evacuation moves this POD-layout
+        // ownership record without invoking Drop on forwarding copies.
+        unsafe {
+            (native.gc().slot_at(ptr.as_ptr(), 0) as *mut HeapObject)
+                .write(HeapObject { shape_id, flags: 0, aux: 0, fields });
+        }
+        let idx = self.objects.len();
+        self.physical_handles.push(handle);
+        self.objects.push(PhysicalObjectSlot::Gc(physical_idx));
+        self.note_allocation();
+        Ok(ObjectRef(idx))
+    }
+
+    /// Resolve a semantic object index to its physical GC handle, if the
+    /// payload is an ordinary GC-backed object.
+    #[inline]
+    fn physical_handle(&self, obj: ObjectRef)
+        -> Option<crate::gc::generational::GcHandle> {
+        let PhysicalObjectSlot::Gc(idx) = *self.objects.get(obj.0)? else {
+            return None;
+        };
+        self.physical_handles.get(idx as usize).copied()
+    }
+
+    /// Native owner for a genuinely migrated ordinary VM object, retained
+    /// through GC as an independently releasable rooted alias. Not the heap's
+    /// private root, not a naked pointer, and not the indexed ObjectRef.
+    pub fn pin_physical_root(
+        &mut self, obj: ObjectRef,
+    ) -> Option<crate::gc::generational::GcHandle> {
+        let handle = self.physical_handle(obj)?;
+        let native = self.native.as_mut()?;
+        native.gc_mut().alias_handle(handle)
+    }
+
+    /// Root a physically owned ordinary object for both semantic and native
+    /// collection. The returned CanonicalRoot is the durable receipt; the
+    /// table's private physical handle remains the sole allocation owner.
+    /// Raw ObjectRef arguments are local, epoch-scoped VM values only.
+    pub fn pin_migrated_root(&mut self, object: ObjectRef) -> Option<CanonicalRoot> {
+        let handle = self.physical_handle(object)?;
+        self.native.as_ref()?.resolve_native_handle(handle)?;
+        self.pin_root(object)
+    }
+
+    /// Resolve an independently rooted native alias back to the SAME VM
+    /// object. Reject foreign/stale handles and unrelated typed native
+    /// objects. This is an explicit bridge slow path, never a raw cast.
+    /// Pin the returned semantic receipt before any VM collection and
+    /// reacquire a native alias after a semantic heap replacement.
+    pub fn pin_canonical_from_physical_root(
+        &mut self,
+        physical: crate::gc::generational::GcHandle,
+    ) -> Option<CanonicalRoot> {
+        let native = self.native.as_ref()?;
+        let target = native.resolve_native_handle(physical)?;
+        let index = self.objects.iter().position(|slot| match slot {
+            PhysicalObjectSlot::Gc(index) =>
+                self.physical_handles.get(*index as usize)
+                    .and_then(|handle| native.resolve_native_handle(*handle)) == Some(target),
+            PhysicalObjectSlot::Legacy(_) => false,
+        })?;
+        self.pin_migrated_root(ObjectRef(index))
+    }
+
+    /// Turn a stable, generation-checked cross-VM CanonicalRoot into a NEW
+    /// native physical GcHandle receipt. VM compaction may rebuild the native
+    /// allocation while remapping semantic object indices. In that case the
+    /// old GcHandle is invalid by design; callers must reacquire one from this
+    /// canonical root. They must release every newly returned physical alias.
+    pub fn pin_physical_from_canonical_root(
+        &mut self,
+        root: CanonicalRoot,
+    ) -> Option<crate::gc::generational::GcHandle> {
+        let object = self.resolve_root(root)?;
+        self.pin_physical_root(object)
+    }
+
+    /// The exact SAME GC heap to which normal VM ordinary objects are
+    /// allocated. Callers may collect it, but cannot reinterpret a semantic
+    /// ObjectRef (index) as a native pointer or bypass canonical root lifetime.
+    pub fn native_physical_heap_mut(
+        &mut self,
+    ) -> Option<&mut crate::runtime::heap::Heap> {
+        self.native.as_mut().map(|owner| &mut **owner)
+    }
+
+    pub fn native_physical_heap(
+        &self,
+    ) -> Option<&crate::runtime::heap::Heap> {
+        self.native.as_ref().map(|owner| &**owner)
+    }
+
+    pub fn physically_owned_ordinary_count(&self) -> usize {
+        self.physical_handles.len()
+    }
+
+    fn object_at(&self, obj: ObjectRef) -> Option<&HeapObject> {
+        match *self.objects.get(obj.0)? {
+            PhysicalObjectSlot::Legacy(index) => self.legacy_objects.get(index as usize),
+            PhysicalObjectSlot::Gc(index) => {
+                let handle = *self.physical_handles.get(index as usize)?;
+                let native = self.native.as_ref()?;
+                let raw = native.resolve_native_handle(handle)?;
+                Some(unsafe {
+                    &*(native.gc().slot_at(raw.as_ptr(), 0) as *const HeapObject)
+                })
+            }
+        }
+    }
+
+    fn object_at_mut(&mut self, obj: ObjectRef) -> Option<&mut HeapObject> {
+        match *self.objects.get(obj.0)? {
+            PhysicalObjectSlot::Legacy(index) => self.legacy_objects.get_mut(index as usize),
+            PhysicalObjectSlot::Gc(index) => {
+                let handle = *self.physical_handles.get(index as usize)?;
+                let native = self.native.as_mut()?;
+                let raw = native.resolve_native_handle(handle)?;
+                Some(unsafe {
+                    &mut *(native.gc().slot_at(raw.as_ptr(), 0) as *mut HeapObject)
+                })
+            }
+        }
+    }
+
+    pub fn allocate(&mut self, shape_id: u32, field_count: usize) -> ObjectRef {
+        if self.is_physically_migrated_shape(shape_id) {
+            return self.allocate_physical(
+                shape_id, vec![Value::Undefined; field_count])
+                .expect("physical ordinary JS allocation failed");
+        }
+        let legacy_idx = u32::try_from(self.legacy_objects.len())
+            .expect("semantic legacy object index exhausted");
+        self.legacy_objects.push(HeapObject {
+            shape_id, flags: 0, aux: 0,
+            fields: vec![Value::Undefined; field_count],
+        });
+        let idx = self.objects.len();
+        self.objects.push(PhysicalObjectSlot::Legacy(legacy_idx));
+        self.note_allocation();
+        ObjectRef(idx)
+    }
+
+    /// Fallible allocation for guest-controlled, potentially large objects.
+    pub fn try_allocate(&mut self, shape_id: u32, field_count: usize) -> Result<ObjectRef, String> {
+        let mut fields = Vec::new();
+        fields.try_reserve_exact(field_count).map_err(|_| "RangeError: object allocation failed".to_owned())?;
+        if self.objects.len() == self.objects.capacity() {
+            self.objects.try_reserve(1).map_err(|_| "RangeError: heap allocation failed".to_owned())?;
+        }
+        fields.resize(field_count, Value::Undefined);
+        if self.is_physically_migrated_shape(shape_id) {
+            return self.allocate_physical(shape_id, fields);
+        }
+        let legacy_idx = u32::try_from(self.legacy_objects.len())
+            .map_err(|_| "RangeError: legacy object table limit".to_owned())?;
+        self.legacy_objects.try_reserve(1)
+            .map_err(|_| "RangeError: legacy heap allocation failed".to_owned())?;
+        self.legacy_objects.push(HeapObject {
+            shape_id, flags: 0, aux: 0, fields,
+        });
+        let idx = self.objects.len();
+        self.objects.push(PhysicalObjectSlot::Legacy(legacy_idx));
+        self.note_allocation();
+        Ok(ObjectRef(idx))
+    }
+
+    pub(crate) fn allocate_fields(&mut self, shape_id:u32, fields:Vec<Value>) -> ObjectRef {
+        if self.is_physically_migrated_shape(shape_id) {
+            return self.allocate_physical(shape_id, fields)
+                .expect("physical ordinary JS allocation failed");
+        }
+        let legacy_idx = u32::try_from(self.legacy_objects.len())
+            .expect("semantic legacy object index exhausted");
+        self.legacy_objects.push(HeapObject {
+            shape_id, flags: 0, aux: 0, fields,
+        });
+        let idx = self.objects.len();
+        self.objects.push(PhysicalObjectSlot::Legacy(legacy_idx));
+        self.note_allocation();
+        ObjectRef(idx)
+    }
+
+    pub fn get(&self, obj: ObjectRef) -> &HeapObject {
+        self.object_at(obj).expect("invalid or released object reference")
+    }
+
+    pub fn get_mut(&mut self, obj: ObjectRef) -> &mut HeapObject {
+        self.object_at_mut(obj).expect("invalid or released object reference")
+    }
+
+    /// Read a boxed primitive from this heap only. ObjectRef is an arena
+    /// index, not a globally unique object identity; consulting a global
+    /// index-keyed cache before this check can read another isolate's value.
+    pub(crate) fn wrapped_primitive(&self, obj: ObjectRef) -> Option<Value> {
+        let h = self.object_at(obj)?;
+        let shape = self.get_shape(h.shape_id)?;
+        if !matches!(shape.name.as_str(),
+            "StringObj" | "NumberObj" | "BooleanObj" | "SymbolObj" | "BigIntObj") {
+            return None;
+        }
+        let idx = shape.field_names.iter().position(|n| n == "«prim»")?;
+        h.fields.get(idx).cloned()
+    }
+
+    /// Only arrays whose logical length differs from the dense prefix need
+    /// an override. Sparse descriptors share the ordered property sidecar.
+    pub fn array_length_override(&self,o:ObjectRef)->Option<usize>{
+        if self.get(o).flags&crate::runtime::object::ARRAY_LENGTH_OVERRIDE==0{return None;}
+        self.array_logical_lengths.get(&o.0).copied()
+    }
+    pub fn array_length(&self,o:ObjectRef)->usize{
+        self.array_length_override(o).unwrap_or_else(||self.get(o).fields.len())
+    }
+    pub fn set_array_logical_length(&mut self,o:ObjectRef,len:usize){
+        if len==self.get(o).fields.len(){self.clear_array_logical_length(o);}
+        else{
+            self.array_logical_lengths.insert(o.0,len);
+            self.get_mut(o).flags|=crate::runtime::object::ARRAY_LENGTH_OVERRIDE;
+        }
+    }
+    pub fn clear_array_logical_length(&mut self,o:ObjectRef){
+        self.array_logical_lengths.remove(&o.0);
+        self.get_mut(o).flags&=!crate::runtime::object::ARRAY_LENGTH_OVERRIDE;
+    }
+    // Named array properties retain insertion order and never occupy dense slots.
+    pub fn array_named(&self,o:ObjectRef)->Option<&[(String,crate::runtime::object::PropertyDesc)]>{
+        if self.get(o).flags&crate::runtime::object::ARRAY_NAMED_PROPERTIES==0{return None;}
+        self.array_named.get(&o.0).map(Vec::as_slice)
+    }
+    pub fn array_named_property(&self,o:ObjectRef,key:&str)->Option<&crate::runtime::object::PropertyDesc>{
+        self.array_named(o)?.iter().find(|(k,_)|k==key).map(|(_,d)|d)
+    }
+    pub fn set_array_named_property(&mut self,o:ObjectRef,key:String,d:crate::runtime::object::PropertyDesc){
+        self.get_mut(o).flags|=crate::runtime::object::ARRAY_NAMED_PROPERTIES;
+        let entries=self.array_named.entry(o.0).or_default();
+        if let Some((_,old))=entries.iter_mut().find(|(k,_)|k==&key){*old=d;}
+        else{entries.push((key,d));}
+    }
+    pub fn remove_array_named_property(&mut self,o:ObjectRef,key:&str){
+        if let Some(entries)=self.array_named.get_mut(&o.0){
+            entries.retain(|(k,_)|k!=key);
+            if entries.is_empty(){self.clear_array_named(o);}
+        }
+    }
+    pub fn clear_array_named(&mut self,o:ObjectRef){
+        self.array_named.remove(&o.0);
+        self.get_mut(o).flags&=!crate::runtime::object::ARRAY_NAMED_PROPERTIES;
+    }
+    pub fn indexed_accessor(&self,o:ObjectRef,i:usize)->Option<&IndexedAccessor>{
+        self.indexed_accessors.get(&o.0)?.get(&i)
+    }
+    pub fn indexed_accessors(&self,o:ObjectRef)->Option<&std::collections::BTreeMap<usize,IndexedAccessor>>{
+        self.indexed_accessors.get(&o.0)
+    }
+    pub fn set_indexed_accessor(&mut self,o:ObjectRef,i:usize,pair:IndexedAccessor){
+        self.indexed_accessors.entry(o.0).or_default().insert(i,pair);
+    }
+    pub fn remove_indexed_accessor(&mut self,o:ObjectRef,i:usize){
+        if let Some(m)=self.indexed_accessors.get_mut(&o.0){
+            m.remove(&i);
+            if m.is_empty(){self.indexed_accessors.remove(&o.0);}
+        }
+    }
+    pub fn clear_indexed_accessors(&mut self,o:ObjectRef){
+        self.indexed_accessors.remove(&o.0);
+    }
+
+    pub fn arguments_map(&self, o: ObjectRef) -> Option<&MappedArguments> {
+        self.arguments_maps.get(&o.0)
+    }
+    pub fn set_arguments_map(&mut self, o: ObjectRef, map: MappedArguments) {
+        if !map.names.is_empty() { self.arguments_maps.insert(o.0, map); }
+    }
+    pub fn clear_arguments_map(&mut self, o: ObjectRef) {
+        self.arguments_maps.remove(&o.0);
+    }
+    fn mapped_argument_slot(&self, o: ObjectRef, key: &str) -> Option<(ObjectRef, usize)> {
+        let map = self.arguments_map(o)?;
+        let name = map.names.get(&crate::runtime::property_key::canonical_index(key)?)?;
+        let env = self.object_at(map.env)?;
+        let slot = self.get_shape(env.shape_id)?.field_names.iter().position(|n| n == name)?;
+        Some((map.env, slot))
+    }
+    pub fn mapped_argument_value(&self, o: ObjectRef, key: &str) -> Option<Value> {
+        let (env, slot) = self.mapped_argument_slot(o, key)?;
+        self.object_at(env)?.fields.get(slot).cloned()
+    }
+    pub fn set_mapped_argument_value(&mut self, o: ObjectRef, key: &str, value: &Value) {
+        if let Some((env, slot)) = self.mapped_argument_slot(o, key) {
+            if let Some(v) = self.object_at_mut(env).and_then(|h| h.fields.get_mut(slot)) {
+                *v = value.clone();
+            }
+        }
+    }
+    pub fn unmap_argument(&mut self, o: ObjectRef, key: &str) {
+        if let Some(map) = self.arguments_maps.get_mut(&o.0) {
+            if let Some(i) = crate::runtime::property_key::canonical_index(key) { map.names.remove(&i); }
+            if map.names.is_empty() { self.arguments_maps.remove(&o.0); }
+        }
+    }
+
+    pub fn create_shape(
+        &mut self,
+        name: String,
+        field_names: Vec<String>,
+        field_types: Vec<Type>,
+        flags: u16,
+        elem_kind: ElemKind,
+    ) -> u32 {
+        // Only immutable descriptor contents participate in interning.
+        // Hash equality is never accepted as descriptor equality.
+        const INDEX_THRESHOLD: usize = 16;
+        // Keep the common small-table path identical to linear interning:
+        // it never computes a digest or examines the hash table.
+        if self.shapes.len() < INDEX_THRESHOLD {
+            if let Some(existing) = self.shapes.iter().find(|s| {
+                s.name == name && s.field_names == field_names
+                    && s.field_types == field_types && s.flags == flags
+                    && s.elem_kind == elem_kind
+            }) {
+                return existing.id;
+            }
+            let id = self.next_shape_id;
+            self.next_shape_id = id.checked_add(1).expect("semantic shape IDs exhausted");
+            self.shapes.push(Shape { id, name, field_names, field_types, flags, elem_kind });
+            return id;
+        }
+        self.create_shape_indexed(name, field_names, field_types, flags, elem_kind)
+    }
+
+    #[inline(never)]
+    fn create_shape_indexed(
+        &mut self,
+        name: String,
+        field_names: Vec<String>,
+        field_types: Vec<Type>,
+        flags: u16,
+        elem_kind: ElemKind,
+    ) -> u32 {
+        if self.shape_index.is_none() {
+            let mut index = HashMap::with_capacity(self.shapes.len());
+            for shape in &self.shapes {
+                let digest = index.hasher().hash_one((
+                    &shape.name, &shape.field_names, &shape.field_types,
+                    shape.flags, shape.elem_kind,
+                ));
+                index.entry(digest).or_insert(shape.id);
+            }
+            self.shape_index = Some(index);
+        }
+        let matches = |s: &Shape| {
+            s.name == name
+                && s.field_names == field_names
+                && s.field_types == field_types
+                && s.flags == flags
+                && s.elem_kind == elem_kind
+        };
+        let digest = self.shape_index.as_ref().map(|index| {
+            index.hasher().hash_one((&name, &field_names, &field_types, flags, elem_kind))
+        });
+        let existing = match (self.shape_index.as_ref(), digest) {
+            (Some(index), Some(digest)) => match index.get(&digest) {
+                None => None,
+                Some(&id) => match self.get_shape(id) {
+                    Some(s) if matches(s) => Some(s),
+                    // An unrelated descriptor with the same hash must not
+                    // alias this shape; search for full equality instead.
+                    _ => self.shapes.iter().find(|s| matches(s)),
+                },
+            },
+            _ => self.shapes.iter().find(|s| matches(s)),
+        };
+        if let Some(existing) = existing {
+            return existing.id;
+        }
+        let id = self.next_shape_id;
+        self.next_shape_id = id.checked_add(1).expect("semantic shape IDs exhausted");
+        self.shapes.push(Shape { id, name, field_names, field_types, flags, elem_kind });
+        if let (Some(index), Some(digest)) = (&mut self.shape_index, digest) {
+            index.entry(digest).or_insert(id);
+        }
+        id
+    }
+
+    /// Shape transition: derive `shape_id` plus one new field `name`.
+    ///
+    /// This is the hidden-class transition that makes JavaScript objects
+    /// extensible. The derived shape keeps the parent's fields in order and
+    /// appends the new one, so an object that grows `a` then `b` lands on the
+    /// same shape as a literal `{a, b}` — which is what lets the static paths
+    /// (SSA lowering, ICs) still recognise it. Returns the new shape id.
+    /// Transition an existing object to a new shape without changing
+    /// its ObjectRef, property values, prototype, or identity metadata.
+    pub fn transition_shape(
+        &mut self,
+        object: ObjectRef,
+        new_shape: u32,
+        additional_slots: usize,
+    ) {
+        let obj = self.get_mut(object);
+        obj.shape_id = new_shape;
+        let new_len = obj.fields.len() + additional_slots;
+        obj.fields.resize(new_len, Value::Undefined);
+    }
+
+    pub fn extend_shape(&mut self, shape_id: u32, name: &str) -> u32 {
+        let Some(parent) = self.get_shape(shape_id).cloned() else {
+            // Unknown parent: start a fresh shape with just this field.
+            return self.create_shape(
+                "Object".to_string(),
+                vec![name.to_string()],
+                vec![],
+                0,
+                ElemKind::PackedObject,
+            );
+        };
+        let mut field_names = parent.field_names;
+        field_names.push(name.to_string());
+        let mut field_types = parent.field_types;
+        field_types.push(Type::JxValue);
+        self.create_shape(parent.name, field_names, field_types, parent.flags, parent.elem_kind)
+    }
+
+    pub fn get_shape(&self, id: u32) -> Option<&Shape> {
+        // Shapes are handed out densely from 1 — `create_shape` (which
+        // `extend_shape` delegates to) pushes in id order — so the id indexes
+        // the vector directly. The linear scan this replaces is O(shapes),
+        // and a loop body that builds an array literal per iteration creates
+        // a shape per iteration, so every element read paid for all of them.
+        if id == 0 {
+            return None;
+        }
+        let idx = (id - 1) as usize;
+        match self.shapes.get(idx) {
+            Some(s) if s.id == id => Some(s),
+            _ => self.shapes.iter().find(|s| s.id == id),
+        }
+    }
+
+    pub(crate) fn try_reserve_objects(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
+        self.objects.try_reserve(additional)
+    }
+
+    /// The same isolate owner ID survives a semantic compaction.
+    pub(crate) fn owner_id(&self) -> u64 { self.owner_id }
+
+    /// Pre-relocation transient references are invalid after moving GC.
+    pub(crate) fn relocation_epoch(&self) -> u64 { self.relocation_epoch }
+
+    /// Pin an existing VM object without copying or relocating its payload.
+    /// A native-facing call can retain the token across *VM* collections; it
+    /// must resolve the index afresh after every allocation-capable call.
+    pub fn pin_root(&mut self, object: ObjectRef) -> Option<CanonicalRoot> {
+        if object.0 >= self.objects.len() { return None; }
+        let slot = if let Some(slot) = self.free_canonical_roots.pop() {
+            self.canonical_roots[slot].object = Some(object);
+            slot
+        } else {
+            let slot = self.canonical_roots.len();
+            self.canonical_roots.push(CanonicalRootSlot {
+                object: Some(object),
+                generation: 1,
+            });
+            slot
+        };
+        Some(CanonicalRoot {
+            heap_id: self.owner_id,
+            slot,
+            generation: self.canonical_roots[slot].generation,
+        })
+    }
+
+    /// A native handle token is not a guest object index: validate heap,
+    /// slot and generation before accessing the same semantic HeapObject.
+    pub fn resolve_root(&self, root: CanonicalRoot) -> Option<ObjectRef> {
+        if root.heap_id != self.owner_id { return None; }
+        let slot = self.canonical_roots.get(root.slot)?;
+        if slot.generation != root.generation { return None; }
+        slot.object
+    }
+
+    /// Unpin one strong root. Reusing a slot cannot resurrect an old handle.
+    pub fn release_root(&mut self, root: CanonicalRoot) -> bool {
+        if self.resolve_root(root).is_none() { return false; }
+        let slot = &mut self.canonical_roots[root.slot];
+        slot.object = None;
+        // Fail closed rather than wrap and alias a stale generation.
+        if let Some(next) = slot.generation.checked_add(1) {
+            slot.generation = next;
+            self.free_canonical_roots.push(root.slot);
+        }
+        true
+    }
+
+    /// Compare logical objects, not distinct root-token allocation slots.
+    /// Multiple native/VM handles can reference one and the same payload.
+    pub fn same_root_object(&self, a: CanonicalRoot, b: CanonicalRoot) -> Option<bool> {
+        Some(self.resolve_root(a)? == self.resolve_root(b)?)
+    }
+
+    pub fn active_root_count(&self) -> usize {
+        self.canonical_roots.iter().filter(|slot| slot.object.is_some()).count()
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Collection scheduling is isolate-local, not process-global.
+    #[inline]
+    pub(crate) fn collection_due(&self) -> bool {
+        self.objects.len() >= self.collection_threshold
+    }
+
+    /// The collection budget currently in force.
+    #[inline]
+    pub(crate) fn collection_threshold(&self) -> usize {
+        self.collection_threshold
+    }
+
+    /// Persistent native handle-table length: one entry per GC-backed
+    /// object, dead or alive.
+    pub fn handle_count(&self) -> usize {
+        self.physical_handles.len()
+    }
+
+    /// Bytes on the physical old-gen segregated free list right now — the
+    /// holes a sweep left behind that no allocation has reused yet.
+    pub fn old_gen_free_bytes(&self) -> usize {
+        self.native.as_ref().map_or(0, |owner| owner.gc().old_gen_free())
+    }
+
+    pub(crate) fn reset_collection_budget(&mut self) {
+        let live = self.counters.live_after_last.max(1);
+        self.collection_threshold = live
+            .saturating_mul(GC_BUDGET_LIVE_FACTOR)
+            .clamp(FIRST_COLLECTION_AT, MAX_COLLECTION_AT);
+        self.counters.threshold_after_last = self.collection_threshold;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_collection_threshold_for_test(&mut self, threshold: usize) {
+        self.collection_threshold = threshold;
+    }
+
+    pub fn shape_count(&self) -> usize {
+        self.shapes.len()
+    }
+
+    /// Snapshot of the per-collection diagnostic counters.
+    pub fn gc_counters(&self) -> GcCounters {
+        self.counters.clone()
+    }
+
+    /// Backing capacity retained right now: index-table slots, field-vector
+    /// capacity, shapes and the index-keyed side tables. The gap between
+    /// `object_slots` and the live set is what a collection left behind.
+    pub fn retained_capacity(&self) -> RetainedCapacity {
+        let mut field_slots = 0usize;
+        for obj in &self.legacy_objects {
+            field_slots += obj.fields.capacity();
+        }
+        let mut named_entries = 0usize;
+        for entries in self.array_named.values() {
+            named_entries += entries.len();
+        }
+        let mut accessor_entries = 0usize;
+        for pairs in self.indexed_accessors.values() {
+            accessor_entries += pairs.len();
+        }
+        RetainedCapacity {
+            object_slots: self.objects.len(),
+            field_slots,
+            shape_slots: self.shapes.len(),
+            named_entries,
+            accessor_entries,
+            arguments_entries: self.arguments_maps.len(),
+        }
+    }
+
+    /// Physical-GC footprint. A heap that never allocated a native object
+    /// reports the default (no spaces reserved) rather than reserving 288 MiB
+    /// it does not use.
+    pub fn native_footprint(&self) -> GcFootprint {
+        match &self.native {
+            Some(owner) => owner.gc().footprint(),
+            None => GcFootprint::default(),
+        }
+    }
+
+    /// Sample the physical spaces' high-water marks. Called at collection
+    /// boundaries only, so the allocation fast path pays nothing.
+    pub(crate) fn note_physical_peaks(&mut self) {
+        if let Some(owner) = &mut self.native {
+            owner.gc_mut().note_peaks();
+        }
+    }
+
+    /// Record one semantic allocation: total count plus the arena length and
+    /// capacity high-water marks.
+    #[inline]
+    pub(crate) fn note_allocation(&mut self) {
+        self.counters.allocations += 1;
+        let len = self.objects.len();
+        if len > self.counters.peak_objects {
+            self.counters.peak_objects = len;
+        }
+        let cap = self.objects.capacity();
+        if cap > self.counters.peak_objects_capacity {
+            self.counters.peak_objects_capacity = cap;
+        }
+    }
+
+    /// Record the outcome of one collection. `threshold` is the budget the
+    /// caller leaves behind for the next cycle.
+    pub(crate) fn note_collection(
+        &mut self,
+        live: usize,
+        dead: usize,
+        fields_freed: usize,
+        compacted: bool,
+        threshold: usize,
+    ) {
+        self.counters.collections += 1;
+        if compacted {
+            self.counters.compactions += 1;
+        }
+        self.counters.live_after_last = live;
+        self.counters.dead_after_last = dead;
+        self.counters.fields_freed_last = fields_freed;
+        self.counters.objects_after_last = self.objects.len();
+        self.counters.threshold_after_last = threshold;
+        let len = self.objects.len();
+        if len > self.counters.peak_objects {
+            self.counters.peak_objects = len;
+        }
+        let cap = self.objects.capacity();
+        if cap > self.counters.peak_objects_capacity {
+            self.counters.peak_objects_capacity = cap;
+        }
+        self.note_physical_peaks();
+    }
+}
+
+
+impl Heap {
+    /// Mark the object graph from backend-supplied roots. The runtime owns
+    /// traversal of heap fields and sidecar edges; the execution backend owns
+    /// stack, continuation, and host roots.
+    pub(crate) fn mark_reachable(&self, roots: &[ObjectRef]) -> Vec<bool> {
+        let n = self.object_count();
+        let mut live = vec![false; n];
+        let mut work = roots.to_vec();
+        // Exact native-facing semantic roots share this heap's tracer; no
+        // auxiliary retained object storage and no untraced handle table.
+        work.extend(self.canonical_roots.iter().filter_map(|slot| slot.object));
+        while let Some(r) = work.pop() {
+            if r.0 >= n || live[r.0] {
+                continue;
+            }
+            live[r.0] = true;
+            let mut visit = |o| work.push(o);
+            self.visit_object_edges(r, &mut visit);
+        }
+        live
+    }
+
+    /// Enumerate the strong heap edges owned by one object, independent of
+    /// execution frames. All representations of a stored reference must use
+    /// this routine when adding a new collector.
+    fn visit_object_edges(&self, r: ObjectRef, visit: &mut impl FnMut(ObjectRef)) {
+        let obj = self.get(r);
+        for field in &obj.fields {
+            field.visit_object_refs(visit);
+        }
+        if let Some(entries) = self.array_named(r) {
+            for (_, descriptor) in entries {
+                for value in [&descriptor.value, &descriptor.get, &descriptor.set].into_iter().flatten() {
+                    value.visit_object_refs(visit);
+                }
+            }
+        }
+        if let Some(pairs) = self.indexed_accessors(r) {
+            for pair in pairs.values() {
+                pair.get.visit_object_refs(visit);
+                pair.set.visit_object_refs(visit);
+            }
+        }
+        if let Some(map) = self.arguments_map(r) {
+            visit(map.env);
+        }
+        if let Some(proto) = crate::runtime::object::proto_of(obj) {
+            visit(proto);
+        }
+    }
+
+    /// Field-vector slots held by live vs dead objects, from one liveness
+    /// mask. Used by the env-gated collection log to split retained field
+    /// capacity into "still reachable" and "sweep will free it".
+    pub(crate) fn field_slots_by_liveness(&self, live: &[bool]) -> (usize, usize) {
+        let mut live_slots = 0usize;
+        let mut dead_slots = 0usize;
+        for (i, &is_live) in live.iter().enumerate() {
+            let cap = self
+                .object_at(ObjectRef(i))
+                .map_or(0, |obj| obj.fields.capacity());
+            if is_live {
+                live_slots += cap;
+            } else {
+                dead_slots += cap;
+            }
+        }
+        (live_slots, dead_slots)
+    }
+
+    /// Release dead field buffers and sidecars without changing object IDs.
+    pub(crate) fn sweep_dead_fields(&mut self, live: &[bool]) -> usize {
+        let mut freed = 0;
+        for i in 0..self.object_count() {
+            if live.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let r = ObjectRef(i);
+            let obj = self.get_mut(r);
+            freed += obj.fields.capacity();
+            obj.fields = Vec::new();
+            self.clear_indexed_accessors(r);
+            self.clear_array_named(r);
+            self.clear_array_logical_length(r);
+            self.clear_arguments_map(r);
+        }
+        freed
+    }
+
+    /// Build a compacted heap and a complete old-to-new object-index map.
+    /// Keep the original heap unchanged if a root or edge cannot be remapped.
+    /// The backend must remap all external roots before installing the result.
+    pub(crate) fn compact_live(
+        &self,
+        live: &[bool],
+        roots: &[ObjectRef],
+    ) -> Option<(Self, Vec<usize>)> {
+        use crate::runtime::object::{proto_of, set_proto_link};
+        let n = self.object_count();
+        if live.len() != n || roots.iter().any(|r| r.0 >= n || !live[r.0])
+            || self.canonical_roots.iter().filter_map(|slot| slot.object)
+                .any(|r| r.0 >= n || !live[r.0])
+        {
+            return None;
+        }
+        let next_epoch = self.relocation_epoch.checked_add(1)?;
+        let mut fresh = Self::new();
+        fresh.owner_id = self.owner_id;
+        fresh.relocation_epoch = next_epoch;
+        // Preserve the exact handle slot/generation table. Root targets are
+        // remapped below; callers never observe the copied destination index.
+        fresh.canonical_roots = self.canonical_roots.clone();
+        fresh.free_canonical_roots = self.free_canonical_roots.clone();
+        // Shape descriptors are immutable and their IDs stay stable. Copy
+        // them directly instead of replaying interning on every collection.
+        fresh.shapes = self.shapes.clone();
+        fresh.next_shape_id = self.next_shape_id;
+        fresh.shape_index = self.shape_index.clone();
+        fresh.collection_threshold = self.collection_threshold;
+        // Diagnostic counters describe the heap's identity, which compaction
+        // preserves; carry them so a long run's peak/oscillation is visible
+        // instead of resetting to the latest generation.
+        fresh.counters = self.counters.clone();
+        let mut remap = vec![usize::MAX; n];
+        let live_count = live.iter().filter(|&&b| b).count();
+        fresh.try_reserve_objects(live_count).ok()?;
+        // Establish every destination index before remapping values.
+        for (i, &keep) in live.iter().enumerate() {
+            if keep {
+                // GC-backed ordinary owners STAY GC-backed after semantic
+                // compaction; the remap is the stable logical object-ID map.
+                let shape = self.get(ObjectRef(i)).shape_id;
+                remap[i] = match self.objects.get(i)? {
+                    PhysicalObjectSlot::Gc(_) =>
+                        fresh.allocate_physical(shape, Vec::new()).ok()?.0,
+                    PhysicalObjectSlot::Legacy(_) => fresh.allocate(shape, 0).0,
+                };
+            }
+        }
+        for (i, &keep) in live.iter().enumerate() {
+            if !keep {
+                continue;
+            }
+            let source = ObjectRef(i);
+            let target = ObjectRef(remap[i]);
+            let src = self.get(source);
+            let mut fields = src.fields.clone();
+            for field in &mut fields {
+                if !field.remap_object_refs(&remap) {
+                    return None;
+                }
+            }
+            let proto = match proto_of(src) {
+                Some(p) => {
+                    let next = *remap.get(p.0)?;
+                    if next == usize::MAX { return None; }
+                    Some(ObjectRef(next))
+                }
+                None => None,
+            };
+            let dst = fresh.get_mut(target);
+            dst.fields = fields;
+            dst.flags = src.flags;
+            set_proto_link(dst, proto);
+            if let Some(len) = self.array_length_override(source) {
+                fresh.set_array_logical_length(target, len);
+            }
+            if let Some(entries) = self.array_named(source) {
+                for (key, descriptor) in entries {
+                    let mut d = descriptor.clone();
+                    for value in [&mut d.value, &mut d.get, &mut d.set].into_iter().flatten() {
+                        if !value.remap_object_refs(&remap) {
+                            return None;
+                        }
+                    }
+                    fresh.set_array_named_property(target, key.clone(), d);
+                }
+            }
+            if let Some(map) = self.arguments_map(source) {
+                let mut map = map.clone();
+                let next = *remap.get(map.env.0)?;
+                if next == usize::MAX { return None; }
+                map.env = ObjectRef(next);
+                fresh.set_arguments_map(target, map);
+            }
+            if let Some(pairs) = self.indexed_accessors(source) {
+                for (&index, pair) in pairs {
+                    let mut pair = pair.clone();
+                    if !pair.get.remap_object_refs(&remap) || !pair.set.remap_object_refs(&remap) {
+                        return None;
+                    }
+                    fresh.set_indexed_accessor(target, index, pair);
+                }
+            }
+        }
+        // All strong handles must now point into the compacted, sole
+        // semantic object store. Fail the plan if any retained target was lost.
+        for slot in &mut fresh.canonical_roots {
+            if let Some(old) = slot.object {
+                let next = *remap.get(old.0)?;
+                if next == usize::MAX { return None; }
+                slot.object = Some(ObjectRef(next));
+            }
+        }
+        Some((fresh, remap))
+    }
+}
+
+#[cfg(test)]
+mod canonical_collection_tests {
+    use super::*;
+    use crate::runtime::object::{PropertyDesc, proto_of, set_proto_link};
+
+    #[test]
+    fn canonical_heap_traces_and_compacts_all_owned_edges() {
+        let mut heap = Heap::new();
+        let shape = heap.create_shape("Object".into(), vec!["x".into()], vec![Type::JxValue], 0, ElemKind::PackedObject);
+        let dead = heap.allocate(shape, 1);
+        let root = heap.allocate(shape, 1);
+        let field = heap.allocate(shape, 1);
+        let proto = heap.allocate(shape, 0);
+        let named = heap.allocate(shape, 0);
+        let getter = heap.allocate(shape, 0);
+        let setter = heap.allocate(shape, 0);
+        let env = heap.allocate(shape, 1);
+        heap.get_mut(root).fields[0] = Value::BuiltinMethod {
+            receiver: Box::new(Value::Object(field)), method: "test".into(),
+        };
+        heap.get_mut(field).fields[0] = Value::Object(root);
+        set_proto_link(heap.get_mut(root), Some(proto));
+        heap.set_array_logical_length(root, 12);
+        heap.set_array_named_property(root, "named".into(), PropertyDesc {
+            value: Some(Value::Object(named)), ..Default::default()
+        });
+        heap.set_indexed_accessor(root, 3, IndexedAccessor {
+            get: Value::Object(getter), set: Value::Object(setter),
+        });
+        heap.set_arguments_map(root, MappedArguments {
+            env, names: [(0, "x".to_owned())].into_iter().collect(),
+        });
+        heap.get_mut(env).fields[0] = Value::Int(7);
+        let live = heap.mark_reachable(&[root]);
+        assert_eq!(live.iter().filter(|&&b| b).count(), 7);
+        assert!(!live[dead.0]);
+        let (fresh, remap) = heap.compact_live(&live, &[root]).expect("valid graph");
+        let moved = |o: ObjectRef| ObjectRef(remap[o.0]);
+        let new_root = moved(root);
+        assert_eq!(fresh.object_count(), 7);
+        assert_eq!(fresh.shape_count(), heap.shape_count());
+        assert_eq!(fresh.get(new_root).shape_id, shape);
+        assert_eq!(fresh.get_shape(shape).unwrap().field_names, vec!["x"]);
+        assert_eq!(fresh.get(new_root).fields[0], Value::BuiltinMethod {
+            receiver: Box::new(Value::Object(moved(field))), method: "test".into(),
+        });
+        assert_eq!(fresh.get(moved(field)).fields[0], Value::Object(new_root));
+        assert_eq!(proto_of(fresh.get(new_root)), Some(moved(proto)));
+        assert_eq!(fresh.array_length(new_root), 12);
+        assert_eq!(fresh.array_named_property(new_root, "named").unwrap().value,
+                   Some(Value::Object(moved(named))));
+        let pair = fresh.indexed_accessor(new_root, 3).unwrap();
+        assert_eq!(pair.get, Value::Object(moved(getter)));
+        assert_eq!(pair.set, Value::Object(moved(setter)));
+        assert_eq!(fresh.arguments_map(new_root).unwrap().env, moved(env));
+        assert_eq!(fresh.mapped_argument_value(new_root, "0"), Some(Value::Int(7)));
+        assert_eq!(heap.object_count(), 8, "source is unchanged");
+    }
+
+    #[test]
+    fn shape_interner_preserves_descriptor_identity_after_compaction() {
+        let mut heap = Heap::new();
+        let intern = |h: &mut Heap, i: usize| h.create_shape(
+            "Object".into(), vec![format!("key{i}")], vec![Type::JxValue],
+            0, ElemKind::PackedObject,
+        );
+        for i in 0..48 {
+            assert_eq!(intern(&mut heap, i), i as u32 + 1);
+        }
+        assert!(heap.shape_index.is_some());
+        for i in (0..48).rev() {
+            assert_eq!(intern(&mut heap, i), i as u32 + 1);
+        }
+        let distinct = heap.create_shape(
+            "Object".into(), vec!["key0".into()], vec![Type::Bool],
+            0, ElemKind::PackedObject,
+        );
+        assert_eq!(distinct, 49);
+        let different_flags = heap.create_shape(
+            "Object".into(), vec!["key0".into()], vec![Type::JxValue],
+            1, ElemKind::PackedObject,
+        );
+        assert_eq!(different_flags, 50);
+        let root = heap.allocate(1, 1);
+        let live = heap.mark_reachable(&[root]);
+        let (mut fresh, _) = heap.compact_live(&live, &[root]).unwrap();
+        assert_eq!(fresh.shape_count(), 50);
+        assert_eq!(intern(&mut fresh, 47), 48);
+        assert_eq!(intern(&mut fresh, 0), 1);
+        assert_eq!(intern(&mut fresh, 48), 51);
+        assert_eq!(fresh.extend_shape(1, "other"), 52);
+        assert_eq!(fresh.extend_shape(1, "other"), 52);
+    }
+
+    #[test]
+    fn deep_builtin_receiver_roots_are_iterative_and_relocatable() {
+        // This deliberately exceeds the recursion depth considered safe for
+        // root walkers; dismantle it iteratively to avoid recursive Drop.
+        let mut v = Value::Object(ObjectRef(3));
+        for _ in 0..20_000 {
+            v = Value::BuiltinMethod { receiver: Box::new(v), method: String::new() };
+        }
+        let mut seen = Vec::new();
+        v.visit_object_refs(&mut |o| seen.push(o));
+        assert_eq!(seen, vec![ObjectRef(3)]);
+        let remap = [usize::MAX, usize::MAX, usize::MAX, 9];
+        assert!(v.remap_object_refs(&remap));
+        seen.clear();
+        v.visit_object_refs(&mut |o| seen.push(o));
+        assert_eq!(seen, vec![ObjectRef(9)]);
+        // A dead target must not be rewritten to the invalid sentinel.
+        assert!(!v.remap_object_refs(&remap));
+        while let Value::BuiltinMethod { receiver, .. } = &mut v {
+            v = std::mem::replace(receiver.as_mut(), Value::Undefined);
+        }
+        assert_eq!(v, Value::Object(ObjectRef(9)));
+    }
+
+    #[test]
+    fn wrapper_primitive_is_owned_by_its_heap_not_object_index() {
+        let mut first = Heap::new();
+        let boxed = first.create_shape(
+            "NumberObj".into(), vec!["«prim»".into()], vec![], 0, ElemKind::PackedObject
+        );
+        let one = first.allocate(boxed, 1);
+        first.get_mut(one).fields[0] = Value::Int(17);
+
+        let mut other = Heap::new();
+        let plain = other.create_shape(
+            "Object".into(), vec!["«prim»".into()], vec![], 0, ElemKind::PackedObject
+        );
+        let same_index = other.allocate(plain, 1);
+        other.get_mut(same_index).fields[0] = Value::Int(99);
+        assert_eq!(one.0, same_index.0);
+        assert_eq!(first.wrapped_primitive(one), Some(Value::Int(17)));
+        assert_eq!(other.wrapped_primitive(same_index), None);
+        assert_eq!(first.wrapped_primitive(ObjectRef(5)), None);
+
+        let second_box = other.create_shape(
+            "BooleanObj".into(), vec!["«prim»".into()], vec![], 0, ElemKind::PackedObject
+        );
+        let another = other.allocate(second_box, 1);
+        other.get_mut(another).fields[0] = Value::Bool(false);
+        assert_eq!(other.wrapped_primitive(another), Some(Value::Bool(false)));
+        let live = first.mark_reachable(&[one]);
+        let (compacted, remap) = first.compact_live(&live, &[one]).unwrap();
+        assert_eq!(compacted.wrapped_primitive(ObjectRef(remap[one.0])), Some(Value::Int(17)));
+    }
+
+    #[test]
+    fn collection_budget_is_local_and_survives_compaction() {
+        let mut a = Heap::new();
+        let mut b = Heap::new();
+        a.set_collection_threshold_for_test(1);
+        b.set_collection_threshold_for_test(2);
+        let root_a = a.allocate(0, 0);
+        b.allocate(0, 0);
+        assert!(a.collection_due());
+        assert!(!b.collection_due());
+        let live = a.mark_reachable(&[root_a]);
+        let (mut fresh, _) = a.compact_live(&live, &[root_a]).unwrap();
+        assert!(fresh.collection_due());
+        fresh.reset_collection_budget();
+        assert!(!fresh.collection_due());
+        b.allocate(0, 0);
+        assert!(b.collection_due());
+        assert!(a.collection_due());
+    }
+
+    #[test]
+    fn invalid_compaction_map_does_not_mutate_canonical_heap() {
+        let mut heap = Heap::new();
+        let shape = heap.create_shape(
+            "Node".into(), vec!["edge".into()], vec![Type::JxValue],
+            0, ElemKind::PackedObject,
+        );
+        let parent = heap.allocate(shape, 1);
+        let child = heap.allocate(shape, 0);
+        heap.get_mut(parent).fields[0] = Value::Object(child);
+        heap.set_array_named_property(parent, "child".into(), PropertyDesc {
+            value: Some(Value::Object(child)), ..Default::default()
+        });
+        let missing_child = [true, false];
+        assert!(heap.compact_live(&missing_child, &[parent]).is_none(),
+            "a live field targeting a dead slot must reject compaction");
+        assert_eq!(heap.get(parent).fields[0], Value::Object(child));
+        assert_eq!(heap.array_named_property(parent, "child").unwrap().value,
+            Some(Value::Object(child)));
+        assert_eq!(heap.object_count(), 2);
+        let actual_live = heap.mark_reachable(&[parent]);
+        assert_eq!(actual_live, [true, true]);
+        assert!(heap.compact_live(&actual_live, &[ObjectRef(100_000)]).is_none(),
+            "unknown roots must reject compaction before mutation");
+        let (fresh, map) = heap.compact_live(&actual_live, &[parent])
+            .expect("all reachable edges can be moved");
+        assert_eq!(fresh.get(ObjectRef(map[parent.0])).fields[0],
+            Value::Object(ObjectRef(map[child.0])));
+        assert_eq!(heap.get(parent).fields[0], Value::Object(child));
+    }
+
+    #[test]
+    fn colliding_shape_hashes_never_alias_immutable_descriptors() {
+        let mut heap = Heap::new();
+        for i in 0..20 {
+            heap.create_shape(
+                "Node".into(), vec![format!("k{i}")], vec![Type::JxValue],
+                0, ElemKind::PackedObject,
+            );
+        }
+        use std::hash::BuildHasher;
+        let key = ("Node", vec!["special".to_string()],
+                   vec![Type::JxValue], 0u16, ElemKind::PackedObject);
+        let digest = heap.shape_index.as_ref().unwrap().hasher().hash_one(&key);
+        // Force the exact hash of the requested descriptor to point at a
+        // different shape. Equality still has to win over hash equality.
+        heap.shape_index.as_mut().unwrap().insert(digest, 1);
+        let id = heap.create_shape(
+            "Node".into(), vec!["special".into()], vec![Type::JxValue],
+            0, ElemKind::PackedObject,
+        );
+        assert_eq!(id, 21);
+        assert_eq!(heap.create_shape(
+            "Node".into(), vec!["special".into()], vec![Type::JxValue],
+            0, ElemKind::PackedObject,
+        ), 21);
+        assert_eq!(heap.get_shape(1).unwrap().field_names, vec!["k0"]);
+        assert_eq!(heap.get_shape(21).unwrap().field_names, vec!["special"]);
+    }
+
+    #[test]
+    fn seeded_heap_graphs_match_independent_reachability_oracle() {
+        use std::collections::VecDeque;
+        fn next(seed: &mut u64) -> u64 {
+            // Deterministic, noncryptographic generator; the seed is fixed so
+            // a failing graph is reproducible without a fuzzing harness.
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        }
+        fn scan(value: &Value, to: &mut VecDeque<usize>) {
+            let mut v = value;
+            loop {
+                match v {
+                    Value::Object(r) => { to.push_back(r.0); return; }
+                    Value::BuiltinMethod { receiver, .. } => v = receiver,
+                    _ => return,
+                }
+            }
+        }
+        for &count in &[8usize, 32, 128] {
+            for seed_no in 1..=12u64 {
+                let mut seed = seed_no.wrapping_mul(0x9e3779b97f4a7c15);
+                let mut heap = Heap::new();
+                let shape = heap.create_shape(
+                    "FuzzNode".into(), vec!["x".into(), "y".into(), "z".into()],
+                    vec![Type::JxValue; 3], 0, ElemKind::PackedObject,
+                );
+                let objects: Vec<ObjectRef> = (0..count).map(|_| heap.allocate(shape, 3)).collect();
+                for &o in &objects {
+                    let child = objects[next(&mut seed) as usize % count];
+                    let other = objects[next(&mut seed) as usize % count];
+                    heap.get_mut(o).fields[0] = Value::Object(child);
+                    heap.get_mut(o).fields[1] = Value::BuiltinMethod {
+                        receiver: Box::new(Value::Object(other)), method: "m".into(),
+                    };
+                    heap.get_mut(o).fields[2] = Value::Int(o.0 as i32);
+                    if next(&mut seed) % 3 == 0 {
+                        heap.set_array_named_property(o, "owned".into(), PropertyDesc {
+                            value: Some(Value::Object(objects[next(&mut seed) as usize % count])),
+                            get: Some(Value::Object(objects[next(&mut seed) as usize % count])),
+                            ..Default::default()
+                        });
+                    }
+                    if next(&mut seed) % 4 == 0 {
+                        heap.set_indexed_accessor(o, 0, IndexedAccessor {
+                            get: Value::Object(objects[next(&mut seed) as usize % count]),
+                            set: Value::Object(objects[next(&mut seed) as usize % count]),
+                        });
+                    }
+                    if next(&mut seed) % 5 == 0 {
+                        heap.set_arguments_map(o, MappedArguments {
+                            env: objects[next(&mut seed) as usize % count],
+                            names: [(0, "x".to_owned())].into_iter().collect(),
+                        });
+                    }
+                    if next(&mut seed) % 7 == 0 {
+                        // GC is required to survive cycles, even though a JS
+                        // [[SetPrototypeOf]] operation would reject one.
+                        let p = objects[next(&mut seed) as usize % count];
+                        set_proto_link(heap.get_mut(o), Some(p));
+                    }
+                }
+                let roots = [
+                    objects[next(&mut seed) as usize % count],
+                    objects[next(&mut seed) as usize % count],
+                ];
+                let mut oracle = vec![false; count];
+                let mut queue: VecDeque<usize> = roots.iter().map(|r| r.0).collect();
+                while let Some(i) = queue.pop_front() {
+                    if oracle[i] { continue; }
+                    oracle[i] = true;
+                    let o = ObjectRef(i);
+                    let obj = heap.get(o);
+                    for v in &obj.fields { scan(v, &mut queue); }
+                    if let Some(props) = heap.array_named(o) {
+                        for (_, d) in props {
+                            for v in [&d.value, &d.get, &d.set].into_iter().flatten() {
+                                scan(v, &mut queue);
+                            }
+                        }
+                    }
+                    if let Some(pairs) = heap.indexed_accessors(o) {
+                        for pair in pairs.values() {
+                            scan(&pair.get, &mut queue);
+                            scan(&pair.set, &mut queue);
+                        }
+                    }
+                    if let Some(m) = heap.arguments_map(o) {
+                        queue.push_back(m.env.0);
+                    }
+                    if let Some(p) = proto_of(obj) {
+                        queue.push_back(p.0);
+                    }
+                }
+                let live = heap.mark_reachable(&roots);
+                assert_eq!(live, oracle, "seed {seed_no}, count {count}");
+                let (fresh, remap) = heap.compact_live(&live, &roots)
+                    .unwrap_or_else(|| panic!("compaction failed: seed {seed_no}, count {count}"));
+                let nlive = live.iter().filter(|&&b| b).count();
+                assert_eq!(fresh.object_count(), nlive);
+                assert_eq!(fresh.shape_count(), heap.shape_count());
+                let moved_roots: Vec<ObjectRef> = roots.iter().map(|r| ObjectRef(remap[r.0])).collect();
+                let fresh_live = fresh.mark_reachable(&moved_roots);
+                assert!(fresh_live.iter().all(|&b| b), "lost root edge after compaction");
+                for (old, &was_live) in oracle.iter().enumerate() {
+                    if !was_live {
+                        assert_eq!(remap[old], usize::MAX);
+                    } else {
+                        let dst = fresh.get(ObjectRef(remap[old]));
+                        assert_eq!(dst.shape_id, shape);
+                        assert_eq!(dst.fields[2], Value::Int(old as i32));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_sweep_preserves_live_data_and_shape_ids() {
+        let mut heap = Heap::new();
+        let shape = heap.create_shape("Object".into(), vec![], vec![], 0, ElemKind::PackedObject);
+        let dead = heap.allocate(shape, 4);
+        let root = heap.allocate(shape, 1);
+        heap.get_mut(root).fields[0] = Value::String("live".into());
+        let live = heap.mark_reachable(&[root]);
+        assert_eq!(heap.sweep_dead_fields(&live), 4);
+        assert!(heap.get(dead).fields.is_empty());
+        assert_eq!(heap.get(root).fields[0], Value::String("live".into()));
+        assert_eq!(heap.get(root).shape_id, shape);
+        assert_eq!(heap.object_count(), 2);
+    }
+}
+
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        if let Some(native) = &mut self.native {
+            for &handle in &self.physical_handles {
+                if let Some(current) = native.resolve_native_handle(handle) {
+                    unsafe {
+                        std::ptr::drop_in_place(
+                            native.gc().slot_at(current.as_ptr(), 0) as *mut HeapObject);
+                    }
+                    // Every physical owner is dropped exactly once. The GC
+                    // handle table does not own duplicate semantic payloads.
+                    let _ = native.release_native_handle(handle);
+                }
+            }
+        }
+        if gc_stats_enabled() {
+            self.note_physical_peaks();
+            let capacity = self.retained_capacity();
+            let native = self.native_footprint();
+            let counters = self.gc_counters();
+            eprintln!(
+                "JX-GC-SUMMARY: allocations={} collections={} compactions={} \
+live_last={} dead_last={} objects_end={} threshold_end={} \
+peak_objects={} peak_objects_capacity={}",
+                counters.allocations,
+                counters.collections,
+                counters.compactions,
+                counters.live_after_last,
+                counters.dead_after_last,
+                capacity.object_slots,
+                counters.threshold_after_last,
+                counters.peak_objects,
+                counters.peak_objects_capacity,
+            );
+            eprintln!(
+                "JX-GC-RETAINED: object_slots={} ({} KiB) field_slots={} ({} KiB) \
+handles={} shapes={} named={} accessors={} arguments={} canonical_roots={}",
+                capacity.object_slots,
+                kib(capacity.object_slots as u64 * SLOT_BYTES),
+                capacity.field_slots,
+                kib(capacity.field_slots as u64 * VALUE_BYTES),
+                self.physical_handles.len(),
+                capacity.shape_slots,
+                capacity.named_entries,
+                capacity.accessor_entries,
+                capacity.arguments_entries,
+                self.canonical_roots.len(),
+            );
+            eprintln!(
+                "JX-GC-PHYSICAL: heaps_created={} nursery={} KiB old_gen={} KiB \
+peak_old_used={} KiB peak_old_live={} KiB peak_nursery_used={} KiB \
+peak_handles={} peak_roots={} peak_remembered={} bytes_allocated={} KiB",
+                native.heaps_created,
+                kib(native.nursery_size as u64),
+                kib(native.old_gen_size as u64),
+                kib(native.peak_old_gen_used as u64),
+                kib(native.peak_old_gen_live as u64),
+                kib(native.peak_nursery_used as u64),
+                native.peak_handle_slots,
+                native.peak_legacy_roots,
+                native.peak_remembered_slots,
+                kib(native.bytes_allocated as u64),
+            );
+            eprintln!("JX-GC-PROCESS: rss={} KiB hwm={} KiB", process_rss_kib(), process_hwm_kib());
+            let (map_rss, map_pss_anon, map_heap) = process_mapping_summary();
+            eprintln!(
+                "JX-GC-MAPPINGS: rss={} KiB pss_anon={} KiB glibc_heap={} KiB",
+                map_rss, map_pss_anon, map_heap
+            );
+        }
+    }
+}
+
+/// True when the operator asked for GC diagnostics (`JX_GC_STATS=1`). Direct
+/// runs only: the harness never sets it, so benchmark output stays clean.
+pub(crate) fn gc_stats_enabled() -> bool {
+    std::env::var_os("JX_GC_STATS").is_some()
+}
+
+/// Bytes per arena slot: `PhysicalObjectSlot` carries only a 32-bit
+/// family-local index + discriminant (`Legacy(u32)` / `Gc(u32)`); the payload
+/// itself lives in the per-family arena, so a retained slot is 8 bytes even
+/// when the object it describes is dead.
+pub(crate) const SLOT_BYTES: u64 = 8;
+/// Bytes per inline field slot (`Value`).
+pub(crate) const VALUE_BYTES: u64 = 16;
+
+#[inline]
+pub(crate) fn kib(bytes: u64) -> u64 {
+    bytes / 1024
+}
+
+/// Resident set of this process right now, in KiB (Linux `/proc`).
+pub(crate) fn process_rss_kib() -> u64 {
+    statm_field(1)
+}
+
+/// Resident high-water mark of this process, in KiB (Linux `/proc`).
+pub(crate) fn process_hwm_kib() -> u64 {
+    statm_field(5)
+}
+
+/// One field of `/proc/self/statm`, in pages converted to KiB.
+fn statm_field(index: usize) -> u64 {
+    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let page_kib = 4u64; // 4096-byte pages
+    statm.split_whitespace()
+        .nth(index)
+        .and_then(|f| f.parse::<u64>().ok())
+        .map(|pages| pages * page_kib)
+        .unwrap_or(0)
+}
+
+/// Where the process's resident bytes live, in KiB: total RSS, anonymous
+/// proportional resident size (the number cross-engine comparisons quote),
+/// and the glibc main arena (`[heap]`). Parsed from `/proc/self/smaps` at
+/// collection teardown only, under the diagnostics flag.
+pub(crate) fn process_mapping_summary() -> (u64, u64, u64) {
+    let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
+        return (0, 0, 0);
+    };
+    let mut rss = 0u64;
+    let mut pss_anon = 0u64;
+    let mut heap = 0u64;
+    let mut name = String::new();
+    for line in smaps.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 6 && fields[0].contains('-') && !fields[0].contains(':') {
+            name = fields[5..].join(" ");
+        } else if line.starts_with("Rss:") {
+            if let Ok(v) = fields[1].parse::<u64>() {
+                rss += v;
+                if name == "[heap]" {
+                    heap += v;
+                }
+            }
+        } else if line.starts_with("Pss_Anon:") {
+            if let Ok(v) = fields[1].parse::<u64>() {
+                pss_anon += v;
+            }
+        }
+    }
+    (rss, pss_anon, heap)
+}
+
+
+#[cfg(test)]
+mod agent1_round55_vm_physical_ordinary_tests {
+    use super::*;
+    use crate::vm::interpreter::Interpreter;
+    use crate::runtime::object::{proto_of, set_proto_link};
+
+    fn fresh_obj(vm: &mut Interpreter) -> ObjectRef {
+        let Value::Object(obj) = vm.vm_new_object().expect("ordinary VM allocation")
+            else { unreachable!() };
+        obj
+    }
+
+    fn native_heap(vm: &mut Interpreter) -> &mut crate::runtime::heap::Heap {
+        vm.heap.native_physical_heap_mut().expect("missing native physical owner")
+    }
+
+    #[test]
+    fn migrated_physical_alias_roots_the_transitive_semantic_graph() {
+        let mut vm = Interpreter::new();
+        let shape = vm.object_shape();
+        for _ in 0..330 { vm.heap.allocate(shape, 0); }
+        let parent = fresh_obj(&mut vm);
+        let child = fresh_obj(&mut vm);
+        let proto = fresh_obj(&mut vm);
+        let legacy_shape = vm.heap.create_shape("Round56Legacy".into(),
+            vec![], vec![], 0, ElemKind::PackedObject);
+        let legacy = vm.heap.allocate(legacy_shape, 1);
+        vm.vm_set_prop(Value::Object(parent), Value::String("child".into()),
+            Value::Object(child)).unwrap();
+        vm.vm_set_prop(Value::Object(child), Value::String("legacy".into()),
+            Value::Object(legacy)).unwrap();
+        vm.heap.get_mut(legacy).fields[0] = Value::BuiltinMethod {
+            receiver: Box::new(Value::Object(parent)), method: "test".into(),
+        };
+        set_proto_link(vm.heap.get_mut(parent), Some(proto));
+        vm.vm_set_prop(Value::Object(proto), Value::String("inherited".into()),
+            Value::Int(42)).unwrap();
+        let physical = vm.heap.pin_physical_root(parent).unwrap();
+        let receipt = vm.heap.pin_canonical_from_physical_root(physical)
+            .expect("native alias must resolve to the same VM object");
+        assert_eq!(vm.heap.resolve_root(receipt), Some(parent));
+        assert!(native_heap(&mut vm).release_native_handle(physical));
+        assert!(vm.heap.pin_canonical_from_physical_root(physical).is_none());
+        // The semantic receipt roots the full graph (including legacy edges
+        // and prototype) while the native owner can move its payloads.
+        native_heap(&mut vm).collect_nursery();
+        native_heap(&mut vm).gc_mut().collect_old_gen();
+        let stats = vm.collect_garbage(&[]);
+        assert!(stats.compacted);
+        let current = vm.heap.resolve_root(receipt).unwrap();
+        let current_alias = vm.heap.pin_physical_from_canonical_root(receipt).unwrap();
+        let again = vm.heap.pin_canonical_from_physical_root(current_alias).unwrap();
+        assert_eq!(vm.heap.same_root_object(receipt, again), Some(true));
+        assert_eq!(vm.vm_get_prop(Value::Object(current), Value::String("inherited".into())).unwrap(), Value::Int(42));
+        let child = vm.vm_get_prop(Value::Object(current), Value::String("child".into())).unwrap().as_object().unwrap();
+        let legacy = vm.vm_get_prop(Value::Object(child), Value::String("legacy".into())).unwrap().as_object().unwrap();
+        assert_eq!(vm.heap.get(legacy).fields[0], Value::BuiltinMethod {
+            receiver: Box::new(Value::Object(current)), method: "test".into(),
+        });
+        assert!(native_heap(&mut vm).release_native_handle(current_alias));
+        assert!(vm.heap.release_root(again));
+        assert!(vm.heap.release_root(receipt));
+        assert!(vm.heap.pin_physical_from_canonical_root(receipt).is_none());
+    }
+
+    #[test]
+    fn migrated_root_bridge_rejects_foreign_native_handle() {
+        let mut a = Interpreter::new();
+        let mut b = Interpreter::new();
+        let a_obj = fresh_obj(&mut a);
+        let b_obj = fresh_obj(&mut b);
+        let foreign = b.heap.pin_physical_root(b_obj).unwrap();
+        assert!(a.heap.pin_canonical_from_physical_root(foreign).is_none());
+        let local = a.heap.pin_physical_root(a_obj).unwrap();
+        let root = a.heap.pin_canonical_from_physical_root(local).unwrap();
+        assert_eq!(a.heap.resolve_root(root), Some(a_obj));
+        assert!(a.heap.release_root(root));
+        assert!(native_heap(&mut a).release_native_handle(local));
+        assert!(native_heap(&mut b).release_native_handle(foreign));
+    }
+
+    #[test]
+    fn normal_vm_ordinary_allocation_is_only_in_generational_heap() {
+        let mut vm=Interpreter::new();
+        assert_eq!(vm.heap.physically_owned_ordinary_count(),0);
+        let obj=fresh_obj(&mut vm);
+        let ordinary_count=vm.heap.physically_owned_ordinary_count();
+        assert!(ordinary_count>=1, "Object.prototype may also be materialized");
+        assert_eq!(vm.heap.get(obj).fields.len(),0);
+        let root=vm.heap.pin_physical_root(obj).expect("ordinary must be owned by GcHeap");
+        assert!(native_heap(&mut vm).resolve_native_handle(root).is_some());
+        assert!(native_heap(&mut vm).release_native_handle(root));
+        // A new non-ordinary family continues to use the legacy layout.
+        let arr=vm.heap.create_shape("Array".into(),vec![],vec![],0,ElemKind::PackedObject);
+        let legacy=vm.heap.allocate(arr,2);
+        assert!(vm.heap.pin_physical_root(legacy).is_none());
+        assert_eq!(vm.heap.physically_owned_ordinary_count(),ordinary_count);
+    }
+
+    #[test]
+    fn vm_ordinary_named_properties_and_prototype_survive_real_native_moving_gc() {
+        let mut vm=Interpreter::new();
+        let obj=fresh_obj(&mut vm);
+        let Value::Object(proto)=vm.vm_new_object().expect("proto") else{unreachable!()};
+        vm.vm_set_prop(Value::Object(proto),Value::String("inherited".into()),
+            Value::Int(19)).expect("proto property");
+        set_proto_link(vm.heap.get_mut(obj),Some(proto));
+        vm.vm_set_prop(Value::Object(obj),Value::String("x".into()),Value::Int(7)).unwrap();
+        vm.vm_set_prop(Value::Object(obj),Value::String("x".into()),Value::Int(9)).unwrap();
+        vm.vm_set_prop(Value::Object(obj),Value::String("0".into()),Value::Int(12)).unwrap();
+        let root=vm.heap.pin_physical_root(obj).unwrap();
+        let before=native_heap(&mut vm).resolve_native_handle(root).unwrap();
+        native_heap(&mut vm).collect_nursery();
+        let after=native_heap(&mut vm).resolve_native_handle(root).unwrap();
+        assert_ne!(before,after,"native collector must actually evacuate live ordinary VM object");
+        native_heap(&mut vm).gc_mut().collect_old_gen();
+        assert_eq!(vm.vm_get_prop(Value::Object(obj),Value::String("x".into())).unwrap(),Value::Int(9));
+        assert_eq!(vm.vm_get_prop(Value::Object(obj),Value::String("0".into())).unwrap(),Value::Int(12));
+        assert_eq!(vm.vm_get_prop(Value::Object(obj),Value::String("inherited".into())).unwrap(),Value::Int(19));
+        assert_eq!(proto_of(vm.heap.get(obj)),Some(proto));
+        assert!(native_heap(&mut vm).release_native_handle(root));
+    }
+
+    #[test]
+    fn physical_alias_survives_native_moves_and_rejects_cross_heap_root() {
+        let mut a=Interpreter::new();
+        let mut b=Interpreter::new();
+        let one=fresh_obj(&mut a);
+        let two=fresh_obj(&mut b);
+        let aroot=a.heap.pin_physical_root(one).unwrap();
+        let alias=a.heap.pin_physical_root(one).unwrap();
+        let broot=b.heap.pin_physical_root(two).unwrap();
+        assert_ne!(aroot,alias);
+        assert_eq!(native_heap(&mut a).resolve_native_handle(aroot),
+            native_heap(&mut a).resolve_native_handle(alias));
+        assert!(native_heap(&mut a).resolve_native_handle(broot).is_none());
+        assert!(!native_heap(&mut a).release_native_handle(broot));
+        native_heap(&mut a).collect_nursery();
+        native_heap(&mut a).gc_mut().collect_old_gen();
+        assert_eq!(native_heap(&mut a).resolve_native_handle(aroot),
+            native_heap(&mut a).resolve_native_handle(alias));
+        assert!(native_heap(&mut a).release_native_handle(alias));
+        assert!(native_heap(&mut a).resolve_native_handle(alias).is_none());
+        assert!(native_heap(&mut a).release_native_handle(aroot));
+        assert!(native_heap(&mut b).release_native_handle(broot));
+    }
+
+    #[test]
+    fn callback_mutation_then_exception_keeps_one_vm_physical_owner() {
+        let mut vm=Interpreter::new();
+        let obj=fresh_obj(&mut vm);
+        let root=vm.heap.pin_physical_root(obj).unwrap();
+        fn callback(vm:&mut Interpreter,obj:ObjectRef)->Result<(),&'static str>{
+            vm.vm_set_prop(Value::Object(obj),Value::String("count".into()),
+                Value::Int(1)).expect("once-only mutation");
+            native_heap(vm).collect_nursery();
+            Err("guest error")
+        }
+        assert_eq!(callback(&mut vm,obj),Err("guest error"));
+        assert_eq!(vm.vm_get_prop(Value::Object(obj),Value::String("count".into())).unwrap(),
+            Value::Int(1));
+        assert!(native_heap(&mut vm).resolve_native_handle(root).is_some());
+        assert!(native_heap(&mut vm).release_native_handle(root));
+    }
+
+    #[test]
+    fn semantic_compaction_keeps_vm_ordinary_family_physically_native() {
+        let mut vm=Interpreter::new();
+        let shape=vm.object_shape();
+        for _ in 0..330 { vm.heap.allocate(shape,0); }
+        let live=fresh_obj(&mut vm);
+        vm.vm_set_prop(Value::Object(live),Value::String("keep".into()),Value::Int(73)).unwrap();
+        let root=vm.heap.pin_root(live).unwrap();
+        let native_before=vm.heap.physically_owned_ordinary_count();
+        assert!(native_before>=331);
+        let stats=vm.collect_garbage(&[]);
+        assert!(stats.compacted,"large dead prefix must trigger semantic compaction");
+        let remapped=vm.heap.resolve_root(root).expect("strong canonical root survived");
+        assert!(vm.heap.pin_physical_root(remapped).is_some(),
+            "compacted VM ordinary object must stay physically inside GcHeap");
+        assert_eq!(vm.vm_get_prop(Value::Object(remapped),Value::String("keep".into())).unwrap(),
+            Value::Int(73));
+        assert!(vm.heap.physically_owned_ordinary_count() < native_before);
+        assert!(vm.heap.release_root(root));
+    }
+
+    #[test]
+    fn canonical_root_rebinds_real_physical_identity_after_vm_compaction() {
+        let mut vm=Interpreter::new();
+        let shape=vm.object_shape();
+        for _ in 0..330 { vm.heap.allocate(shape,0); }
+        let obj=fresh_obj(&mut vm);
+        vm.vm_set_prop(Value::Object(obj),Value::String("id".into()),
+            Value::String("single-owner".into())).unwrap();
+        let semantic_root=vm.heap.pin_root(obj).unwrap();
+        let old_physical=vm.heap.pin_physical_from_canonical_root(semantic_root)
+            .expect("physical alias exists before semantic GC");
+        let old_native_ptr=native_heap(&mut vm).resolve_native_handle(old_physical).unwrap();
+        native_heap(&mut vm).collect_nursery();
+        assert_ne!(old_native_ptr,native_heap(&mut vm).resolve_native_handle(old_physical).unwrap());
+        let stats=vm.collect_garbage(&[]);
+        assert!(stats.compacted);
+        let current=vm.heap.resolve_root(semantic_root).expect("stable semantic root generation");
+        // Semantic compaction currently rebuilds GC owners, so the raw old
+        // GcHandle intentionally fails closed. Cross-tier callers must
+        // re-pin from the canonical root and never use stale physical pointers.
+        assert!(native_heap(&mut vm).resolve_native_handle(old_physical).is_none());
+        let refreshed=vm.heap.pin_physical_from_canonical_root(semantic_root)
+            .expect("canonical-to-physical rebind after semantic relocation");
+        assert!(native_heap(&mut vm).resolve_native_handle(refreshed).is_some());
+        assert_eq!(vm.vm_get_prop(Value::Object(current),Value::String("id".into())).unwrap(),
+            Value::String("single-owner".into()));
+        assert!(native_heap(&mut vm).release_native_handle(refreshed));
+        assert!(vm.heap.release_root(semantic_root));
+        assert!(vm.heap.pin_physical_from_canonical_root(semantic_root).is_none());
+    }
+
+    #[test]
+    fn non_ordinary_legacy_family_and_primitive_bits_are_unmodified() {
+        let mut vm=Interpreter::new();
+        let shape=vm.heap.create_shape("SpecialLegacy".into(),
+            vec!["x".into()],vec![Type::JxValue],0,ElemKind::PackedObject);
+        let old=vm.heap.allocate(shape,1);
+        vm.heap.get_mut(old).fields[0]=Value::Float(-0.0);
+        assert!(vm.heap.pin_physical_root(old).is_none());
+        let regular=fresh_obj(&mut vm);
+        vm.vm_set_prop(Value::Object(regular),Value::String("neg".into()),
+            Value::Number(-0.0)).unwrap();
+        let Value::Number(v)=vm.vm_get_prop(Value::Object(regular),
+            Value::String("neg".into())).unwrap() else {panic!("numeric variant lost")};
+        assert_eq!(v.to_bits(),(-0.0_f64).to_bits());
+        assert_eq!(vm.heap.get(old).fields[0],Value::Float(-0.0));
+        native_heap(&mut vm).collect_nursery();
+        let Value::Number(v)=vm.vm_get_prop(Value::Object(regular),
+            Value::String("neg".into())).unwrap() else {panic!("numeric variant after GC")};
+        assert_eq!(v.to_bits(),(-0.0_f64).to_bits());
+    }
+}

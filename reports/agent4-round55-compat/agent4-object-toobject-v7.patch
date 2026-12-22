@@ -1,0 +1,20 @@
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4505,7 +4505,16 @@
+                 };
+                 if self.vm_is_proxy(&obj){return self.vm_reflect_call(module,"Reflect.getOwnPropertyDescriptor",&[obj,key]);}
+                 let key_v = crate::vm::helpers::to_prop_key(key)?;
+-                if !matches!(obj, Value::Object(_)) &&
++                // Object.getOwnPropertyDescriptor applies ToObject(O): every
++                // non-null primitive is valid. The shared descriptor reader
++                // already handles String exotic code units/length and gives
++                // undefined for absent Boolean/Number/Symbol own keys.
++                // Only null/undefined and unsupported callable intrinsics
++                // fail closed; no wrapper heap or fake object is created.
++                let boxable_primitive=matches!(&obj, Value::Bool(_)|Value::Int(_)|
++                    Value::Number(_)|Value::Float(_)|Value::String(_)|
++                    Value::Utf16String(_)|Value::Symbol(_));
++                if !matches!(&obj, Value::Object(_)) && !boxable_primitive &&
+                     !matches!(&obj,Value::BuiltinMethod{method,..} if
+                         crate::runtime::temporal::function_metadata(method).is_some() ||
+                         crate::vm::ops_objects::collection_function_metadata(method).is_some() ||

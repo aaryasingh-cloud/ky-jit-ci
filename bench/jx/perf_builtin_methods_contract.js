@@ -1,0 +1,15 @@
+let out=0;
+const a={hello:1};
+if(typeof a.toString==="function")out+=1;
+if(typeof a.hasOwnProperty==="function")out+=2;
+if(a.hasOwnProperty("hello"))out+=4;
+if(!a.hasOwnProperty("missing"))out+=8;
+if(typeof a.valueOf==="function")out+=16;
+const p=Object.create(null);
+if(p.toString===undefined)out+=32;
+const d=Object.create(a);if(d.hello===1)out+=64;
+const c={toString:function(){return "custom";}};
+if(c.toString()==="custom")out+=128;
+delete c.toString;
+if(typeof c.toString==="function")out+=256;
+print(out);

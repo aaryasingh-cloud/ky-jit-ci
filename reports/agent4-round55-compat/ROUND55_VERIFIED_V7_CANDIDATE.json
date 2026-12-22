@@ -1,0 +1,131 @@
+{
+  "kind": "verified_strict_vm_isolated_candidate_only",
+  "timestamp_utc": "2026-11-29T11:59:49.393350+00:00",
+  "binary": "/mnt/sharedata/cargo-target/agent4-round55-compat-20261129/jx-object-primitive-v7",
+  "binary_sha256": "296a82f0003e6189b4af6ec788b34a32bca8ce56239ba814239162733f5002be",
+  "official_exact_scenarios": 2604,
+  "official_selected_before_verified": 1058,
+  "official_selected_after_verified": 1586,
+  "strict_vm_new_verified_passes": 528,
+  "prior_verified_losses": 0,
+  "families": {
+    "atomics-v7": {
+      "scenarios": 778,
+      "before_verified": 0,
+      "after_verified": 342,
+      "gains": 342,
+      "losses": 0,
+      "remaining_counts": {
+        "pass": 342,
+        "fail": 398,
+        "unverified": 38
+      }
+    },
+    "number-v7": {
+      "scenarios": 680,
+      "before_verified": 466,
+      "after_verified": 536,
+      "gains": 70,
+      "losses": 0,
+      "remaining_counts": {
+        "pass": 536,
+        "fail": 142,
+        "unverified": 2
+      }
+    },
+    "object-getownprop-v7": {
+      "scenarios": 620,
+      "before_verified": 444,
+      "after_verified": 496,
+      "gains": 52,
+      "losses": 0,
+      "remaining_counts": {
+        "pass": 496,
+        "fail": 124
+      }
+    },
+    "error-v7": {
+      "scenarios": 186,
+      "before_verified": 52,
+      "after_verified": 62,
+      "gains": 10,
+      "losses": 0,
+      "remaining_counts": {
+        "fail": 118,
+        "pass": 62,
+        "unverified": 6
+      }
+    },
+    "strings-v7": {
+      "scenarios": 340,
+      "before_verified": 96,
+      "after_verified": 150,
+      "gains": 54,
+      "losses": 0
+    }
+  },
+  "frozen": {
+    "counts": {
+      "pass": 1314
+    },
+    "transitions": {
+      "pass -> pass": 1314
+    },
+    "reasons": {
+      "verified_vm_execution": 1314
+    },
+    "scenarios": 1314,
+    "binary_sha256": "296a82f0003e6189b4af6ec788b34a32bca8ce56239ba814239162733f5002be",
+    "complete": true
+  },
+  "owner_accepted_gates": {
+    "relational364": {
+      "pass": 364
+    },
+    "temporal18": {
+      "pass": 18
+    },
+    "pad52": {
+      "pass": 52
+    },
+    "trim350": {
+      "pass": 350
+    },
+    "reflect20": {
+      "pass": 20
+    },
+    "regexp274": {
+      "pass": 256,
+      "unverified": 18
+    }
+  },
+  "independent_vm_behavior_probes": {
+    "native_prototypes_v5_probe.js": 52,
+    "builtin_metadata_v3_operator_probe.js": 124,
+    "native_prototype_v4_probe.js": 21,
+    "atomics_spec_probe.js": 36,
+    "atomics_descriptor_probe.js": 45
+  },
+  "additional_raw_negative_entry_witness": 3,
+  "patch_sha256": {
+    "agent2-string-prototype-safe.patch": "76fe1a03637cf1cbfbec02b929bca935d60d16b5566ee02eb00df59720f04ae1",
+    "agent4-atomics-bridge-candidate.patch": "a7173d1ec428689372b2575a035977c7ce34c0d8711ce07eeb331397608c5ae8",
+    "agent4-atomics-descriptor-v2.patch": "77d5ef8d246d93461a3c5bad6c91ca7d165f0a71d8a50db2416ffc217787fe94",
+    "agent4-builtin-metadata-v3.patch": "54432cb8b989573f960075eff8cb267c52e7b322238d6de50cdb69703c75e7fb",
+    "agent4-native-prototype-v4.patch": "69825eeb07b82ceee8b85d19cccc0f98da7defa23e9f14153947dbc7f1856cb2",
+    "agent4-native-prototypes-v5.patch": "06582d3493783067b812f589652eb804b2547b464f86e58314d909b853e9e7fa",
+    "agent4-error-tostring-v6.patch": "51448575d9a37bc03512ede9823e163e05d26a19ad3ad2c8c877c406723c0f03",
+    "agent4-object-toobject-v7.patch": "6f191d834245618c4ba9337d926d32f76f210add6036f9cbf2ebb5036a090e5f"
+  },
+  "unresolved": [
+    "final 104193 complete",
+    "real cross realm host",
+    "real $262.agent host",
+    "guest-observable ToPrimitive continuation",
+    "async Promise completion",
+    "Metal native tier",
+    "live production owner integration"
+  ],
+  "source_corpus_sha_unmodified": true,
+  "ast_fallback_used": false
+}

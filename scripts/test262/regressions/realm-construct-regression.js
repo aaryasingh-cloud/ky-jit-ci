@@ -1,0 +1,21 @@
+function check(ok,msg) { if (!ok) throw Error('R2: '+msg); }
+var home = $262.createRealm();
+var foreign = home.global;
+check(foreign !== globalThis && foreign.Array !== Array, 'distinct globals');
+var ProxyCtor = foreign.Proxy;
+var proxy = new ProxyCtor(function functionTarget() {}, {});
+check(typeof proxy === 'function', 'foreign Proxy callable');
+var ta = new foreign.Int8Array(3);
+check(ta.length === 3 && Object.getPrototypeOf(ta) === foreign.Int8Array.prototype, 'foreign TypedArray prototype');
+var buffer = new foreign.ArrayBuffer(4);
+check(buffer.byteLength === 4 && Object.getPrototypeOf(buffer) === foreign.ArrayBuffer.prototype, 'foreign ArrayBuffer prototype');
+var view = new foreign.DataView(buffer);
+check(Object.getPrototypeOf(view) === foreign.DataView.prototype, 'foreign DataView prototype');
+check(typeof foreign.Intl === 'object' && typeof foreign.Intl.NumberFormat === 'function', 'foreign Intl installed');
+var format = new foreign.Intl.NumberFormat();
+check(Object.getPrototypeOf(format) === foreign.Intl.NumberFormat.prototype, 'foreign Intl prototype');
+var target = new foreign.Function();
+target.prototype = undefined;
+var array = Reflect.construct(Array,[1],target);
+check(Object.getPrototypeOf(array) === foreign.Array.prototype, 'Reflect.construct fallback realm');
+print('R2_REALM_CONSTRUCT_OK');

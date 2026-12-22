@@ -1,0 +1,109 @@
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-100gs.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-101gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-102gs.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-10gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-11gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-12gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-14gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-16gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-27gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-28gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-29gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-30gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-31gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-32gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-33gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-34gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-35gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-36gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-37gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-38gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-39gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-40gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-41gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-42gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-43gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-44gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-45gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-46gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-47gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-48gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-49gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-50gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-51gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-52gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-53gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-62gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-63gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-64gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-65gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-7gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-85gs.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("'this' had incor
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-86gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-87gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-8gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-90gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-91gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-92gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-95gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-96gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-97gs.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/10.4.3-1-9gs.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("'this' had incorrect value!")
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/S10.1.6_A1_T1.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: a is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/S10.2.1_A4_T1.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: Cannot read properties of undefined (reading 'prototype')
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/S10.2.1_A4_T2.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/S10.4.3_A1.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: uncaught exception: String("Test262Error: #1
+/home/kumarr/extraction/dataset/test262/test/language/function-code/block-decl-onlystrict.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: ReferenceError: err1 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/eval-param-env-with-computed-key.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/eval-param-env-with-prop-initializer.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/switch-case-decl-onlystrict.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: ReferenceError: err1 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/function-code/switch-dflt-decl-onlystrict.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: ReferenceError: err1 is not defined
+

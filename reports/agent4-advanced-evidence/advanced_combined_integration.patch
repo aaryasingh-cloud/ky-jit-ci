@@ -1,0 +1,668 @@
+--- /dev/null
++++ b/src/runtime/temporal_now.rs
+@@ -0,0 +1,213 @@
++//! Staged shared extraction of reference Temporal.Now, using the existing
++//! native Temporal backend. Clock injection is for deterministic verification,
++//! not guest-accessible state. The existing reference host zone is UTC.
++use crate::runtime::temporal::{construct_native, NativeArg, NativeTemporal};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++pub const METHODS: &[&str] = &[
++    "instant",
++    "timeZoneId",
++    "zonedDateTimeISO",
++    "plainDateISO",
++    "plainDateTimeISO",
++    "plainTimeISO",
++];
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NowMethod {
++    Instant,
++    TimeZoneId,
++    ZonedDateTime,
++    PlainDate,
++    PlainDateTime,
++    PlainTime,
++}
++impl NowMethod {
++    pub fn parse(name: &str) -> Result<Self, String> {
++        Ok(match name {
++            "instant" => Self::Instant,
++            "timeZoneId" => Self::TimeZoneId,
++            "zonedDateTimeISO" => Self::ZonedDateTime,
++            "plainDateISO" => Self::PlainDate,
++            "plainDateTimeISO" => Self::PlainDateTime,
++            "plainTimeISO" => Self::PlainTime,
++            _ => return Err("TypeError: unknown Temporal.Now method".into()),
++        })
++    }
++    pub fn takes_zone(self) -> bool {
++        !matches!(self, Self::Instant | Self::TimeZoneId)
++    }
++}
++pub enum NowResult {
++    Zone(String),
++    Temporal(NativeTemporal),
++}
++
++pub fn epoch_nanoseconds(now: SystemTime) -> i128 {
++    // SystemTime supports instants before 1970; preserve signed precision.
++    let magnitude = |d: std::time::Duration| {
++        i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos())
++    };
++    match now.duration_since(UNIX_EPOCH) {
++        Ok(d) => magnitude(d),
++        Err(e) => -magnitude(e.duration()),
++    }
++}
++pub fn evaluate_at(method: NowMethod, zone: Option<&str>, ns: i128) -> Result<NowResult, String> {
++    if method == NowMethod::TimeZoneId {
++        return Ok(NowResult::Zone("UTC".into()));
++    }
++    if method == NowMethod::Instant {
++        return Ok(NowResult::Temporal(construct_native(
++            "Instant",
++            &[NativeArg::Integer(ns)],
++        )?));
++    }
++    let native = construct_native(
++        "ZonedDateTime",
++        &[
++            NativeArg::Integer(ns),
++            NativeArg::Text(zone.unwrap_or("UTC").into()),
++            NativeArg::Text("iso8601".into()),
++        ],
++    )?;
++    let NativeTemporal::ZonedDateTime(z) = native else {
++        return Err("InternalError: unexpected Temporal backend value".into());
++    };
++    Ok(NowResult::Temporal(match method {
++        NowMethod::ZonedDateTime => NativeTemporal::ZonedDateTime(z),
++        NowMethod::PlainDate => NativeTemporal::PlainDate(z.to_plain_date()),
++        NowMethod::PlainDateTime => NativeTemporal::PlainDateTime(z.to_plain_date_time()),
++        NowMethod::PlainTime => NativeTemporal::PlainTime(z.to_plain_time()),
++        _ => return Err("InternalError: invalid Temporal.Now operation".into()),
++    }))
++}
++pub fn evaluate(method: NowMethod, zone: Option<&str>) -> Result<NowResult, String> {
++    evaluate_at(method, zone, epoch_nanoseconds(SystemTime::now()))
++}
++
++/// ToTemporalTimeZoneIdentifier for the string-only Now APIs.
++pub fn evaluate_value(
++    method: &str,
++    arg: Option<&crate::runtime::value::Value>,
++) -> Result<NowResult, String> {
++    use crate::runtime::value::Value;
++    let op = NowMethod::parse(method)?;
++    let zone = if !op.takes_zone() {
++        None
++    } else {
++        match arg {
++            None | Some(Value::Undefined) => None,
++            Some(Value::String(s)) => Some(s.as_str()),
++            Some(Value::Utf16String(_)) => {
++                return Err("RangeError: invalid time zone identifier".into())
++            }
++            _ => return Err("TypeError: Temporal.Now time zone must be a string".into()),
++        }
++    };
++    evaluate(op, zone)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn native(m: NowMethod, z: Option<&str>, ns: i128) -> NativeTemporal {
++        match evaluate_at(m, z, ns).unwrap() {
++            NowResult::Temporal(v) => v,
++            _ => panic!("expected temporal"),
++        }
++    }
++    #[test]
++    fn signed_clock_precision() {
++        assert_eq!(
++            epoch_nanoseconds(UNIX_EPOCH - std::time::Duration::from_nanos(1)),
++            -1
++        );
++        assert_eq!(
++            epoch_nanoseconds(UNIX_EPOCH + std::time::Duration::new(1, 23)),
++            1_000_000_023
++        );
++        let NativeTemporal::Instant(i) = native(NowMethod::Instant, Some("invalid"), -1) else {
++            panic!()
++        };
++        assert_eq!(i.as_i128(), -1);
++    }
++    #[test]
++    fn utc_and_zone_date_rollover() {
++        for (zone, day, hour) in [
++            ("UTC", 1, 0),
++            ("America/New_York", 31, 19),
++            ("Asia/Kolkata", 1, 5),
++        ] {
++            let d = native(NowMethod::PlainDateTime, Some(zone), 0);
++            assert_eq!(d.numeric_property("day"), Some(day));
++            assert_eq!(d.numeric_property("hour"), Some(hour));
++            let date = native(NowMethod::PlainDate, Some(zone), 0);
++            assert_eq!(date.numeric_property("day"), Some(day));
++            let time = native(NowMethod::PlainTime, Some(zone), 0);
++            assert_eq!(time.numeric_property("hour"), Some(hour));
++        }
++    }
++    #[test]
++    fn instant_and_zoned_keep_nanoseconds() {
++        let ns = 1_234_567_891;
++        let NativeTemporal::ZonedDateTime(z) = native(NowMethod::ZonedDateTime, Some("UTC"), ns)
++        else {
++            panic!()
++        };
++        assert_eq!(z.to_instant().as_i128(), ns);
++        let t = native(NowMethod::PlainTime, None, ns);
++        assert_eq!(t.numeric_property("millisecond"), Some(234));
++        assert_eq!(t.numeric_property("microsecond"), Some(567));
++        assert_eq!(t.numeric_property("nanosecond"), Some(891));
++    }
++    #[test]
++    fn invalid_zone_and_no_zone_methods() {
++        assert!(evaluate_at(NowMethod::PlainDate, Some("not/a/zone"), 0).is_err());
++        assert!(!NowMethod::Instant.takes_zone());
++        assert!(!NowMethod::TimeZoneId.takes_zone());
++        assert!(
++            matches!(evaluate_at(NowMethod::TimeZoneId,Some("bad"),0).unwrap(),NowResult::Zone(s) if s=="UTC")
++        );
++        assert!(NowMethod::parse("bogus").is_err());
++    }
++    #[test]
++    fn guest_zone_validation() {
++        use crate::runtime::value::Value;
++        assert!(matches!(
++            evaluate_value("instant", Some(&Value::Null)).unwrap(),
++            NowResult::Temporal(_)
++        ));
++        assert!(matches!(
++            evaluate_value("timeZoneId", Some(&Value::Bool(true))).unwrap(),
++            NowResult::Zone(_)
++        ));
++        for v in [
++            Value::Null,
++            Value::Bool(true),
++            Value::Number(1.0),
++            Value::Symbol(2),
++        ] {
++            assert!(evaluate_value("plainDateISO", Some(&v))
++                .err()
++                .unwrap()
++                .starts_with("TypeError"));
++        }
++        assert!(
++            evaluate_value("plainDateISO", Some(&Value::Utf16String(vec![0xd800])))
++                .err()
++                .unwrap()
++                .starts_with("RangeError")
++        );
++        assert!(
++            evaluate_value("plainDateISO", Some(&Value::String("".into())))
++                .err()
++                .unwrap()
++                .contains("RangeError")
++        );
++        assert!(matches!(
++            evaluate_value("plainDateISO", Some(&Value::Undefined)).unwrap(),
++            NowResult::Temporal(_)
++        ));
++    }
++}
+--- a/src/runtime/mod.rs
++++ b/src/runtime/mod.rs
+@@ -23,6 +23,7 @@
+ pub mod regexp_unicode;
+ pub mod string;
+ pub mod temporal;
++pub mod temporal_now;
+ 
+ pub use buffer::{BufferTable, BufferData, ElemType};
+ pub use heap::{Heap, ObjectRef, ArrayKind};
+--- a/src/reference/interpreter.rs
++++ b/src/reference/interpreter.rs
+@@ -5290,16 +5290,10 @@
+     fn regexp_exec_units(&mut self,re:&Value,u:&[u16],advance:bool,materialize:bool)->Result<Option<Value>,String>{
+         let (pat,fl,li)=self.regex_parts(re)?;
+         let rx=self.compiled_regexp(&pat,&fl)?;
+-        let sticky=fl.contains('y');let global=fl.contains('g');
+-        let start=if advance&&(global||sticky){li}else{0};
+-        let mut units_buf=Vec::<u32>::new();
+-        let mut caps_buf=Vec::<Option<(usize,usize)>>::new();
+-        let matched=rx.find_utf16_into(u,start,sticky,&mut units_buf,&mut caps_buf)?;
+-        let Some(m)=matched else{
+-            if global||sticky{self.regexp_set_last_index_fast(re,0.0)?;}
+-            return Ok(None);
+-        };
+-        if global||sticky{self.regexp_set_last_index_fast(re,m.end as f64)?;}
++        let mut scratch=crate::runtime::regexp_protocol::ExecScratch::default();
++        let plan=crate::runtime::regexp_protocol::plan_utf16_exec(&rx,u,li as u64,advance,&mut scratch)?;
++        if let Some(i)=plan.last_index_write{self.regexp_set_last_index_fast(re,i as f64)?;}
++        let Some(m)=plan.matched else{return Ok(None);};
+         self.legacy_regexp_record_units(re,u,&m);
+         if !materialize{return Ok(Some(Value::Bool(true)));}
+         let elems=m.groups.iter().map(|g|g.map(|(a,b)|Value::from_utf16_units(u[a..b].to_vec())).unwrap_or(Value::Undefined)).collect();
+@@ -13850,31 +13844,11 @@
+         use temporal_rs::options::{RoundingOptions,RoundingIncrement,RoundingMode};
+         let first = || args.first().cloned().ok_or("TypeError: missing Temporal argument".to_string());
+         if name=="Now" {
+-            use std::time::{SystemTime,UNIX_EPOCH};
+-            use crate::runtime::temporal::{NativeTemporal,NativeArg,construct_native};
+-            let elapsed=SystemTime::now().duration_since(UNIX_EPOCH)
+-                .map_err(|_|"RangeError: system time precedes Unix epoch".to_string())?;
+-            let ns=i128::from(elapsed.as_secs())*1_000_000_000+i128::from(elapsed.subsec_nanos());
+-            if op=="timeZoneId" {return Ok(Value::String("UTC".into()));}
+-            if op=="instant" {
+-                return self.temporal_wrap_native(construct_native("Instant",&[NativeArg::Integer(ns)])?);
+-            }
+-            let zone=match args.first() {
+-                None|Some(Value::Undefined)=>"UTC".to_string(),
+-                Some(Value::String(s))=>s.clone(),
+-                _=>return Err("TypeError: Temporal.Now time zone must be a string".into()),
++            use crate::runtime::temporal_now::{evaluate_value,NowResult};
++            return match evaluate_value(op,args.first())? {
++                NowResult::Zone(s)=>Ok(Value::String(s)),
++                NowResult::Temporal(v)=>self.temporal_wrap_native(v),
+             };
+-            let zdt=construct_native("ZonedDateTime",&[
+-                NativeArg::Integer(ns),NativeArg::Text(zone),NativeArg::Text("iso8601".into()),
+-            ])?;
+-            let NativeTemporal::ZonedDateTime(z)=zdt else {unreachable!()};
+-            return self.temporal_wrap_native(match op {
+-                "zonedDateTimeISO"=>NativeTemporal::ZonedDateTime(z),
+-                "plainDateISO"=>NativeTemporal::PlainDate(z.to_plain_date()),
+-                "plainDateTimeISO"=>NativeTemporal::PlainDateTime(z.to_plain_date_time()),
+-                "plainTimeISO"=>NativeTemporal::PlainTime(z.to_plain_time()),
+-                _=>return Err("TypeError: unknown Temporal.Now method".into()),
+-            });
+         }
+         if op=="from" {return self.temporal_from_prepared(name,args);}
+         if op=="compare" || op=="equals" {
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -3266,6 +3266,14 @@
+         if method == "ThrowTypeError" {
+             return Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError", "restricted arguments callee")?));
+         }
++        if let Some(op)=method.strip_prefix("Temporal.Now.") {
++            use crate::runtime::temporal_now::{evaluate_value,NowResult};
++            let value=match evaluate_value(op,argv.first())?{
++                NowResult::Zone(s)=>Value::String(s),
++                NowResult::Temporal(v)=>self.temporal_wrap_native(v)?,
++            };
++            return Ok(BuiltinOutcome::Direct(value));
++        }
+         if let Some((typ,key))=method.strip_prefix("TemporalGetter.")
+             .and_then(|s|s.split_once('.'))
+         {
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -2074,37 +2074,41 @@
+                     self.init_standard_builtins(v.clone())?;
+ 
+                     let temporal_names = [
+-                        "PlainDate",
+-                        "PlainTime",
+-                        "PlainDateTime",
+-                        "PlainYearMonth",
+-                        "PlainMonthDay",
+-                        "Instant",
+-                        "Duration",
+-                        "ZonedDateTime",
++                        "PlainDate","PlainTime","PlainDateTime","PlainYearMonth",
++                        "PlainMonthDay","Instant","Duration","ZonedDateTime",
+                     ];
+-
+-                    let shape = self.heap.create_shape(
++                    let tag_key=format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("toStringTag").unwrap());
++                    let parent=self.object_prototype();
++                    let now_names=crate::runtime::temporal_now::METHODS;
++                    let now_shape=self.heap.create_shape(
++                        "Temporal.Now".into(),
++                        now_names.iter().map(|s|(*s).to_owned()).chain(std::iter::once(tag_key.clone())).collect(),
++                        vec![],0,crate::ir::types::ElemKind::PackedObject);
++                    let now=self.heap.allocate(now_shape,now_names.len()+1);
++                    for (i,name) in now_names.iter().enumerate(){
++                        self.heap.get_mut(now).fields[i]=Value::BuiltinMethod{
++                            receiver:Box::new(Value::Null),method:format!("Temporal.Now.{name}")};
++                        self.property_attrs.insert((now.0,(*name).into()),(true,false,true));
++                    }
++                    self.heap.get_mut(now).fields[now_names.len()]=Value::String("Temporal.Now".into());
++                    crate::vm::helpers::set_proto_link(self.heap.get_mut(now),Some(parent));
++                    self.property_attrs.insert((now.0,tag_key.clone()),(false,false,true));
++                    let shape=self.heap.create_shape(
+                         "Temporal".into(),
+-                        temporal_names.iter()
+-                            .map(|n| (*n).to_string())
+-                            .collect(),
+-                        vec![],
+-                        0,
+-                        crate::ir::types::ElemKind::PackedObject,
+-                    );
+-
+-                    let namespace = self.heap.allocate(
+-                        shape, temporal_names.len()
+-                    );
+-
+-                    for (i, name) in temporal_names.iter().enumerate() {
+-                        self.heap.get_mut(namespace).fields[i] =
+-                            Value::BuiltinMethod {
+-                                receiver: Box::new(Value::Null),
+-                                method: format!("Temporal.{name}"),
+-                            };
+-                    }
++                        temporal_names.iter().map(|n|(*n).to_owned())
++                            .chain(["Now".into(),tag_key.clone()]).collect(),
++                        vec![],0,crate::ir::types::ElemKind::PackedObject);
++                    let namespace=self.heap.allocate(shape,temporal_names.len()+2);
++                    for (i,name) in temporal_names.iter().enumerate(){
++                        self.heap.get_mut(namespace).fields[i]=Value::BuiltinMethod{
++                            receiver:Box::new(Value::Null),method:format!("Temporal.{name}")};
++                        self.property_attrs.insert((namespace.0,(*name).into()),(true,false,true));
++                    }
++                    self.heap.get_mut(namespace).fields[temporal_names.len()]=Value::Object(now);
++                    self.heap.get_mut(namespace).fields[temporal_names.len()+1]=Value::String("Temporal".into());
++                    crate::vm::helpers::set_proto_link(self.heap.get_mut(namespace),Some(parent));
++                    self.property_attrs.insert((namespace.0,"Now".into()),(true,false,true));
++                    self.property_attrs.insert((namespace.0,tag_key),(false,false,true));
+ 
+                     match self.vm_set_prop_or_accessor(
+                         v.clone(),
+--- a/src/runtime/regexp_protocol.rs
++++ b/src/runtime/regexp_protocol.rs
+@@ -132,3 +132,194 @@
+    assert_eq!(escape_regexp_source(r"\/"),r"\/");
+  }
+ }
++
++// Staged extraction of reference observable RegExp flag and empty-match
++// protocols. All Get/ToBoolean/Set calls are owned by the backend.
++const READS: [(&str, char, usize); 8] = [
++    ("hasIndices", 'd', 0),
++    ("global", 'g', 1),
++    ("ignoreCase", 'i', 2),
++    ("multiline", 'm', 3),
++    ("dotAll", 's', 4),
++    ("unicode", 'u', 5),
++    ("sticky", 'y', 7),
++    ("unicodeSets", 'v', 6),
++];
++
++#[derive(Default, Debug)]
++pub struct FlagsGetter {
++    next: usize,
++    set: [bool; 8],
++}
++impl FlagsGetter {
++    pub fn request(&self) -> Option<&'static str> {
++        READS.get(self.next).map(|x| x.0)
++    }
++    pub fn accept(&mut self, truth: bool) -> Result<(), String> {
++        let (_, _, slot) = READS
++            .get(self.next)
++            .ok_or("InternalError: flags getter already complete")?;
++        self.set[*slot] = truth;
++        self.next += 1;
++        Ok(())
++    }
++    pub fn finish(self) -> Result<String, String> {
++        if self.next != READS.len() {
++            return Err("InternalError: incomplete flags getter".into());
++        }
++        Ok("dgimsuvy"
++            .chars()
++            .zip(self.set)
++            .filter_map(|(c, b)| b.then_some(c))
++            .collect())
++    }
++}
++/// Reference adapter preserves exact error values and does not read ahead.
++pub fn flags_with<E: From<String>>(
++    mut get_bool: impl FnMut(&str) -> Result<bool, E>,
++) -> Result<String, E> {
++    let mut state = FlagsGetter::default();
++    while let Some(key) = state.request() {
++        state.accept(get_bool(key)?)?;
++    }
++    Ok(state.finish()?)
++}
++/// AdvanceStringIndex after ToLength. Do not clamp at end of input.
++/// A valid JS ToLength result is <= 2^53-1.
++pub fn advance_string_index(s: &[u16], index: u64, unicode: bool) -> Result<u64, String> {
++    if index > 9_007_199_254_740_991 {
++        return Err("InternalError: invalid ToLength input".into());
++    }
++    let paired = unicode
++        && usize::try_from(index).ok().is_some_and(|i| {
++            s.get(i).is_some_and(|x| (0xd800..=0xdbff).contains(x))
++                && i.checked_add(1)
++                    .and_then(|j| s.get(j))
++                    .is_some_and(|x| (0xdc00..=0xdfff).contains(x))
++        });
++    Ok(index + if paired { 2 } else { 1 })
++}
++#[cfg(test)]
++mod observable_protocol_tests {
++    use super::*;
++    #[test]
++    fn reads_and_output_have_different_orders() {
++        let mut trace = Vec::new();
++        let flags = flags_with::<String>(|k| {
++            trace.push(k.to_owned());
++            Ok(true)
++        })
++        .unwrap();
++        assert_eq!(
++            trace,
++            [
++                "hasIndices",
++                "global",
++                "ignoreCase",
++                "multiline",
++                "dotAll",
++                "unicode",
++                "sticky",
++                "unicodeSets"
++            ]
++        );
++        assert_eq!(flags, "dgimsuvy"); // getter permits both u and v on generic receiver
++    }
++    #[test]
++    fn abrupt_completion_stops_exactly() {
++        #[derive(Debug, PartialEq)]
++        enum E {
++            Guest(u64),
++            Internal(String),
++        }
++        impl From<String> for E {
++            fn from(s: String) -> Self {
++                Self::Internal(s)
++            }
++        }
++        let mut trace = Vec::new();
++        let r = flags_with::<E>(|k| {
++            trace.push(k.to_owned());
++            if k == "multiline" {
++                Err(E::Guest(17))
++            } else {
++                Ok(true)
++            }
++        });
++        assert_eq!(r, Err(E::Guest(17)));
++        assert_eq!(trace, ["hasIndices", "global", "ignoreCase", "multiline"]);
++    }
++    #[test]
++    fn suspend_and_resume() {
++        let mut s = FlagsGetter::default();
++        for (i, (key, _, _)) in READS.iter().enumerate() {
++            assert_eq!(s.request(), Some(*key));
++            assert_eq!(s.request(), Some(*key));
++            s.accept(i % 2 == 0).unwrap();
++        }
++        assert_eq!(s.request(), None);
++        assert!(s.accept(true).is_err());
++        assert_eq!(s.finish().unwrap(), "disy");
++        assert!(FlagsGetter::default().finish().is_err());
++    }
++    #[test]
++    fn advance_units_not_scalar_indices() {
++        let s = [0xd83d, 0xde00, 0xd800, 0x61, 0xdc00];
++        for (i, u, expected) in [
++            (0, true, 2),
++            (0, false, 1),
++            (1, true, 2),
++            (2, true, 3),
++            (4, true, 5),
++            (5, true, 6),
++        ] {
++            assert_eq!(advance_string_index(&s, i, u).unwrap(), expected);
++        }
++        assert_eq!(
++            advance_string_index(&s, 9_007_199_254_740_991, true).unwrap(),
++            9_007_199_254_740_992
++        );
++    }
++}
++
++use crate::runtime::regexp::{Match,Regex};
++pub struct ExecPlan {
++    pub matched: Option<Match>,
++    pub last_index_write: Option<usize>,
++}
++#[derive(Default)]
++pub struct ExecScratch {
++    units: Vec<u32>,
++    captures: Vec<Option<(usize, usize)>>,
++}
++
++pub fn plan_utf16_exec(
++    rx: &Regex,
++    subject: &[u16],
++    last_index: u64,
++    advance: bool,
++    scratch: &mut ExecScratch,
++) -> Result<ExecPlan, String> {
++    let writes = rx.flags.global || rx.flags.sticky;
++    let start = if advance && writes { last_index } else { 0 };
++    let matched = if start > subject.len() as u64 {
++        None
++    } else {
++        rx.find_utf16_into(
++            subject,
++            start as usize,
++            rx.flags.sticky,
++            &mut scratch.units,
++            &mut scratch.captures,
++        )?
++    };
++    let last_index_write = if writes {
++        Some(matched.as_ref().map_or(0, |m| m.end))
++    } else {
++        None
++    };
++    Ok(ExecPlan {
++        matched,
++        last_index_write,
++    })
++}
+--- a/src/reference/interpreter/regexp_getters.rs
++++ b/src/reference/interpreter/regexp_getters.rs
+@@ -108,65 +108,15 @@
+     /// So read into a slot array keyed by the canonical position and emit
+     /// afterwards.
+     fn re_flags_coerced(&mut self, receiver: Value) -> Result<Value, String> {
+-        // (property name, flag letter, canonical slot)
+-        const NAMES: [(&str, char, usize); 8] = [
+-            ("hasIndices", 'd', 0),
+-            ("global", 'g', 1),
+-            ("ignoreCase", 'i', 2),
+-            ("multiline", 'm', 3),
+-            ("dotAll", 's', 4),
+-            ("unicode", 'u', 5),
+-            // Read in `…u y v` order …
+-            ("sticky", 'y', 7),
+-            ("unicodeSets", 'v', 6),
+-        ];
+-        let mut set = [false; 8];
+-        for (prop, _, slot) in NAMES {
+-            let v = self.get_prop(receiver.clone(), Value::String(prop.into()))?;
+-            if matches!(v, Value::Undefined) {
+-                continue;
+-            }
+-            set[slot] = re_to_boolean(&v);
+-        }
+-        // … emit in canonical `…u v y` order.
+-        let mut out = String::new();
+-        for (_, code, slot) in [
+-            ("hasIndices", 'd', 0),
+-            ("global", 'g', 1),
+-            ("ignoreCase", 'i', 2),
+-            ("multiline", 'm', 3),
+-            ("dotAll", 's', 4),
+-            ("unicode", 'u', 5),
+-            ("unicodeSets", 'v', 6),
+-            ("sticky", 'y', 7),
+-        ] {
+-            if set[slot] {
+-                out.push(code);
+-            }
+-        }
+-        Ok(Value::String(out))
++        let flags=crate::runtime::regexp_protocol::flags_with::<String>(|prop|{
++            let v=self.get_prop(receiver.clone(),Value::String(prop.into()))?;
++            Ok(self.to_bool(v))
++        })?;
++        Ok(Value::String(flags))
+     }
+ }
+ 
+-/// `ToBoolean` for the values the `flags` getter can observe. Objects and
+-/// symbols are always truthy; `NaN` and `±0` are falsy; the empty string is
+-/// falsy.
+-fn re_to_boolean(v: &Value) -> bool {
+-    match v {
+-        Value::Undefined | Value::Null => false,
+-        Value::Bool(b) => *b,
+-        Value::Int(i) => *i != 0,
+-        Value::Float(f) | Value::Number(f) => *f != 0.0 && !f.is_nan(),
+-        Value::String(s) => !s.is_empty(),
+-        Value::Utf16String(s)=>!s.is_empty(),
+-        Value::Object(_) | Value::Symbol(_) => true,
+-        // A closure or bound builtin is callable, hence an object: truthy.
+-        Value::Closure { .. } | Value::BuiltinMethod { .. } => true,
+-        // TDZ sentinel and any future variant never reach here in practice;
+-        // treat as falsy so a stray value cannot invent a flag.
+-        _ => false,
+-    }
+-}
++
+ 
+ pub(crate) use crate::runtime::regexp_protocol::{canonical_regexp_flags, escape_regexp_source};
+ use crate::runtime::regexp_protocol::escape_regexp_source_units;
+--- a/src/reference/interpreter/regexp_symbol.rs
++++ b/src/reference/interpreter/regexp_symbol.rs
+@@ -143,17 +143,8 @@
+         // ToLength already clamped to [0, 2^53-1]; AdvanceStringIndex returns
+         // index+1 (or index+2 across a surrogate pair) WITHOUT clamping to
+         // the string length — coerce-lastindex expects 2^53 back.
+-        let index = n as usize;
+-        let advance = if full_unicode
+-            && index + 1 < utf16.len()
+-            && (0xD800..=0xDBFF).contains(&utf16[index])
+-            && (0xDC00..=0xDFFF).contains(&utf16[index + 1])
+-        {
+-            2
+-        } else {
+-            1
+-        };
+-        self.regexp_set_last_index_fast(rx, (index + advance) as f64)
++        let next=crate::runtime::regexp_protocol::advance_string_index(utf16,n as u64,full_unicode)?;
++        self.regexp_set_last_index_fast(rx,next as f64)
+     }
+ 
+     /// ES 22.2.5.x: every RegExp Symbol method writes `lastIndex` with the

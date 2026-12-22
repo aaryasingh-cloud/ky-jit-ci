@@ -1,0 +1,19 @@
+{
+  "counts": {
+    "pass": 1314
+  },
+  "transitions": {
+    "pass -> pass": 1314
+  },
+  "reasons": {
+    "verified_vm_execution": 1314
+  },
+  "scenarios": 1314,
+  "binary_sha256": "e68f2ebfda44f884b71af04c0b2313656a3e136ed865eeef6f9805a4a8b358b8",
+  "complete": true,
+  "source_hashes_matched": true,
+  "compiled_hashes_matched": true,
+  "header_hashes_matched": true,
+  "baseline_archive": "/mnt/sharedata/cargo-target/agent4-immutable-baselines/bdb2fb6bbe4846cf1a80099aeb33476e91519a8968b452b808f4004b368cd7f5",
+  "production_published": false
+}

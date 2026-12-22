@@ -1,0 +1,38 @@
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/10.1.1-11-s.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: public is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/10.1.1-14-s.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/10.1.1-30-s.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/10.1.1-31-s.js	runtime	jx: ssa: undefined variable `public` | interpreter: ReferenceError: public is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/10.1.1-32-s.js	runtime	jx: ssa: undefined variable `public` | interpreter: ReferenceError: public is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/10.1.1-5-s.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/10.1.1-8-s.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/func-decl-inside-func-decl-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/func-decl-no-semi-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/func-decl-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/func-expr-inside-func-decl-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/func-expr-no-semi-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/func-expr-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/get-accsr-inside-func-expr-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/get-accsr-not-first-runtime.js	fallback	jx: ssa: fallback: Object.defineProperty with an accessor descriptor is not supported by the SSA path | interpreter: ReferenceError: test262unresolvable is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/get-accsr-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/set-accsr-inside-func-expr-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/set-accsr-not-first-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/directive-prologue/set-accsr-runtime.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+

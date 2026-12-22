@@ -1,0 +1,4796 @@
+//! Tier-1 baseline native execution (BASELINE R3-R4, `backend/baseline`).
+//!
+//! A cheap bytecode -> machine-code compiler in the Sparkplug spirit. It
+//! exists to answer one question with evidence: *how much of the JX-VM's
+//! generic execution cost is dispatch, and how much is semantics?* Tier 1
+//! keeps every semantic decision inside the JX-VM and its shared runtime
+//! helpers, and removes only the interpreter loop.
+//!
+//! What it does:
+//!
+//!  * lowers a **verified** `BytecodeFunction` linearly to x86-64 machine
+//!    code (no PC-SSA, no SPP, no LLVM);
+//!  * runs on the **same frame object** the interpreter uses, so the GC root
+//!    census, the call-depth limit and `prepare_call`'s `this`/environment
+//!    binding are the VM's own, not a re-implementation;
+//!  * inlines the scalar fast paths (`Int`/`Float` arithmetic, comparisons,
+//!    branches, constants, moves) behind runtime guards on the live value;
+//!  * lowers **every** other operation — including every opcode the emitter
+//!    does not know — to a call into the shared runtime. An unknown opcode
+//!    is never a refusal: `jx_bl_vm_op` executes exactly that one operation
+//!    on the JX-VM with the frame's exact register state and writes the
+//!    result back, so execution continues natively at the next instruction.
+//!    Nothing is replayed from function entry.
+//!  * polls the collector at every helper call that can allocate. Because
+//!    the frame is a live `Interpreter::frames` entry, the precise stack map
+//!    is the register file itself.
+//!
+//! Tier 1 is **off by default**. `JX_BASELINE_NATIVE=1` opts in; with the
+//! flag unset nothing in this module runs and behaviour is byte-identical to
+//! the VM-only path.
+
+pub mod emitter;
+pub mod frame;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use self::emitter::{
+    compile_function, CompiledFunction, HelperAddrs, IcEntry, KEY_REG_NONE, SITE_NONE,
+};
+pub use self::emitter::ValueLayout;
+use self::frame::{
+    pack_pc, NativeCtx, CTX_OFF_CONSTS, CTX_OFF_ENTRIES, CTX_OFF_ENTRIES_LEN, CTX_OFF_FRAME,
+    CTX_OFF_INTERP, CTX_OFF_MODULE, CTX_OFF_REGS, CTX_OFF_REGS_LEN, CTX_OFF_RESULT, CTX_OFF_STATUS,
+    CTX_OFF_THROWN, CTX_OFF_UNIT, CTX_OFF_UNWIND_TARGET, ST_COMPLETED, ST_DECLINE, ST_OK,
+    ST_THROWN,
+};
+use crate::runtime::value::{CanonicalRoot, Heap, ObjectRef, Value};
+use crate::vm::{BytecodeFunction, BytecodeModule, Constant, Instr, Opcode, Pc};
+use crate::vm::{BlockId, Handler, MarkerKind};
+use crate::vm::exceptions::{self, Completion, UnwindPlan};
+use crate::vm::helpers::{
+    gc_maybe_collect, heap_get, heap_get_mut, is_private_key, wrapper_prim, BitOp, CmpOp, NumOp,
+    FLAG_ARRAY,
+};
+use crate::vm::interpreter::{Frame, Interpreter, VerifiedBaselineOperation};
+use crate::vm::verify::verify_module;
+
+/// Environment flag that enables Tier-1 native execution.
+pub const ENV_FLAG: &str = "JX_BASELINE_NATIVE";
+
+// Debug configuration is fixed on first use. Avoid a process environment
+// lookup on every guest call and runtime operation.
+#[inline]
+pub(super) fn baseline_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("JX_BL_DEBUG").is_some())
+}
+
+// Opt-in sampling wrappers are installed at compilation only. Times are
+// inclusive of nested helpers and guest execution, and are sampled wall time.
+const HELPER_CATEGORIES: usize = 11;
+thread_local! {
+    static HELPER_SAMPLE_SEQUENCE: Cell<u64> = const { Cell::new(0) };
+    // Each active sample records the time spent in its immediate children.
+    static HELPER_SAMPLE_STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+static HELPER_SAMPLE_COUNTS: [std::sync::atomic::AtomicU64; HELPER_CATEGORIES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HELPER_CATEGORIES];
+static HELPER_SAMPLE_NANOS: [std::sync::atomic::AtomicU64; HELPER_CATEGORIES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HELPER_CATEGORIES];
+static HELPER_EXCLUSIVE_NANOS: [std::sync::atomic::AtomicU64; HELPER_CATEGORIES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HELPER_CATEGORIES];
+
+struct HelperSample<const CATEGORY: usize>(Option<std::time::Instant>);
+impl<const CATEGORY: usize> HelperSample<CATEGORY> {
+    #[inline]
+    fn begin() -> Self {
+        let nested = HELPER_SAMPLE_STACK.with(|stack| !stack.borrow().is_empty());
+        let sample = nested || HELPER_SAMPLE_SEQUENCE.with(|seq| {
+            let n = seq.get().wrapping_add(1);
+            seq.set(n);
+            let mut z = n.wrapping_add(0x9e3779b97f4a7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            (z ^ (z >> 31)) & 1023 == 0
+        });
+        if sample {
+            HELPER_SAMPLE_STACK.with(|stack| stack.borrow_mut().push(0));
+            Self(Some(std::time::Instant::now()))
+        } else {
+            Self(None)
+        }
+    }
+
+    #[inline]
+    fn nested() -> Self {
+        if HELPER_SAMPLE_STACK.with(|stack| !stack.borrow().is_empty()) {
+            HELPER_SAMPLE_STACK.with(|stack| stack.borrow_mut().push(0));
+            Self(Some(std::time::Instant::now()))
+        } else {
+            Self(None)
+        }
+    }
+}
+impl<const CATEGORY: usize> Drop for HelperSample<CATEGORY> {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let elapsed = start.elapsed().as_nanos() as u64;
+            let children = HELPER_SAMPLE_STACK.with(|stack| {
+                let mut stack = stack.borrow_mut();
+                let children = stack.pop().unwrap_or(0);
+                if let Some(parent) = stack.last_mut() {
+                    *parent = parent.saturating_add(elapsed);
+                }
+                children
+            });
+            HELPER_SAMPLE_COUNTS[CATEGORY].fetch_add(1, Relaxed);
+            HELPER_SAMPLE_NANOS[CATEGORY].fetch_add(elapsed, Relaxed);
+            HELPER_EXCLUSIVE_NANOS[CATEGORY].fetch_add(elapsed.saturating_sub(children), Relaxed);
+        }
+    }
+}
+
+/// Inclusive sampled wall time for call, operation, property load, property
+/// store and lexical helpers, respectively.
+pub fn helper_time_samples() -> [(u64, u64); 5] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| (
+        HELPER_SAMPLE_COUNTS[i].load(Relaxed),
+        HELPER_SAMPLE_NANOS[i].load(Relaxed),
+    ))
+}
+
+/// Sample count, inclusive nanoseconds and exclusive nanoseconds. Categories
+/// are call, operation, load, store, lexical, method resolution, call
+/// preparation, arguments, value copy, frame synchronization and guest execution.
+pub fn helper_time_details() -> [(u64, u64, u64); HELPER_CATEGORIES] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| (
+        HELPER_SAMPLE_COUNTS[i].load(Relaxed),
+        HELPER_SAMPLE_NANOS[i].load(Relaxed),
+        HELPER_EXCLUSIVE_NANOS[i].load(Relaxed),
+    ))
+}
+
+
+/// The global-environment property the shared runtime handler parks the
+/// register transfer object in. A plain (non-`«`) name, because the VM's
+/// property fast path only answers ordinary own data properties for such a
+/// key; it is written non-enumerable and deleted again after every resume,
+/// so a guest program cannot observe it.
+pub const HOLDER_KEY: &str = "baseline-frame";
+
+/// The transfer-object property the synthetic catch-all handler sets to
+/// `true` when the parked operation threw, and the property that carries the
+/// caught value. `«…»`-prefixed internal names, read back only by
+/// [`vm_op_inner`] on the holder object it created itself.
+pub const THROWN_MARKER_KEY: &str = "«baseline-thrown»";
+/// See [`THROWN_MARKER_KEY`].
+pub const THROWN_VALUE_KEY: &str = "«baseline-thrown-val»";
+
+/// The GC-poll allocation budget (see [`CompiledUnit::gc_budget`]). The
+/// safepoint runs its real `gc_maybe_collect` once per this many poll sites;
+/// the collector's own `collection_due` remains the true allocation budget,
+/// so this only amortises the per-site call, it never skips a due collection
+/// by more than this many sites.
+pub const GC_POLL_BUDGET: u64 = 64;
+
+/// True when Tier-1 native execution is enabled for this process.
+pub fn is_enabled() -> bool {
+    std::env::var_os(ENV_FLAG).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Counters (process-wide, lock-free: generated code calls the helpers
+// directly and must never take a lock on a hot path)
+// ---------------------------------------------------------------------------
+
+macro_rules! counters {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[allow(non_upper_case_globals)]
+            pub(super) static $name: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        )*
+    };
+}
+
+counters!(
+    C_HELPER_CALLS,
+    C_VM_OP_CALLS,
+    C_NATIVE_CALLS,
+    C_GC_POLLS,
+    C_GC_COLLECTIONS,
+    C_GUARD_MISSES,
+    C_BAILOUTS,
+    C_DECLINES,
+    C_IC_HITS,
+);
+
+counters!(C_LEX_READ, C_LEX_HIT, C_LEX_FALLBACK);
+
+/// Lexical reads the VM's own plain-record memo had to hand to the VM
+/// operation (including every TDZ read, whose ReferenceError the VM
+/// operation raises with the VM's exact message).
+counters!(C_LEX_FALLBACK_STRICT);
+
+/// Successful *native direct* lexical reads, counted separately from
+/// `lexical_counts` (the VM's ordinary lexical cache hits) so Tier-1's
+/// direct-hit evidence never contaminates VM statistics. Split by the
+/// strictness of the opcode that produced them.
+counters!(C_LEX_NATIVE_HIT, C_LEX_NATIVE_STRICT, C_LEX_NATIVE_ENV);
+
+/// The native direct-hit counter triple plus the memo/fallback totals, for
+/// the evidence report: (direct hits, strict direct, ordinary direct).
+pub fn native_lexical_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        C_LEX_NATIVE_HIT.load(Relaxed),
+        C_LEX_NATIVE_STRICT.load(Relaxed),
+        C_LEX_NATIVE_ENV.load(Relaxed),
+    )
+}
+
+/// Native abrupt-completion dispatches (throw/catch/finally transfers).
+counters!(C_THROWS, C_FINALLY_RESUMES);
+
+counters!(C_DIRECT_STRICT, C_DIRECT_ENV, C_DIRECT_MISS);
+
+/// Successful emitted strict and ordinary reads, then slow continuations.
+/// Unlike lexical_counts, these exclude generic-handler hits.
+pub fn direct_lexical_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (C_DIRECT_STRICT.load(Relaxed), C_DIRECT_ENV.load(Relaxed), C_DIRECT_MISS.load(Relaxed))
+}
+
+/// All strict reads (successful, cached subset, fallback).
+pub fn lexical_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (C_LEX_READ.load(Relaxed), C_LEX_HIT.load(Relaxed), C_LEX_FALLBACK.load(Relaxed))
+}
+
+pub(super) fn bump(c: &std::sync::atomic::AtomicU64) {
+    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Observable Tier-1 counters, for the evidence report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BaselineStats {
+    /// Functions lowered to machine code.
+    pub functions_compiled: u32,
+    /// Functions the emitter refused (shape it cannot lower soundly).
+    pub functions_declined: u32,
+    /// Total machine-code bytes installed.
+    pub code_bytes: usize,
+    /// Wall time spent compiling + installing, in nanoseconds.
+    pub compile_nanos: u64,
+    /// `jx_bl_op` invocations (runtime-helper lowering).
+    pub helper_calls: u64,
+    /// `jx_bl_vm_op` invocations (operation executed on the JX-VM).
+    pub vm_op_calls: u64,
+    /// Native-to-native calls taken.
+    pub native_calls: u64,
+    /// GC safepoint polls.
+    pub gc_polls: u64,
+    /// Collections that actually ran at a Tier-1 safepoint.
+    pub gc_collections: u64,
+    /// Guard misses that transferred to the shared runtime handler.
+    pub guard_misses: u64,
+    /// Functions that transferred their whole body to the JX-VM.
+    pub bailouts: u64,
+    /// Guarded property operations the inline cache answered directly (no
+    /// shared-handler dispatch, no name resolution, no park).
+    pub ic_hits: u64,
+    /// Lexical reads the *native direct* lane answered from a learned
+    /// scope-chain entry. Deliberately separate from the VM's own ordinary
+    /// lexical cache hits (`lexical_counts`), which stays VM-only.
+    pub native_lex_hits: u64,
+}
+
+fn snapshot_counters() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        C_HELPER_CALLS.load(Relaxed),
+        C_VM_OP_CALLS.load(Relaxed),
+        C_NATIVE_CALLS.load(Relaxed),
+        C_GC_POLLS.load(Relaxed),
+        C_GC_COLLECTIONS.load(Relaxed),
+        C_GUARD_MISSES.load(Relaxed),
+        C_BAILOUTS.load(Relaxed),
+        C_IC_HITS.load(Relaxed),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Value representation discovery
+// ---------------------------------------------------------------------------
+
+/// Read the raw bytes of a `Value` (read-only inspection; never a write).
+fn value_bytes(v: &Value) -> [u8; 64] {
+    let size = std::mem::size_of::<Value>();
+    debug_assert!(size <= 64);
+    let mut out = [0u8; 64];
+    // SAFETY: `out` is zeroed and at least `size` bytes long; reading the
+    // bytes of a live `Value` is always sound.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            v as *const Value as *const u8,
+            out.as_mut_ptr(),
+            size.min(64),
+        );
+    }
+    out
+}
+
+fn word0(v: &Value) -> u64 {
+    u64::from_le_bytes(value_bytes(v)[0..8].try_into().unwrap())
+}
+
+fn word1(v: &Value) -> u64 {
+    u64::from_le_bytes(value_bytes(v)[8..16].try_into().unwrap())
+}
+
+/// Discover the `Value` representation the emitter relies on.
+///
+/// The emitter's inline fast paths read a discriminant word and a scalar
+/// payload out of a `Value`. Rust does not specify enum layout, so the
+/// constants are *measured* from real values here and re-measured on every
+/// compile: if anything disagrees with what the lowering assumes, Tier 1
+/// declines and the JX-VM runs instead. A wrong answer is never an option,
+/// and neither is a silently mis-encoded fast path.
+pub fn discover_value_layout() -> Option<ValueLayout> {
+    let size = std::mem::size_of::<Value>();
+    if size != 32 {
+        return None;
+    }
+    let layout = ValueLayout {
+        size,
+        tag_undefined: word0(&Value::Undefined),
+        tag_null: word0(&Value::Null),
+        tag_bool: word0(&Value::Bool(true)),
+        tag_int: word0(&Value::Int(0)),
+        tag_float: word0(&Value::Float(0.0)),
+        tag_number: word0(&Value::Number(0.0)),
+        tag_string: word0(&Value::String(String::new().into())),
+        tag_utf16: word0(&Value::Utf16String(Vec::new().into())),
+        tag_object: word0(&Value::Object(ObjectRef(0))),
+        tag_symbol: word0(&Value::Symbol(0)),
+        tag_closure: word0(&Value::Closure { func: 0, env: 0 }),
+        tag_builtin: word0(&Value::BuiltinMethod {
+            receiver: Box::new(Value::Undefined),
+            method: String::new(),
+        }),
+        tag_tdz: word0(&Value::TdzSentinel),
+        payload_off: 8,
+        untagged_builtin: false,
+        own_and: 0,
+        own_mask: 0,
+        copy_mask: 0,
+    };
+    // The tags must be pairwise distinct, or a guard could admit the wrong
+    // variant.
+    let tags = [
+        layout.tag_undefined,
+        layout.tag_null,
+        layout.tag_bool,
+        layout.tag_int,
+        layout.tag_float,
+        layout.tag_number,
+        layout.tag_string,
+        layout.tag_utf16,
+        layout.tag_object,
+        layout.tag_symbol,
+        layout.tag_closure,
+        layout.tag_builtin,
+        layout.tag_tdz,
+    ];
+    for (i, t) in tags.iter().enumerate() {
+        if tags[..i].contains(t) {
+            return None;
+        }
+    }
+    // The scalar payloads must sit at offset 8 with the widths the lowering
+    // assumes: `Int` in the low 32 bits (upper half zero), `Float` as the
+    // IEEE-754 bit pattern, `Bool` as 0/1, `Closure` as (func, env).
+    if word1(&Value::Int(0x1234_5678)) != 0x1234_5678 {
+        return None;
+    }
+    if word1(&Value::Int(-3)) != 0xffff_fffd {
+        return None;
+    }
+    if word1(&Value::Float(1.5)) != 1.5f64.to_bits() {
+        return None;
+    }
+    if word1(&Value::Bool(true)) != 1 || word1(&Value::Bool(false)) != 0 {
+        return None;
+    }
+    let closure = Value::Closure {
+        func: 0x1111,
+        env: 0x2222,
+    };
+    let b = value_bytes(&closure);
+    if u64::from_le_bytes(b[8..16].try_into().unwrap()) != 0x1111
+        || u64::from_le_bytes(b[16..24].try_into().unwrap()) != 0x2222
+    {
+        return None;
+    }
+    // --- `BuiltinMethod`'s discriminant word ------------------------------
+    // Rust lays this enum out with the discriminant in a niche, and for
+    // `BuiltinMethod` the first word is **not** a tag: it is the method
+    // `String`'s capacity, so it varies with the value. The ownership guards
+    // bucket on that word, so a `BuiltinMethod` whose capacity lands in a
+    // non-owning bucket would be *bitwise* copied by `emit_reg_copy` — two
+    // owners for one `Box`/`String`, and a double free when the frame's
+    // register file is dropped.
+    //
+    // Probe it: two method strings of different lengths must give different
+    // first words. When they do, every real tag must have bit 63 set (so the
+    // emitter can recognise a `BuiltinMethod` inline as "high bit clear",
+    // which is provable: a `String`'s capacity is bounded by `isize::MAX`)
+    // and the probed capacities must have bit 63 clear. Anything else and
+    // Tier 1 refuses the module rather than guess — the JX-VM runs it.
+    let bm_short = Value::BuiltinMethod {
+        receiver: Box::new(Value::Undefined),
+        method: String::new(),
+    };
+    let bm_long = Value::BuiltinMethod {
+        receiver: Box::new(Value::Undefined),
+        method: "x".repeat(64),
+    };
+    let untagged_builtin = word0(&bm_short) != word0(&bm_long);
+    if untagged_builtin {
+        const HIGH: u64 = 0x8000_0000_0000_0000;
+        let stable = [
+            layout.tag_undefined,
+            layout.tag_null,
+            layout.tag_bool,
+            layout.tag_int,
+            layout.tag_float,
+            layout.tag_number,
+            layout.tag_string,
+            layout.tag_utf16,
+            layout.tag_object,
+            layout.tag_symbol,
+            layout.tag_closure,
+            layout.tag_tdz,
+        ];
+        if stable.iter().any(|t| *t & HIGH == 0) {
+            return None;
+        }
+        if word0(&bm_short) & HIGH != 0 || word0(&bm_long) & HIGH != 0 {
+            return None;
+        }
+    }
+    // --- ownership ------------------------------------------------------
+    // `Value` is a Rust enum: `String`, `Utf16String` and `BuiltinMethod`
+    // own heap buffers. A register slot therefore owns its occupant, and the
+    // emitter must release before overwriting and clone before copying.
+    // The guard is one `and` + one `bt` against a tag bucket, which needs a
+    // low-bit mask that maps every tag below 64.
+    let owning = [
+        layout.tag_string,
+        layout.tag_utf16,
+        layout.tag_builtin,
+    ];
+    let all = [
+        layout.tag_undefined,
+        layout.tag_null,
+        layout.tag_bool,
+        layout.tag_int,
+        layout.tag_float,
+        layout.tag_number,
+        layout.tag_string,
+        layout.tag_utf16,
+        layout.tag_object,
+        layout.tag_symbol,
+        layout.tag_closure,
+        layout.tag_builtin,
+        layout.tag_tdz,
+    ];
+    let (own_and, own_mask, copy_mask) = ownership_mask(&all, &owning)?;
+    Some(ValueLayout {
+        untagged_builtin,
+        own_and,
+        own_mask,
+        copy_mask,
+        ..layout
+    })
+}
+
+/// Find a low-bit mask that maps every variant tag to a bucket below 64,
+/// plus the two ownership bit masks under that bucketing.
+///
+/// The emitted guards are `and eax, own_and; bt r13, rax` (release) and
+/// `and eax, own_and; bt r14, rax` (copy), so a bucket must be a valid `bt`
+/// index. Two masks are needed because the two guards fail differently:
+///
+///  * `own_mask` — buckets whose **every** tag owns heap memory. The release
+///    guard uses it; a miss leaks a value but can never alias one.
+///  * `copy_mask` — buckets that **any** owning tag lands in. The copy guard
+///    uses it; a miss would give two owners one buffer.
+///
+/// A bucket holding both an owning and a non-owning variant (this layout
+/// puts `Undefined` and `BuiltinMethod` in the same bucket) is therefore in
+/// `copy_mask` but not `own_mask`: the common `Undefined` case stays
+/// call-free while the rare owning case is still cloned.
+///
+/// Returns `None` when no such mask exists: the emitter then refuses the
+/// module rather than guess, and the JX-VM runs it (never a wrong answer).
+fn ownership_mask(all: &[u64; 13], owning: &[u64; 3]) -> Option<(u32, u64, u64)> {
+    // Prefer the widest mask: more distinguishing bits means fewer
+    // collisions, hence fewer spurious guard hits.
+    for bits in (1u32..=32).rev() {
+        let m: u32 = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+        let bucket = |t: u64| -> Option<u64> {
+            let b = t & (m as u64);
+            if b < 64 {
+                Some(b)
+            } else {
+                None
+            }
+        };
+        let mut buckets = Vec::with_capacity(all.len());
+        let mut ok = true;
+        for t in all {
+            match bucket(*t) {
+                Some(b) => buckets.push((b, owning.contains(t))),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let mut any = 0u64;
+        let mut all_own = 0u64;
+        for (b, is_own) in &buckets {
+            if *is_own {
+                any |= 1u64 << b;
+                // A bucket is "definitely owning" only when every tag that
+                // lands in it owns heap memory.
+                if buckets
+                    .iter()
+                    .all(|(b2, own2)| b2 != b || *own2)
+                {
+                    all_own |= 1u64 << b;
+                }
+            }
+        }
+        return Some((m, all_own, any));
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Executable code mapping
+// ---------------------------------------------------------------------------
+
+/// An `mmap`ed read-execute region holding one unit's machine code.
+struct CodeMapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl CodeMapping {
+    fn install(code: &[u8]) -> Option<CodeMapping> {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let page = if page == 0 { 4096 } else { page };
+        let len = (code.len() + page - 1) / page * page;
+        let len = len.max(page);
+        // Map read+write, copy, then flip to read+execute (W^X: the code is
+        // never writable and executable at the same time).
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr as *mut u8, code.len());
+            if libc::mprotect(ptr, len, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+                libc::munmap(ptr, len);
+                return None;
+            }
+        }
+        Some(CodeMapping {
+            ptr: ptr as *mut u8,
+            len,
+        })
+    }
+
+    fn base(&self) -> usize {
+        self.ptr as usize
+    }
+}
+
+impl Drop for CodeMapping {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CompiledUnit
+// ---------------------------------------------------------------------------
+
+// Set JX_BL_FRAME_POLICY_CACHE=0 to measure the uncached frame policy.
+fn argument_retention(module: &BytecodeModule) -> Vec<bool> {
+    if std::env::var_os("JX_BL_FRAME_POLICY_CACHE").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        return Vec::new();
+    }
+    module.functions.iter().map(Interpreter::frame_needs_arguments).collect()
+}
+
+/// One compiled module: every function's machine code, the native-entry
+/// table, and the runtime-handler state (synthetic resume modules).
+// A bounded cache for inherited method loads. Entries contain only shape and
+// slot identifiers, never GC-managed references.
+#[derive(Clone, Copy)]
+struct InheritedMethodEntry {
+    heap: u64,
+    fid: u32,
+    name: u32,
+    receiver_shape: u32,
+    holder_shape: u32,
+    slot: usize,
+}
+
+const METHOD_CACHE_SIZE: usize = 64;
+
+pub struct CompiledUnit {
+    /// The module the emitted code was lowered from. Every `NativeCtx` on a
+    /// native stack points here, and `func_index_of` identifies a function by
+    /// pointer identity within it, so it is never replaced at run time.
+    module: Rc<BytecodeModule>,
+    /// The *arena* the runtime handler builds its resume modules from. It is
+    /// the same module until a dynamic `eval` / `Function` constructor merges
+    /// runtime-compiled functions into the interpreter's arena, after which it
+    /// is the grown module (whose compiled prefix is identical).
+    arena: Rc<BytecodeModule>,
+    /// Per-function argument retention policy derived from this module.
+    argument_retention: Vec<bool>,
+    /// The module as compiled, before any realm-bootstrap patch. A decline
+    /// re-runs the program from here, so it must be the self-contained
+    /// original (its prologue installs its own environment).
+    original: Rc<BytecodeModule>,
+    layout: ValueLayout,
+    funcs: Vec<Option<CompiledFunction>>,
+    /// `fid -> native entry address`; `0` means "not Tier-1 compiled".
+    entries: Vec<usize>,
+    code: CodeMapping,
+    /// `(fid, packed pc) -> merged module` for the shared runtime handler.
+    resume_cache: RefCell<HashMap<(u32, u64), VerifiedBaselineOperation>>,
+    /// Whether `arena`'s function table has been verified once for the resume
+    /// path. The base functions are byte-identical in every resume module, so
+    /// they are verified once per arena and reused for every fallback PC; only
+    /// the synthetic body is re-verified per PC (see
+    /// [`VerifiedBaselineOperation::verify_synthetic`]). Reset when the arena
+    /// grows (a dynamic `eval` / `Function` merge), which also clears
+    /// `resume_cache`.
+    base_verified: Cell<bool>,
+    /// Allocation-poll budget: the GC safepoint (`jx_bl_gc_poll`) is a call
+    /// before every allocating helper, so firing it on *every* such helper is
+    /// itself a large per-operation cost once the guarded lanes hit. This
+    /// shared counter is decremented at each poll site and the real
+    /// `gc_maybe_collect` (whose own `collection_due` is the true allocation
+    /// budget) only runs when it is exhausted, then the counter is reset. It
+    /// lives on the unit — not the per-call `NativeCtx` — so a deep native
+    /// recursion still polls (each frame gets a fresh `NativeCtx`, which would
+    /// otherwise reset a per-frame budget and defer collection for the whole
+    /// recursion).
+    gc_budget: Cell<u64>,
+    stats: BaselineStats,
+    method_cache: [Cell<Option<InheritedMethodEntry>>; METHOD_CACHE_SIZE],
+    method_cache_enabled: bool,
+    /// The guarded property lanes' per-(heap, shape, name) resolution cache.
+    lane_cache: RefCell<LaneCache>,
+    /// The native frames' suspended abrupt completions, parallel to
+    /// `Interpreter::frames` (one entry per Tier-1 frame).
+    ///
+    /// This is the Tier-1 mirror of the VM's private `pending_stack`: a
+    /// `return`/`break`/`continue` that runs covering *finally* blocks
+    /// suspends its completion here (kind + the finally block's resume PC +
+    /// the break/continue target) until that block's trailing rethrow
+    /// resumes it. Only the *kind* lives here — the value the completion
+    /// carries is the handler block's catch register (a live frame register,
+    /// and therefore a precise GC root) and `Frame::pending`, exactly as the
+    /// VM carries it.
+    pub pending_native: RefCell<Vec<NativePending>>,
+}
+
+impl CompiledUnit {
+    /// Compile every function of a **verified** module.
+    ///
+    /// Unverified bytecode is rejected here and by the driver; a function
+    /// whose shape the emitter cannot lower soundly is left to the JX-VM
+    /// (its entry stays `0` and calls to it take the runtime path).
+    pub fn compile(module: &BytecodeModule) -> Result<CompiledUnit, String> {
+        let (layout, funcs, entries, code, stats) = Self::build_parts(module)?;
+        let compiled = Rc::new(module.clone());
+        Ok(CompiledUnit {
+            module: Rc::clone(&compiled),
+            arena: compiled,
+            argument_retention: argument_retention(module),
+            original: Rc::new(module.clone()),
+            layout,
+            funcs,
+            entries,
+            code,
+            resume_cache: RefCell::new(HashMap::new()),
+            base_verified: Cell::new(false),
+            gc_budget: Cell::new(GC_POLL_BUDGET),
+            stats,
+            method_cache: std::array::from_fn(|_| Cell::new(None)),
+            method_cache_enabled: std::env::var_os("JX_BL_METHOD_CACHE").as_deref()
+                != Some(std::ffi::OsStr::new("0")),
+            lane_cache: RefCell::new(LaneCache::new()),
+            pending_native: RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Rebuild this unit against a different (patched) module.
+    ///
+    /// The realm bootstrap rewrites the entry prologue so the native body
+    /// *adopts* the environment the VM installed instead of building a
+    /// second, builtin-less one. The machine code must therefore be lowered
+    /// from the patched module, not from the original.
+    fn rebuild(&mut self, module: Rc<BytecodeModule>) -> Result<(), String> {
+        let (layout, funcs, entries, code, stats) = Self::build_parts(&module)?;
+        self.argument_retention = argument_retention(&module);
+        self.arena = Rc::clone(&module);
+        self.module = module;
+        self.layout = layout;
+        self.funcs = funcs;
+        self.entries = entries;
+        self.code = code;
+        self.stats = stats;
+        for entry in &self.method_cache { entry.set(None); }
+        self.resume_cache.borrow_mut().clear();
+        self.base_verified.set(false);
+        self.pending_native.borrow_mut().clear();
+        Ok(())
+    }
+
+    /// Verify, lower and install every function of `module`.
+    fn build_parts(
+        module: &BytecodeModule,
+    ) -> Result<
+        (
+            ValueLayout,
+            Vec<Option<CompiledFunction>>,
+            Vec<usize>,
+            CodeMapping,
+            BaselineStats,
+        ),
+        String,
+    > {
+        verify_module(module).map_err(|e| format!("bytecode verify failed: {e:?}"))?;
+        let layout = discover_value_layout()
+            .ok_or_else(|| "Tier-1: unsupported Value representation".to_string())?;
+        let started = std::time::Instant::now();
+        let direct_methods = std::env::var_os("JX_BL_REGISTER_CALLS").as_deref()
+            != Some(std::ffi::OsStr::new("0"));
+        let profile_helpers = std::env::var_os("JX_BL_PROFILE_HELPERS").is_some();
+        let helpers = HelperAddrs {
+            op: if profile_helpers { sampled_op as usize } else { jx_bl_op as usize },
+            op_nolane: if profile_helpers { sampled_op_nolane as usize } else { jx_bl_op_nolane as usize },
+            vm_op: jx_bl_vm_op as usize,
+            gc_poll: jx_bl_gc_poll as usize,
+            direct_methods,
+            call: if profile_helpers { if direct_methods { sampled_register_call as usize } else { sampled_call as usize } } else if direct_methods { jx_bl_register_call as usize } else { jx_bl_call as usize },
+            to_bool: jx_bl_to_bool as usize,
+            release: jx_bl_release as usize,
+            mov: jx_bl_mov as usize,
+            const_clone: jx_bl_const as usize,
+            ret: jx_bl_ret as usize,
+            prop_load: if profile_helpers { sampled_prop_load as usize } else { jx_bl_prop_load as usize },
+            lexical_read: (std::env::var_os("JX_BL_LEXICAL").as_deref()
+                != Some(std::ffi::OsStr::new("0")))
+                .then_some(if profile_helpers { sampled_lexical as usize } else { jx_bl_lexical_read as usize }),
+            // The guarded direct native read, with the exact VM operation as
+            // its fallback. Off with the same flag: `JX_BL_LEXICAL=0` keeps
+            // the generic-handler path, so behaviour is byte-identical.
+            lex_read: (std::env::var_os("JX_BL_LEXICAL").as_deref()
+                != Some(std::ffi::OsStr::new("0")))
+                .then_some(if profile_helpers { sampled_lex_read as usize } else { emitter::jx_bl_lex_read as usize }),
+            prop_store: if profile_helpers { sampled_prop_store as usize } else { jx_bl_prop_store as usize },
+            alloc: jx_bl_alloc as usize,
+            array_op: jx_bl_array_op as usize,
+            unwind: jx_bl_unwind as usize,
+            finally_resume: jx_bl_finally_resume as usize,
+            catch: jx_bl_catch as usize,
+        };
+        let mut funcs: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.functions.len());
+        let mut compiled = 0u32;
+        let mut declined = 0u32;
+        for f in &module.functions {
+            let __t0 = std::time::Instant::now();
+            let r = compile_function(f, &layout, &helpers);
+            let __dt = __t0.elapsed();
+            if __dt.as_millis() >= 20 {
+                eprintln!(
+                    "DBG slow-func name={} blocks={} regs={} handlers={} {}ms ok={}",
+                    f.name,
+                    f.blocks.len(),
+                    f.register_count,
+                    f.handlers.len(),
+                    __dt.as_millis(),
+                    r.is_some()
+                );
+            }
+            match r {
+                Some(c) => {
+                    compiled += 1;
+                    funcs.push(Some(c));
+                }
+                None => {
+                    declined += 1;
+                    funcs.push(None);
+                }
+            }
+        }
+        // Lay every function's code out end to end in one mapping.
+        let mut total = 0usize;
+        for f in funcs.iter().flatten() {
+            total += f.code.len();
+        }
+        let mut blob = Vec::with_capacity(total);
+        let mut entries = vec![0usize; module.functions.len()];
+        for (i, f) in funcs.iter_mut().enumerate() {
+            if let Some(f) = f {
+                let at = blob.len();
+                blob.extend_from_slice(&f.code);
+                entries[i] = 0; // patched after the mapping exists
+                f.entry = at;
+            }
+        }
+        let code = CodeMapping::install(&blob)
+            .ok_or_else(|| "Tier-1: cannot map executable memory".to_string())?;
+        let base = code.base();
+        for (i, e) in entries.iter_mut().enumerate() {
+            if let Some(f) = &funcs[i] {
+                *e = base + f.entry;
+            }
+        }
+        let stats = BaselineStats {
+            functions_compiled: compiled,
+            functions_declined: declined,
+            code_bytes: blob.len(),
+            compile_nanos: started.elapsed().as_nanos() as u64,
+            helper_calls: 0,
+            vm_op_calls: 0,
+            native_calls: 0,
+            gc_polls: 0,
+            gc_collections: 0,
+            guard_misses: 0,
+            bailouts: 0,
+            ic_hits: 0,
+            native_lex_hits: 0,
+        };
+        Ok((layout, funcs, entries, code, stats))
+    }
+
+    /// The native entry for `fid`, if it is Tier-1 compiled.
+    pub fn entry_of(&self, fid: usize) -> Option<usize> {
+        self.entries.get(fid).copied().filter(|e| *e != 0)
+    }
+
+
+    /// The bytecode PC a native code address belongs to (diagnostics and
+    /// the "native execution really happened" evidence).
+    pub fn pc_of_address(&self, fid: usize, addr: usize) -> Option<Pc> {
+        let f = self.funcs.get(fid)?.as_ref()?;
+        let base = self.code.base();
+        if addr < base {
+            return None;
+        }
+        let off = addr - base;
+        if off < f.entry || off >= f.entry + f.code.len() {
+            return None;
+        }
+        let rel = off - f.entry;
+        // The last entry at or before `rel`.
+        let mut best = None;
+        for (at, pc) in &f.pc_map {
+            if *at <= rel {
+                best = Some(*pc);
+            } else {
+                break;
+            }
+        }
+        best
+    }
+
+    /// The machine-code length of a compiled function (diagnostics).
+    pub fn code_len(&self, fid: usize) -> usize {
+        self.funcs
+            .get(fid)
+            .and_then(|f| f.as_ref())
+            .map(|f| f.code.len())
+            .unwrap_or(0)
+    }
+
+    /// The `(code offset, bytecode pc)` map of a compiled function.
+    pub fn pc_map_of(&self, fid: usize) -> Vec<(usize, Pc)> {
+        self.funcs
+            .get(fid)
+            .and_then(|f| f.as_ref())
+            .map(|f| f.pc_map.clone())
+            .unwrap_or_default()
+    }
+
+    /// Compilation evidence.
+    pub fn stats(&self) -> BaselineStats {
+        let (helper, vm_op, native, polls, collections, guards, bailouts, ic_hits) =
+            snapshot_counters();
+        let (native_lex_hits, _, _) = native_lexical_counts();
+        BaselineStats {
+            helper_calls: helper,
+            vm_op_calls: vm_op,
+            native_calls: native,
+            gc_polls: polls,
+            gc_collections: collections,
+            guard_misses: guards,
+            bailouts,
+            ic_hits,
+            native_lex_hits,
+            ..self.stats
+        }
+    }
+
+    // ---- drivers -------------------------------------------------------
+
+    /// Run one function of the module through Tier 1 with `args`.
+    ///
+    /// The interpreter must be quiet (no live frames): Tier-1 frames are
+    /// pushed with `prepare_call`, exactly as the VM pushes them.
+    pub fn run_function(
+        &mut self,
+        interp: &mut Interpreter,
+        fid: u32,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        verify_module(&self.module).map_err(|e| format!("bytecode verify failed: {e:?}"))?;
+        if interp.frames.is_empty() == false {
+            return Err("Tier-1: interpreter must be frame-free".into());
+        }
+        if interp.module.is_none() {
+            interp.module = Some(Rc::clone(&self.module));
+        }
+        self.arena = interp
+            .module
+            .as_ref()
+            .map(Rc::clone)
+            .unwrap_or_else(|| Rc::clone(&self.module));
+        let Some(entry) = self.entry_of(fid as usize) else {
+            // Not Tier-1 compiled: the JX-VM runs it (never a refusal).
+            return interp.run(&self.module);
+        };
+        let func = self
+            .module
+            .functions
+            .get(fid as usize)
+            .ok_or_else(|| format!("Tier-1: function {fid} out of range"))?;
+        if func.param_count as usize != args.len() {
+            return Err(format!(
+                "Tier-1: function {fid} takes {} params, got {}",
+                func.param_count,
+                args.len()
+            ));
+        }
+        let callee = Value::Closure {
+            func: fid as usize,
+            env: 0,
+        };
+        interp.prepare_call(&self.module, callee, Value::Undefined, None, args)?;
+        self.pending_native.borrow_mut().push(NativePending::default());
+        let (status, result, thrown, unobserved) = self.call_native(interp, entry);
+        self.finish_native(interp, status, result, thrown, fid, unobserved)
+    }
+
+    /// Run the module's entry function (a whole program) through Tier 1.
+    ///
+    /// A script's `<main>` installs the global environment (and with it the
+    /// standard builtins) in its first two instructions. Tier-1 needs a
+    /// global environment *before* it can hand a frame to the shared runtime
+    /// handler, so the driver performs that installation once through the
+    /// VM and then lets the native body adopt the very same environment
+    /// object: the program's own `SetGlobalEnv` becomes a no-op instead of
+    /// building a second, builtin-less realm.
+    pub fn run_program(&mut self, interp: &mut Interpreter) -> Result<Value, String> {
+        verify_module(&self.module).map_err(|e| format!("bytecode verify failed: {e:?}"))?;
+        if !interp.frames.is_empty() {
+            return Err("Tier-1: interpreter must be frame-free".into());
+        }
+        let entry_fid = self.module.entry;
+        let mut module: Rc<BytecodeModule> = Rc::clone(&self.module);
+        if interp.global_env.is_none() {
+            if let Some(patched) = self.bootstrap_global_env(interp, entry_fid)? {
+                // The native body must be lowered from the *patched* module:
+                // its prologue adopts the installed environment instead of
+                // building a second, builtin-less one. Rebuilding here (once
+                // per program) keeps `compile` free of interpreter state.
+                self.rebuild(Rc::clone(&patched))?;
+                module = patched;
+            }
+        }
+        // The bootstrap installed the realm through its own arena; the
+        // program's arena (patched or not) is what the native body and every
+        // later runtime-handler resume must run against. `arena` is reset
+        // here because a unit can outlive a run: a dynamic `eval` in an
+        // earlier run leaves it pointing at that run's grown module.
+        self.arena = Rc::clone(&module);
+        interp.module = Some(Rc::clone(&module));
+        let Some(entry) = self.entry_of(entry_fid as usize) else {
+            return interp.run(&module);
+        };
+        let callee = Value::Closure {
+            func: entry_fid as usize,
+            env: 0,
+        };
+        interp.prepare_call(&module, callee, Value::Undefined, None, Vec::new())?;
+        self.pending_native.borrow_mut().push(NativePending::default());
+        let (status, result, thrown, unobserved) = self.call_native(interp, entry);
+        self.finish_native(interp, status, result, thrown, entry_fid, unobserved)
+    }
+
+    /// Install the global environment through the VM, and — the first time,
+    /// when the entry prologue still builds its own — return the module the
+    /// native body should run instead (with the prologue patched to adopt
+    /// the installed one).
+    ///
+    /// The realm installation happens on **every** call: a unit is reusable
+    /// across interpreters, and each fresh one needs its own realm before
+    /// the shared runtime handler can park a frame. Only the prologue patch
+    /// is once-only, because after it the prologue already adopts.
+    fn bootstrap_global_env(
+        &self,
+        interp: &mut Interpreter,
+        entry_fid: u32,
+    ) -> Result<Option<Rc<BytecodeModule>>, String> {
+        let entry = self
+            .module
+            .functions
+            .get(entry_fid as usize)
+            .ok_or_else(|| format!("Tier-1: entry function {entry_fid} out of range"))?;
+        // Recognise the `<main>` prologue: NewObject{genv}; SetGlobalEnv{genv}.
+        // Once patched, the first instruction is `GetGlobalEnv` instead, so
+        // this is false on every later call and only the patch is skipped.
+        let first = entry.blocks.first();
+        let adopts = match (
+            first.and_then(|b| b.instrs.first()),
+            first.and_then(|b| b.instrs.get(1)),
+        ) {
+            (Some(Instr::NewObject { dst: g }), Some(Instr::SetGlobalEnv { env: e })) => g == e,
+            _ => false,
+        };
+        // A one-function module that performs the installation and hands the
+        // environment object back, so the native body can adopt it.
+        let mut boot = BytecodeFunction {
+            name: "«baseline-bootstrap»".into(),
+            param_count: 0,
+            register_count: 3,
+            constants: vec![Constant::Str("«baseline-genv»".into())],
+            blocks: Vec::new(),
+            handlers: Vec::new(),
+            markers: Vec::new(),
+            src_map: Vec::new(),
+        };
+        let block = crate::vm::Block {
+            instrs: vec![
+                Instr::NewObject { dst: 0 },
+                Instr::SetGlobalEnv { env: 0 },
+                Instr::NewObject { dst: 1 },
+                Instr::SetPropConst {
+                    dst: 2,
+                    obj: 1,
+                    key: 0,
+                    val: 0,
+                },
+                Instr::Ret { val: 1 },
+            ],
+        };
+        boot.blocks.push(block);
+        // Markers are derived from the opcode contract, exactly as the
+        // verifier requires (never hand-written).
+        for (off, i) in boot.blocks[0].instrs.iter().enumerate() {
+            let op = i.opcode();
+            let at = Pc::new(0, off as u32);
+            if op.may_allocate() {
+                boot.markers.push(crate::vm::Marker {
+                    pc: at,
+                    kind: crate::vm::MarkerKind::Alloc,
+                });
+            }
+            if op.may_call() {
+                boot.markers.push(crate::vm::Marker {
+                    pc: at,
+                    kind: crate::vm::MarkerKind::Call,
+                });
+            }
+            if op.is_safepoint() {
+                boot.markers.push(crate::vm::Marker {
+                    pc: at,
+                    kind: crate::vm::MarkerKind::Safepoint,
+                });
+            }
+        }
+        let boot_module = BytecodeModule {
+            version: self.module.version,
+            functions: vec![boot],
+            entry: 0,
+        };
+        verify_module(&boot_module).map_err(|e| format!("Tier-1 bootstrap verify: {e:?}"))?;
+        let holder = interp.run(&boot_module).map_err(|e| format!("Tier-1 bootstrap run: {e}"))?;
+        let Value::Object(holder) = holder else {
+            return Err("Tier-1 bootstrap did not produce the environment holder".into());
+        };
+        let genv = match heap_get(&interp.heap, holder)?.fields.first() {
+            Some(Value::Object(o)) => *o,
+            _ => return Err("Tier-1 bootstrap holder lost the environment".into()),
+        };
+        // Already patched (a later `run_program` on the same unit): the realm
+        // is installed and the prologue already adopts it.
+        if !adopts {
+            return Ok(None);
+        }
+        // Patch the entry prologue: the native body adopts the installed
+        // environment instead of building a second one.
+        let genv_reg = match &entry.blocks[0].instrs[0] {
+            Instr::NewObject { dst } => *dst,
+            _ => return Ok(None),
+        };
+        let mut patched = (*self.module).clone();
+        let entry_mut = &mut patched.functions[entry_fid as usize];
+        let block0 = &mut entry_mut.blocks[0];
+        block0.instrs[0] = Instr::GetGlobalEnv { dst: genv_reg };
+        block0.instrs[1] = Instr::Mov {
+            dst: genv_reg,
+            src: genv_reg,
+        };
+        // Keep the environment reachable from the global environment itself
+        // so a later GC cannot collect it while native code runs.
+        let _ = genv;
+        // The markers are part of the verified contract: they are derived
+        // from the opcode, so rewriting the prologue invalidates them.
+        //
+        // The patch rewrites ONLY the prologue's first two instructions, so
+        // every other PC is unchanged — and with it every marker the source
+        // lowerer derived. That matters most for the handler markers: a
+        // finally block and a catch block that rethrows have the *same*
+        // instruction shape (`Catch` + `Throw` of the catch register), so
+        // `CatchHandler` versus `FinallyResume` is the lowerer's intent and
+        // cannot be recovered from the instruction stream. Recompute the
+        // opcode-derived markers for the patched body and keep the rest.
+        let prologue_end = crate::vm::Pc::new(0, 2);
+        let kept: Vec<crate::vm::Marker> = entry_mut
+            .markers
+            .iter()
+            .filter(|m| {
+                !matches!(
+                    m.kind,
+                    crate::vm::MarkerKind::Alloc
+                        | crate::vm::MarkerKind::Call
+                        | crate::vm::MarkerKind::Safepoint
+                ) && !(m.pc < prologue_end)
+            })
+            .cloned()
+            .collect();
+        entry_mut.markers.clear();
+        for (bi, b) in entry_mut.blocks.iter().enumerate() {
+            for (oi, i) in b.instrs.iter().enumerate() {
+                let op = i.opcode();
+                let at = crate::vm::Pc::new(bi as u32, oi as u32);
+                if op.may_allocate() {
+                    entry_mut.markers.push(crate::vm::Marker {
+                        pc: at,
+                        kind: crate::vm::MarkerKind::Alloc,
+                    });
+                }
+                if op.may_call() {
+                    entry_mut.markers.push(crate::vm::Marker {
+                        pc: at,
+                        kind: crate::vm::MarkerKind::Call,
+                    });
+                }
+                if op.is_safepoint() {
+                    entry_mut.markers.push(crate::vm::Marker {
+                        pc: at,
+                        kind: crate::vm::MarkerKind::Safepoint,
+                    });
+                }
+            }
+        }
+        entry_mut.markers.extend(kept);
+        Ok(Some(Rc::new(patched)))
+    }
+
+    /// Enter native code for `entry` with the top frame as its frame. Returns
+    /// the status, the completion value, the thrown value, and whether the
+    /// activation is still *unobservable* (no runtime handler ran, so a
+    /// decline can still be answered by the VM without replaying effects).
+    pub fn call_native(
+        &mut self,
+        interp: &mut Interpreter,
+        entry: usize,
+    ) -> (i64, Value, Value, bool) {
+        // A script's entry prologue builds its own global environment. Doing
+        // that inside the native body would install a realm WITHOUT the
+        // standard builtins — the VM's own `SetGlobalEnv` initialises them,
+        // the runtime handler only records the object — and every later
+        // builtin read would answer `undefined`, which is a wrong answer,
+        // not a decline. Install the realm the way [`Self::run_program`]
+        // does — through the VM, with the prologue patched to adopt it —
+        // before entering, so every entry path runs the same program.
+        //
+        // The bootstrap's VM run needs an idle frame stack, so the caller's
+        // frame is parked out of it and restored immediately afterwards:
+        // popping and re-pushing a `Vec` element does not move it (the
+        // buffer is retained), so the frame pointer taken below is valid.
+        let mut entry = entry;
+        if interp.global_env.is_none() && !interp.frames.is_empty() {
+            let parked = interp.frames.pop();
+            let saved_module = interp.module.take();
+            let boot = self.bootstrap_global_env(interp, self.module.entry);
+            if let Some(m) = saved_module {
+                interp.module = Some(m);
+            }
+            if let Some(f) = parked {
+                interp.frames.push(f);
+            }
+            match boot {
+                Ok(Some(patched)) => {
+                    // The native body must be lowered from the patched
+                    // module, and the running arena is the patched one.
+                    interp.module = Some(Rc::clone(&patched));
+                    if self.rebuild(patched).is_err() {
+                        return (ST_DECLINE, Value::Undefined, Value::Undefined, true);
+                    }
+                    // The rebuild invalidates the caller's entry address.
+                    let fid = match interp.frames.last() {
+                        Some(f) => f.func as usize,
+                        None => return (ST_DECLINE, Value::Undefined, Value::Undefined, true),
+                    };
+                    match self.entries.get(fid) {
+                        Some(&e) if e != 0 => entry = e,
+                        _ => return (ST_DECLINE, Value::Undefined, Value::Undefined, true),
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return (ST_DECLINE, Value::Undefined, Value::Undefined, true),
+            }
+        }
+        // Take the frame pointer first: the raw pointer outlives the borrow,
+        // and the context needs a second (raw) borrow of the interpreter.
+        let frame: *mut Frame = match interp.frames.last_mut() {
+            Some(f) => f as *mut Frame,
+            None => return (ST_DECLINE, Value::Undefined, Value::Undefined, true),
+        };
+        let consts = self
+            .funcs
+            .iter()
+            .flatten()
+            .find(|f| f.entry + self.code.base() == entry)
+            .map(|f| f.consts.as_ptr())
+            .unwrap_or(std::ptr::null());
+        let handlers_before = snapshot_counters().0 + snapshot_counters().1;
+        let mut ctx = unsafe {
+            NativeCtx::new(
+                interp as *mut Interpreter,
+                Rc::as_ptr(&self.module),
+                frame,
+                consts,
+                self.entries.as_ptr(),
+                self.entries.len(),
+                self as *mut CompiledUnit,
+            )
+        };
+        let f: extern "C" fn(*mut NativeCtx) -> i64 = unsafe { std::mem::transmute(entry) };
+        let status = f(&mut ctx as *mut NativeCtx);
+        // Move the payloads out (a `ptr::read` would leave the originals to
+        // be dropped again when the context goes out of scope).
+        let result = std::mem::replace(&mut ctx.result, Value::Undefined);
+        let thrown = std::mem::replace(&mut ctx.thrown, Value::Undefined);
+        let handlers_after = snapshot_counters().0 + snapshot_counters().1;
+        let unobserved = handlers_after == handlers_before;
+        (status, result, thrown, unobserved)
+    }
+
+    /// Pop the native frame and turn its completion into a result.
+    pub fn finish_native(
+        &mut self,
+        interp: &mut Interpreter,
+        status: i64,
+        result: Value,
+        thrown: Value,
+        fid: u32,
+        unobserved: bool,
+    ) -> Result<Value, String> {
+        self.pending_native.borrow_mut().pop();
+        interp.frames.pop().ok_or("Tier-1: frame vanished")?;
+        match status {
+            ST_OK | ST_COMPLETED => Ok(result),
+            ST_THROWN => Err(render_uncaught(interp, &thrown)),
+            ST_DECLINE => {
+                // Tier-1 could not continue. This is only sound when nothing
+                // observable has happened yet, so the program is re-run from
+                // its verified bytecode on a fresh interpreter: the same
+                // answer the VM alone would have produced.
+                bump(&C_DECLINES);
+                if !unobserved || interp.printed {
+                    return Err("Tier-1 declined after observable work".into());
+                }
+                let mut fresh = Interpreter::new();
+                fresh.run(&self.original)
+            }
+            other => Err(format!("Tier-1: unknown native status {other} (function {fid})")),
+        }
+    }
+
+    /// The merged module that resumes `func` at `pc` for one operation.
+    fn resume_module(&self, func: &BytecodeFunction, pc: Pc, has_env: bool) -> Result<VerifiedBaselineOperation, String> {
+        let key = (
+            func_index_of(&self.module, func),
+            pack_pc(pc.block, pc.offset) | ((has_env as u64) << 63),
+        );
+        if let Some(m) = self.resume_cache.borrow().get(&key) {
+            return Ok(m.clone());
+        }
+        // Verify the base arena exactly once and reuse its already-verified
+        // functions for every fallback PC of this module. The resume module is
+        // a byte-identical clone of `arena.functions` plus one appended
+        // synthetic body, so re-verifying the whole base table per distinct PC
+        // was the fixed per-PC cost that made `addition/bigint-arithmetic`
+        // exceed 10 s under `JX_GRANULAR_FALLBACK=1` (74 % of the time was in
+        // `verify_function`, with only 0.24 % in the clone). A base that does
+        // not verify declines here (fail-closed); the cache only ever holds a
+        // module whose base was verified and whose synthetic body is verified
+        // by `verify_synthetic`.
+        if !self.base_verified.get() {
+            verify_module(&self.arena)
+                .map_err(|e| format!("Tier-1: base module verify failed: {e:?}"))?;
+            self.base_verified.set(true);
+        }
+        let module = build_resume_module(&self.arena, func, pc, has_env)
+            .ok_or("Tier-1: cannot build the runtime-handler module")?;
+        let merged = VerifiedBaselineOperation::verify_synthetic(module)?;
+        self.resume_cache
+            .borrow_mut()
+            .insert(key, merged.clone());
+        Ok(merged)
+    }
+
+    /// The materialized constant pool of a compiled function.
+    fn consts_ptr(&self, fid: usize) -> *const Value {
+        match self.funcs.get(fid).and_then(|f| f.as_ref()) {
+            Some(f) => f.consts.as_ptr(),
+            None => std::ptr::null(),
+        }
+    }
+}
+
+/// Index of `func` inside `module` (identity by pointer is not available for
+/// a borrowed struct, so match on the name + shape, which the lowerer keeps
+/// unique per function).
+fn func_index_of(module: &BytecodeModule, func: &BytecodeFunction) -> u32 {
+    module
+        .functions
+        .iter()
+        .position(|f| std::ptr::eq(f, func))
+        .map(|i| i as u32)
+        .unwrap_or(u32::MAX)
+}
+
+/// Render an uncaught exception the way the VM's own entry point does.
+fn render_uncaught(interp: &Interpreter, v: &Value) -> String {
+    interp.uncaught_err(v)
+}
+
+// ---------------------------------------------------------------------------
+// Native exception dispatch (BASELINE R8)
+//
+// The VM's handler table is the source of truth: a Tier-1 frame carries the
+// very same `Frame::handlers` the interpreter's `unwind` consults (it is
+// cloned from the function by `prepare_call` and never mutated), so the
+// native dispatch below runs the *same* selection rule on the *same* table
+// — `exceptions::plan_unwind` is called directly, not reimplemented.
+//
+// What is replicated (the VM's helpers are private to `vm::interpreter`) is
+// the finally/catch *classification* of a handler block, from the marker
+// protocol the lowerer always emits: a handler whose block carries a
+// `FinallyResume { handler }` marker is a finally; one whose block starts
+// with a `Catch` carrying a `CatchHandler` marker is a catch. A function
+// with any handler that is neither is not admitted to Tier 1 at all (the
+// emitter declines it), so the structural fallback the VM keeps for
+// hand-built bytecode is never needed here.
+// ---------------------------------------------------------------------------
+
+/// A suspended abrupt completion on one Tier-1 frame: the kind, the resume
+/// PC of the finally block it is waiting on (never a valid PC for a throw,
+/// which cannot be resumed), and the break/continue target block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativePending {
+    /// 0 = none, 1 = return, 2 = break, 3 = continue, 4 = throw.
+    pub kind: u8,
+    /// Packed PC of the finally block's trailing rethrow.
+    pub resume_pc: u64,
+    /// Break/continue target block (0 when not applicable).
+    pub target: u32,
+}
+
+const NP_NONE: u8 = 0;
+const NP_RETURN: u8 = 1;
+const NP_BREAK: u8 = 2;
+const NP_CONTINUE: u8 = 3;
+const NP_THROW: u8 = 4;
+
+/// A resume PC that no `FinallyResume` marker can name (a throw entry is
+/// never resumable, exactly like the VM's `resume_pc: None`).
+const NP_NO_RESUME: u64 = u64::MAX;
+
+/// `val_reg` sentinel: the completion's value is `ctx.thrown`.
+const VAL_CTX_THROWN: u32 = u32::MAX;
+/// `val_reg` sentinel: the completion carries no value (break/continue).
+const VAL_NONE: u32 = u32::MAX - 1;
+
+/// The `FinallyResume` marker PC of the handler block `handler_block`, if
+/// the lowerer annotated it (the VM's `explicit_finally_resume`).
+pub fn finally_resume_pc(func: &BytecodeFunction, handler_block: BlockId) -> Option<Pc> {
+    let h = Pc::new(handler_block, 0);
+    func.markers.iter().find_map(|m| match m.kind {
+        MarkerKind::FinallyResume { handler } if handler == h => Some(m.pc),
+        _ => None,
+    })
+}
+
+/// Is `h` a *finally* handler (its block runs a cleanup and rethrows) rather
+/// than a catch? Marker protocol only — see the section comment.
+pub fn is_finally_handler(func: &BytecodeFunction, h: &Handler) -> bool {
+    if finally_resume_pc(func, h.handler.block).is_some() {
+        return true;
+    }
+    if func
+        .markers
+        .iter()
+        .any(|m| m.pc == h.handler && m.kind == MarkerKind::CatchHandler)
+    {
+        return false;
+    }
+    // Unannotated: not classifiable. The emitter declines such functions, so
+    // this arm is unreachable for admitted bytecode.
+    false
+}
+
+/// The innermost *finally* block among the plan's covering handlers, with
+/// the PC of that block's trailing rethrow — the VM's `innermost_finally`,
+/// marker protocol only.
+pub fn innermost_finally_pc(
+    func: &BytecodeFunction,
+    handlers: &[Handler],
+    plan: &UnwindPlan,
+) -> Option<(Pc, Option<Pc>)> {
+    let mut candidates: Vec<Pc> = Vec::with_capacity(plan.finally_pcs.len() + 1);
+    candidates.push(plan.target_pc);
+    candidates.extend_from_slice(&plan.finally_pcs);
+    for cand in candidates {
+        let Some(h) = handlers.iter().find(|h| h.handler == cand) else {
+            continue;
+        };
+        if !is_finally_handler(func, h) {
+            continue;
+        }
+        let resume_pc = finally_resume_pc(func, cand.block);
+        return Some((cand, resume_pc));
+    }
+    None
+}
+
+/// Pad or truncate the unit's suspended-completion stack to the live frame
+/// count (the VM's `sync_pending` discipline: frames are pushed by
+/// `prepare_call`, which cannot touch this state).
+unsafe fn pending_sync(ctx: &mut NativeCtx) {
+    let n = (*ctx.interp).frames.len();
+    let mut v = (*ctx.unit).pending_native.borrow_mut();
+    if v.len() < n {
+        v.resize(n, NativePending::default());
+    } else if v.len() > n {
+        v.truncate(n);
+    }
+}
+
+/// Record the top frame's suspended completion.
+unsafe fn pending_set(ctx: &mut NativeCtx, kind: u8, resume_pc: u64, target: u32) {
+    pending_sync(ctx);
+    if let Some(slot) = (*ctx.unit).pending_native.borrow_mut().last_mut() {
+        *slot = NativePending { kind, resume_pc, target };
+    }
+}
+
+/// Clear the top frame's suspended completion (a completion that took its
+/// final action, exactly like the VM's `completion_transfer`).
+unsafe fn pending_clear(ctx: &mut NativeCtx) {
+    pending_sync(ctx);
+    if let Some(slot) = (*ctx.unit).pending_native.borrow_mut().last_mut() {
+        *slot = NativePending::default();
+    }
+}
+
+/// Take the top frame's suspended completion when `pc` is its resume point.
+unsafe fn pending_take_at(ctx: &mut NativeCtx, pc: Pc) -> Option<NativePending> {
+    pending_sync(ctx);
+    let mut v = (*ctx.unit).pending_native.borrow_mut();
+    let hit = matches!(v.last(), Some(p) if p.kind != NP_NONE && p.kind != NP_THROW
+        && p.resume_pc == pc.to_u64());
+    if hit {
+        let taken = v.last().copied();
+        if let Some(slot) = v.last_mut() {
+            *slot = NativePending::default();
+        }
+        taken
+    } else {
+        None
+    }
+}
+
+/// The unified abrupt-completion protocol, native.
+///
+/// `kind`: 0 = throw, 1 = return, 2 = break, 3 = continue.
+/// `val_reg`: a register holding the completion's value, [`VAL_CTX_THROWN`]
+/// (`ctx.thrown`), or [`VAL_NONE`] (no value).
+/// `target`: the break/continue target block.
+///
+/// Returns [`ST_OK`] with `ctx.unwind_target` set to the block control
+/// transferred to, [`ST_COMPLETED`] (a return that took its final action),
+/// [`ST_THROWN`] (an exception leaving the frame) or [`ST_DECLINE`].
+unsafe fn unwind_inner(
+    ctx: &mut NativeCtx,
+    pc: Pc,
+    kind: u32,
+    val_reg: u32,
+    target: u32,
+) -> i64 {
+    let interp = &mut *ctx.interp;
+    let module = &*ctx.module;
+    let Some(func) = module.functions.get((*ctx.frame).func as usize) else {
+        return ST_DECLINE;
+    };
+    let handlers = &func.handlers;
+    let completion = match kind {
+        1 => Completion::Return,
+        2 => Completion::Break,
+        3 => Completion::Continue,
+        _ => Completion::Throw,
+    };
+    let value: Option<Value> = match val_reg {
+        VAL_CTX_THROWN => Some(ctx.thrown.clone()),
+        VAL_NONE => None,
+        r => match ctx.reg(r) {
+            Some(v) => Some(v),
+            None => return ST_DECLINE,
+        },
+    };
+    let Some(plan) = exceptions::plan_unwind(handlers, pc, completion) else {
+        // No covering handler: the completion takes its final action now.
+        return match completion {
+            Completion::Throw => {
+                if let Some(v) = value {
+                    ctx.thrown = v;
+                }
+                ST_THROWN
+            }
+            Completion::Return => {
+                ctx.result = value.unwrap_or(Value::Undefined);
+                ST_COMPLETED
+            }
+            Completion::Break | Completion::Continue => {
+                pending_clear(ctx);
+                ctx.unwind_target = target;
+                ST_OK
+            }
+            Completion::Normal => ST_DECLINE,
+        };
+    };
+    match completion {
+        Completion::Throw => {
+            // The VM's `unwind`: transfer to the innermost covering handler
+            // (a catch block, or a finally's exceptional path), binding the
+            // pending exception for its entry `Catch`.
+            let frame = &mut *ctx.frame;
+            frame.pc = plan.target_pc;
+            frame.pending = Some(value.unwrap_or(Value::Undefined));
+            drop(frame);
+            pending_set(ctx, NP_THROW, NP_NO_RESUME, 0);
+            ctx.unwind_target = plan.target_pc.block;
+            ST_OK
+        }
+        _ => {
+            // Return/break/continue run covering *finally* blocks
+            // inner-to-outer and never a catch: enter the innermost finally
+            // and suspend the completion there.
+            if let Some((fe_pc, resume_pc)) = innermost_finally_pc(func, handlers, &plan) {
+                let np_kind = match completion {
+                    Completion::Return => NP_RETURN,
+                    Completion::Break => NP_BREAK,
+                    Completion::Continue => NP_CONTINUE,
+                    _ => NP_NONE,
+                };
+                let frame = &mut *ctx.frame;
+                frame.pc = fe_pc;
+                frame.pending = Some(value.clone().unwrap_or(Value::Undefined));
+                drop(frame);
+                pending_set(
+                    ctx,
+                    np_kind,
+                    resume_pc.map(|p| p.to_u64()).unwrap_or(NP_NO_RESUME),
+                    target,
+                );
+                ctx.unwind_target = fe_pc.block;
+                return ST_OK;
+            }
+            match completion {
+                Completion::Return => {
+                    ctx.result = value.unwrap_or(Value::Undefined);
+                    ST_COMPLETED
+                }
+                _ => {
+                    pending_clear(ctx);
+                    ctx.unwind_target = target;
+                    ST_OK
+                }
+            }
+        }
+    }
+}
+
+/// `jx_bl_unwind(ctx, pc, kind, val_reg, target)` — the abrupt-completion
+/// protocol of [`unwind_inner`], for the emitter's `Throw`/`Ret`/
+/// `Break`/`Continue` lowering and for a throw arriving from a callee.
+unsafe extern "C" fn jx_bl_unwind(
+    ctx: *mut NativeCtx,
+    pc: u64,
+    kind: u64,
+    val_reg: u64,
+    target: u64,
+) -> i64 {
+    let ctx = &mut *ctx;
+    bump(&C_THROWS);
+    unwind_inner(ctx, Pc::from_u64(pc), kind as u32, val_reg as u32, target as u32)
+}
+
+/// `jx_bl_finally_resume(ctx, pc, val_reg)` — the trailing rethrow of a
+/// finally block. If a suspended completion is waiting on exactly this PC
+/// it is resumed (the VM's `Throw` arm); otherwise this is a fresh throw of
+/// `regs[val_reg]`.
+unsafe extern "C" fn jx_bl_finally_resume(ctx: *mut NativeCtx, pc: u64, val_reg: u64) -> i64 {
+    let ctx = &mut *ctx;
+    let pc = Pc::from_u64(pc);
+    let val = val_reg as u32;
+    bump(&C_FINALLY_RESUMES);
+    match pending_take_at(ctx, pc) {
+        Some(p) if p.kind == NP_RETURN => unwind_inner(ctx, pc, 1, val, 0),
+        Some(p) if p.kind == NP_BREAK => unwind_inner(ctx, pc, 2, VAL_NONE, p.target),
+        Some(p) if p.kind == NP_CONTINUE => unwind_inner(ctx, pc, 3, VAL_NONE, p.target),
+        // A throw entry is never resumable, and no suspended completion is a
+        // fresh throw of the register the rethrow names (the handler's catch
+        // register, which holds the value the entry `Catch` bound).
+        _ => unwind_inner(ctx, pc, 0, val, 0),
+    }
+}
+
+/// `jx_bl_catch(ctx, dst)` — handler-entry op: bind the pending exception to
+/// `dst` and clear it (the VM's `Instr::Catch`).
+unsafe extern "C" fn jx_bl_catch(ctx: *mut NativeCtx, dst: u64) -> i64 {
+    let ctx = &mut *ctx;
+    let frame = &mut *ctx.frame;
+    let Some(v) = frame.pending.take() else {
+        return ST_DECLINE;
+    };
+    if !ctx.set_reg(dst as u32, v) {
+        return ST_DECLINE;
+    }
+    ST_OK
+}
+
+/// Build the module that performs exactly one bytecode operation on the VM.
+///
+/// The synthetic function restores the frame's register file (and its
+/// closure environment) from a transfer object, executes the single
+/// instruction at `pc`, and returns its result. Because it runs as the
+/// module's entry function, the VM's own call, coercion, accessor and
+/// exception machinery applies — including operations that push callee
+/// frames, which is exactly what a linear native body cannot do.
+fn build_resume_module(
+    base: &BytecodeModule,
+    func: &BytecodeFunction,
+    pc: Pc,
+    has_env: bool,
+) -> Option<Rc<BytecodeModule>> {
+    let instr = func.instr_at(pc)?;
+    let n = func.register_count as usize;
+    // The registers the copied operation can name, or `None` for "every
+    // register" (see [`op_reads`]).
+    let restored: Option<Vec<Reg>> = op_reads(instr).map(|regs| {
+        let mut r: Vec<Reg> = regs
+            .into_iter()
+            .filter(|x| (*x as usize) < n)
+            .collect();
+        r.sort_unstable();
+        r.dedup();
+        r
+    });
+
+    // Constants: the original pool, then the transfer keys.
+    let mut constants = func.constants.clone();
+    let holder_key = {
+        constants.push(Constant::Str(HOLDER_KEY.into()));
+        (constants.len() - 1) as ConstIdx
+    };
+    let reg_list: Vec<Reg> = match &restored {
+        Some(r) => r.clone(),
+        None => (0..n as Reg).collect(),
+    };
+    let mut key_idx: Vec<Option<ConstIdx>> = vec![None; n];
+    for r in &reg_list {
+        constants.push(Constant::Str(r.to_string()));
+        key_idx[*r as usize] = Some((constants.len() - 1) as ConstIdx);
+    }
+    let env_key = if has_env {
+        constants.push(Constant::Str("baseline-env".into()));
+        Some((constants.len() - 1) as ConstIdx)
+    } else {
+        None
+    };
+    // The catch-all protocol keys: a marker the handler block writes into the
+    // transfer object, and the slot that carries the caught value. Both are
+    // `«…»`-prefixed internal names, read back only by `vm_op_inner` on the
+    // holder object it created itself.
+    let thrown_key = {
+        constants.push(Constant::Str(THROWN_MARKER_KEY.into()));
+        (constants.len() - 1) as ConstIdx
+    };
+    let thrown_val_key = {
+        constants.push(Constant::Str(THROWN_VALUE_KEY.into()));
+        (constants.len() - 1) as ConstIdx
+    };
+    let ktrue = {
+        constants.push(Constant::Bool(true));
+        (constants.len() - 1) as ConstIdx
+    };
+
+    // Register layout of the synthetic body: 0..n-1 mirror the original
+    // frame; n the global environment; n+1 the transfer object; n+2 the
+    // restored closure environment; n+3.. the catch-all handler block's
+    // (caught value, global env, holder, true, two scratch).
+    let rt = n as Reg;
+    let rh = (n + 1) as Reg;
+    let renv = (n + 2) as Reg;
+    let ct = (n + 3) as Reg;
+    let cg = (n + 4) as Reg;
+    let ch = (n + 5) as Reg;
+    let cv = (n + 6) as Reg;
+    let c1 = (n + 7) as Reg;
+    let c2 = (n + 8) as Reg;
+    let reg_count = (n + 9) as Reg;
+
+    let mut instrs: Vec<Instr> = Vec::with_capacity(n + 6);
+    // global env -> transfer object -> register file. Both hops read an
+    // ordinary own data property, which is the only shape the VM's property
+    // fast path answers for a plain-name key.
+    instrs.push(Instr::GetGlobalEnv { dst: rt });
+    instrs.push(Instr::GetPropConst {
+        dst: rh,
+        obj: rt,
+        key: holder_key,
+    });
+    // Restore the parked frame's registers that the copied operation can
+    // name. Restoring *all* of them made the synthetic body — and its
+    // verification — scale with the frame's register count, so a
+    // 6777-register top-level frame paid ~170 ms for every *distinct*
+    // operation that fell back to the runtime handler (measured on
+    // `left-shift/S11.7.1_A4_T4` and `addition/bigint-arithmetic`, whose
+    // top-level frames carry thousands of registers). `op_reads` is a
+    // deliberately conservative over-approximation and answers `None` for
+    // every shape it does not enumerate, which keeps the full restore.
+    for r in &reg_list {
+        instrs.push(Instr::GetPropConst {
+            dst: *r,
+            obj: rh,
+            key: key_idx[*r as usize].expect("restored register key"),
+        });
+    }
+    if let Some(k) = env_key {
+        // Restore the frame's closure environment so an environment-reading
+        // operation resolves exactly as the native frame would have.
+        instrs.push(Instr::GetPropConst {
+            dst: renv,
+            obj: rh,
+            key: k,
+        });
+        instrs.push(Instr::PushEnv { env: renv });
+    }
+    // The destination register of the operation, when it has one.
+    let dst = instruction_dst(instr);
+    // The copied operation, verbatim: it references the module's own
+    // functions, and the merged arena below keeps every base function at its
+    // original index (only the synthetic body is appended).
+    let op_off = instrs.len();
+    instrs.push(instr.clone());
+    match dst {
+        Some(d) => instrs.push(Instr::Ret { val: d }),
+        None => {
+            instrs.push(Instr::Undef { dst: rt });
+            instrs.push(Instr::Ret { val: rt });
+        }
+    }
+
+    // The catch-all handler block: a JS exception thrown by the operation is
+    // caught here, recorded on the transfer object, and returned as the
+    // body's value — so the *exact* thrown `Value` (identity included)
+    // reaches the native dispatch instead of the VM's rendered error string.
+    // The native frame's own handler table is never consulted for this
+    // synthetic frame: it has none, and the emitter re-raises the value at
+    // the parked frame's PC through its own dispatch.
+    let catch_off = instrs.len();
+    instrs.push(Instr::Catch { dst: ct });
+    instrs.push(Instr::GetGlobalEnv { dst: cg });
+    instrs.push(Instr::GetPropConst {
+        dst: ch,
+        obj: cg,
+        key: holder_key,
+    });
+    instrs.push(Instr::Const { dst: cv, k: ktrue });
+    instrs.push(Instr::SetPropConst {
+        dst: c1,
+        obj: ch,
+        key: thrown_key,
+        val: cv,
+    });
+    instrs.push(Instr::SetPropConst {
+        dst: c2,
+        obj: ch,
+        key: thrown_val_key,
+        val: ct,
+    });
+    instrs.push(Instr::Ret { val: ct });
+
+    let mut markers = Vec::new();
+    for (off, i) in instrs.iter().enumerate() {
+        let op_code = i.opcode();
+        // Block 0 holds the body; block 1 is the catch-all handler block.
+        let at = if off < catch_off {
+            Pc::new(0, off as u32)
+        } else {
+            Pc::new(1, (off - catch_off) as u32)
+        };
+        if op_code.may_allocate() {
+            markers.push(crate::vm::Marker {
+                pc: at,
+                kind: crate::vm::MarkerKind::Alloc,
+            });
+        }
+        if op_code.may_call() {
+            markers.push(crate::vm::Marker {
+                pc: at,
+                kind: crate::vm::MarkerKind::Call,
+            });
+        }
+        if op_code.is_safepoint() {
+            markers.push(crate::vm::Marker {
+                pc: at,
+                kind: crate::vm::MarkerKind::Safepoint,
+            });
+        }
+    }
+    // The handler-entry marker, exactly as the source lowerer annotates a
+    // catch block (the verifier requires it to sit on the handler's `Catch`).
+    markers.push(crate::vm::Marker {
+        pc: Pc::new(1, 0),
+        kind: crate::vm::MarkerKind::CatchHandler,
+    });
+    let handlers = vec![Handler {
+        start: Pc::new(0, op_off as u32),
+        end: Pc::new(0, (op_off + 1) as u32),
+        handler: Pc::new(1, 0),
+        catch_reg: ct,
+    }];
+
+    let synthetic = BytecodeFunction {
+        name: "«baseline-op»".into(),
+        param_count: 0,
+        register_count: reg_count,
+        constants,
+        // Two blocks: the body (register restore + the operation + its
+        // result) and the catch-all handler block, which must start with its
+        // `Catch` (the verifier's handler-entry rule).
+        blocks: vec![
+            crate::vm::Block {
+                instrs: instrs[..catch_off].to_vec(),
+            },
+            crate::vm::Block {
+                instrs: instrs[catch_off..].to_vec(),
+            },
+        ],
+        handlers,
+        markers,
+        src_map: Vec::new(),
+    };
+    // Append the synthetic body to a copy of the module's own arena. Base
+    // function ids are preserved exactly, so a `Closure` operand inside the
+    // copied operation still names the same function.
+    let mut functions = base.functions.clone();
+    functions.push(synthetic);
+    let merged = BytecodeModule {
+        version: base.version,
+        functions,
+        entry: base.functions.len() as u32,
+    };
+    Some(Rc::new(merged))
+}
+
+/// The registers a runtime-handler operation can name, or `None` when this
+/// module does not enumerate that instruction's shape.
+///
+/// The resume body restores the parked frame's registers from the transfer
+/// object before running the copied instruction. Every `Reg` field of the
+/// variant is listed — including `dst`, which is an over-approximation — so a
+/// listed shape can never under-provide a register the interpreter reads.
+/// Anything not listed returns `None`, which makes `build_resume_module`
+/// restore *every* register: the pre-existing, unconditionally sound
+/// behaviour. Adding a variant here is therefore a pure performance decision,
+/// never a semantic one.
+fn op_reads(i: &Instr) -> Option<Vec<Reg>> {
+    use Instr::*;
+    let mut v: Vec<Reg> = Vec::with_capacity(6);
+    match i {
+        Call { dst, callee, args } => {
+            v.push(*dst);
+            v.push(*callee);
+            v.extend_from_slice(args);
+        }
+        CallThis { dst, callee, this, args } => {
+            v.push(*dst);
+            v.push(*callee);
+            v.push(*this);
+            v.extend_from_slice(args);
+        }
+        New { dst, ctor, args } => {
+            v.push(*dst);
+            v.push(*ctor);
+            v.extend_from_slice(args);
+        }
+        CallMethodConst { dst, obj, args, .. } => {
+            v.push(*dst);
+            v.push(*obj);
+            v.extend_from_slice(args);
+        }
+        GetProp { dst, obj, key } => {
+            v.push(*dst);
+            v.push(*obj);
+            v.push(*key);
+        }
+        SetProp { dst, obj, key, val } => {
+            v.push(*dst);
+            v.push(*obj);
+            v.push(*key);
+            v.push(*val);
+        }
+        GetPropConst { dst, obj, .. } => {
+            v.push(*dst);
+            v.push(*obj);
+        }
+        SetPropConst { dst, obj, val, .. } => {
+            v.push(*dst);
+            v.push(*obj);
+            v.push(*val);
+        }
+        DefineField { obj, key, val } => {
+            v.push(*obj);
+            v.push(*key);
+            v.push(*val);
+        }
+        DelProp { dst, obj, key } | HasProp { dst, obj, key } => {
+            v.push(*dst);
+            v.push(*obj);
+            v.push(*key);
+        }
+        GetElem { dst, arr, idx } => {
+            v.push(*dst);
+            v.push(*arr);
+            v.push(*idx);
+        }
+        SetElem { arr, idx, val } => {
+            v.push(*arr);
+            v.push(*idx);
+            v.push(*val);
+        }
+        GetEnv { dst, name } | GetEnvStrict { dst, name } => {
+            v.push(*dst);
+            v.push(*name);
+        }
+        GetIterator { dst, obj } => {
+            v.push(*dst);
+            v.push(*obj);
+        }
+        IteratorDone { dst, res } => {
+            v.push(*dst);
+            v.push(*res);
+        }
+        ToPropKey { dst, src } => {
+            v.push(*dst);
+            v.push(*src);
+        }
+        _ => return None,
+    }
+    Some(v)
+}
+
+/// The destination register an instruction writes, if any.
+fn instruction_dst(i: &Instr) -> Option<Reg> {
+    use Instr::*;
+    Some(match i {
+        Const { dst, .. }
+        | Mov { dst, .. }
+        | Undef { dst }
+        | Null { dst }
+        | Bool { dst, .. }
+        | Str { dst, .. }
+        | Tdz { dst }
+        | CheckTDZ { dst, .. }
+        | ToBoolean { dst, .. }
+        | ToNumber { dst, .. }
+        | TypeOf { dst, .. }
+        | Add { dst, .. }
+        | Sub { dst, .. }
+        | Mul { dst, .. }
+        | Div { dst, .. }
+        | Mod { dst, .. }
+        | Neg { dst, .. }
+        | Not { dst, .. }
+        | BitNot { dst, .. }
+        | BitAnd { dst, .. }
+        | BitOr { dst, .. }
+        | BitXor { dst, .. }
+        | Shl { dst, .. }
+        | Shr { dst, .. }
+        | UShr { dst, .. }
+        | Pow { dst, .. }
+        | Eq { dst, .. }
+        | Ne { dst, .. }
+        | StrictEq { dst, .. }
+        | StrictNe { dst, .. }
+        | Lt { dst, .. }
+        | Le { dst, .. }
+        | Gt { dst, .. }
+        | Ge { dst, .. }
+        | Closure { dst, .. }
+        | Call { dst, .. }
+        | CallThis { dst, .. }
+        | NewObject { dst }
+        | GetProp { dst, .. }
+        | SetProp { dst, .. }
+        | GetPropConst { dst, .. }
+        | SetPropConst { dst, .. }
+        | DelProp { dst, .. }
+        | HasProp { dst, .. }
+        | GetProto { dst, .. }
+        | NewArray { dst, .. }
+        | GetElem { dst, .. }
+        | ArrayLength { dst, .. }
+        | ArrayPush { dst, .. }
+        | CallMethod { dst, .. }
+        | New { dst, .. }
+        | GetThis { dst }
+        | MakeArguments { dst }
+        | GetSelfClosure { dst }
+        | ClosureEnv { dst, .. }
+        | GetEnv { dst, .. }
+        | StrLen { dst, .. }
+        | StrCharAt { dst, .. }
+        | StrSlice { dst, .. }
+        | GetIterator { dst, .. }
+        | IteratorDone { dst, .. }
+        | EnumKeys { dst, .. }
+        | GetGlobalEnv { dst }
+        | Yield { dst, .. }
+        | YieldStar { dst, .. }
+        | Await { dst, .. }
+        | NewClass { dst, .. }
+        | SuperProto { dst, .. }
+        | InstanceOf { dst, .. }
+        | SuperCall { dst, .. }
+        | SuperMethodCall { dst, .. }
+        | ToPropKey { dst, .. }
+        | RestArgs { dst, .. }
+        | GetCurEnv { dst }
+        | EnumOwnKeys { dst, .. }
+        | CallSpread { dst, .. }
+        | CallMethodSpread { dst, .. }
+        | NewSpread { dst, .. }
+        | GetEnvStrict { dst, .. }
+        | DynDelete { dst, .. }
+        | Eval { dst, .. }
+        | NewArrayHoles { dst, .. }
+        | CallThisSpread { dst, .. }
+        | ToNumeric { dst, .. }
+        | NumericStep { dst, .. }
+        | GetEnvRef { dst, .. }
+        | Catch { dst }
+        | CallMethodConst { dst, .. } => *dst,
+        _ => return None,
+    })
+}
+
+use crate::vm::{ConstIdx, Reg};
+// ---------------------------------------------------------------------------
+// Runtime handlers (the `extern "C"` surface the emitted code calls)
+// ---------------------------------------------------------------------------
+
+/// `jx_bl_gc_poll(ctx)` — the GC safepoint.
+///
+/// Called before every helper call that can allocate. The frame is a live
+/// `Interpreter::frames` entry, so the collector's own root census
+/// (`vm::helpers::gather_vm_roots`) already covers every register of every
+/// native frame: the precise stack map of a Tier-1 activation IS its
+/// register file, and a moving collection remaps it in place.
+///
+/// The real `gc_maybe_collect` is gated on the unit's allocation budget: with
+/// the guarded lanes hitting, a poll fires on essentially every property op,
+/// and an unconditional safepoint there is itself a large fraction of the
+/// remaining cost. Decrementing the shared budget and only collecting when it
+/// is exhausted keeps the collector's own `collection_due` the sole authority
+/// on *when* to collect while removing the per-op call's work.
+unsafe extern "C" fn jx_bl_gc_poll(ctx: *mut NativeCtx) -> i64 {
+    let ctx = &mut *ctx;
+    gc_poll_budget(ctx);
+    ST_OK
+}
+
+/// The budget-gated safepoint, shared by every Tier-1 helper that can
+/// allocate (the property probes clone a field value into a register, the
+/// allocator allocates an object). It is the same budget and the same
+/// collector call the emitter's own `emit_gc_poll` performs, so a helper
+/// that folds the poll in changes nothing about *when* a collection runs.
+///
+/// The poll must not be taken while a raw reference into the heap is held:
+/// a collection moves objects. Every caller therefore polls before it
+/// resolves its receiver.
+unsafe fn gc_poll_budget(ctx: &mut NativeCtx) {
+    let unit = &*ctx.unit;
+    let remaining = unit.gc_budget.get().wrapping_sub(1);
+    unit.gc_budget.set(remaining);
+    if remaining != 0 {
+        return;
+    }
+    unit.gc_budget.set(GC_POLL_BUDGET);
+    let interp = &mut *ctx.interp;
+    bump(&C_GC_POLLS);
+    // A Tier-1 frame may be parked inside a finally block with a suspended
+    // abrupt completion, whose value the collector cannot see through the
+    // frame census alone (the VM passes the same hidden roots at its own
+    // safepoints). Build the identical census only when a collection is
+    // actually due — `gc_maybe_collect` decides that before touching it.
+    if interp.heap.collection_due() {
+        let hidden = interp.gc_hidden_roots();
+        if gc_maybe_collect(interp, &hidden).is_some() {
+            bump(&C_GC_COLLECTIONS);
+        }
+    }
+}
+
+/// `jx_bl_to_bool(ctx, reg)` — ToBoolean of one register, 0/1 in `rax`.
+unsafe extern "C" fn jx_bl_to_bool(ctx: *mut NativeCtx, reg: u64) -> i64 {
+    let ctx = &mut *ctx;
+    let Some(v) = ctx.reg(reg as u32) else {
+        return ST_DECLINE;
+    };
+    let interp = &*ctx.interp;
+    if crate::vm::helpers::to_boolean_heap(&interp.heap, &v) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `jx_bl_release(ctx, reg)` — drop the current occupant of a register.
+///
+/// The register file is a `Vec<Value>`: every slot owns its value, exactly
+/// as the VM's own `regs[dst] = v` assignment assumes. Overwriting a slot
+/// without releasing it leaks; copying an owning value bitwise would give
+/// two owners one buffer. The emitter guards this call on the value's tag,
+/// so a scalar-only hot loop never reaches it.
+unsafe extern "C" fn jx_bl_release(ctx: *mut NativeCtx, reg: u64) -> i64 {
+    let ctx = &mut *ctx;
+    let r = reg as u32;
+    if (r as usize) < ctx.regs_len as usize {
+        let slot = ctx.regs.add(r as usize);
+        let old = std::ptr::replace(slot, Value::Undefined);
+        drop(old);
+    }
+    ST_OK
+}
+
+/// `jx_bl_mov(ctx, dst, src)` — `regs[dst] = regs[src]`, cloning when the
+/// source owns heap memory.
+unsafe extern "C" fn jx_bl_mov(ctx: *mut NativeCtx, dst: u64, src: u64) -> i64 {
+    let ctx = &mut *ctx;
+    let Some(v) = ctx.reg(src as u32) else {
+        return ST_DECLINE;
+    };
+    if !ctx.set_reg(dst as u32, v) {
+        return ST_DECLINE;
+    }
+    ST_OK
+}
+
+/// `jx_bl_const(ctx, dst, k)` — `regs[dst] = consts[k]`, cloning.
+unsafe extern "C" fn jx_bl_const(ctx: *mut NativeCtx, dst: u64, k: u64) -> i64 {
+    let ctx = &mut *ctx;
+    if ctx.consts.is_null() {
+        return ST_DECLINE;
+    }
+    let v = (*ctx.consts.add(k as usize)).clone();
+    if !ctx.set_reg(dst as u32, v) {
+        return ST_DECLINE;
+    }
+    ST_OK
+}
+
+/// `jx_bl_ret(ctx, reg)` — complete the activation with `regs[reg]`.
+///
+/// The value is *moved* out of the register (the slot is left holding
+/// `Undefined`), so the frame's register file and `ctx.result` never share
+/// an owner.
+unsafe extern "C" fn jx_bl_ret(ctx: *mut NativeCtx, reg: u64) -> i64 {
+    let ctx = &mut *ctx;
+    let r = reg as u32;
+    if (r as usize) >= ctx.regs_len as usize {
+        return ST_DECLINE;
+    }
+    let v = std::ptr::replace(ctx.regs.add(r as usize), Value::Undefined);
+    ctx.result = v;
+    ctx.status = ST_COMPLETED;
+    ST_OK
+}
+
+// ---------------------------------------------------------------------------
+// Guarded property lanes and ordinary-object allocation
+// ---------------------------------------------------------------------------
+
+/// `jx_bl_prop_load(ctx, site, obj, dst, key_src)` — the guarded own-data
+/// load lane.
+///
+/// Answers from the site's inline cache when the receiver's shape matches
+/// the learned one; otherwise re-learns the slot through the same admission
+/// the shared handler uses, or declines. Returns `ST_OK` with the value in
+/// `regs[dst]`, or `ST_DECLINE` — never a refusal, never a wrong answer: the
+/// caller then performs the VM's exact operation through the shared runtime
+/// handler.
+unsafe extern "C" fn jx_bl_prop_load(
+    ctx: *mut NativeCtx,
+    site: u64,
+    obj: u64,
+    dst: u64,
+    key_src: u64,
+) -> i64 {
+    let ctx = &mut *ctx;
+    bump(&C_HELPER_CALLS);
+    prop_load_inner(ctx, site as u32, obj as u32, dst as u32, key_src)
+}
+
+// Called only after the receiver's own load missed. Never cache the
+// prototype or its value by receiver shape: both can change independently.
+fn inherited_plain_data(
+    interp: &Interpreter,
+    oref: ObjectRef,
+    receiver: &crate::runtime::value::HeapObject,
+    name: &str,
+) -> Option<Value> {
+    use crate::vm::ops_classes::{slot_matches, METHOD_PREFIX};
+    if !name.as_bytes().first()?.is_ascii_alphabetic()
+        || matches!(name, "constructor" | "prototype" | "length" | "size")
+    {
+        return None;
+    }
+    let ordinary = |h: &crate::runtime::value::HeapObject| {
+        let shape = interp.heap.get_shape(h.shape_id)?;
+        (h.flags == 0 && is_plain_ordinary_shape(shape)
+            && shape.name != "shape-baseline-frame"
+            && !shape_field_is_accessor_pair(shape, name)
+            && !shape.field_names.iter().any(|f| slot_matches(f, METHOD_PREFIX, name)))
+            .then_some(shape)
+    };
+    let shape = ordinary(receiver)?;
+    if crate::vm::ops_objects::cached_own_field_slot(&interp.heap, shape, name).is_some()
+        || crate::vm::ops_objects::builtin_method_for(&shape.name, name, &Value::Object(oref)).is_some()
+    {
+        return None;
+    }
+    let proto = crate::runtime::object::proto_of(receiver)?;
+    ordinary(heap_get(&interp.heap, proto).ok()?)?;
+    let value = interp.try_fast_ordinary_own_load_name(proto, name)?;
+    (!matches!(value, Value::TdzSentinel)).then_some(value)
+}
+
+unsafe fn prop_load_inner(
+    ctx: &mut NativeCtx,
+    site: u32,
+    obj: u32,
+    dst: u32,
+    key_src: u64,
+) -> i64 {
+    // The safepoint runs FIRST: a collection remaps object indices, and the
+    // register file is the root set the collector remaps in place. Reading
+    // the receiver afterwards therefore yields a live handle, and nothing
+    // between here and the field access can allocate — a `Value::String`
+    // clone goes to the platform allocator, which this heap's collector
+    // does not hook.
+    gc_poll_budget(ctx);
+    // The receiver, by reference: the lane never needs an owned copy.
+    let Some(recv) = ctx.reg_ref(obj) else {
+        return ST_DECLINE;
+    };
+    let Value::Object(oref) = recv else {
+        return ST_DECLINE;
+    };
+    let oref = *oref;
+    let interp = &mut *ctx.interp;
+    let Ok(h) = heap_get(&interp.heap, oref) else {
+        return ST_DECLINE;
+    };
+    let shape_id = h.shape_id;
+    // ---- inline-cache hit ------------------------------------------------
+    // The entry was written only after the full admission below succeeded
+    // for this (heap, shape), and shape ids are never reused within a heap,
+    // so the match re-proves: an ordinary shape, an own data field at
+    // `slot`, no accessor pair, no private/marker key. The proxy bit is the
+    // one per-object fact a shape id does not carry, so it is re-checked
+    // here — one AND on the header already in hand.
+    if let Some(ep) = ic_entry_ptr(ctx, site) {
+        let e = &*ep;
+        if e.heap_id == interp.heap.owner_id() && e.shape_id == shape_id {
+            let slot = e.slot as usize;
+            if slot < h.fields.len()
+                && h.flags & crate::runtime::object::PROXY_INSTANCE == 0
+                && !matches!(h.fields[slot], Value::TdzSentinel)
+            {
+                let v = crate::vm::ops_objects::clone_value(&h.fields[slot]);
+                bump(&C_IC_HITS);
+                if !ctx.set_reg(dst, v) {
+                    return ST_DECLINE;
+                }
+                return ST_OK;
+            }
+            // A stale entry (the object lost the field, or it is a proxy):
+            // re-learn below, exactly as a first execution would.
+        }
+    }
+    // An IC hit already proves that this immutable shape was admitted.
+    // Resolve the shape only when learning or handling a miss.
+    let plain = match interp.heap.get_shape(shape_id) {
+        Some(shape) => is_plain_ordinary_shape(shape),
+        None => return ST_DECLINE,
+    };
+    // ---- learn / lane-cache probe ---------------------------------------
+    let Some(name) = key_name(ctx, key_src) else {
+        return ST_DECLINE;
+    };
+    let unit = &*ctx.unit;
+    if let Some((slot, v)) = fast_own_load_slot(unit, interp, oref, name) {
+        // Only a plain ordinary shape is cached: an environment record is
+        // admitted by object identity (the global environment), which a
+        // shape-keyed entry cannot re-prove.
+        if plain && site != SITE_NONE {
+            if let Some(ep) = ic_entry_ptr(ctx, site) {
+                *ep = IcEntry {
+                    heap_id: interp.heap.owner_id(),
+                    shape_id,
+                    slot: slot as u32,
+                };
+            }
+        }
+        if !ctx.set_reg(dst, v) {
+            return ST_DECLINE;
+        }
+        return ST_OK;
+    }
+    if plain {
+        if let Some(value) = inherited_plain_data(interp, oref, h, name) {
+            if ctx.set_reg(dst, value) {
+                return ST_OK;
+            }
+        }
+    }
+    ST_DECLINE
+}
+
+/// `jx_bl_prop_store(ctx, site, obj, dst, val, key_src)` — the guarded
+/// own-data store lane. Same contract as [`jx_bl_prop_load`]: the inline
+/// cache answers, and anything it declines is performed by the shared
+/// runtime handler.
+unsafe extern "C" fn jx_bl_prop_store(
+    ctx: *mut NativeCtx,
+    site: u64,
+    obj: u64,
+    dst: u64,
+    val: u64,
+    key_src: u64,
+) -> i64 {
+    let ctx = &mut *ctx;
+    bump(&C_HELPER_CALLS);
+    prop_store_inner(ctx, site as u32, obj as u32, dst as u32, val as u32, key_src)
+}
+
+unsafe fn prop_store_inner(
+    ctx: &mut NativeCtx,
+    site: u32,
+    obj: u32,
+    dst: u32,
+    val: u32,
+    key_src: u64,
+) -> i64 {
+    // The safepoint runs FIRST, exactly as in the load lane: the register
+    // file is the root set the collector remaps in place, so the receiver
+    // read after it is a live handle.
+    gc_poll_budget(ctx);
+    let Some(recv) = ctx.reg_ref(obj) else {
+        return ST_DECLINE;
+    };
+    let Value::Object(oref) = recv else {
+        return ST_DECLINE;
+    };
+    let oref = *oref;
+    let interp = &mut *ctx.interp;
+    let Ok(h) = heap_get(&interp.heap, oref) else {
+        return ST_DECLINE;
+    };
+    let shape_id = h.shape_id;
+    // ---- inline-cache hit ------------------------------------------------
+    // As in the load lane, the entry's (heap, shape) match re-proves every
+    // (shape, name) fact the learn path established. The two per-object
+    // facts a shape id does not carry stay, exactly as in the VM's own
+    // store IC: the proxy/array bits (one AND on the header in hand) and
+    // the writability probe, because an ordinary object can carry a
+    // non-writable descriptor and a store the spec silently ignores must
+    // not be answered as `true`.
+    if let Some(ep) = ic_entry_ptr(ctx, site) {
+        let e = &*ep;
+        if e.heap_id == interp.heap.owner_id() && e.shape_id == shape_id {
+            let slot = e.slot as usize;
+            let Some(name) = key_name(ctx, key_src) else {
+                return ST_DECLINE;
+            };
+            if slot < h.fields.len()
+                && h.flags & (crate::runtime::object::PROXY_INSTANCE | FLAG_ARRAY) == 0
+                && interp
+                    .property_attrs
+                    .get(&crate::vm::fast_hash::attr_key(oref.0, name))
+                    .is_none_or(|a| a.0)
+            {
+                let v = match ctx.reg_ref(val) {
+                    Some(v) => crate::vm::ops_objects::clone_value(v),
+                    None => return ST_DECLINE,
+                };
+                // The register keeps its own copy, so the field takes a
+                // clone and the old occupant is dropped — exactly the VM's
+                // `regs[val]` → `fields[slot]` transfer.
+                match heap_get_mut(&mut interp.heap, oref) {
+                    Ok(h) => {
+                        if slot < h.fields.len() {
+                            h.fields[slot] = v;
+                        } else {
+                            return ST_DECLINE;
+                        }
+                    }
+                    Err(_) => return ST_DECLINE,
+                }
+                bump(&C_IC_HITS);
+                if !ctx.set_reg(dst, Value::Bool(true)) {
+                    return ST_DECLINE;
+                }
+                return ST_OK;
+            }
+            // A stale entry: re-learn below.
+        }
+    }
+    // An IC hit already proves that this immutable shape was admitted.
+    // Resolve the shape only when learning or handling a miss.
+    let plain = match interp.heap.get_shape(shape_id) {
+        Some(shape) => is_plain_ordinary_shape(shape),
+        None => return ST_DECLINE,
+    };
+    // ---- learn / lane-cache probe ---------------------------------------
+    let Some(name) = key_name(ctx, key_src) else {
+        return ST_DECLINE;
+    };
+    let unit = &*ctx.unit;
+    // `fast_own_store_slot` is the shared handler's own admission (ordinary
+    // shape, own data field, no accessor pair, writable descriptor, no
+    // private/marker key), so an entry is written only when the VM's guarded
+    // lane would have answered.
+    if let Some(slot) = fast_own_store_slot(unit, interp, oref, name) {
+        if plain && site != SITE_NONE {
+            if let Some(ep) = ic_entry_ptr(ctx, site) {
+                *ep = IcEntry {
+                    heap_id: interp.heap.owner_id(),
+                    shape_id,
+                    slot: slot as u32,
+                };
+            }
+        }
+        let v = match ctx.reg_ref(val) {
+            Some(v) => crate::vm::ops_objects::clone_value(v),
+            None => return ST_DECLINE,
+        };
+        match heap_get_mut(&mut interp.heap, oref) {
+            Ok(h) => {
+                if slot < h.fields.len() {
+                    h.fields[slot] = v;
+                } else {
+                    return ST_DECLINE;
+                }
+            }
+            Err(_) => return ST_DECLINE,
+        }
+        if !ctx.set_reg(dst, Value::Bool(true)) {
+            return ST_DECLINE;
+        }
+        return ST_OK;
+    }
+    ST_DECLINE
+}
+
+/// `jx_bl_alloc(ctx, dst)` — ordinary-object allocation on the shared heap.
+///
+/// The VM's own `vm_new_object`, with the budget-gated safepoint folded in
+/// (allocation is the operation that needs it), so one call replaces the
+/// safepoint-plus-dispatched-operation pair the emitter used to emit.
+///
+/// The object's canonical identity and its `Object.prototype` link are the
+/// heap's, and its GC treatment is the heap's: the frame this activation
+/// runs in is a live `Interpreter::frames` entry, so the precise root census
+/// already covers every register — the object is a root the moment it lands
+/// in `dst`. No write barrier is needed: this heap's collector is precise
+/// and enumerates the slots itself.
+// ---------------------------------------------------------------------------
+// Guarded array lanes
+//
+// `NewArray`/`NewArrayHoles`/`ArrayLength`/`ArrayPush`/`GetElem`/`SetElem`
+// all used to reach the shared runtime handler, which parks the native frame
+// and replays the one operation on the JX-VM through a synthetic frame. For
+// the array-shaped loops that dominate the numeric kernels (fannkuch redux
+// permutes through element reads, element writes and array literals) that
+// park is per element, and its cost is not the park: it is the *re-entry*,
+// which forces the VM's own slow, un-IC'd path for the operation and grows
+// the shape table on every element write. A 9-element literal allocation
+// measured ~0.3 ms under Tier 1 versus ~10 µs on the VM.
+//
+// These lanes answer the same operations directly, with the SAME admission
+// the VM's own guarded paths use, and decline — with no effect — to the
+// shared handler (which stays exactly as before) whenever any guard cannot
+// be proven. Nothing here speculates: every guard is re-checked on every
+// execution against the live heap object.
+// ---------------------------------------------------------------------------
+
+/// `jx_bl_array_op(ctx, pc)` — the guarded array lanes.
+///
+/// Returns [`ST_OK`] with the answer already in the destination register, or
+/// [`ST_DECLINE`] (never any other status): the caller then performs the
+/// operation through [`jx_bl_vm_op`], exactly as it did before this lane
+/// existed. A decline therefore requires that the lane be effect-free up to
+/// the point it commits — every guard below runs before any mutation.
+unsafe extern "C" fn jx_bl_array_op(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    let ctx = &mut *ctx;
+    let pc = Pc::from_u64(pc);
+    let interp = &mut *ctx.interp;
+    let module = &*ctx.module;
+    let Some(func) = module.functions.get((*ctx.frame).func as usize) else {
+        return ST_DECLINE;
+    };
+    let Some(instr) = func.instr_at(pc) else {
+        return ST_DECLINE;
+    };
+    match instr {
+        // ---- allocation / metadata: the VM's own helpers, no park ----------
+        // A RangeError (or any other error) is the VM's own report through
+        // its opcode, so a failing construction declines and the shared
+        // handler raises it.
+        Instr::NewArray { dst, len } | Instr::NewArrayHoles { dst, len } => {
+            let Some(l) = ctx.reg(*len) else {
+                return ST_DECLINE;
+            };
+            // The VM's own length coercion, exactly: `Int` and integral
+            // `Float` (truncating, as `as i64` does); anything else is the
+            // VM's TypeError.
+            let n = match &l {
+                Value::Int(i) => *i as i64,
+                Value::Float(f) => *f as i64,
+                _ => return ST_DECLINE,
+            };
+            let r = if matches!(instr, Instr::NewArray { .. }) {
+                interp.vm_new_array(n)
+            } else {
+                interp.vm_new_array_holes(n)
+            };
+            match r {
+                Ok(v) => {
+                    if ctx.set_reg(*dst, v) {
+                        ST_OK
+                    } else {
+                        ST_DECLINE
+                    }
+                }
+                Err(_) => ST_DECLINE,
+            }
+        }
+        Instr::ArrayLength { dst, arr } => {
+            let Some(a) = ctx.reg(*arr) else {
+                return ST_DECLINE;
+            };
+            match interp.vm_array_length(a) {
+                Ok(v) => {
+                    if ctx.set_reg(*dst, v) {
+                        ST_OK
+                    } else {
+                        ST_DECLINE
+                    }
+                }
+                Err(_) => ST_DECLINE,
+            }
+        }
+        Instr::ArrayPush { dst, arr, val } => {
+            let (Some(a), Some(v)) = (ctx.reg(*arr), ctx.reg(*val)) else {
+                return ST_DECLINE;
+            };
+            match interp.vm_array_push(a, v) {
+                Ok(n) => {
+                    if ctx.set_reg(*dst, n) {
+                        ST_OK
+                    } else {
+                        ST_DECLINE
+                    }
+                }
+                Err(_) => ST_DECLINE,
+            }
+        }
+        // ---- element read: the VM's own dense-array fast path -------------
+        Instr::GetElem { dst, arr, idx } => {
+            // The safepoint runs FIRST, exactly as in the property lanes: the
+            // register file is the root set the collector remaps in place, so
+            // the receiver read after it is a live handle and nothing between
+            // the poll and `set_reg` allocates in this heap.
+            gc_poll_budget(ctx);
+            let (Some(a), Some(i)) = (ctx.reg(*arr), ctx.reg(*idx)) else {
+                return ST_DECLINE;
+            };
+            let (Value::Object(oref), Some(index)) = (a, canonical_dense_index(&i)) else {
+                return ST_DECLINE;
+            };
+            let Ok(h) = heap_get(&interp.heap, oref) else {
+                return ST_DECLINE;
+            };
+            if !is_plain_dense_array(&interp.heap, h) {
+                return ST_DECLINE;
+            }
+            // An own element that is not a hole reads as its stored value and
+            // never consults the prototype chain — the same fact the VM's
+            // `vm_get_elem` relies on. A hole (or an out-of-bounds index)
+            // needs the chain walk, so it declines.
+            let Some(v) = h.fields.get(index) else {
+                return ST_DECLINE;
+            };
+            if matches!(v, Value::TdzSentinel) {
+                return ST_DECLINE;
+            }
+            let v = crate::vm::ops_objects::clone_value(v);
+            if ctx.set_reg(*dst, v) {
+                ST_OK
+            } else {
+                ST_DECLINE
+            }
+        }
+        // ---- element write: in-bounds, dense, non-hole ---------------------
+        Instr::SetElem { arr, idx, val } => {
+            gc_poll_budget(ctx);
+            let (Some(a), Some(i), Some(v)) = (ctx.reg(*arr), ctx.reg(*idx), ctx.reg(*val))
+            else {
+                return ST_DECLINE;
+            };
+            let (Value::Object(oref), Some(index)) = (a, canonical_dense_index(&i)) else {
+                return ST_DECLINE;
+            };
+            let Ok(h) = heap_get(&interp.heap, oref) else {
+                return ST_DECLINE;
+            };
+            if !is_plain_dense_array(&interp.heap, h) {
+                return ST_DECLINE;
+            }
+            // `vm_set_elem_index`'s own guards for the in-bounds write:
+            // extensible, no indexed accessor at this index, and the slot
+            // must already exist and not be a hole (a hole write is the
+            // VM's own generic path, which this lane does not replay).
+            // Nothing else is consulted on the VM's dense path — no
+            // attribute probe, no prototype walk — so this lane matches it
+            // exactly rather than guessing at extra conditions.
+            if index >= h.fields.len()
+                || matches!(h.fields[index], Value::TdzSentinel)
+                || !crate::runtime::object::is_extensible(h)
+                || interp.heap.indexed_accessor(oref, index).is_some()
+            {
+                return ST_DECLINE;
+            }
+            let Ok(h) = heap_get_mut(&mut interp.heap, oref) else {
+                return ST_DECLINE;
+            };
+            // The register's value is MOVED into the field (the VM's own
+            // store takes the value out of the register's ownership), and
+            // the previous occupant is released by the assignment.
+            h.fields[index] = v;
+            ST_OK
+        }
+        _ => ST_DECLINE,
+    }
+}
+
+/// The canonical dense-array index of a value: a non-negative `Int` (or an
+/// integral `Float`), matching the forms the VM's own dense paths accept.
+/// Everything else (negative, fractional, NaN, non-numeric) declines.
+fn canonical_dense_index(v: &Value) -> Option<usize> {
+    let i = match v {
+        Value::Int(i) if *i >= 0 => *i as usize,
+        Value::Float(f) | Value::Number(f) if *f >= 0.0 && f.fract() == 0.0 => *f as usize,
+        _ => return None,
+    };
+    (i < (1usize << 32)).then_some(i)
+}
+
+/// Is `h` a plain dense array: the `Array` shape with no named fields, no
+/// exotic object bits, no length override, no named-property sidecar and no
+/// indexed descriptors — the exact admission `vm_try_dense_array_append`
+/// proves before a guarded element write.
+fn is_plain_dense_array(heap: &Heap, h: &crate::runtime::value::HeapObject) -> bool {
+    let Some(shape) = heap.get_shape(h.shape_id) else {
+        return false;
+    };
+    shape.flags & FLAG_ARRAY != 0
+        && shape.name == "Array"
+        && shape.field_names.is_empty()
+        && h.flags
+            & (crate::runtime::object::ARRAY_LENGTH_OVERRIDE
+                | crate::runtime::object::ARRAY_NAMED_PROPERTIES
+                | crate::runtime::object::PROXY_INSTANCE)
+            == 0
+        && !crate::runtime::object::has_indexed_descriptors(h)
+}
+
+unsafe extern "C" fn jx_bl_alloc(ctx: *mut NativeCtx, dst: u64) -> i64 {
+    let ctx = &mut *ctx;
+    bump(&C_HELPER_CALLS);
+    gc_poll_budget(ctx);
+    let interp = &mut *ctx.interp;
+    match interp.vm_new_object() {
+        Ok(v) => {
+            if !ctx.set_reg(dst as u32, v) {
+                return ST_DECLINE;
+            }
+            ST_OK
+        }
+        // The VM reports the error through its own opcode.
+        Err(_) => ST_DECLINE,
+    }
+}
+
+/// The site's inline-cache entry as a raw pointer, when the site has one.
+///
+/// `SITE_NONE` marks a dynamic-key site, which resolves through the per-unit
+/// lane cache instead (its name is not a compile-time constant, so a
+/// shape-keyed entry cannot be validated).
+///
+/// The pointer is into the unit's function table, which is never resized
+/// after compilation and outlives the call, so it stays valid for the whole
+/// probe. A raw pointer (rather than a reborrow of the context) keeps the
+/// heap references the probe already holds alive across the two probes.
+unsafe fn ic_entry_ptr(ctx: &mut NativeCtx, site: u32) -> Option<*mut IcEntry> {
+    if site == SITE_NONE {
+        return None;
+    }
+    let fid = (*ctx.frame).func as usize;
+    let unit = &mut *ctx.unit;
+    let f = unit.funcs.get_mut(fid)?.as_mut()?;
+    Some(f.ics.get_mut(site as usize)? as *mut IcEntry)
+}
+
+/// The site's property name, borrowed: the constant-pool string for a
+/// constant key, or the live string in the key register for a dynamic one.
+/// Neither path allocates.
+unsafe fn key_name<'a>(ctx: &'a NativeCtx, key_src: u64) -> Option<&'a str> {
+    let key_reg = (key_src >> 32) as u32;
+    let k = key_src as u32;
+    if key_reg == KEY_REG_NONE {
+        if ctx.consts.is_null() {
+            return None;
+        }
+        // Defence in depth: the emitter only lowers a constant-key site for
+        // an index the verifier already admitted, so this never fires — but
+        // an out-of-range read here would be outside the materialized pool.
+        let fid = (*ctx.frame).func as usize;
+        let module = &*ctx.module;
+        let n = module.functions.get(fid).map_or(0, |f| f.constants.len());
+        if k as usize >= n {
+            return None;
+        }
+        match &*ctx.consts.add(k as usize) {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    } else {
+        match ctx.reg_ref(key_reg)? {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// A shape the inline cache may key on: ordinary, and with no `«…» marker
+/// field. An environment record's first field is always a marker (`«outer»`
+/// for a lexical record, `«this»` for the global record), and the global
+/// record is admitted by *object identity* — a fact a shape-keyed entry
+/// cannot re-prove — so those shapes are left to the shared handler.
+fn is_plain_ordinary_shape(shape: &crate::runtime::value::Shape) -> bool {
+    is_ordinary_shape(shape)
+        && !shape
+            .field_names
+            .first()
+            .is_some_and(|f| f.starts_with('«'))
+}
+
+/// Emitted lexical reads share the interpreter memo. The probe cannot run
+/// guest code. Only the cold path may transfer control or park at this PC.
+/// This is the full lexical read (chain walk, with-objects, accessors, VM parking).
+unsafe extern "C" fn jx_bl_lexical_read(
+    ctx: *mut NativeCtx, packed: u64, name: u32, dst: u32, strict: u32,
+) -> i64 {
+    let ctx = &mut *ctx;
+    let pc = Pc::from_u64(packed);
+    let interp = &mut *ctx.interp;
+    if interp.frames.last().is_some_and(|f| std::ptr::eq(f, ctx.frame)) {
+        let value = ctx.reg_ref(name).and_then(|key| interp.tier1_plain_env_read(key));
+        if let Some(value) = value {
+            if !ctx.set_reg(dst, value) { return ST_DECLINE; }
+            bump(&C_HELPER_CALLS);
+            if strict != 0 {
+                bump(&C_DIRECT_STRICT);
+                bump(&C_LEX_READ);
+                bump(&C_LEX_HIT);
+            } else {
+                bump(&C_DIRECT_ENV);
+            }
+            return ST_OK;
+        }
+    }
+    bump(&C_DIRECT_MISS);
+    if strict != 0 { bump(&C_LEX_FALLBACK); }
+    vm_op_inner(ctx, pc)
+
+}
+
+/// `jx_bl_op(ctx, pc)` — perform one bytecode operation through the runtime.
+///
+/// The operation is read from the bytecode at `pc`, so the emitter never has
+/// to pack operands. Operations the runtime cannot discharge synchronously
+/// (and every opcode the emitter does not implement at all) are handed to
+/// [`jx_bl_vm_op`], which executes exactly that one operation on the JX-VM.
+unsafe extern "C" fn jx_bl_op(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    let ctx = &mut *ctx;
+    op_inner(ctx, Pc::from_u64(pc), true)
+}
+
+/// `jx_bl_op_nolane(ctx, pc)` — the same shared runtime handler, with the
+/// guarded property lanes already spent.
+///
+/// The emitter's inline property probes run the VM's own guarded lane
+/// themselves (the same admission, the same inline cache), so a probe that
+/// declines has already established that the lane does not answer. Routing
+/// its fallback here instead of through [`jx_bl_op`] performs the operation
+/// exactly once — the probe's answer is never recomputed, and never
+/// replayed.
+unsafe extern "C" fn jx_bl_op_nolane(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    let ctx = &mut *ctx;
+    op_inner(ctx, Pc::from_u64(pc), false)
+}
+
+/// The shared runtime handler. `lane` is false when the caller (an inline
+/// property probe) has already run the guarded lane for this operation.
+unsafe fn op_inner(ctx: &mut NativeCtx, pc: Pc, lane: bool) -> i64 {
+    // The per-unit lane cache; a raw borrow of the owning unit, held only
+    // for the duration of a probe (which returns owned data).
+    let unit = &*ctx.unit;
+    bump(&C_HELPER_CALLS);
+    if baseline_debug_enabled() {
+        // Report any register whose object reference the heap cannot
+        // resolve: that is a stale (un-remapped) root.
+        let dbg = baseline_debug_enabled();
+        let n = ctx.regs_len as usize;
+        for i in 0..n {
+            if let Value::Object(o) = &*ctx.regs.add(i) {
+                if crate::vm::helpers::heap_get(&(*ctx.interp).heap, *o).is_err() {
+                    if dbg {
+                        eprintln!("DBG stale reg{i} ref={} at pc={pc:?}", o.0);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let interp = &mut *ctx.interp;
+    let module = &*ctx.module;
+    let Some(func) = module
+        .functions
+        .get((*ctx.frame).func as usize)
+    else {
+        return ST_DECLINE;
+    };
+    let Some(instr) = func.instr_at(pc) else {
+        return ST_DECLINE;
+    };
+    match instr {
+        Instr::GetThis { dst } => {
+            let v = (*ctx.frame).this_val.clone();
+            if baseline_debug_enabled() {
+            }
+            if !ctx.set_reg(*dst, v) {
+                return ST_DECLINE;
+            }
+            ST_OK
+        }
+        Instr::GetSelfClosure { dst } => {
+            let v = (*ctx.frame).self_closure.clone().unwrap_or(Value::Undefined);
+            if !ctx.set_reg(*dst, v) {
+                return ST_DECLINE;
+            }
+            ST_OK
+        }
+        Instr::GetCurEnv { dst } => {
+            // The frame's own environment wins; the global environment is
+            // the fallback, exactly as the VM resolves it.
+            let v = match &(*ctx.frame).env {
+                Some(v) => v.clone(),
+                None => match &interp.global_env {
+                    Some(v) => v.clone(),
+                    None => return ST_DECLINE,
+                },
+            };
+            if !ctx.set_reg(*dst, v) {
+                return ST_DECLINE;
+            }
+            ST_OK
+        }
+        Instr::GetGlobalEnv { dst } => {
+            // The realm's global environment. Handled here rather than
+            // through the shared runtime handler so the entry prologue's
+            // first instruction does not need a VM round-trip.
+            let Some(v) = interp.global_env.clone() else {
+                return ST_DECLINE;
+            };
+            if !ctx.set_reg(*dst, v) {
+                return ST_DECLINE;
+            }
+            ST_OK
+        }
+        Instr::SetGlobalEnv { env } => {
+            // Handled here rather than through the shared runtime handler:
+            // this is the instruction that *creates* the global environment,
+            // and the handler needs one to park its transfer object. Doing it
+            // directly removes that chicken-and-egg from the native body.
+            let Some(v) = ctx.reg(*env) else {
+                return ST_DECLINE;
+            };
+            interp.global_env = Some(v);
+            ST_OK
+        }
+        Instr::GetEnv { dst, name } => {
+            let Some(n) = ctx.reg(*name) else {
+                return ST_DECLINE;
+            };
+            match interp.vm_get_env(n) {
+                Ok(v) => {
+                    if !ctx.set_reg(*dst, v) {
+                        return ST_DECLINE;
+                    }
+                    ST_OK
+                }
+                Err(_) => vm_op_inner(ctx, pc),
+            }
+        }
+        Instr::SetEnv { name, src } => {
+            let (Some(n), Some(s)) = (ctx.reg(*name), ctx.reg(*src)) else {
+                return ST_DECLINE;
+            };
+            match interp.vm_set_env(module, n, s) {
+                Ok(crate::vm::ops_calls::EnvSet::Done) => ST_OK,
+                // Everything else needs the VM's own continuation: a `with`
+                // setter (or an @@unscopables check) is reentrant guest code,
+                // and a rejected write (a `const` binding, a strict-mode
+                // assignment to a non-writable binding) is the VM's own
+                // TypeError. Parking the exact operation raises it through
+                // this frame's handler table, so the guarded region sees the
+                // same error the VM raises — declining instead would abandon
+                // the activation after observable work.
+                _ => vm_op_inner(ctx, pc),
+            }
+        }
+        Instr::PushEnv { env } => {
+            let Some(v) = ctx.reg(*env) else {
+                return ST_DECLINE;
+            };
+            if !matches!(v, Value::Object(_)) {
+                // The VM reports the TypeError; let it.
+                return vm_op_inner(ctx, pc);
+            }
+            (*ctx.frame).env = Some(v);
+            ST_OK
+        }
+        Instr::ClosureEnv { dst, fid, env } => {
+            let Some(e) = ctx.reg(*env) else {
+                return ST_DECLINE;
+            };
+            match interp.vm_closure_env(*fid, e) {
+                Ok(v) => {
+                    if !ctx.set_reg(*dst, v) {
+                        return ST_DECLINE;
+                    }
+                    ST_OK
+                }
+                Err(_) => vm_op_inner(ctx, pc),
+            }
+        }
+        Instr::GetEnvStrict { dst, name } => {
+            let Some(n) = ctx.reg(*name) else {
+                return ST_DECLINE;
+            };
+            // A global getter can park a frame. Hand the original PC to
+            // the VM before lookup so its continuation runs exactly once.
+            if let (Some(Value::Object(global)), Value::String(key)) = (&interp.global_env, &n) {
+                if interp.property_attrs.contains_key(&crate::vm::fast_hash::attr_key(global.0, key)) {
+                    if let Ok(h) = heap_get(&interp.heap, *global) {
+                        if interp.heap.get_shape(h.shape_id).is_some_and(|shape|
+                            crate::vm::ops_objects::shape_has_accessor_marker(&interp.heap, shape, key))
+                        {
+                            return vm_op_inner(ctx, pc);
+                        }
+                    }
+                }
+            }
+            match interp.vm_get_env_dyn(module, *dst, n, true) {
+                // A `with`-object getter parks a guest frame: decline and let
+                // the caller fall back (nothing observable has happened yet).
+                Ok(crate::vm::ops_calls::EnvGet::Value(v)) => {
+                    if !ctx.set_reg(*dst, v) {
+                        return ST_DECLINE;
+                    }
+                    ST_OK
+                }
+                Ok(crate::vm::ops_calls::EnvGet::Pushed) => ST_DECLINE,
+                // NotFound is a ReferenceError: the VM raises it.
+                Ok(crate::vm::ops_calls::EnvGet::NotFound) => vm_op_inner(ctx, pc),
+                Err(_) => vm_op_inner(ctx, pc),
+            }
+        }
+        Instr::NewObject { dst } => {
+            // The emitter's inline allocator (`jx_bl_alloc`) performs this
+            // same operation; when it declines, the VM reports the error.
+            if !lane {
+                return vm_op_inner(ctx, pc);
+            }
+            match interp.vm_new_object() {
+                Ok(v) => {
+                    if !ctx.set_reg(*dst, v) {
+                        return ST_DECLINE;
+                    }
+                    ST_OK
+                }
+                Err(_) => vm_op_inner(ctx, pc),
+            }
+        }
+        Instr::GetProp { dst, obj, key } => {
+            let (Some(o), Some(k)) = (ctx.reg(*obj), ctx.reg(*key)) else {
+                return ST_DECLINE;
+            };
+            if lane {
+                if let (Value::Object(oref), Value::String(name)) = (&o, &k) {
+                    if let Some(v) = fast_own_load(unit, interp, *oref, name) {
+                        if !ctx.set_reg(*dst, v) {
+                            return ST_DECLINE;
+                        }
+                        return ST_OK;
+                    }
+                    // A load that misses the own-data lane can be a prototype
+                    // hop, an accessor, or an exotic receiver: all of those need
+                    // the real opcode, so the shared handler runs it.
+                }
+                bump(&C_GUARD_MISSES);
+            }
+            vm_op_inner(ctx, pc)
+        }
+        Instr::GetPropConst { dst, obj, key } => {
+            let Some(o) = ctx.reg(*obj) else {
+                return ST_DECLINE;
+            };
+            if lane {
+                // Only a plain string key takes the guarded own-data lane; an
+                // ill-formed UTF-16 key keeps the VM's own conversion order.
+                let name = match func.constants.get(*key as usize) {
+                    Some(Constant::Str(s)) => s.clone(),
+                    _ => {
+                        bump(&C_GUARD_MISSES);
+                        return vm_op_inner(ctx, pc);
+                    }
+                };
+                if let Value::Object(oref) = &o {
+                    if let Some(v) = fast_own_load(unit, interp, *oref, &name) {
+                        if !ctx.set_reg(*dst, v) {
+                            return ST_DECLINE;
+                        }
+                        return ST_OK;
+                    }
+                    // A miss here can be a prototype hop, an accessor or an
+                    // exotic receiver: the shared handler runs the real opcode.
+                }
+                bump(&C_GUARD_MISSES);
+            }
+            vm_op_inner(ctx, pc)
+        }
+        Instr::SetProp { dst, obj, key, val } => {
+            let (Some(o), Some(k), Some(v)) = (ctx.reg(*obj), ctx.reg(*key), ctx.reg(*val)) else {
+                return ST_DECLINE;
+            };
+            if let (Value::Object(oref), Value::String(name)) = (&o, &k) {
+                if lane {
+                    if let Some(slot) = fast_own_store_slot(unit, interp, *oref, name) {
+                        match heap_get_mut(&mut interp.heap, *oref) {
+                            Ok(h) => {
+                                if slot < h.fields.len() {
+                                    h.fields[slot] = v;
+                                    if !ctx.set_reg(*dst, Value::Bool(true)) {
+                                        return ST_DECLINE;
+                                    }
+                                    return ST_OK;
+                                }
+                            }
+                            Err(_) => return ST_DECLINE,
+                        }
+                    }
+                }
+                if is_ordinary_object(interp, *oref) {
+                    // The VM's own [[Set]]: `vm_set_until_proxy` runs the
+                    // guarded own-data write, the shape transition, the
+                    // accessor dispatch and the prototype walk — the same walk
+                    // the VM's opcode dispatches through. A `Setter(..)`
+                    // outcome means a guest setter must run, which only the
+                    // VM's opcode can do, so that case goes to the shared
+                    // handler; `Done(ok)` mirrors the VM's `Bool(ok)` result
+                    // exactly (a silently-ignored sloppy write is `false`).
+                    // The narrower `vm_set_prop` must NOT be used here: it
+                    // performs an own-data write only, which would drop a
+                    // setter and shadow an inherited one. A proxy anywhere on the
+                    // chain must dispatch through the VM opcode before any trap runs.
+                    match interp.vm_set_until_proxy(o.clone(), &k, v) {
+                        Ok(Ok(crate::vm::ops_classes::SetOutcome::Done(ok))) => {
+                            if !ctx.refresh_frame() {
+                                return ST_DECLINE;
+                            }
+                            if !ctx.set_reg(*dst, Value::Bool(ok)) {
+                                return ST_DECLINE;
+                            }
+                            return ST_OK;
+                        }
+                        _ => return vm_op_inner(ctx, pc),
+                    }
+                }
+            }
+            if lane {
+                bump(&C_GUARD_MISSES);
+            }
+            vm_op_inner(ctx, pc)
+        }
+        Instr::SetPropConst { dst, obj, key, val } => {
+            let (Some(o), Some(v)) = (ctx.reg(*obj), ctx.reg(*val)) else {
+                return ST_DECLINE;
+            };
+            // Only a plain string key takes any lane; an ill-formed UTF-16
+            // key keeps the VM's own conversion order. The name is needed by
+            // both the guarded lane and the ordinary [[Set]] walk below, so
+            // it is resolved once.
+            let name = match func.constants.get(*key as usize) {
+                Some(Constant::Str(s)) => s.clone(),
+                _ => {
+                    if lane {
+                        bump(&C_GUARD_MISSES);
+                    }
+                    return vm_op_inner(ctx, pc);
+                }
+            };
+            if let Value::Object(oref) = &o {
+                if lane {
+                    if let Some(slot) = fast_own_store_slot(unit, interp, *oref, &name) {
+                        match heap_get_mut(&mut interp.heap, *oref) {
+                            Ok(h) => {
+                                if slot < h.fields.len() {
+                                    h.fields[slot] = v;
+                                    if !ctx.set_reg(*dst, Value::Bool(true)) {
+                                        return ST_DECLINE;
+                                    }
+                                    return ST_OK;
+                                }
+                            }
+                            Err(_) => return ST_DECLINE,
+                        }
+                    }
+                }
+                if is_ordinary_object(interp, *oref) {
+                    // As in the `SetProp` arm: the VM's own [[Set]] walk, with
+                    // a `Setter(..)` outcome deferred to the VM's opcode.
+                    match interp.vm_set_until_proxy(o.clone(), &Value::String(name.into()), v) {
+                        Ok(Ok(crate::vm::ops_classes::SetOutcome::Done(ok))) => {
+                            if !ctx.refresh_frame() {
+                                return ST_DECLINE;
+                            }
+                            if !ctx.set_reg(*dst, Value::Bool(ok)) {
+                                return ST_DECLINE;
+                            }
+                            return ST_OK;
+                        }
+                        _ => return vm_op_inner(ctx, pc),
+                    }
+                }
+            }
+            if lane {
+                bump(&C_GUARD_MISSES);
+            }
+            vm_op_inner(ctx, pc)
+        }
+        // ---- scalar fast paths the runtime discharges synchronously -------
+        // These are the same functions the VM's own opcode arms call, so the
+        // answer is bit-identical; the only cases routed on are the ones the
+        // VM itself parks (an object operand that needs a re-entrant
+        // ToPrimitive).
+        Instr::Add { dst, a, b }
+        | Instr::Sub { dst, a, b }
+        | Instr::Mul { dst, a, b }
+        | Instr::Div { dst, a, b }
+        | Instr::Mod { dst, a, b } => {
+            let (Some(x), Some(y)) = (ctx.reg(*a), ctx.reg(*b)) else {
+                return ST_DECLINE;
+            };
+            if needs_coercion(&interp.heap, &x) || needs_coercion(&interp.heap, &y) {
+                return vm_op_inner(ctx, pc);
+            }
+            // A BigInt operand is answered by the VM's own exact BigInt
+            // arithmetic — the scalar helpers refuse objects — and the VM's
+            // `vm_bigint_bin` performs it without a frame park. A mixing
+            // TypeError is the VM's own error, so it parks and raises.
+            if matches!(x, Value::Object(_)) || matches!(y, Value::Object(_)) {
+                let bigint_op = match instr.opcode() {
+                    Opcode::Add => Some(crate::runtime::bigint::Binary::Add),
+                    Opcode::Sub => Some(crate::runtime::bigint::Binary::Sub),
+                    Opcode::Mul => Some(crate::runtime::bigint::Binary::Mul),
+                    Opcode::Div => Some(crate::runtime::bigint::Binary::Div),
+                    Opcode::Mod => Some(crate::runtime::bigint::Binary::Rem),
+                    _ => None,
+                };
+                if let Some(op) = bigint_op {
+                    match interp.vm_bigint_bin(op, &x, &y) {
+                        // Not a BigInt operation after all (a wrapper or
+                        // another exotic object): the scalar path below
+                        // refuses it and the operation parks.
+                        Ok(None) => {}
+                        Ok(Some(v)) => {
+                            if !ctx.set_reg(*dst, v) {
+                                return ST_DECLINE;
+                            }
+                            return ST_OK;
+                        }
+                        Err(_) => return vm_op_inner(ctx, pc),
+                    }
+                }
+            }
+            let out = match instr.opcode() {
+                Opcode::Add => crate::vm::helpers::add(x, y),
+                Opcode::Sub => crate::vm::helpers::num_binop(NumOp::Sub, x, y),
+                Opcode::Mul => crate::vm::helpers::num_binop(NumOp::Mul, x, y),
+                Opcode::Div => crate::vm::helpers::num_binop(NumOp::Div, x, y),
+                _ => crate::vm::helpers::num_binop(NumOp::Mod, x, y),
+            };
+            match out {
+                Ok(v) => {
+                    if !ctx.set_reg(*dst, v) {
+                        return ST_DECLINE;
+                    }
+                    ST_OK
+                }
+                Err(_) => vm_op_inner(ctx, pc),
+            }
+        }
+        Instr::Neg { dst, a } => {
+            let Some(x) = ctx.reg(*a) else {
+                return ST_DECLINE;
+            };
+            // A BigInt operand negates exactly: its digits are a decimal
+            // string, so the negation is a sign *character* change and never
+            // touches the magnitude (BigInt has no negative zero). The
+            // digits are copied out before anything can allocate, and the
+            // safepoint runs before the result object is built.
+            let negated: Option<String> =
+                crate::vm::helpers::bigint_digits(&interp.heap, &x).map(|d| {
+                    let zero = |s: &str| !s.is_empty() && s.bytes().all(|b| b == b'0');
+                    match d.strip_prefix('-') {
+                        Some(rest) => {
+                            if zero(rest) {
+                                "0".to_string()
+                            } else {
+                                rest.to_string()
+                            }
+                        }
+                        None => {
+                            if zero(d) {
+                                "0".to_string()
+                            } else {
+                                format!("-{d}")
+                            }
+                        }
+                    }
+                });
+            if let Some(digits) = negated {
+                gc_poll_budget(ctx);
+                let v = interp.vm_make_bigint(digits);
+                if !ctx.set_reg(*dst, v) {
+                    return ST_DECLINE;
+                }
+                return ST_OK;
+            }
+            match crate::vm::helpers::neg(x) {
+                Ok(v) => {
+                    if !ctx.set_reg(*dst, v) {
+                        return ST_DECLINE;
+                    }
+                    ST_OK
+                }
+                Err(_) => vm_op_inner(ctx, pc),
+            }
+        }
+        Instr::Not { dst, a } => {
+            let Some(x) = ctx.reg(*a) else {
+                return ST_DECLINE;
+            };
+            let b = !crate::vm::helpers::to_boolean_heap(&interp.heap, &x);
+            if !ctx.set_reg(*dst, Value::Bool(b)) {
+                return ST_DECLINE;
+            }
+            ST_OK
+        }
+        Instr::BitNot { dst, a }
+        | Instr::BitAnd { dst, a, b: _ }
+        | Instr::BitOr { dst, a, b: _ }
+        | Instr::BitXor { dst, a, b: _ }
+        | Instr::Shl { dst, a, b: _ }
+        | Instr::Shr { dst, a, b: _ }
+        | Instr::UShr { dst, a, b: _ } => {
+            let (Some(x), y) = (ctx.reg(*a), ctx.reg(second_reg(instr))) else {
+                return ST_DECLINE;
+            };
+            let op = match instr.opcode() {
+                Opcode::BitNot => {
+                    // Unary: the VM's `~` is ToInt32 then complement — the
+                    // complement of `x` is `x ^ -1`, NOT `x & -1` (which is
+                    // the identity and would answer `~undefined === 0`).
+                    match crate::vm::helpers::bit_binop(BitOp::Xor, x, Value::Int(-1)) {
+                        Ok(v) => {
+                            if !ctx.set_reg(*dst, v) {
+                                return ST_DECLINE;
+                            }
+                            return ST_OK;
+                        }
+                        Err(_) => return vm_op_inner(ctx, pc),
+                    }
+                }
+                Opcode::BitAnd => BitOp::And,
+                Opcode::BitOr => BitOp::Or,
+                Opcode::BitXor => BitOp::Xor,
+                Opcode::Shl => BitOp::Shl,
+                Opcode::Shr => BitOp::Shr,
+                _ => BitOp::UShr,
+            };
+            let Some(y) = y else {
+                return ST_DECLINE;
+            };
+            match crate::vm::helpers::bit_binop(op, x, y) {
+                Ok(v) => {
+                    if !ctx.set_reg(*dst, v) {
+                        return ST_DECLINE;
+                    }
+                    ST_OK
+                }
+                Err(_) => vm_op_inner(ctx, pc),
+            }
+        }
+        Instr::Eq { dst, a, b }
+        | Instr::Ne { dst, a, b }
+        | Instr::StrictEq { dst, a, b }
+        | Instr::StrictNe { dst, a, b }
+        | Instr::Lt { dst, a, b }
+        | Instr::Le { dst, a, b }
+        | Instr::Gt { dst, a, b }
+        | Instr::Ge { dst, a, b } => {
+            let (Some(x), Some(y)) = (ctx.reg(*a), ctx.reg(*b)) else {
+                return ST_DECLINE;
+            };
+            // The scalar helpers answer primitives only. An OBJECT operand
+            // can be a BigInt — whose `==`/`<` compare VALUES, while
+            // `vm::helpers::abstract_eq` compares two objects by identity and
+            // would answer `false` for two equal BigInts — a wrapper whose
+            // ToPrimitive may run guest code, or a Proxy. `needs_coercion`
+            // covers the reentrant cases; the explicit object test covers the
+            // rest. All of them go to the VM's own comparison, which is exact.
+            // A BigInt operand compares by VALUE, never by object identity:
+            // `vm::helpers::strict_eq` answers two distinct BigInt objects
+            // with the same digits `false`, which is a wrong answer. Parse
+            // the digit strings and answer directly; a BigInt against a
+            // non-BigInt still goes to the VM, exactly as before.
+            let bx = crate::vm::helpers::bigint_digits(&interp.heap, &x);
+            let by = crate::vm::helpers::bigint_digits(&interp.heap, &y);
+            if let (Some(xd), Some(yd)) = (bx, by) {
+                let xa = crate::runtime::bigint::string_to_bigint(xd);
+                let ya = crate::runtime::bigint::string_to_bigint(yd);
+                if let (Some(xa), Some(ya)) = (xa, ya) {
+                    let r = match instr.opcode() {
+                        Opcode::Eq | Opcode::StrictEq => xa == ya,
+                        Opcode::Ne | Opcode::StrictNe => xa != ya,
+                        Opcode::Lt => xa < ya,
+                        Opcode::Le => xa <= ya,
+                        Opcode::Gt => xa > ya,
+                        _ => xa >= ya,
+                    };
+                    if !ctx.set_reg(*dst, Value::Bool(r)) {
+                        return ST_DECLINE;
+                    }
+                    return ST_OK;
+                }
+            }
+            if needs_coercion(&interp.heap, &x)
+                || needs_coercion(&interp.heap, &y)
+                || matches!(x, Value::Object(_))
+                || matches!(y, Value::Object(_))
+            {
+                return vm_op_inner(ctx, pc);
+            }
+            let op = match instr.opcode() {
+                Opcode::Eq => CmpOp::Eq,
+                Opcode::Ne => CmpOp::Ne,
+                Opcode::StrictEq => CmpOp::StrictEq,
+                Opcode::StrictNe => CmpOp::StrictNe,
+                Opcode::Lt => CmpOp::Lt,
+                Opcode::Le => CmpOp::Le,
+                Opcode::Gt => CmpOp::Gt,
+                _ => CmpOp::Ge,
+            };
+            match crate::vm::helpers::compare(op, &x, &y) {
+                Ok(v) => {
+                    if !ctx.set_reg(*dst, Value::Bool(v)) {
+                        return ST_DECLINE;
+                    }
+                    ST_OK
+                }
+                Err(_) => vm_op_inner(ctx, pc),
+            }
+        }
+        Instr::ToBoolean { dst, src } => {
+            let Some(x) = ctx.reg(*src) else {
+                return ST_DECLINE;
+            };
+            let b = crate::vm::helpers::to_boolean_heap(&interp.heap, &x);
+            if !ctx.set_reg(*dst, Value::Bool(b)) {
+                return ST_DECLINE;
+            }
+            ST_OK
+        }
+        // Everything else — including every opcode this emitter does not
+        // implement — is executed on the JX-VM itself.
+        _ => vm_op_inner(ctx, pc),
+    }
+}
+
+/// The second operand register of a two-operand instruction.
+fn second_reg(i: &Instr) -> Reg {
+    use Instr::*;
+    match i {
+        BitAnd { b, .. }
+        | BitOr { b, .. }
+        | BitXor { b, .. }
+        | Shl { b, .. }
+        | Shr { b, .. }
+        | UShr { b, .. } => *b,
+        _ => 0,
+    }
+}
+
+/// The VM's own coercion predicate: an object operand that is neither a
+/// primitive wrapper nor a BigInt needs a re-entrant ToPrimitive, which a
+/// linear body cannot park.
+fn needs_coercion(heap: &Heap, v: &Value) -> bool {
+    match v {
+        Value::Object(_) => {
+            wrapper_prim(Some(heap), v).is_none() && crate::vm::helpers::bigint_digits(heap, v).is_none()
+        }
+        _ => false,
+    }
+}
+
+thread_local! {
+    /// The runtime handler's transfer shapes, keyed by
+    /// `(heap owner, field count, has_env)`.
+    ///
+    /// A shape descriptor is immutable for the heap's lifetime and its id is
+    /// unique inside one heap, so a hit can never be stale; a different heap
+    /// carries a different owner id and misses. The cache is a pure function
+    /// of immutable descriptors, so clearing it is always sound.
+    static FRAME_SHAPES: RefCell<HashMap<(u64, usize, bool), u32>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Bound on the transfer-shape cache. A program can carry one shape per
+/// distinct frame size; past this many the cache is dropped rather than grown.
+const FRAME_SHAPE_CACHE_CAP: usize = 64;
+
+/// The transfer shape for a parked frame's register object.
+///
+/// The shape is fully determined by the field count and whether the frame
+/// carries a closure environment: the names are `"0".."n-1"` (plus a trailing
+/// `baseline-env` slot), the field types are all dynamic, and the flags are
+/// zero. Building it per operation instead — which is what this used to do —
+/// allocated one `String` per register of the *whole* frame and hashed the
+/// full name list for **every** operation the emitter does not inline, so the
+/// per-operation cost grew with the frame size. Measured: a 513-statement
+/// top-level function with a 5314-register frame paid ~0.2 s per runtime-handler
+/// operation (`left-shift/S11.7.1_A4_T4` 7.2 s against 0.44 s,
+/// `addition/bigint-arithmetic` past 40 s).
+fn frame_shape_of(interp: &mut Interpreter, field_count: usize, has_env: bool) -> u32 {
+    let key = (interp.heap.owner_id(), field_count, has_env);
+    if let Some(id) = FRAME_SHAPES.with(|c| c.borrow().get(&key).copied()) {
+        return id;
+    }
+    let mut names: Vec<String> = (0..field_count).map(|i| i.to_string()).collect();
+    if has_env {
+        if let Some(last) = names.last_mut() {
+            *last = "baseline-env".to_string();
+        }
+    }
+    // An ordinary-object shape (`shape+*`, no flags) is what the VM's own
+    // own-data fast path answers for a plain-name key; a marker-shaped holder
+    // would read back as `undefined` and the resumed operation would see an
+    // empty frame.
+    let id = interp.heap.create_shape(
+        "shape+baseline-frame".into(),
+        names,
+        vec![crate::vm::helpers::dynamic_field_type(); field_count],
+        0,
+        crate::vm::helpers::object_elem_kind(),
+    );
+    FRAME_SHAPES.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() >= FRAME_SHAPE_CACHE_CAP {
+            m.clear();
+        }
+        m.insert(key, id);
+    });
+    id
+}
+
+/// `jx_bl_vm_op(ctx, pc)` — the shared runtime handler.
+///
+/// Executes exactly the one bytecode operation at `pc` on the JX-VM, with
+/// the frame's exact register state, and writes its result back into the
+/// same register. The native frames are parked (and pinned, so a moving
+/// collection cannot invalidate a register), the operation runs as the
+/// module's entry function — which gives it the VM's full call, coercion,
+/// accessor and exception machinery — and the frames are restored
+/// afterwards. Nothing is replayed from function entry.
+unsafe extern "C" fn jx_bl_vm_op(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    let ctx = &mut *ctx;
+    vm_op_inner(ctx, Pc::from_u64(pc))
+}
+
+pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
+    // Every VM-operation execution is counted here, whichever entry path
+    // reached it (the emitter's `emit_vm_op`, or a guarded lane's decline
+    // inside `jx_bl_op`/`jx_bl_call`): the counter means "the VM ran a
+    // bytecode operation for this activation", not "one particular call
+    // site fired".
+    bump(&C_VM_OP_CALLS);
+    let interp = &mut *ctx.interp;
+    let module = &*ctx.module;
+    let Some(func) = module.functions.get((*ctx.frame).func as usize) else {
+        return ST_DECLINE;
+    };
+    let Some(instr) = func.instr_at(pc) else {
+        return ST_DECLINE;
+    };
+    // The iterator-close protocol is the one VM op whose behaviour depends on
+    // the frame's *suspended completion*: the interpreter reads its own
+    // `pending_stack`, and Tier-1 keeps the same information in
+    // `unit.pending_native`. Reproduce the VM's rule here, where every
+    // runtime-handler path converges (the emitter's `emit_vm_op`, a guarded
+    // lane's decline, and the call helper's fallback all reach
+    // `vm_op_inner`).
+    //
+    // Without it a `break` out of a `for-of` closed the iterator **twice**:
+    // the lowerer's break site (`close_b`) closes on its way out, and the
+    // finally-shaped abrupt-completion handler (`close_hb`) is entered first
+    // with the break suspended there. The VM skips that copy; a native
+    // activation ran it, so a guest `return` method saw two calls.
+    //
+    // The VM's rule, reproduced exactly:
+    //  * a suspended `break`/`continue` skips the close (the loop's own break
+    //    site closes explicitly), and
+    //  * a suspended `throw` closes with `throwing = true`, so a close error
+    //    can never replace the exception already in flight.
+    if let Instr::IteratorClose { throwing, .. } = instr {
+        pending_sync(ctx);
+        let kind = (*ctx.unit)
+            .pending_native
+            .borrow()
+            .last()
+            .map(|p| p.kind)
+            .unwrap_or(NP_NONE);
+        match kind {
+            NP_BREAK | NP_CONTINUE => return ST_OK,
+            NP_THROW => {
+                if !ctx.set_reg(*throwing, Value::Bool(true)) {
+                    return ST_DECLINE;
+                }
+            }
+            _ => {}
+        }
+    }
+    let dst = instruction_dst(instr);
+    let has_env = (*ctx.frame).env.is_some();
+
+    // ---- park the native frames -----------------------------------------
+    let mut frames = std::mem::take(&mut interp.frames);
+    if frames.is_empty() {
+        interp.frames = frames;
+        return ST_DECLINE;
+    }
+
+    // ---- pin every object the parked frames hold --------------------------
+    // A collection during the resumed operation may move objects; a pin is
+    // a strong root in the same heap, and `resolve_root` re-reads the
+    // object's current index afterwards.
+    let mut slots: Vec<*mut Value> = Vec::new();
+    for f in frames.iter_mut() {
+        collect_value_slots(f, &mut slots);
+    }
+    let mut pins: Vec<(*mut Value, CanonicalRoot)> = Vec::new();
+    for s in slots {
+        if let Value::Object(o) = *s {
+            if let Some(root) = interp.heap.pin_root(o) {
+                pins.push((s, root));
+            }
+        }
+    }
+
+    // ---- build the transfer object and run the operation ------------------
+    let outcome = (|| -> Result<(Result<Value, String>, Option<Value>), String> {
+        let top = frames.last().ok_or("Tier-1: no frame to resume")?;
+        let n = top.regs.len();
+        let env_val = top.env.clone();
+        let field_count = if has_env { n + 1 } else { n };
+        // The holder must be an ORDINARY object (shape `shape+*`, no flags):
+        // the VM's `GetProp` fast path assumes the own-data lane already ran
+        // for any other receiver, so a marker-shaped holder would read back
+        // as `undefined` and the resumed operation would see an empty frame.
+        //
+        // The shape is *cached* (see `CompiledUnit::frame_shape`): it is fully
+        // determined by the field count and the trailing `baseline-env` slot,
+        // and it is immutable for the heap's lifetime, so rebuilding it per
+        // operation only bought one `String` allocation per register of the
+        // whole frame plus a full name-list hash — a per-operation cost that
+        // grew with the frame size and made `left-shift/S11.7.1_A4_T4` (7.2 s
+        // against 0.44 s) and `addition/bigint-arithmetic` (>40 s against
+        // 0.13 s) time out.
+        let shape = frame_shape_of(interp, field_count, has_env);
+        let holder = interp.heap.try_allocate(shape, field_count)?;
+        {
+            let h = heap_get_mut(&mut interp.heap, holder)?;
+            for (i, v) in top.regs.iter().enumerate() {
+                if i < h.fields.len() {
+                    h.fields[i] = v.clone();
+                }
+            }
+            if let (true, Some(e)) = (has_env, &env_val) {
+                if n < h.fields.len() {
+                    h.fields[n] = e.clone();
+                }
+            }
+        }
+        // The global environment is the channel the synthetic body reads the
+        // transfer object through (`GetGlobalEnv` + `GetPropConst`).
+        let genv = interp
+            .global_env
+            .clone()
+            .ok_or_else(|| {
+                if baseline_debug_enabled() {
+                    eprintln!(
+                        "DBG no-genv: pc={pc:?} frames={} func={}",
+                        interp.frames.len(),
+                        (*ctx.frame).func
+                    );
+                }
+                "Tier-1: no global environment for the runtime handler".to_string()
+            })?;
+        let genv_ref = match &genv {
+            Value::Object(o) => *o,
+            _ => return Err("Tier-1: global environment is not an object".into()),
+        };
+        interp.vm_set_prop(
+            genv.clone(),
+            Value::String(HOLDER_KEY.into()),
+            Value::Object(holder),
+        )?;
+        // Non-enumerable, so no guest enumeration can see the transfer.
+        interp.property_attrs.insert(
+            (genv_ref.0, HOLDER_KEY.to_string()),
+            (false, true, true),
+        );
+        // The synthetic body runs as the module's entry function, so the VM's
+        // own dispatch — calls, coercions, accessors, exceptions — applies.
+        if baseline_debug_enabled() {
+            let top = frames.last().unwrap();
+            eprintln!(
+                "DBG re-entry pc={pc:?} func={} n={} reg1={:?} reg0={:?}",
+                top.func,
+                top.regs.len(),
+                top.regs.get(1),
+                top.regs.first()
+            );
+            eprintln!("DBG re-entry instr={instr:?}");
+            if top.regs.len() <= 48 {
+                let dump: Vec<String> = top
+                    .regs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| format!("{i}={v:?}"))
+                    .collect();
+                eprintln!("DBG re-entry regs {}", dump.join(" "));
+            }
+            let h = heap_get(&interp.heap, holder).ok();
+            if let Some(h) = h {
+                eprintln!("DBG holder fields[0..3]={:?} shape={:?}", h.fields.iter().take(3).collect::<Vec<_>>(), h.shape_id);
+            }
+        }
+        let unit = &mut *ctx.unit;
+        let __t_resume = std::time::Instant::now();
+        let merged = unit.resume_module(func, pc, has_env)?;
+        let __dt_resume = __t_resume.elapsed();
+        let saved_printed = interp.printed;
+        let saved_module = interp.module.take();
+        let __t_run = std::time::Instant::now();
+        let ran = interp.run_baseline_operation(&merged);
+        let __dt_run = __t_run.elapsed();
+        if baseline_debug_enabled() {
+            eprintln!(
+                "DBG op-cost n={n} resume={:?} run={:?}",
+                __dt_resume, __dt_run
+            );
+        }
+        // `run` installs the merged arena; keep it only when the operation
+        // itself grew it (a dynamic `eval`), otherwise restore the original.
+        let grew = interp
+            .module
+            .as_ref()
+            .map(|m| m.functions.len() > merged.function_count())
+            .unwrap_or(false);
+        if !grew {
+            interp.module = saved_module;
+        } else {
+            // The VM merged runtime-compiled functions (a dynamic `eval` or
+            // the `Function` constructor) into its arena, so the arena the
+            // runtime handler must build its resume module from has grown.
+            //
+            // `self.module` is NOT replaced: it is the module the emitted
+            // code was lowered from, every `NativeCtx::module` on the native
+            // stack points at it, and `func_index_of` identifies a function by
+            // pointer identity *within* it. Repointing it (as this used to do)
+            // made `func_index_of` miss for every subsequent operation, so
+            // `resume_module` keyed its cache on `(u32::MAX, packed_pc)` — two
+            // different functions at the same PC then shared one synthetic
+            // body and executed each other's instruction with their own
+            // registers. That is a wrong answer, measured on
+            // `for-of/typedarray-backed-by-resizable-buffer-shrink-*`
+            // (`TypeError: Int(0) is not a function`) after the test's
+            // `new Function` subclass helper had grown the arena.
+            //
+            // The grown arena is tracked separately as `self.arena`, which is
+            // what the resume modules are built from, so a closure the guest
+            // created at runtime still resolves. Function ids below the
+            // compiled prefix are identical in both modules, so a native
+            // frame's own instruction lookup is unaffected.
+            drop(saved_module);
+            let grown = Rc::clone(interp.module.as_ref().unwrap());
+            unit.resume_cache.borrow_mut().clear();
+            // The arena grew: its base functions must be re-verified once
+            // before any resume module built from them is trusted.
+            unit.base_verified.set(false);
+            unit.argument_retention = argument_retention(&grown);
+            unit.arena = grown;
+        }
+        interp.printed = saved_printed;
+        // The synthetic catch-all handler records a thrown operation on the
+        // transfer object; read it back before the holder is dropped, so the
+        // native dispatch re-raises the exact thrown `Value` (identity
+        // included) instead of the VM's rendered error string.
+        let thrown = (|| -> Option<Value> {
+            let holder = Value::Object(holder);
+            if !matches!(
+                interp.vm_get_prop(holder.clone(), Value::String(THROWN_MARKER_KEY.into())),
+                Ok(Value::Bool(true))
+            ) {
+                return None;
+            }
+            interp
+                .vm_get_prop(holder, Value::String(THROWN_VALUE_KEY.into()))
+                .ok()
+        })();
+        // Drop the transfer object's strong reference from the realm: the
+        // holder is only needed while the operation runs.
+        if let Some(Value::Object(g)) = &interp.global_env {
+            let _ = interp.vm_del_prop(Value::Object(*g), Value::String(HOLDER_KEY.into()));
+        }
+        Ok((ran, thrown))
+    })();
+
+    // ---- re-resolve the pins ----------------------------------------------
+    let mut declined = false;
+    for (slot, root) in pins {
+        match interp.heap.resolve_root(root) {
+            Some(o) => *slot = Value::Object(o),
+            None => declined = true,
+        }
+        interp.heap.release_root(root);
+    }
+
+    // ---- restore the frames ------------------------------------------------
+    interp.frames = frames;
+    // The parked frames were moved out of the interpreter and back, so the
+    // context's frame pointer is stale: re-derive it before any use.
+    if !ctx.refresh_frame() {
+        if baseline_debug_enabled() {
+            eprintln!("DBG decline: refresh_frame failed");
+        }
+        return ST_DECLINE;
+    }
+
+    if declined {
+        if baseline_debug_enabled() {
+            eprintln!("DBG decline: a pinned root did not resolve");
+        }
+        return ST_DECLINE;
+    }
+    match outcome {
+        Ok((Ok(v), thrown)) => {
+            // The operation threw: hand the exact value to the native
+            // dispatch, which re-raises it at this PC through the frame's
+            // own handler table (or propagates it out).
+            if let Some(tv) = thrown {
+                ctx.thrown = tv;
+                return ST_THROWN;
+            }
+            if let Some(d) = dst {
+                if !ctx.set_reg(d, v) {
+                    if baseline_debug_enabled() {
+                        eprintln!("DBG decline: set_reg({dst:?}) failed");
+                    }
+                    return ST_DECLINE;
+                }
+            }
+            ST_OK
+        }
+        Ok((Err(e), _)) => {
+            ctx.thrown = Value::String(e.into());
+            ST_THROWN
+        }
+        Err(e) => {
+            if baseline_debug_enabled() {
+                eprintln!("DBG decline: handler error {e}");
+            }
+            ST_DECLINE
+        }
+    }
+}
+
+/// Every `Value` slot of a frame, as raw pointers, so a moving collection
+/// can be re-resolved into each one.
+fn collect_value_slots(f: &mut Frame, out: &mut Vec<*mut Value>) {
+    let regs = f.regs.as_mut_ptr();
+    for i in 0..f.regs.len() {
+        // SAFETY: `i` is inside the vector's length.
+        out.push(unsafe { regs.add(i) });
+    }
+    out.push(&mut f.this_val as *mut Value);
+    if let Some(v) = f.env.as_mut() {
+        out.push(v as *mut Value);
+    }
+    if let Some(v) = f.ctor_this.as_mut() {
+        out.push(v as *mut Value);
+    }
+    if let Some(v) = f.self_closure.as_mut() {
+        out.push(v as *mut Value);
+    }
+    if let Some(v) = f.ctor_class.as_mut() {
+        out.push(v as *mut Value);
+    }
+    if let Some(v) = f.pending.as_mut() {
+        out.push(v as *mut Value);
+    }
+    for v in f.yields.iter_mut() {
+        out.push(v as *mut Value);
+    }
+    for v in f.args.iter_mut() {
+        out.push(v as *mut Value);
+    }
+    for e in f.env_stack.iter_mut() {
+        if let Some(v) = e.as_mut() {
+            out.push(v as *mut Value);
+        }
+    }
+    if let Some(v) = f.tpk_obj.as_mut() {
+        out.push(v as *mut Value);
+    }
+    if let Some((_, v, args)) = f.pending_mcall.as_mut() {
+        out.push(v as *mut Value);
+        for a in args.iter_mut() {
+            out.push(a as *mut Value);
+        }
+    }
+    if let Some(v) = f.gen_obj.as_mut() {
+        out.push(v as *mut Value);
+    }
+}
+
+/// Is `o` an ordinary object — the shape the guarded lanes admit?
+///
+/// A guard miss on such a receiver means only "the property is not there
+/// yet", which the VM's own [[Get]]/[[Set]] discharges directly. Anything
+/// else (array, Proxy, accessor-carrying or exotic shape) keeps the shared
+/// runtime handler, which runs the real opcode.
+fn is_ordinary_object(interp: &Interpreter, o: ObjectRef) -> bool {
+    let Ok(h) = heap_get(&interp.heap, o) else {
+        return false;
+    };
+    if h.flags & (0x0020 | FLAG_ARRAY) != 0 {
+        return false;
+    }
+    match interp.heap.get_shape(h.shape_id) {
+        Some(s) => s.flags == 0 && is_ordinary_shape(s),
+        None => false,
+    }
+}
+
+/// The guarded ordinary own-data load lane.
+///
+/// A read-only re-implementation of the VM's `try_fast_ordinary_own_load_name`
+/// using only this crate's public surface: an ordinary object (shape `Object`
+/// or `shape+*`, no flags) with an own data field named `n`. Everything else
+/// — Proxy, array, typed array, arguments object, accessor, prototype hop,
+/// private name — returns `None` and the operation goes to the VM, so the
+/// guard can never admit a case the VM would answer differently.
+fn fast_own_load(unit: &CompiledUnit, interp: &Interpreter, o: ObjectRef, n: &str) -> Option<Value> {
+    fast_own_load_slot(unit, interp, o, n).map(|(_, v)| v)
+}
+
+/// [`fast_own_load`] with the own-field slot it resolved.
+///
+/// The slot is what an inline-cache entry records, so the guarded lane and
+/// the emitter's IC learn from exactly the same admission.
+fn fast_own_load_slot(
+    unit: &CompiledUnit,
+    interp: &Interpreter,
+    o: ObjectRef,
+    n: &str,
+) -> Option<(usize, Value)> {
+    if n.starts_with('«') {
+        return None;
+    }
+    let h = match heap_get(&interp.heap, o) {
+        Ok(h) => h,
+        Err(e) => {
+            if baseline_debug_enabled() {
+                eprintln!("DBG fast_own_load FAIL ref={} name={n:?} err={e}", o.0);
+            }
+            return None;
+        }
+    };
+    let shape = interp.heap.get_shape(h.shape_id)?;
+    if !is_ordinary_shape(shape) {
+        return None;
+    }
+    // One per-unit probe resolves the own-field slot. The global environment
+    // carries ~100 fields, and rescanning them on every monomorphic load was
+    // pure overhead; the cached answer is identical to the `position` scan it
+    // replaces for every shape this lane admits (an index shape never reaches
+    // here: `is_ordinary_shape` rejects it).
+    let (slot, _) = lane_resolve(&unit.lane_cache, &interp.heap, shape, n);
+    let slot = slot?;
+    let v = h.fields.get(slot)?;
+    if matches!(v, Value::TdzSentinel) {
+        return None;
+    }
+    Some((slot, v.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Per-unit lane cache (one probe for the slot AND the accessor fact)
+// ---------------------------------------------------------------------------
+
+/// One cached lane resolution for an immutable shape: the own-field slot
+/// (`None` when the name is not an own field) and whether the shape carries an
+/// accessor pair for it. Stores only immutable shape metadata — a heap owner
+/// id, a shape id and the guest key — never a JS value, handle or native
+/// address, so a moving collection cannot make an entry refer to anything
+/// else: the full key is re-checked on every probe.
+struct LaneEntry {
+    heap_id: u64,
+    shape_id: u32,
+    name: String,
+    slot: Option<usize>,
+    has_accessor: bool,
+}
+
+/// Direct-mapped buckets, the same shape as the VM's own `SPECIAL_SLOT_CACHE`.
+/// A pure cache over immutable shapes: a collision only forces a
+/// re-derivation, never a wrong answer.
+const LANE_BUCKETS: usize = 512;
+
+#[derive(Default)]
+struct LaneCache {
+    entries: Vec<Option<LaneEntry>>,
+}
+
+impl LaneCache {
+    fn new() -> Self {
+        Self {
+            entries: (0..LANE_BUCKETS).map(|_| None).collect(),
+        }
+    }
+}
+
+#[inline]
+fn lane_bucket(heap_id: u64, shape_id: u32, n: &str) -> usize {
+    let bytes = n.as_bytes();
+    let first = bytes.first().copied().unwrap_or(0) as usize;
+    let last = bytes.last().copied().unwrap_or(0) as usize;
+    ((heap_id as usize).wrapping_mul(0x9e3779b1)
+        ^ (shape_id as usize).wrapping_mul(0x85ebca6b)
+        ^ first.wrapping_mul(0x27d4eb2f)
+        ^ last.wrapping_mul(0x165667b1)
+        ^ n.len().wrapping_mul(0xc2b2ae35))
+        & (LANE_BUCKETS - 1)
+}
+
+/// The guarded lanes' per-(heap, shape, name) resolution — the own-field slot
+/// and the accessor-pair fact — in ONE probe.
+///
+/// This replaces two thread-local probes (`vm::ops_objects::cached_own_field_slot`
+/// and a separate accessor-pair cache) with a single direct-mapped cache that
+/// lives on the compiled unit: the thread-local access itself was a
+/// measurable fraction of a property operation. The answers are identical to
+/// what the lanes derived before — `cached_own_field_slot` returns exactly
+/// what a `field_names.iter().position()` scan returns for every shape these
+/// lanes admit, and the accessor fact is the exact `«get»n`/`«set»n` field
+/// test. Shapes are immutable and their ids are never reused (`create_shape`
+/// hands them out densely), which is what makes the (heap owner, shape id,
+/// name) key stable — the same invariant the VM's own caches rely on.
+fn lane_resolve(
+    cache: &RefCell<LaneCache>,
+    heap: &Heap,
+    shape: &crate::runtime::value::Shape,
+    n: &str,
+) -> (Option<usize>, bool) {
+    let owner = heap.owner_id();
+    let bucket = lane_bucket(owner, shape.id, n);
+    {
+        let c = cache.borrow();
+        if let Some(e) = &c.entries[bucket] {
+            if e.heap_id == owner && e.shape_id == shape.id && e.name == n {
+                return (e.slot, e.has_accessor);
+            }
+        }
+    }
+    let slot = crate::vm::ops_objects::cached_own_field_slot(heap, shape, n);
+    let has_accessor = shape_field_is_accessor_pair(shape, n);
+    cache.borrow_mut().entries[bucket] = Some(LaneEntry {
+        heap_id: owner,
+        shape_id: shape.id,
+        name: n.to_string(),
+        slot,
+        has_accessor,
+    });
+    (slot, has_accessor)
+}
+
+/// The uncached accessor answer, computed without allocating: a field is the
+/// getter or setter for `n` exactly when it is `«get»`/`«set»` (the 7-byte
+/// UTF-8 sequences `C2 AB 'g' 'e' 't' C2 BB` / `C2 AB 's' 'e' 't' C2 BB`)
+/// followed by `n`.
+fn shape_field_is_accessor_pair(shape: &crate::runtime::value::Shape, n: &str) -> bool {
+    const GET: &[u8] = "«get»".as_bytes();
+    const SET: &[u8] = "«set»".as_bytes();
+    let key = n.as_bytes();
+    shape.field_names.iter().any(|f| {
+        let b = f.as_bytes();
+        b.len() == GET.len() + key.len()
+            && (b.starts_with(GET) || b.starts_with(SET))
+            && b[GET.len()..] == *key
+    })
+}
+
+/// The guarded ordinary own-store lane (the VM's
+/// `vm_fast_ordinary_own_store_slot`), likewise read-only and conservative:
+/// any doubt declines to the VM.
+fn fast_own_store_slot(unit: &CompiledUnit, interp: &Interpreter, o: ObjectRef, n: &str) -> Option<usize> {
+    if n.starts_with('«')
+        || n == "constructor"
+        || n.starts_with("@@symbol:")
+        || is_private_key(n)
+    {
+        return None;
+    }
+    let h = match heap_get(&interp.heap, o) {
+        Ok(h) => h,
+        Err(e) => {
+            if baseline_debug_enabled() {
+                eprintln!("DBG fast_own_store FAIL ref={} name={n:?} err={e}", o.0);
+            }
+            return None;
+        }
+    };
+    // A Proxy instance is branded in the object flags; an array carries
+    // FLAG_ARRAY. Both are excluded here (and by the shape-name test).
+    if h.flags & (0x0020 | FLAG_ARRAY) != 0 {
+        return None;
+    }
+    let shape = interp.heap.get_shape(h.shape_id)?;
+    // Environment records hold their bindings as plain own data fields, and
+    // the VM's own `vm_fast_ordinary_own_store_slot` admits them to this same
+    // guarded lane: a lexical record is `«outer»`-first, the global record is
+    // `«this»`-first and IS `interp.global_env`. Key the "is this an
+    // environment record?" decision on the object's shape/identity rather
+    // than on the crude "first field is `«`" test — that test rejected the
+    // global environment (whose first field the lowerer emits as `«this»`),
+    // so every hot script-var store missed this lane and paid the VM-op
+    // park/pin/resume. A `«`-first field that is NOT an environment record
+    // still declines, exactly as the VM does, so the guard can never admit a
+    // case the VM would answer differently.
+    let env_record = match shape.field_names.first() {
+        Some(f) if f == "«outer»" => true,
+        Some(f) if f == "«this»" => {
+            matches!(interp.global_env, Some(Value::Object(g)) if g == o)
+        }
+        _ => false,
+    };
+    if shape.flags != 0
+        || !is_ordinary_shape(shape)
+        || (!env_record && shape.field_names.first().is_some_and(|f| f.starts_with('«')))
+    {
+        return None;
+    }
+    // One per-unit probe resolves the own-field slot AND the accessor-pair
+    // fact (see `fast_own_load`): no thread-local access, no `format!`
+    // rebuild of `«get»<n>`/`«set»<n>`, and no rescan of the global
+    // environment's ~100 fields on a monomorphic store.
+    let (slot, has_accessor) = lane_resolve(&unit.lane_cache, &interp.heap, shape, n);
+    let slot = slot?;
+    if h.fields.get(slot).is_none() {
+        return None;
+    }
+    // An accessor pair for this name keeps the VM's path (its own opcode
+    // invokes the setter); the fact is the exact `«get»n`/`«set»n` field
+    // test, cached per (heap, shape, name).
+    if has_accessor {
+        return None;
+    }
+    if interp
+        .property_attrs
+        .get(&crate::vm::fast_hash::attr_key(o.0, n))
+        .is_some_and(|attrs| !attrs.0)
+    {
+        return None;
+    }
+    Some(slot)
+}
+
+/// The ordinary-object predicate: shape `Object` or `shape+*` with no flags.
+/// Every exotic family (Array, the typed arrays, ArrayBuffer, DataView,
+/// Arguments, Closure, Class, ModuleNamespace, Proxy, Intl.* and every
+/// `«…»` marker shape) begins with a different byte, so one test rejects
+/// them all.
+///
+/// The one admitted exception is the holder-parked global environment. The
+/// shared runtime handler parks its register-transfer holder on the global
+/// environment and then deletes it again; the VM's `vm_del_prop` names the
+/// post-delete shape `shape-<field>` (a *hyphen*, not the `shape+` plus the
+/// add path uses), so after the first runtime-handler resume the global
+/// environment carries `shape-baseline-frame` and would otherwise be read as
+/// non-ordinary — sending every hot script-var store/load back to the VM-op
+/// park/pin/resume. The deleted `baseline-frame` field is *not* in that
+/// shape's field list (it was removed), so admitting the shape lets the
+/// guarded lanes reach the real script-var slots exactly as the VM's own
+/// data-field walk would; a guest read of the now-absent `baseline-frame`
+/// still misses the lane and walks, matching the VM.
+fn is_ordinary_shape(shape: &crate::runtime::value::Shape) -> bool {
+    let name = shape.name.as_bytes();
+    let ordinary = match name.first() {
+        Some(b'O') => name == b"Object",
+        Some(b's') => {
+            name.starts_with(b"shape+") || name == b"shape-baseline-frame"
+        }
+        _ => false,
+    };
+    ordinary && shape.flags == 0
+}
+
+counters!(C_REGISTER_CALLS, C_REGISTER_METHODS);
+
+/// Successful frame pushes from caller registers, and the fused method subset.
+pub fn register_call_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (C_REGISTER_CALLS.load(Relaxed), C_REGISTER_METHODS.load(Relaxed))
+}
+
+/// Match the interpreter's ordinary-closure admission. FLAG_CLOSURE alone
+/// also brands special callable objects which require runtime dispatch.
+fn register_target(interp: &Interpreter, callee: &Value) -> Option<(usize, Option<Value>)> {
+    match callee {
+        Value::Closure { func, .. } => Some((*func, None)),
+        Value::Object(o) => {
+            let h = heap_get(&interp.heap, *o).ok()?;
+            if !interp.heap.get_shape(h.shape_id).is_some_and(|shape| {
+                shape.flags == crate::vm::helpers::FLAG_CLOSURE
+                    && shape.field_names.first().is_some_and(|key| key == "fid")
+                    && shape.field_names.get(1).is_some_and(|key| key == "env")
+            })
+                || h.flags & crate::runtime::object::PROXY_INSTANCE != 0
+            {
+                return None;
+            }
+            let Value::Int(fid) = h.fields.first()? else { return None };
+            let env = match h.fields.get(1)? {
+                Value::Object(o) => Some(Value::Object(*o)),
+                _ => None,
+            };
+            Some((usize::try_from(*fid).ok()?, env))
+        }
+        _ => None,
+    }
+}
+
+unsafe extern "C" fn sampled_register_call(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    let _sample = HelperSample::<0>::begin();
+    call_inner::<true, true>(ctx, pc)
+}
+
+unsafe extern "C" fn sampled_call(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    let _sample = HelperSample::<0>::begin();
+    call_inner::<false, true>(ctx, pc)
+}
+
+unsafe extern "C" fn sampled_op(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    let _sample = HelperSample::<1>::begin();
+    jx_bl_op(ctx, pc)
+}
+
+unsafe extern "C" fn sampled_op_nolane(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    let _sample = HelperSample::<1>::begin();
+    jx_bl_op_nolane(ctx, pc)
+}
+
+unsafe extern "C" fn sampled_prop_load(ctx: *mut NativeCtx, site: u64, obj: u64, dst: u64, key_src: u64) -> i64 {
+    let _sample = HelperSample::<2>::begin();
+    jx_bl_prop_load(ctx, site, obj, dst, key_src)
+}
+
+unsafe extern "C" fn sampled_prop_store(ctx: *mut NativeCtx, site: u64, obj: u64, dst: u64, val: u64, key_src: u64) -> i64 {
+    let _sample = HelperSample::<3>::begin();
+    jx_bl_prop_store(ctx, site, obj, dst, val, key_src)
+}
+
+unsafe extern "C" fn sampled_lex_read(
+    ctx: *mut NativeCtx, site: u32, name: u32, dst: u32, strict: u32, pc: u64,
+) -> i64 {
+    let _sample = HelperSample::<4>::begin();
+    emitter::jx_bl_lex_read(ctx, site, name, dst, strict, pc)
+}
+
+unsafe extern "C" fn sampled_lexical(ctx: *mut NativeCtx, packed: u64, name: u32, dst: u32, strict: u32) -> i64 {
+    let _sample = HelperSample::<4>::begin();
+    jx_bl_lexical_read(ctx, packed, name, dst, strict)
+}
+
+unsafe extern "C" fn jx_bl_register_call(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    call_inner::<true, false>(ctx, pc)
+}
+
+/// `jx_bl_call(ctx, pc)` — call lowering.
+///
+/// A call to a Tier-1 compiled closure is a direct native call on a frame
+/// the VM itself pushed (so `this` binding, the closure environment, the
+/// argument vector and the 8000-frame depth limit are the VM's own). Every
+/// other callee — a builtin, a bound function, a Proxy, a class, a
+/// generator, or a function Tier-1 did not compile — is executed by the
+/// shared runtime handler on the JX-VM.
+unsafe extern "C" fn jx_bl_call(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    call_inner::<false, false>(ctx, pc)
+}
+
+// Re-prove the receiver and its current prototype on every hit. A shape
+// transition, prototype replacement, proxy or accessor takes the full path.
+fn cached_inherited_method(
+    unit: &CompiledUnit, interp: &Interpreter, fid: u32, name: u32, receiver: ObjectRef,
+) -> Option<Value> {
+    let index = (fid as usize).wrapping_mul(31).wrapping_add(name as usize) % METHOD_CACHE_SIZE;
+    let e = unit.method_cache[index].get()?;
+    if e.heap != interp.heap.owner_id() || e.fid != fid || e.name != name {
+        return None;
+    }
+    let h = heap_get(&interp.heap, receiver).ok()?;
+    if h.flags != 0 || h.shape_id != e.receiver_shape { return None; }
+    let proto = crate::runtime::object::proto_of(h)?;
+    let holder = heap_get(&interp.heap, proto).ok()?;
+    if holder.flags != 0 || holder.shape_id != e.holder_shape { return None; }
+    let value = holder.fields.get(e.slot)?;
+    if matches!(value, Value::TdzSentinel) { return None; }
+    Some(crate::vm::ops_objects::clone_value(value))
+}
+
+fn learn_inherited_method(
+    unit: &CompiledUnit, interp: &Interpreter, fid: u32, name: u32, receiver: ObjectRef, key: &str,
+) {
+    // Called only after inherited_plain_data has proved ordinary receiver,
+    // absent own/builtin property, and an ordinary own-data prototype slot.
+    let Some(h) = heap_get(&interp.heap, receiver).ok() else { return };
+    let Some(proto) = crate::runtime::object::proto_of(h) else { return };
+    let Some(holder) = heap_get(&interp.heap, proto).ok() else { return };
+    let Some(shape) = interp.heap.get_shape(holder.shape_id) else { return };
+    let Some(slot) = crate::vm::ops_objects::cached_own_field_slot(&interp.heap, shape, key) else { return };
+    let index = (fid as usize).wrapping_mul(31).wrapping_add(name as usize) % METHOD_CACHE_SIZE;
+    unit.method_cache[index].set(Some(InheritedMethodEntry {
+        heap: interp.heap.owner_id(), fid, name, receiver_shape: h.shape_id,
+        holder_shape: holder.shape_id, slot,
+    }));
+}
+
+unsafe fn call_inner<const DIRECT: bool, const PROFILE: bool>(ctx: *mut NativeCtx, pc: u64) -> i64 {
+    let ctx = &mut *ctx;
+    bump(&C_HELPER_CALLS);
+    let pc = Pc::from_u64(pc);
+    let interp = &mut *ctx.interp;
+    let module = &*ctx.module;
+    let Some(func) = module.functions.get((*ctx.frame).func as usize) else {
+        return ST_DECLINE;
+    };
+    let Some(instr) = func.instr_at(pc) else {
+        return ST_DECLINE;
+    };
+    // A synthetic one-op VM frame has no caller arguments. Keep the
+    // original activation rooted while constructing its argument objects.
+    if matches!(instr, Instr::RestArgs { .. } | Instr::MakeArguments { .. }) {
+        let Some(frame) = interp.frames.last() else { return ST_DECLINE };
+        if !std::ptr::eq(frame, ctx.frame) { return ST_DECLINE; }
+        let (dst, result) = match instr {
+            Instr::RestArgs { dst, skip } => {
+                let values = frame.args.get(*skip as usize..).unwrap_or(&[]).to_vec();
+                (*dst, interp.vm_array_from_values(values))
+            }
+            Instr::MakeArguments { dst } => {
+                let params = crate::vm::helpers::decode_mapped_arguments(&func.name);
+                if params.as_ref().is_some_and(|p| p.len() != func.param_count as usize) {
+                    return ST_DECLINE;
+                }
+                (*dst, interp.vm_make_arguments(params.as_deref()))
+            }
+            _ => return ST_DECLINE,
+        };
+        return match result {
+            Ok(v) => if ctx.set_reg(dst, v) { ST_OK } else { ST_DECLINE },
+            Err(_) => ST_DECLINE,
+        };
+    }
+    let is_new = matches!(instr, Instr::New { .. });
+    let method_call = matches!(instr, Instr::CallMethodConst { .. });
+    let (dst, callee_reg, this_val, args) = match instr {
+        Instr::Call { dst, callee, args } => (*dst, *callee, Value::Undefined, args),
+        Instr::CallThis { dst, callee, this, args } => {
+            let Some(t) = ctx.reg(*this) else { return ST_DECLINE };
+            (*dst, *callee, t, args)
+        }
+        Instr::New { dst, ctor, args } => (*dst, *ctor, Value::Undefined, args),
+        Instr::CallMethodConst { dst, obj, args, .. } if DIRECT => {
+            let Some(t) = ctx.reg(*obj) else { return ST_DECLINE };
+            (*dst, *obj, t, args)
+        }
+        _ => return ST_DECLINE,
+    };
+    // Fused bytecode already evaluated its arguments. Only a positive,
+    // effect-free data lookup can bypass the VM's pending getter protocol.
+    let callee = if let Instr::CallMethodConst { method, .. } = instr {
+        let _method_sample = if PROFILE { Some(HelperSample::<5>::nested()) } else { None };
+        let Value::Object(o) = &this_val else { return vm_op_inner(ctx, pc) };
+        let fid = (*ctx.frame).func;
+        let unit = &*ctx.unit;
+        if let Some(v) = unit.method_cache_enabled
+            .then(|| cached_inherited_method(unit, interp, fid, *method, *o)).flatten()
+        {
+            v
+        } else {
+            let Some(name) = key_name(ctx, emitter::pack_key_src(KEY_REG_NONE, *method)) else {
+                return vm_op_inner(ctx, pc);
+            };
+            if let Some(v) = interp.try_fast_ordinary_own_load_name(*o, name) {
+                v
+            } else {
+                let Some(holder) = heap_get(&interp.heap, *o).ok() else { return vm_op_inner(ctx, pc) };
+                let Some(v) = inherited_plain_data(interp, *o, holder, name) else {
+                    return vm_op_inner(ctx, pc);
+                };
+                if unit.method_cache_enabled {
+                    learn_inherited_method(unit, interp, fid, *method, *o, name);
+                }
+                v
+            }
+        }
+    } else {
+        let _copy_sample = if PROFILE { Some(HelperSample::<8>::nested()) } else { None };
+        let Some(v) = ctx.reg(callee_reg) else { return ST_DECLINE };
+        v
+    };
+    let target = if DIRECT && !is_new && interp.realms.len() <= 1
+        && interp.frames.last().is_some_and(|f| std::ptr::eq(f, ctx.frame))
+        && matches!(this_val, Value::Object(_) | Value::Undefined | Value::Null)
+    {
+        register_target(interp, &callee)
+    } else {
+        None
+    };
+    if method_call {
+        // Fused calls used to park the entire operation. Do not split a
+        // protected call or a protected callee across the native boundary:
+        // pending VM completions must reach the original catch unchanged.
+        let Some((fid, _)) = target.as_ref() else { return vm_op_inner(ctx, pc) };
+        if !func.handlers.is_empty()
+            || module.functions.get(*fid).is_none_or(|f| !f.handlers.is_empty())
+        {
+            return vm_op_inner(ctx, pc);
+        }
+    }
+    // Keep the old argument copy in the control arm for matched ablation.
+    let _argument_sample = if PROFILE { Some(HelperSample::<7>::nested()) } else { None };
+    let copied = if DIRECT { None } else { Some(args.clone()) };
+    let args = copied.as_ref().unwrap_or(args);
+    let mut argv = Vec::new();
+    if target.is_none() {
+        argv.reserve(args.len());
+        for &r in args {
+            let Some(v) = ctx.reg(r) else { return ST_DECLINE };
+            argv.push(v);
+        }
+    }
+
+    drop(_argument_sample);
+    // ---- native-to-native fast path --------------------------------------
+    if let Some(fid) = target.as_ref().map(|t| t.0).or_else(|| closure_fid_debug(interp, &callee)) {
+        // An arrow has [[Call]] but not [[Construct]]: `new` keeps the VM.
+        let arrow = is_new && module.functions.get(fid)
+            .map(|f| crate::vm::helpers::has_arrow_marker(&f.name))
+            .unwrap_or(true);
+        if !(is_new && arrow) {
+            if let Some(entry) = ctx.entry_of(fid) {
+                if baseline_debug_enabled() {
+                    eprintln!("DBG jx_bl_call: NATIVE PATH fid={} entry={:x}", fid, entry);
+                }
+                // `new F()`: a fresh instance whose prototype is F.prototype.
+                //
+                // A Rust local is **not** a GC root, and the prototype
+                // lookup below can allocate (and therefore collect), which
+                // would leave both the instance and the callee pointing at
+                // a relocated object. The instance is pinned across the
+                // setup; the callee is re-read from its register, which the
+                // collector remaps in place.
+                let this_obj = if is_new {
+                    let t = match interp.vm_new_object() {
+                        Ok(t) => t,
+                        Err(_) => return vm_op_inner(ctx, pc),
+                    };
+                    let pin = match &t {
+                        Value::Object(o) => interp.heap.pin_root(*o),
+                        _ => None,
+                    };
+                    let proto = interp
+                        .vm_get_prop(callee.clone(), Value::String("prototype".into()));
+                    // Refresh both from their roots: the lookup may have
+                    // moved them.
+                    let callee = ctx.reg(callee_reg).unwrap_or_else(|| callee.clone());
+                    let t = match pin {
+                        Some(r) => {
+                            let moved = interp.heap.resolve_root(r).map(Value::Object);
+                            interp.heap.release_root(r);
+                            moved.unwrap_or(t)
+                        }
+                        None => t,
+                    };
+                    if let Ok(Value::Object(p)) = proto {
+                        if interp.vm_set_proto(t.clone(), Value::Object(p)).is_err() {
+                            return vm_op_inner(ctx, pc);
+                        }
+                    }
+                    Some(t)
+                } else {
+                    None
+                };
+                let (this_arg, ctor_this) = match &this_obj {
+                    Some(t) => (t.clone(), Some(t.clone())),
+                    None => (this_val, None),
+                };
+                // The prototype lookup above can run guest code (an
+                // accessor), which pushes frames and can move this one.
+                if is_new && !ctx.refresh_frame() {
+                    return ST_DECLINE;
+                }
+                let from_regs = target.is_some();
+                if let Some((_, env)) = target {
+                    let flags = interp.call_flags_for(fid);
+                    if flags.is_gen || flags.is_async {
+                        return vm_op_inner(ctx, pc);
+                    }
+                    let keep_arguments = (&(*ctx.unit).argument_retention).get(fid).copied();
+                    let _prepare_sample = if PROFILE { Some(HelperSample::<6>::nested()) } else { None };
+                    if interp.prepare_register_call(module, callee, this_arg, fid, env, args, keep_arguments).is_err() {
+                        return vm_op_inner(ctx, pc);
+                    }
+                    bump(&C_REGISTER_CALLS);
+                    if method_call { bump(&C_REGISTER_METHODS); }
+                } else if interp.prepare_call(module, callee, this_arg, ctor_this, argv).is_err() {
+                    return vm_op_inner(ctx, pc);
+                }
+                // The callee's suspended completions live on the unit's
+                // parallel stack, one slot per Tier-1 frame.
+                (*ctx.unit).pending_native.borrow_mut().push(NativePending::default());
+                let frame = match interp.frames.last_mut() {
+                    Some(f) => f as *mut Frame,
+                    None => return ST_DECLINE,
+                };
+                let unit = &mut *ctx.unit;
+                let consts = unit.consts_ptr(fid);
+                let mut sub = NativeCtx::new(
+                    interp as *mut Interpreter,
+                    module as *const BytecodeModule,
+                    frame,
+                    consts,
+                    ctx.entries,
+                    ctx.entries_len as usize,
+                    ctx.unit,
+                );
+                let f: extern "C" fn(*mut NativeCtx) -> i64 = std::mem::transmute(entry);
+                let status = {
+                    let _guest_sample = if PROFILE { Some(HelperSample::<10>::nested()) } else { None };
+                    f(&mut sub as *mut NativeCtx)
+                };
+                let _sync_sample = if PROFILE { Some(HelperSample::<9>::nested()) } else { None };
+                // The constructed instance, read back from the callee frame
+                // (a GC root the collector remaps in place) rather than from
+                // the Rust local above, which a collection during the call
+                // would have left stale.
+                let instance = interp.frames.last().and_then(|f| f.ctor_this.clone());
+                if let Some(mut frame) = interp.frames.pop() {
+                    if from_regs { interp.recycle_guest_buffers(&mut frame); }
+                }
+                (*ctx.unit).pending_native.borrow_mut().pop();
+                bump(&C_NATIVE_CALLS);
+                // `prepare_call` pushed a frame, which can reallocate
+                // `interp.frames` and move this activation's `Frame`: take
+                // the pointer again before touching the context.
+                if !ctx.refresh_frame() {
+                    return ST_DECLINE;
+                }
+                if status == ST_COMPLETED || status == ST_OK {
+                    let v = sub.result;
+                    if baseline_debug_enabled() && is_new {
+                        eprintln!(
+                            "DBG new-call result={:?} instance={:?}",
+                            v, instance
+                        );
+                    }
+                    // ES [[Construct]]: an object result wins, an ordinary
+                    // base constructor's primitive return is ignored.
+                    let result = match &instance {
+                        Some(t) => {
+                            if is_object_result(interp, &v) {
+                                v
+                            } else {
+                                t.clone()
+                            }
+                        }
+                        None => v,
+                    };
+                    if !ctx.set_reg(dst, result) {
+                        return ST_DECLINE;
+                    }
+                    return ST_OK;
+                }
+                if status == ST_THROWN {
+                    ctx.thrown = sub.thrown;
+                }
+                return status;
+            }
+        } else {
+            if baseline_debug_enabled() {
+                eprintln!("DBG jx_bl_call: NO ENTRY for fid={}", fid);
+            }
+        }
+    } else {
+        if baseline_debug_enabled() {
+            eprintln!("DBG jx_bl_call: ARROW NEW - fallback");
+        }
+    }
+
+    // ---- everything else: the VM performs the call ------------------------
+    if baseline_debug_enabled() {
+        eprintln!("DBG jx_bl_call: FALLBACK TO VM");
+    }
+    vm_op_inner(ctx, pc)
+}
+
+/// The function id behind a callable value, when it is a guest closure.
+fn closure_fid(interp: &Interpreter, v: &Value) -> Option<usize> {
+    match v {
+        Value::Closure { func, .. } => Some(*func),
+        Value::Object(o) if crate::vm::helpers::is_closure(&interp.heap, *o) => {
+            let h = heap_get(&interp.heap, *o).ok()?;
+            match h.fields.first()? {
+                Value::Int(i) if *i >= 0 => Some(*i as usize),
+                Value::Float(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 => {
+                    Some(*f as usize)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The function id behind a callable value, when it is a guest closure (debug version).
+fn closure_fid_debug(interp: &Interpreter, v: &Value) -> Option<usize> {
+    let result = closure_fid(interp, v);
+    if baseline_debug_enabled() {
+        eprintln!("DBG closure_fid: value={:?} -> {:?}", v, result);
+    }
+    result
+}
+
+/// ES [[Construct]]'s "is an object" test (`Interpreter::reflect_object`).
+fn is_object_result(interp: &Interpreter, v: &Value) -> bool {
+    matches!(v, Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. })
+        && crate::vm::helpers::bigint_digits(&interp.heap, v).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod store_lane_tests {
+    use super::*;
+    use crate::runtime::value::Shape;
+
+    fn shape_with(fields: &[&str]) -> Shape {
+        Shape {
+            id: 1,
+            name: "Object".into(),
+            field_names: fields.iter().map(|s| (*s).to_string()).collect(),
+            field_types: vec![crate::vm::helpers::dynamic_field_type(); fields.len()],
+            flags: 0,
+            elem_kind: crate::vm::helpers::object_elem_kind(),
+        }
+    }
+
+    /// The uncached accessor probe must answer exactly what the expression it
+    /// replaced answered: "some field equals `«get»{n}` or `«set»{n}`".
+    #[test]
+    fn accessor_probe_matches_the_direct_check() {
+        let shapes: &[&[&str]] = &[
+            &[],
+            &["x", "y"],
+            &["x", "«get»x", "«set»x"],
+            &["«get»abc", "abc"],
+            &["«set»only"],
+            &["«get»", "«set»"],
+            &["«getx»", "x"],
+            &["«get»x", "«set»y"],
+            &["«this»", "i", "acc"],
+            &["«get»i", "«set»i", "«outer»"],
+        ];
+        let names = [
+            "", "x", "y", "abc", "only", "i", "acc", "x»", "this", "outer", "get", "set", "«x",
+        ];
+        for fields in shapes {
+            let shape = shape_with(fields);
+            for n in names {
+                let direct = shape.field_names.iter().any(|f| {
+                    *f == format!("«get»{n}") || *f == format!("«set»{n}")
+                });
+                assert_eq!(
+                    shape_field_is_accessor_pair(&shape, n),
+                    direct,
+                    "probe disagrees with the direct check for name {n:?} in {fields:?}"
+                );
+            }
+        }
+    }
+
+    /// The cached probe must answer exactly what the uncached probe answers,
+    /// for every key, on a real heap — a stale or cross-key entry would
+    /// silently change which stores the guarded lane admits.
+    #[test]
+    fn cached_accessor_probe_matches_the_uncached_probe() {
+        let mut heap = Heap::new();
+        let plain = heap.create_shape(
+            "Object".into(),
+            vec!["a".into(), "b".into()],
+            vec![
+                crate::vm::helpers::dynamic_field_type(),
+                crate::vm::helpers::dynamic_field_type(),
+            ],
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        let with_getter = heap.create_shape(
+            "Object".into(),
+            vec!["a".into(), "«get»a".into()],
+            vec![
+                crate::vm::helpers::dynamic_field_type(),
+                crate::vm::helpers::dynamic_field_type(),
+            ],
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        let shapes = [plain, with_getter];
+        let names = ["a", "b", "zz", ""];
+        // Two passes: the first populates the cache, the second must hit it
+        // and still answer per-key.
+        let cache = RefCell::new(LaneCache::new());
+        for _ in 0..2 {
+            for id in shapes {
+                let shape = heap.get_shape(id).expect("shape");
+                for n in names {
+                    let (_, cached) = lane_resolve(&cache, &heap, shape, n);
+                    assert_eq!(
+                        cached,
+                        shape_field_is_accessor_pair(shape, n),
+                        "cache disagrees for shape {id} name {n:?}"
+                    );
+                }
+            }
+        }
+    }
+}

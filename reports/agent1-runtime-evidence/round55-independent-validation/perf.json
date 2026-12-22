@@ -1,0 +1,86 @@
+{
+  "timestamp_utc": "2026-11-29T10:53:53.125698+00:00",
+  "method": "new independent ordinary identity 500k test; four alternating cold process repetitions; shared VPS; debug binaries; NOT matching Round54 original input",
+  "sha256": {
+    "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round54-physical-ordinary/pinned-round54-vm-cli": "f7480a12848868f934d9fddae8dcefd92429b562287553904f64d3d4e739dd04",
+    "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round55-physical-vm-ordinary/pinned-round55-vm-cli": "682f2dc5b4eeee296385ff1f95754129222e9a18975be1b0253240a6b9374029",
+    "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round55-independent-validation/identity500k.js": "4ee1983252845bb1033e1fdacb2a147c0355df46b8efb450dde7a9713fd17dd1"
+  },
+  "samples": [
+    {
+      "group": "round54",
+      "rep": 0,
+      "wall_os_sec": 3.82,
+      "max_rss_kb": 41116,
+      "elapsed_sec": 3.8312,
+      "stdout": "250000"
+    },
+    {
+      "group": "round55",
+      "rep": 0,
+      "wall_os_sec": 4.1,
+      "max_rss_kb": 82208,
+      "elapsed_sec": 4.1039,
+      "stdout": "250000"
+    },
+    {
+      "group": "round55",
+      "rep": 1,
+      "wall_os_sec": 3.89,
+      "max_rss_kb": 82592,
+      "elapsed_sec": 3.8972,
+      "stdout": "250000"
+    },
+    {
+      "group": "round54",
+      "rep": 1,
+      "wall_os_sec": 3.41,
+      "max_rss_kb": 41380,
+      "elapsed_sec": 3.4169,
+      "stdout": "250000"
+    },
+    {
+      "group": "round54",
+      "rep": 2,
+      "wall_os_sec": 3.46,
+      "max_rss_kb": 41204,
+      "elapsed_sec": 3.4684,
+      "stdout": "250000"
+    },
+    {
+      "group": "round55",
+      "rep": 2,
+      "wall_os_sec": 3.84,
+      "max_rss_kb": 82600,
+      "elapsed_sec": 3.8458,
+      "stdout": "250000"
+    },
+    {
+      "group": "round55",
+      "rep": 3,
+      "wall_os_sec": 3.7,
+      "max_rss_kb": 82792,
+      "elapsed_sec": 3.7112,
+      "stdout": "250000"
+    },
+    {
+      "group": "round54",
+      "rep": 3,
+      "wall_os_sec": 3.35,
+      "max_rss_kb": 41192,
+      "elapsed_sec": 3.357,
+      "stdout": "250000"
+    }
+  ],
+  "summary": {
+    "round54": {
+      "wall_os_sec": 3.435,
+      "max_rss_kb": 41198.0
+    },
+    "round55": {
+      "wall_os_sec": 3.865,
+      "max_rss_kb": 82596.0
+    }
+  },
+  "ratio_round55_over_round54": 1.1251819505094616
+}

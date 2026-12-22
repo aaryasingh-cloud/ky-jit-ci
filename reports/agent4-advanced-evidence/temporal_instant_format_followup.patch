@@ -1,0 +1,169 @@
+--- a/src/runtime/temporal.rs
++++ b/src/runtime/temporal.rs
+@@ -710,3 +710,38 @@
+         assert_eq!(b.numeric_property("day"), Some(29));
+     }
+ }
++
++/// Shared prepared Instant formatting options. JS backends perform each
++/// observable read/conversion before accepting it, then format once.
++#[derive(Clone,Debug,Default)]
++pub struct InstantFormat {
++    precision:temporal_rs::parsers::Precision,
++    rounding_mode:Option<temporal_rs::options::RoundingMode>,
++    smallest_unit:Option<temporal_rs::options::Unit>,
++    timezone:Option<TimeZone>,
++}
++impl InstantFormat {
++    pub const KEYS:[&'static str;4]=["fractionalSecondDigits","roundingMode","smallestUnit","timeZone"];
++    pub fn fraction(&mut self,n:f64)->Result<(),String>{
++        if !n.is_finite()||n<0.0||n>=10.0{return Err("RangeError: invalid fractionalSecondDigits".into());}
++        self.precision=temporal_rs::parsers::Precision::Digit(n.floor() as u8);Ok(())
++    }
++    pub fn text(&mut self,field:usize,s:&str)->Result<(),String>{
++        match field{
++            0 if s=="auto"=>self.precision=temporal_rs::parsers::Precision::Auto,
++            0=>return Err("RangeError: invalid fractionalSecondDigits".into()),
++            1=>self.rounding_mode=Some(s.parse().map_err(|e|format!("RangeError: {e}"))?),
++            2=>self.smallest_unit=Some(external_unit(s)?),
++            _=>return Err("InternalError: invalid Instant formatting option".into()),
++        }
++        Ok(())
++    }
++    pub fn zone(&mut self,z:TimeZone){self.timezone=Some(z);}
++    pub fn finish(self,instant:Instant)->Result<String,String>{
++        let mut options=temporal_rs::options::ToStringRoundingOptions::default();
++        options.precision=self.precision;options.rounding_mode=self.rounding_mode;options.smallest_unit=self.smallest_unit;
++        instant.to_ixdtf_string(self.timezone,options).map_err(|e|match e.kind(){
++            temporal_rs::error::ErrorKind::Syntax=>format!("RangeError: {}",e.into_message()),_=>e.to_string()
++        })
++    }
++}
+--- a/src/reference/interpreter/temporal_prepare.rs
++++ b/src/reference/interpreter/temporal_prepare.rs
+@@ -475,6 +475,23 @@
+         use temporal_rs::options::{DisplayCalendar,DisplayOffset,DisplayTimeZone,ToStringRoundingOptions,RoundingMode};
+         use temporal_rs::parsers::Precision;
+         use crate::runtime::temporal::external_unit;
++        if let NativeTemporal::Instant(i)=&native{
++            use crate::runtime::temporal::InstantFormat;
++            let mut prepared=InstantFormat::default();
++            if let Some(arg)=option.filter(|v|!matches!(v,Value::Undefined)){
++                if !self.temporal_object_value(arg){return Err("TypeError: Temporal options must be an object".into());}
++                for (field,key) in InstantFormat::KEYS.into_iter().enumerate(){
++                    let raw=self.get_prop(arg.clone(),Value::String(key.into()))?;
++                    if matches!(raw,Value::Undefined){continue;}
++                    if field==3{prepared.zone(self.temporal_timezone_bag(&raw)?);}
++                    else if field==0 {
++                        if let Some(n)=crate::runtime::coercion::numeric(&raw){prepared.fraction(n)?;}
++                        else{prepared.text(field,&self.temporal_option_string(&raw)?)?;}
++                    }else{prepared.text(field,&self.temporal_option_string(&raw)?)?;}
++                }
++            }
++            return Ok(Value::String(prepared.finish(i.clone())?));
++        }
+         let name=native.constructor_name();
+         let mut calendar=DisplayCalendar::Auto;
+         let mut offset=DisplayOffset::Auto;
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -3295,6 +3295,15 @@
+         if method == "ThrowTypeError" {
+             return Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError", "restricted arguments callee")?));
+         }
++        if method=="Temporal.Instant.toString"{
++            let native=self.temporal_ext_value("Instant",receiver,false)?;
++            let crate::runtime::temporal::NativeTemporal::Instant(instant)=native else{return Err("TypeError: Instant receiver required".into());};
++            let source=argv.first().cloned().unwrap_or(Value::Undefined);
++            let prepared=crate::runtime::temporal::InstantFormat::default();
++            if matches!(source,Value::Undefined){return Ok(BuiltinOutcome::Direct(Value::String(prepared.finish(instant)?)));}
++            if !self.reflect_object(&source){return Err("TypeError: Temporal options must be an object".into());}
++            return self.instant_format_next(module,InstantFormatState{instant,source,prepared,field:0});
++        }
+         if method=="Temporal.Instant.fromEpochNanoseconds" {
+             return self.temporal_construct_guest(module,"Instant",argv);
+         }
+@@ -4860,7 +4869,15 @@
+ /// Parked ordinary Reflect operation. Values remain visible to the VM
+ /// collector; callback completion never replays a previous getter.
+ #[derive(Debug,Clone)]
++pub(crate) struct InstantFormatState{
++    instant:temporal_rs::Instant,
++    source:Value,
++    prepared:crate::runtime::temporal::InstantFormat,
++    field:usize,
++}
++#[derive(Debug,Clone)]
+ pub(crate) enum ReflectContinuation {
++    InstantFormat{state:InstantFormatState,text:bool},
+     SetDone,
+     ProxyCallLookup(ProxyCallState),
+     ProxyConstructLookup(ProxyCallState),
+@@ -4905,6 +4922,7 @@
+             Self::ProxyMeta{state,..}=>{for v in [&state.target,&state.handler,&state.proto,&state.result]{f(v);}},
+             Self::ObjectProxyResult(v)=>f(v),
+             Self::SetDone|Self::ToStringTag{..}=>{},
++            Self::InstantFormat{state,..}=>f(&state.source),
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -4932,6 +4950,7 @@
+             Self::ProxyMeta{state,..}=>{for v in [&mut state.target,&mut state.handler,&mut state.proto,&mut state.result]{f(v);}},
+             Self::ObjectProxyResult(v)=>f(v),
+             Self::SetDone|Self::ToStringTag{..}=>{},
++            Self::InstantFormat{state,..}=>f(&mut state.source),
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values_mut(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values_mut(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -5426,6 +5445,43 @@
+         }
+         Ok(BuiltinOutcome::Direct(Value::String(self.render_val(&v))))
+     }
++    fn instant_format_next(&mut self,module:&BytecodeModule,state:InstantFormatState)->Result<BuiltinOutcome,String>{
++        use crate::vm::ops_classes::PropOutcome;
++        let Some(key)=crate::runtime::temporal::InstantFormat::KEYS.get(state.field) else{
++            return Ok(BuiltinOutcome::Direct(Value::String(state.prepared.finish(state.instant)?)));
++        };
++        let source=state.source.clone();let key=Value::String((*key).into());
++        if self.vm_is_proxy(&source){
++            return self.reflect_suboperation(module,ReflectContinuation::InstantFormat{state,text:false},"Reflect.get",vec![source,key]);
++        }
++        match self.vm_get_prop_or_accessor(source,key)?{
++            PropOutcome::Value(v)=>self.instant_format_accept(module,state,v,false),
++            PropOutcome::Getter(f,recv)=>self.reflect_callback(module,ReflectContinuation::InstantFormat{state,text:false},f,recv,vec![]),
++        }
++    }
++    fn instant_format_accept(&mut self,module:&BytecodeModule,mut state:InstantFormatState,v:Value,text:bool)->Result<BuiltinOutcome,String>{
++        if text{
++            let s=match v{Value::String(s)=>s,Value::Utf16String(u)=>String::from_utf16(&u).map_err(|_|"RangeError: invalid Temporal option")?,_=>return Err("InternalError: expected string option".into())};
++            state.prepared.text(state.field,&s)?;
++        }else if !matches!(v,Value::Undefined){
++            if state.field==3{
++                let tz=match &v{
++                    Value::String(s)=>temporal_rs::TimeZone::try_from_str(s).map_err(|e|format!("RangeError: {e}"))?,
++                    Value::Utf16String(u)=>{let s=String::from_utf16(u).map_err(|_|"RangeError: invalid time zone string")?;temporal_rs::TimeZone::try_from_str(&s).map_err(|e|format!("RangeError: {e}"))?},
++                    Value::Object(o) if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime")=>{
++                        let crate::runtime::temporal::NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",v,false)? else{return Err("TypeError: invalid ZonedDateTime".into());};z.time_zone().clone()
++                    },
++                    _=>return Err("TypeError: timeZone must be a string or ZonedDateTime".into()),
++                };state.prepared.zone(tz);
++            }else if state.field==0 && crate::runtime::coercion::numeric(&v).is_some(){
++                state.prepared.fraction(crate::runtime::coercion::numeric(&v).unwrap())?;
++            }else{
++                return self.reflect_callback(module,ReflectContinuation::InstantFormat{state,text:true},
++                    Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"TemplateToString".into()},Value::Undefined,vec![v]);
++            }
++        }
++        state.field+=1;self.instant_format_next(module,state)
++    }
+     fn temporal_epoch_milliseconds(&mut self,v:Value)->Result<BuiltinOutcome,String>{
+         if crate::vm::helpers::bigint_digits(&self.heap,&v).is_some(){
+             return Err("TypeError: Cannot convert BigInt to number".into());
+@@ -5640,6 +5696,7 @@
+                 else{Err("TypeError: proxy rejected object operation".into())}
+             }
+ 
++            ReflectContinuation::InstantFormat{state,text}=>self.instant_format_accept(module,state,v,text),
+             ReflectContinuation::ToStringTag{fallback}=>{
+                 let tag=if let Value::String(s)=v{s}else{fallback};
+                 Ok(BuiltinOutcome::Direct(Value::String(format!("[object {tag}]"))))

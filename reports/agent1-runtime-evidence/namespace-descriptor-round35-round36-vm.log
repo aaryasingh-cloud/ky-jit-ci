@@ -1,0 +1,2 @@
+JX-TIER-ENTER: vm
+jx: vm: TypeError: get_prop of Undefined: cannot read property of null/undefined

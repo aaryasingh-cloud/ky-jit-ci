@@ -1,0 +1,104 @@
+{
+  "caveat": "Debug/unspecified build; whole-process elapsed under concurrent workload. Includes JX startup, proof/checker, JS setup and checksum. Does not independently measure LLVM compile cost or break-even.",
+  "jx_sha256": "3e241d2137588f7b7595c2d88bf5999b7e708a3ce7d8980f216e4c08b99eebad",
+  "checker_sha256": "9ebfda049dc8a566a857797c53cfd7c0b8789c4e317637e011ad6ffefa5f3dcf",
+  "samples_per_mode": 2,
+  "results": [
+    {
+      "n": 64,
+      "repeats": 1,
+      "node_stdout": "1652210048",
+      "baseline_seconds": [
+        2.102032,
+        1.94585
+      ],
+      "native_seconds": [
+        1.968014,
+        1.95938
+      ],
+      "baseline_median_s": 2.023941,
+      "native_median_s": 1.963697,
+      "native_over_baseline": 0.9702
+    },
+    {
+      "n": 64,
+      "repeats": 8,
+      "node_stdout": "1652210048",
+      "baseline_seconds": [
+        1.96823,
+        1.93722
+      ],
+      "native_seconds": [
+        1.984785,
+        2.041596
+      ],
+      "baseline_median_s": 1.952725,
+      "native_median_s": 2.013191,
+      "native_over_baseline": 1.031
+    },
+    {
+      "n": 4096,
+      "repeats": 1,
+      "node_stdout": "-2119278592",
+      "baseline_seconds": [
+        1.992497,
+        1.975291
+      ],
+      "native_seconds": [
+        2.010965,
+        2.049653
+      ],
+      "baseline_median_s": 1.983894,
+      "native_median_s": 2.030309,
+      "native_over_baseline": 1.0234
+    },
+    {
+      "n": 4096,
+      "repeats": 8,
+      "node_stdout": "-2119278592",
+      "baseline_seconds": [
+        2.17997,
+        1.999124
+      ],
+      "native_seconds": [
+        2.222618,
+        2.097215
+      ],
+      "baseline_median_s": 2.089547,
+      "native_median_s": 2.159917,
+      "native_over_baseline": 1.0337
+    },
+    {
+      "n": 32768,
+      "repeats": 1,
+      "node_stdout": "225640448",
+      "baseline_seconds": [
+        2.250151,
+        2.23236
+      ],
+      "native_seconds": [
+        2.241936,
+        2.226449
+      ],
+      "baseline_median_s": 2.241255,
+      "native_median_s": 2.234192,
+      "native_over_baseline": 0.9968
+    },
+    {
+      "n": 32768,
+      "repeats": 8,
+      "node_stdout": "225640448",
+      "baseline_seconds": [
+        2.544613,
+        2.58714
+      ],
+      "native_seconds": [
+        2.402909,
+        2.189358
+      ],
+      "baseline_median_s": 2.565876,
+      "native_median_s": 2.296133,
+      "native_over_baseline": 0.8949
+    }
+  ]
+}

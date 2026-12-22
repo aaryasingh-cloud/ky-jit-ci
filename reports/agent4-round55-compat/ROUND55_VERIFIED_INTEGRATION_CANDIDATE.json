@@ -1,0 +1,143 @@
+{
+  "report_kind": "verified_isolated_candidate_not_live_production",
+  "date_utc": "2026-11-29T11:16:13.049397+00:00",
+  "candidate_executable": "/mnt/sharedata/cargo-target/agent4-round55-compat-20261129/jx-atomics-v2",
+  "binary_sha256": "08ec46f5ad18057819613b4b53c90adff810fd9fe0af99d3022f6f55c38677f6",
+  "baseline_binary_sha256": "60f2d966d89343ad96082d5fd3264d817e64fefe81038ca52f88332d09cbf728",
+  "selected_distinct_test262_scenarios": 1118,
+  "selected_verified_before": 96,
+  "selected_verified_after": 492,
+  "new_verified_vm_gains": 396,
+  "previously_verified_pass_losses": 0,
+  "string_families": {
+    "scenario_count": 340,
+    "verified_before": 96,
+    "verified_after": 150,
+    "gained": 54,
+    "prior_pass_losses": 0
+  },
+  "atomics": {
+    "scenario_count": 778,
+    "verified_before": 0,
+    "verified_after": 342,
+    "gained": 342,
+    "failed": 398,
+    "unverified": 38,
+    "prior_pass_losses": 0,
+    "unsupported_agent_host_failures_proven": 224
+  },
+  "supplementary_raw_negative_entry_verified": 3,
+  "frozen_test262": {
+    "counts": {
+      "pass": 1314
+    },
+    "transitions": {
+      "pass -> pass": 1314
+    },
+    "reasons": {
+      "verified_vm_execution": 1314
+    },
+    "scenarios": 1314,
+    "binary_sha256": "08ec46f5ad18057819613b4b53c90adff810fd9fe0af99d3022f6f55c38677f6",
+    "complete": true
+  },
+  "owner_regression_cohorts": {
+    "relational364": {
+      "counts": {
+        "pass": 364
+      },
+      "transitions": {
+        "pass -> pass": 364
+      },
+      "sha256": "6cddb6b5cb13e0e7dba0ff8551252ee83d92f753168b0f094a3a4ca8db61c18c"
+    },
+    "temporal18": {
+      "counts": {
+        "pass": 18
+      },
+      "transitions": {
+        "pass -> pass": 18
+      },
+      "sha256": "89902a34664ca5e6e938d5eed4990030beb3854c9efc48aa6463b9d9a5729920"
+    },
+    "pad52": {
+      "counts": {
+        "pass": 52
+      },
+      "transitions": {
+        "pass -> pass": 52
+      },
+      "sha256": "2ef920a07a6e26a2911039b4ee8e454207a2e423dc127d5bb664da0eb6e9f3c2"
+    },
+    "trim350": {
+      "counts": {
+        "pass": 350
+      },
+      "transitions": {
+        "pass -> pass": 350
+      },
+      "sha256": "6c0faa3b8571b62ab08e925745e26e80e2e55d2c13872340ea83efd866a18dac"
+    },
+    "reflect20": {
+      "counts": {
+        "pass": 20
+      },
+      "transitions": {
+        "pass -> pass": 20
+      },
+      "sha256": "a48540df5caec0a612825753d6edbd75ef06e74e5bda4ea2d344e9ee5b099c98"
+    },
+    "regexp274": {
+      "counts": {
+        "pass": 256,
+        "unverified": 18
+      },
+      "transitions": {
+        "pass -> pass": 256,
+        "unverified -> unverified": 18
+      },
+      "sha256": "3a943e7106083fb57b279f3461ab5a7acc03a9524caf5854d4abdbdf8a5cba02"
+    }
+  },
+  "node_jx_behavior_probes": {
+    "atomics_basic_vm_pass": 36,
+    "atomics_descriptor_vm_pass": 45,
+    "numeric_cross_engine_exact_rows": 48
+  },
+  "patches": [
+    {
+      "name": "agent2-string-prototype-safe.patch",
+      "sha256": "76fe1a03637cf1cbfbec02b929bca935d60d16b5566ee02eb00df59720f04ae1",
+      "requires_owner_approval": true
+    },
+    {
+      "name": "agent4-atomics-bridge-candidate.patch",
+      "sha256": "a7173d1ec428689372b2575a035977c7ce34c0d8711ce07eeb331397608c5ae8",
+      "requires_owner_approval": true
+    },
+    {
+      "name": "agent4-atomics-descriptor-v2.patch",
+      "sha256": "77d5ef8d246d93461a3c5bad6c91ca7d165f0a71d8a50db2416ffc217787fe94",
+      "requires_owner_approval": true
+    }
+  ],
+  "full_campaign_partial": {
+    "total_discovered": 104193,
+    "executed_so_far": 27264,
+    "status_counts_at_report": {
+      "fail": 9710,
+      "pass": 17131,
+      "unverified": 423
+    },
+    "complete": false,
+    "executed_with_different_prior_binary": true
+  },
+  "not_certified": [
+    "full official 104193 scenario completion",
+    "live production integration",
+    "Metal native compiled execution",
+    "cross realm host",
+    "async and blocked waits",
+    "full ECMAScript compatibility"
+  ]
+}

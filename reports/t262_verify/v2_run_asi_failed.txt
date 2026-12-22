@@ -1,0 +1,24 @@
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9.2_A1_T5.js	parse	jx: L:C: expected `;`, found identifier `c`
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9.2_A1_T7.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: b is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9_A1.js	parse	jx: L:C: labeled `break`/`continue` is not supported: labels are dropped by the parser
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9_A2.js	parse	jx: L:C: labeled `break`/`continue` is not supported: labels are dropped by the parser
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9_A5.2_T1.js	parse	jx: L:C: expected `;`, found identifier `y`
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9_A5.4_T1.js	parse	jx: L:C: expected `;`, found identifier `y`
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9_A5.6_T1.js	parse	jx: L:C: expected `;`, found identifier `y`
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9_A5.6_T2.js	parse	jx: L:C: expected `;`, found identifier `y`
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9_A5.8_T1.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: x is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9_A5.9_T1.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: x is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/S7.9_A7_T7.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/asi/do-while-same-line.js	parse	jx: L:C: expected `;`, found identifier `x`
+

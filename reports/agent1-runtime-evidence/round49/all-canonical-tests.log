@@ -1,0 +1,24 @@
+
+running 19 tests
+test runtime::object::descriptor_tests::descriptor_kind_transition_preserves_attributes ... ok
+test runtime::object::integrity_state_tests::extensibility_is_per_object ... ok
+test runtime::object::descriptor_tests::frozen_descriptor_uses_same_value ... ok
+test runtime::number::tests::exact_numeric_grammar ... ok
+test runtime::object::prototype_index_tests::prototype_index_zero_remains_distinct_from_null ... ok
+test runtime::property_key::numeric_index_tests::numeric_key_and_integer_validity ... ok
+test runtime::object::prototype_index_tests::prototype_reference_must_not_truncate_or_wrap - should panic ... ok
+test runtime::number::tests::parse_prefix_semantics ... ok
+test runtime::property_key::primitive_key_tests::wide_numeric_keys_do_not_wrap ... ok
+test runtime::property_key::tests::canonical_indices ... ok
+test runtime::value::canonical_collection_tests::canonical_heap_traces_and_compacts_all_owned_edges ... ok
+test runtime::value::canonical_collection_tests::colliding_shape_hashes_never_alias_immutable_descriptors ... ok
+test runtime::value::canonical_collection_tests::canonical_sweep_preserves_live_data_and_shape_ids ... ok
+test runtime::value::canonical_collection_tests::collection_budget_is_local_and_survives_compaction ... ok
+test runtime::value::canonical_collection_tests::wrapper_primitive_is_owned_by_its_heap_not_object_index ... ok
+test runtime::value::canonical_collection_tests::invalid_compaction_map_does_not_mutate_canonical_heap ... ok
+test runtime::value::canonical_collection_tests::shape_interner_preserves_descriptor_identity_after_compaction ... ok
+test runtime::value::canonical_collection_tests::deep_builtin_receiver_roots_are_iterative_and_relocatable ... ok
+test runtime::value::canonical_collection_tests::seeded_heap_graphs_match_independent_reachability_oracle ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

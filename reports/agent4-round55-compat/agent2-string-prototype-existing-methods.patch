@@ -1,0 +1,33 @@
+--- a/src/vm/ops_classes.rs
++++ b/src/vm/ops_classes.rs
+@@ -435,7 +435,12 @@
+                 // Genuine own String.prototype functions. Annex-B trimLeft/
+                 // trimRight aliases share EXACT native-function identity
+                 // with trimStart/trimEnd (rather than wrapping new functions).
+-                for m in ["trim","trimStart","trimEnd","trimLeft","trimRight","padStart","padEnd"]{
++                for m in [
++                    "charAt", "charCodeAt", "codePointAt", "at", "indexOf",
++                    "lastIndexOf", "slice", "substring", "isWellFormed", "toWellFormed",
++                    "trim", "trimStart", "trimEnd", "trimLeft", "trimRight",
++                    "padStart", "padEnd",
++                ] {
+                     let canonical=match m{"trimLeft"=>"trimStart","trimRight"=>"trimEnd",_=>m};
+                     keys.push(m.into());
+                     vals.push(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("String.{canonical}")});
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -372,8 +372,12 @@
+     "Math.atan2" | "Math.hypot" | "Math.imul" | "Math.max" | "Math.min" | "Math.pow" => 2,
+     "Math.random" => 0,
+     "String.valueOf" | "Number.valueOf" | "Boolean.valueOf" | "Symbol.valueOf" | "Symbol.toString" | "String.toString" |
+-    "String.trim" | "String.trimStart" | "String.trimEnd" => 0,
+-    "String.padStart" | "String.padEnd" => 1,
++    "String.trim" | "String.trimStart" | "String.trimEnd"
++    | "String.isWellFormed" | "String.toWellFormed" => 0,
++    "String.padStart" | "String.padEnd" | "String.charAt"
++    | "String.charCodeAt" | "String.codePointAt" | "String.at"
++    | "String.indexOf" | "String.lastIndexOf" => 1,
++    "String.slice" | "String.substring" => 2,
+     "Symbol.toPrimitive" => 1,
+     // JSON.
+     "JSON.parse" => 2,

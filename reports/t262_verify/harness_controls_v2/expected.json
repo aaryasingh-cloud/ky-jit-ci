@@ -1,0 +1,23 @@
+{
+  "01-forged-success.js": "fail",
+  "02-forged-replacement.js": "fail",
+  "03-alias-completion.js": "pass",
+  "04-alias-after-replacement.js": "pass",
+  "05-bound-completion.js": "pass",
+  "06-double-completion.js": "fail",
+  "07-failure-then-success.js": "fail",
+  "08-after-done-rejection.js": "fail",
+  "09-async-assert-failure.js": "fail",
+  "10-real-async-success.js": "pass",
+  "11-string-error-spoof.js": "not-pass",
+  "12-object-error-spoof.js": "not-pass",
+  "13-wrong-native-error.js": "fail",
+  "14-right-native-error.js": "pass",
+  "15-parse-error.js": "pass",
+  "16-valid-but-parse-negative.js": "fail",
+  "17-no-error-negative.js": "fail",
+  "18-nonasync-forged-print.js": "fail",
+  "19-nonasync-valid-print.js": "pass",
+  "20-falsey-done.js": "pass",
+  "21-duplicate-through-alias.js": "fail"
+}

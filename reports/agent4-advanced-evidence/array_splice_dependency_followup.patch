@@ -1,0 +1,146 @@
+--- a/src/runtime/collections.rs
++++ b/src/runtime/collections.rs
+@@ -23,3 +23,8 @@
+         assert_eq!(next_live_index(&slots,5),None);
+     }
+ }
++
++/// Shared splice deletion count, after observable start/deleteCount coercion.
++pub fn splice_delete_count(len:usize,start:usize,argc:usize,number:f64)->usize{
++    if argc==0{0}else if argc==1{len-start}else if number.is_nan(){0}else{number.trunc().max(0.0).min((len-start)as f64)as usize}
++}
+--- a/src/reference/interpreter/array_protocols.rs
++++ b/src/reference/interpreter/array_protocols.rs
+@@ -527,7 +527,8 @@
+             }
+             "splice"|"toSpliced"=>{
+                 let start=self.array_relative(args.first(),len,0)?;
+-                let delete=if args.is_empty(){0}else if args.len()==1{len-start}else{let n=self.ta_to_number(&arg(1))?;if n.is_nan(){0}else{n.trunc().max(0.0).min((len-start)as f64)as usize}};
++                let count=if args.len()>1{self.ta_to_number(&arg(1))?}else{0.0};
++                let delete=crate::runtime::collections::splice_delete_count(len,start,args.len(),count);
+                 let ins=args.len().saturating_sub(2);let total=(len-delete).checked_add(ins).filter(|n|*n<=9007199254740991usize).ok_or("TypeError: array length overflow")?;
+                 if m=="toSpliced"{
+                     Self::array_limit(total)?;
+--- a/src/vm/ops_classes.rs
++++ b/src/vm/ops_classes.rs
+@@ -260,7 +260,7 @@
+             return p;
+         }
+         if method=="Array"{
+-            let methods=["forEach","some","every","find","findIndex","findLast","findLastIndex","reduce","reduceRight","map","filter","flatMap","concat","constructor"];
++            let methods=["forEach","some","every","find","findIndex","findLast","findLastIndex","reduce","reduceRight","map","filter","flatMap","concat","splice","constructor"];
+             let shape=self.heap.create_shape("ArrayPrototype".into(),methods.iter().map(|s|s.to_string()).collect(),
+                 vec![crate::vm::helpers::dynamic_field_type();methods.len()],0,crate::vm::helpers::object_elem_kind());
+             let p=self.heap.allocate(shape,methods.len());
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -1014,6 +1014,7 @@
+                         | "Array.pop"
+                         | "Array.shift"
+                         | "Array.unshift"
++                        | "Array.splice"
+                         | "Array.slice"
+                         | "Array.join"
+                         | "Array.toString"
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -298,7 +298,7 @@
+ // Native function metadata is currently virtual. Keep eligibility shared
+ // between descriptor reads, dispatch and deletion for migrated collections.
+ pub(crate) fn collection_function_metadata(method:&str)->Option<(String,u32)>{
+-    if !matches!(method,"MapIterator.next"|"SetIterator.next"|"Symbol.for"|"Symbol.keyFor"|"Array.forEach"|"Array.some"|"Array.every"|"Array.find"|"Array.findIndex"|"Array.findLast"|"Array.findLastIndex"|"Array.reduce"|"Array.reduceRight"|"Array.map"|"Array.filter"|"Array.flatMap"|"Array.concat"|"Array.from")
++    if !matches!(method,"MapIterator.next"|"SetIterator.next"|"Symbol.for"|"Symbol.keyFor"|"Array.forEach"|"Array.some"|"Array.every"|"Array.find"|"Array.findIndex"|"Array.findLast"|"Array.findLastIndex"|"Array.reduce"|"Array.reduceRight"|"Array.map"|"Array.filter"|"Array.flatMap"|"Array.concat"|"Array.from"|"Array.splice")
+         && !["MapProto.","SetProto.","WeakMapProto.","WeakSetProto."].iter().any(|p|method.starts_with(p)){
+         return None;
+     }
+@@ -320,6 +320,7 @@
+     "eval" | "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent"
+     | "encodeURI" | "decodeURI" | "escape" | "unescape" | "print" => 1,
+     "RegExp.escape" | "RegExp.test" | "RegExp.exec" => 1,
++    "Array.splice" => 2,
+     "parseInt" | "BigInt.asIntN" | "BigInt.asUintN" => 2,
+     // Object statics.
+     "Object.keys" | "Object.values" | "Object.entries" | "Object.getPrototypeOf"
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4330,6 +4330,7 @@
+             "Array.unshift" => {
+                 Ok(BuiltinOutcome::Direct(self.vm_array_unshift(receiver, argv)?))
+             }
++            "Array.splice" => Ok(BuiltinOutcome::Direct(self.vm_array_splice_dense(receiver,argv)?)),
+             "Array.slice" => {
+                 let start = argv.first().cloned().unwrap_or(Value::Int(0));
+                 let end = argv.get(1).cloned().unwrap_or(Value::Undefined);
+--- a/src/vm/ops_arrays.rs
++++ b/src/vm/ops_arrays.rs
+@@ -1008,6 +1008,70 @@
+         }
+     }
+ 
++    /// Guarded ordinary-array splice fast path. All effectful/exotic
++    /// cases must use a future descriptor-aware guest continuation.
++    pub(crate) fn vm_array_splice_dense(&mut self,arr:Value,args:Vec<Value>)->Result<Value,String>{
++        use crate::vm::ops_classes::PropOutcome;
++        let Value::Object(o)=arr.clone() else{return Err("Array.splice generic receiver requires continuation (clean refusal)".into());};
++        let proto=self.builtin_proto_for("Array");
++        let h=heap_get(&self.heap,o)?;
++        let shape=self.heap.get_shape(h.shape_id).ok_or("Array.splice missing shape")?;
++        if shape.name!="Array"||!shape.field_names.is_empty()||crate::vm::helpers::proto_of(h)!=Some(proto)
++            ||self.heap.array_length_override(o).is_some()||crate::runtime::object::has_indexed_descriptors(h)
++            ||self.heap.array_named(o).is_some()||!crate::runtime::object::is_extensible(h)
++            ||self.property_attrs.keys().any(|(id,_)|*id==o.0){
++            return Err("Array.splice descriptor-aware path required (clean refusal)".into());
++        }
++        let len=h.fields.len();
++        // Reject indexed prototype properties before the dense movement;
++        // holes and growth can otherwise invoke observable inherited access.
++        let mut cur=Some(proto);let mut hops=0;
++        while let Some(p)=cur{
++            hops+=1;if hops>256{return Err("Array.splice prototype chain requires continuation".into());}
++            let h=heap_get(&self.heap,p)?;let sh=self.heap.get_shape(h.shape_id).ok_or("Array.splice prototype shape")?;
++            if !matches!(sh.name.as_str(),"ArrayPrototype"|"Object"|"ObjectPrototype")
++                ||crate::runtime::object::has_indexed_descriptors(h)
++                ||sh.field_names.iter().any(|k|crate::runtime::property_key::canonical_index(k.trim_start_matches("«get»").trim_start_matches("«set»")).is_some())
++                ||self.heap.array_named(p).is_some_and(|entries|entries.iter().any(|(k,_)|crate::runtime::property_key::canonical_index(k).is_some())){
++                return Err("Array.splice indexed prototype requires continuation (clean refusal)".into());
++            }
++            cur=crate::vm::helpers::proto_of(h);
++        }
++        let number=|v:&Value|->Result<f64,String>{
++            if crate::vm::helpers::bigint_digits(&self.heap,v).is_some(){return Err("TypeError: BigInt splice argument".into());}
++            if let Value::Utf16String(u)=v{return Ok(String::from_utf16(u).ok().map(|s|crate::runtime::number::string_to_number(&s)).unwrap_or(f64::NAN));}
++            crate::runtime::coercion::primitive_to_number(v).ok_or("Array.splice effectful argument requires continuation (clean refusal)")?
++        };
++        let raw=args.first().map(&number).transpose()?.unwrap_or(0.0);
++        let raw=if raw.is_nan(){0.0}else{raw.trunc()};
++        let start=if raw<0.0{(len as f64+raw).max(0.0)}else{raw.min(len as f64)} as usize;
++        let count=if args.len()>1{number(&args[1])?}else{0.0};
++        let delete=crate::runtime::collections::splice_delete_count(len,start,args.len(),count);
++        let insert=args.len().saturating_sub(2);
++        let total=(len-delete).checked_add(insert).filter(|n|*n<=MAX_ARRAY_LENGTH as usize).ok_or("RangeError: invalid array length")?;
++        let ctor=match self.vm_get_prop_or_accessor(arr,Value::String("constructor".into()))?{
++            PropOutcome::Value(v)=>v,_=>return Err("Array.splice constructor getter requires continuation (clean refusal)".into()),
++        };
++        if !matches!(&ctor,Value::Undefined) && !matches!(&ctor,Value::BuiltinMethod{method,..} if method=="Array"){
++            return Err("Array.splice custom species requires continuation (clean refusal)".into());
++        }
++        if !matches!(ctor,Value::Undefined){
++            let species=Value::Symbol(crate::runtime::symbol::well_known_symbol("species").unwrap());
++            match self.vm_get_prop_or_accessor(ctor,species)?{
++                PropOutcome::Value(Value::Undefined|Value::Null)=>{},
++                PropOutcome::Value(Value::BuiltinMethod{method,..}) if method=="Array"=>{},
++                _=>return Err("Array.splice custom species requires continuation (clean refusal)".into()),
++            }
++        }
++        let removed=heap_get(&self.heap,o)?.fields[start..start+delete].to_vec();
++        let result=self.vm_array_from_values(removed)?;
++        let h=heap_get_mut(&mut self.heap,o)?;
++        h.fields.try_reserve(total.saturating_sub(len)).map_err(|_|"RangeError: splice allocation failed")?;
++        h.fields.splice(start..start+delete,args.into_iter().skip(2));
++        self.heap.set_array_logical_length(o,total);
++        Ok(result)
++    }
++
+     /// `Array.prototype.slice(start, end)` — returns a shallow copy of a portion.
+     /// Guard recipe: GuardArrayKind → BoundsCheck → CopyElements.
+     pub fn vm_array_slice(&mut self, arr: Value, start: Value, end: Value) -> Result<Value, String> {

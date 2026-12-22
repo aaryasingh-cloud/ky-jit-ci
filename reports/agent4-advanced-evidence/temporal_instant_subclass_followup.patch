@@ -1,0 +1,95 @@
+--- a/src/vm/ops_classes.rs
++++ b/src/vm/ops_classes.rs
+@@ -722,6 +722,16 @@
+                 let f = self.frames.last_mut().ok_or("empty frame stack")?;
+                 f.super_initialized = true;
+                 Ok(false)
++            }
++            Value::BuiltinMethod { method, .. } if method=="Temporal.Instant" => {
++                if self.frames.last().is_some_and(|f|f.super_initialized){
++                    return Err("ReferenceError: super constructor may only be called once".into());
++                }
++                match self.instant_super_construct(module,this_val,argv)?{
++                    crate::vm::ops_async::BuiltinOutcome::Direct(v)=>{self.set_reg(dst,v)?;Ok(false)},
++                    crate::vm::ops_async::BuiltinOutcome::Pushed=>Ok(true),
++                    crate::vm::ops_async::BuiltinOutcome::Raise(v)=>{self.unwind(module,v)?;Ok(true)},
++                }
+             }
+             Value::BuiltinMethod { method, .. } if is_constructible_builtin(&method) => {
+                 // Any other constructible builtin (typed arrays, Map, …):
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4954,6 +4954,9 @@
+ pub(crate) struct DurationReadState{action:DurationAction,source:Value,field:usize,provided:bool,fields:[i128;10]}
+ #[derive(Debug,Clone)]
+ pub(crate) enum ReflectContinuation {
++    InstantSuper{instance:Value},
++    InstantNewTarget{instance:Value,new_target:Value},
++    InstantNewProto{instance:Value},
+     DurationRead{state:DurationReadState,converted:bool},
+     InstantDifference{state:InstantDifferenceState,converted:bool},
+     InstantConvert(InstantConvertState),
+@@ -5008,6 +5011,8 @@
+             Self::InstantConvert(state)=>{if let Some(v)=&state.remaining{f(v);}f(&state.options);},
+             Self::InstantDifference{state,..}=>f(&state.source),
+             Self::DurationRead{state,..}=>f(&state.source),
++            Self::InstantSuper{instance}|Self::InstantNewProto{instance}=>f(instance),
++            Self::InstantNewTarget{instance,new_target}=>{f(instance);f(new_target);},
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -5040,6 +5045,8 @@
+             Self::InstantConvert(state)=>{if let Some(v)=&mut state.remaining{f(v);}f(&mut state.options);},
+             Self::InstantDifference{state,..}=>f(&mut state.source),
+             Self::DurationRead{state,..}=>f(&mut state.source),
++            Self::InstantSuper{instance}|Self::InstantNewProto{instance}=>f(instance),
++            Self::InstantNewTarget{instance,new_target}=>{f(instance);f(new_target);},
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values_mut(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values_mut(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -5742,6 +5749,19 @@
+         let instant=temporal_rs::Instant::from_epoch_milliseconds(n as i64).map_err(|e|format!("RangeError: {e}"))?;
+         Ok(BuiltinOutcome::Direct(self.temporal_wrap_native(crate::runtime::temporal::NativeTemporal::Instant(instant))?))
+     }
++    pub(crate) fn instant_super_construct(&mut self,module:&BytecodeModule,instance:Value,argv:Vec<Value>)->Result<BuiltinOutcome,String>{
++        self.reflect_callback(module,ReflectContinuation::InstantSuper{instance},
++            Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Temporal.Instant.fromEpochNanoseconds".into()},Value::Undefined,argv)
++    }
++    fn instant_super_done(&mut self,instance:Value,v:Value)->Result<BuiltinOutcome,String>{
++        let (Value::Object(dst),Value::Object(src))=(&instance,&v)else{return Err("InternalError: invalid Instant super result".into());};
++        let native=self.temporal_epoch_slots.remove(&src.0).ok_or("missing Instant slot")?;
++        let (shape,fields)={let h=heap_get(&self.heap,*src)?;(h.shape_id,h.fields.clone())};
++        let h=heap_get_mut(&mut self.heap,*dst)?;h.shape_id=shape;h.fields=fields;
++        self.temporal_epoch_slots.insert(dst.0,native);
++        self.frames.last_mut().ok_or("missing derived frame")?.super_initialized=true;
++        Ok(BuiltinOutcome::Direct(instance))
++    }
+     pub(crate) fn temporal_construct_guest(&mut self,module:&BytecodeModule,name:&str,argv:Vec<Value>)->Result<BuiltinOutcome,String>{
+         if matches!(name,"Instant"|"ZonedDateTime") && argv.first().is_some_and(|v|self.reflect_object(v)){
+             let mut args=Vec::with_capacity(argv.len()+1);
+@@ -5872,6 +5892,10 @@
+         }
+         if self.vm_is_proxy(&target){return self.vm_proxy_construct(module,target,nt,argv);}
+         if let Value::BuiltinMethod{method,..}=&target{
++            if target!=nt && method=="Temporal.Instant"{
++                return self.reflect_callback(module,ReflectContinuation::InstantNewTarget{instance:Value::Undefined,new_target:nt},
++                    Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"Temporal.Instant.fromEpochNanoseconds".into()},Value::Undefined,argv);
++            }
+             if target!=nt{return Err("TypeError: builtin newTarget continuation required".into());}
+             if let Some(name)=method.strip_prefix("Temporal."){
+                 return self.temporal_construct_guest(module,name,argv);
+@@ -5949,6 +5973,14 @@
+             ReflectContinuation::InstantConvert(state)=>self.instant_convert_text(module,state,v),
+             ReflectContinuation::InstantDifference{state,converted}=>self.instant_difference_accept(module,state,v,converted),
+             ReflectContinuation::DurationRead{state,converted}=>self.duration_read_accept(module,state,v,converted),
++            ReflectContinuation::InstantSuper{instance}=>self.instant_super_done(instance,v),
++            ReflectContinuation::InstantNewTarget{new_target,..}=>{
++                self.reflect_suboperation(module,ReflectContinuation::InstantNewProto{instance:v},"Reflect.get",vec![new_target,Value::String("prototype".into())])
++            }
++            ReflectContinuation::InstantNewProto{instance}=>{
++                if self.reflect_object(&v)&&matches!(v,Value::Object(_)){self.vm_set_proto(instance.clone(),v)?;}
++                Ok(BuiltinOutcome::Direct(instance))
++            },
+             ReflectContinuation::ToStringTag{fallback}=>{
+                 let tag=if let Value::String(s)=v{s}else{fallback};
+                 Ok(BuiltinOutcome::Direct(Value::String(format!("[object {tag}]"))))

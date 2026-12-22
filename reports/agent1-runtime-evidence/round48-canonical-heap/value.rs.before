@@ -1,0 +1,356 @@
+//! Canonical semantic values and current indexed object arena.
+//! Extracted from the reference interpreter without a representation change.
+//! The generational heap integration is a separate, not-yet-completed migration.
+use crate::ir::types::{Type, ElemKind};
+
+/// JS runtime value. Mirrors the type lattice at the value level.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i32),        // 32-bit signed integer (for bytecode/VM compatibility)
+    Float(f64),      // IEEE 754 double (for bytecode/VM compatibility)
+    Number(f64),     // IEEE 754 double — exact integers up to 2^53-1 (generic path)
+    String(String),
+    /// Ill-formed ECMAScript String, retaining every original code unit.
+    Utf16String(Vec<u16>),
+    Object(ObjectRef),
+    Symbol(u64),
+    /// A closure: a function together with the environment it was created in.
+    /// `env` indexes the interpreter's environment arena; the VM (which has no
+    /// environment model) always uses 0.
+    Closure { func: usize, env: usize },
+    /// Builtin method bound to a receiver (e.g., "foo".toUpperCase)
+    BuiltinMethod { receiver: Box<Value>, method: String },
+    /// TDZ sentinel — the marker for an uninitialized `let`/`const` binding
+    /// (pc_ssa.md §5.3, erratum E; `ir/pcssa/tdz.rs` `TDZ_SENTINEL_DESC`).
+    /// Never a normal JavaScript value: the VM's `CheckTDZ` opcode throws a
+    /// `ReferenceError` on it and the bytecode lowerer guards every lexical
+    /// read with `CheckTDZ`, so it is never observable. The reference
+    /// interpreter never constructs it (it does not implement TDZ); the
+    /// match arms below that mention it are unreachable there.
+    TdzSentinel,
+}
+
+impl Value {
+    pub fn from_utf16_units(units:Vec<u16>)->Self{
+        match String::from_utf16(&units){Ok(s)=>Self::String(s),Err(_)=>Self::Utf16String(units)}
+    }
+    pub(crate) fn string_units(&self)->Option<Vec<u16>>{
+        match self{Self::String(s)=>Some(s.encode_utf16().collect()),Self::Utf16String(u)=>Some(u.clone()),_=>None}
+    }
+    /// Visit directly embedded heap references, including bound receivers.
+    /// Closure environment arenas and suspended frames are backend roots.
+    pub fn visit_object_refs(&self, visit: &mut impl FnMut(ObjectRef)) {
+        match self {
+            Self::Object(o) => visit(*o),
+            Self::BuiltinMethod { receiver, .. } => receiver.visit_object_refs(visit),
+            _ => {}
+        }
+    }
+
+    /// Rewrite embedded references after a successful relocation plan.
+    pub fn remap_object_refs(&mut self, remap: &[usize]) -> bool {
+        match self {
+            Self::Object(o) => match remap.get(o.0) {
+                Some(&next) if next != usize::MAX => { o.0 = next; true }
+                _ => false,
+            },
+            Self::BuiltinMethod { receiver, .. } => receiver.remap_object_refs(remap),
+            _ => true,
+        }
+    }
+
+    /// Returns `Some(ObjectRef)` if this value is an `Object`, `None` otherwise.
+    pub fn as_object(&self) -> Option<ObjectRef> {
+        match self {
+            Value::Object(o) => Some(*o),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ObjectRef(pub usize); // Index into heap
+
+#[derive(Debug, Clone)]
+pub struct HeapObject {
+    pub shape_id: u32,
+    pub flags: u16,
+    pub aux: u32,
+    pub fields: Vec<Value>, // Inline fields, unboxed where possible
+}
+
+/// Sparse storage for accessor pairs, separate from dense element values.
+#[derive(Debug, Clone)]
+pub struct IndexedAccessor {
+    pub get: Value,
+    pub set: Value,
+}
+
+/// A mapped arguments object retains its parameter environment even after
+/// the original activation returns. Keys are canonical argument indices.
+#[derive(Clone, Debug)]
+pub struct MappedArguments {
+    pub env: ObjectRef,
+    pub names: std::collections::HashMap<usize, String>,
+}
+
+pub struct Heap {
+    objects: Vec<HeapObject>,
+    shapes: Vec<Shape>,
+    next_shape_id: u32,
+    array_logical_lengths: std::collections::HashMap<usize, usize>,
+    array_named: std::collections::HashMap<usize, Vec<(String, crate::runtime::object::PropertyDesc)>>,
+    indexed_accessors: std::collections::HashMap<usize, std::collections::BTreeMap<usize, IndexedAccessor>>,
+    arguments_maps: std::collections::HashMap<usize, MappedArguments>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Shape {
+    pub id: u32,
+    pub name: String,
+    pub field_names: Vec<String>,
+    pub field_types: Vec<Type>, // For proof carrying
+    pub flags: u16,
+    pub elem_kind: ElemKind,
+}
+
+impl Heap {
+    pub fn new() -> Self {
+        Self { objects: Vec::new(), shapes: Vec::new(), next_shape_id: 1, array_logical_lengths: Default::default(), array_named: Default::default(), indexed_accessors: Default::default(), arguments_maps: Default::default() }
+    }
+
+    pub fn allocate(&mut self, shape_id: u32, field_count: usize) -> ObjectRef {
+        let obj = HeapObject {
+            shape_id,
+            flags: 0,
+            aux: 0,
+            fields: vec![Value::Undefined; field_count],
+        };
+        let idx = self.objects.len();
+        self.objects.push(obj);
+        ObjectRef(idx)
+    }
+
+    /// Fallible allocation for guest-controlled, potentially large objects.
+    pub fn try_allocate(&mut self, shape_id: u32, field_count: usize) -> Result<ObjectRef, String> {
+        let mut fields = Vec::new();
+        fields.try_reserve_exact(field_count).map_err(|_| "RangeError: object allocation failed".to_owned())?;
+        self.objects.try_reserve(1).map_err(|_| "RangeError: heap allocation failed".to_owned())?;
+        fields.resize(field_count, Value::Undefined);
+        let idx = self.objects.len();
+        self.objects.push(HeapObject { shape_id, flags: 0, aux: 0, fields });
+        Ok(ObjectRef(idx))
+    }
+
+    pub(crate) fn allocate_fields(&mut self,shape_id:u32,fields:Vec<Value>)->ObjectRef{
+        let idx=self.objects.len();
+        self.objects.push(HeapObject{shape_id,flags:0,aux:0,fields});
+        ObjectRef(idx)
+    }
+
+    pub fn get(&self, obj: ObjectRef) -> &HeapObject {
+        &self.objects[obj.0]
+    }
+
+    pub fn get_mut(&mut self, obj: ObjectRef) -> &mut HeapObject {
+        &mut self.objects[obj.0]
+    }
+
+    /// Only arrays whose logical length differs from the dense prefix need
+    /// an override. Sparse descriptors share the ordered property sidecar.
+    pub fn array_length_override(&self,o:ObjectRef)->Option<usize>{
+        if self.get(o).flags&crate::runtime::object::ARRAY_LENGTH_OVERRIDE==0{return None;}
+        self.array_logical_lengths.get(&o.0).copied()
+    }
+    pub fn array_length(&self,o:ObjectRef)->usize{
+        self.array_length_override(o).unwrap_or_else(||self.get(o).fields.len())
+    }
+    pub fn set_array_logical_length(&mut self,o:ObjectRef,len:usize){
+        if len==self.get(o).fields.len(){self.clear_array_logical_length(o);}
+        else{
+            self.array_logical_lengths.insert(o.0,len);
+            self.get_mut(o).flags|=crate::runtime::object::ARRAY_LENGTH_OVERRIDE;
+        }
+    }
+    pub fn clear_array_logical_length(&mut self,o:ObjectRef){
+        self.array_logical_lengths.remove(&o.0);
+        self.get_mut(o).flags&=!crate::runtime::object::ARRAY_LENGTH_OVERRIDE;
+    }
+    // Named array properties retain insertion order and never occupy dense slots.
+    pub fn array_named(&self,o:ObjectRef)->Option<&[(String,crate::runtime::object::PropertyDesc)]>{
+        if self.get(o).flags&crate::runtime::object::ARRAY_NAMED_PROPERTIES==0{return None;}
+        self.array_named.get(&o.0).map(Vec::as_slice)
+    }
+    pub fn array_named_property(&self,o:ObjectRef,key:&str)->Option<&crate::runtime::object::PropertyDesc>{
+        self.array_named(o)?.iter().find(|(k,_)|k==key).map(|(_,d)|d)
+    }
+    pub fn set_array_named_property(&mut self,o:ObjectRef,key:String,d:crate::runtime::object::PropertyDesc){
+        self.get_mut(o).flags|=crate::runtime::object::ARRAY_NAMED_PROPERTIES;
+        let entries=self.array_named.entry(o.0).or_default();
+        if let Some((_,old))=entries.iter_mut().find(|(k,_)|k==&key){*old=d;}
+        else{entries.push((key,d));}
+    }
+    pub fn remove_array_named_property(&mut self,o:ObjectRef,key:&str){
+        if let Some(entries)=self.array_named.get_mut(&o.0){
+            entries.retain(|(k,_)|k!=key);
+            if entries.is_empty(){self.clear_array_named(o);}
+        }
+    }
+    pub fn clear_array_named(&mut self,o:ObjectRef){
+        self.array_named.remove(&o.0);
+        self.get_mut(o).flags&=!crate::runtime::object::ARRAY_NAMED_PROPERTIES;
+    }
+    pub fn indexed_accessor(&self,o:ObjectRef,i:usize)->Option<&IndexedAccessor>{
+        self.indexed_accessors.get(&o.0)?.get(&i)
+    }
+    pub fn indexed_accessors(&self,o:ObjectRef)->Option<&std::collections::BTreeMap<usize,IndexedAccessor>>{
+        self.indexed_accessors.get(&o.0)
+    }
+    pub fn set_indexed_accessor(&mut self,o:ObjectRef,i:usize,pair:IndexedAccessor){
+        self.indexed_accessors.entry(o.0).or_default().insert(i,pair);
+    }
+    pub fn remove_indexed_accessor(&mut self,o:ObjectRef,i:usize){
+        if let Some(m)=self.indexed_accessors.get_mut(&o.0){
+            m.remove(&i);
+            if m.is_empty(){self.indexed_accessors.remove(&o.0);}
+        }
+    }
+    pub fn clear_indexed_accessors(&mut self,o:ObjectRef){
+        self.indexed_accessors.remove(&o.0);
+    }
+
+    pub fn arguments_map(&self, o: ObjectRef) -> Option<&MappedArguments> {
+        self.arguments_maps.get(&o.0)
+    }
+    pub fn set_arguments_map(&mut self, o: ObjectRef, map: MappedArguments) {
+        if !map.names.is_empty() { self.arguments_maps.insert(o.0, map); }
+    }
+    pub fn clear_arguments_map(&mut self, o: ObjectRef) {
+        self.arguments_maps.remove(&o.0);
+    }
+    fn mapped_argument_slot(&self, o: ObjectRef, key: &str) -> Option<(ObjectRef, usize)> {
+        let map = self.arguments_map(o)?;
+        let name = map.names.get(&crate::runtime::property_key::canonical_index(key)?)?;
+        let env = self.objects.get(map.env.0)?;
+        let slot = self.get_shape(env.shape_id)?.field_names.iter().position(|n| n == name)?;
+        Some((map.env, slot))
+    }
+    pub fn mapped_argument_value(&self, o: ObjectRef, key: &str) -> Option<Value> {
+        let (env, slot) = self.mapped_argument_slot(o, key)?;
+        self.objects.get(env.0)?.fields.get(slot).cloned()
+    }
+    pub fn set_mapped_argument_value(&mut self, o: ObjectRef, key: &str, value: &Value) {
+        if let Some((env, slot)) = self.mapped_argument_slot(o, key) {
+            if let Some(v) = self.objects.get_mut(env.0).and_then(|h| h.fields.get_mut(slot)) {
+                *v = value.clone();
+            }
+        }
+    }
+    pub fn unmap_argument(&mut self, o: ObjectRef, key: &str) {
+        if let Some(map) = self.arguments_maps.get_mut(&o.0) {
+            if let Some(i) = crate::runtime::property_key::canonical_index(key) { map.names.remove(&i); }
+            if map.names.is_empty() { self.arguments_maps.remove(&o.0); }
+        }
+    }
+
+    pub fn create_shape(
+        &mut self,
+        name: String,
+        field_names: Vec<String>,
+        field_types: Vec<Type>,
+        flags: u16,
+        elem_kind: ElemKind,
+    ) -> u32 {
+        // Dedup: identical shapes share an id. Shapes are immutable
+        // descriptors, so sharing is sound, and it keeps the shape table (and
+        // the id space) small when a loop builds the same literal repeatedly.
+        if let Some(existing) = self.shapes.iter().find(|s| {
+            s.name == name
+                && s.field_names == field_names
+                && s.field_types == field_types
+                && s.flags == flags
+                && s.elem_kind == elem_kind
+        }) {
+            return existing.id;
+        }
+        let id = self.next_shape_id;
+        // u32 ids: the id space is 4 billion entries, far past any program's
+        // distinct-shape count, so the increment can never overflow (the old
+        // u16 counter panicked — "attempt to add with overflow" — on programs
+        // that create >65535 distinct shapes, e.g. a loop growing objects).
+        self.next_shape_id = id.checked_add(1).unwrap_or(u32::MAX);
+        self.shapes.push(Shape { id, name, field_names, field_types, flags, elem_kind });
+        id
+    }
+
+    /// Shape transition: derive `shape_id` plus one new field `name`.
+    ///
+    /// This is the hidden-class transition that makes JavaScript objects
+    /// extensible. The derived shape keeps the parent's fields in order and
+    /// appends the new one, so an object that grows `a` then `b` lands on the
+    /// same shape as a literal `{a, b}` — which is what lets the static paths
+    /// (SSA lowering, ICs) still recognise it. Returns the new shape id.
+    /// Transition an existing object to a new shape without changing
+    /// its ObjectRef, property values, prototype, or identity metadata.
+    pub fn transition_shape(
+        &mut self,
+        object: ObjectRef,
+        new_shape: u32,
+        additional_slots: usize,
+    ) {
+        let obj = self.get_mut(object);
+        obj.shape_id = new_shape;
+        let new_len = obj.fields.len() + additional_slots;
+        obj.fields.resize(new_len, Value::Undefined);
+    }
+
+    pub fn extend_shape(&mut self, shape_id: u32, name: &str) -> u32 {
+        let Some(parent) = self.shapes.iter().find(|s| s.id == shape_id).cloned() else {
+            // Unknown parent: start a fresh shape with just this field.
+            return self.create_shape(
+                "Object".to_string(),
+                vec![name.to_string()],
+                vec![],
+                0,
+                ElemKind::PackedObject,
+            );
+        };
+        let mut field_names = parent.field_names.clone();
+        field_names.push(name.to_string());
+        let mut field_types = parent.field_types.clone();
+        field_types.push(Type::JxValue);
+        self.create_shape(parent.name, field_names, field_types, parent.flags, parent.elem_kind)
+    }
+
+    pub fn get_shape(&self, id: u32) -> Option<&Shape> {
+        // Shapes are handed out densely from 1 — `create_shape` (which
+        // `extend_shape` delegates to) pushes in id order — so the id indexes
+        // the vector directly. The linear scan this replaces is O(shapes),
+        // and a loop body that builds an array literal per iteration creates
+        // a shape per iteration, so every element read paid for all of them.
+        if id == 0 {
+            return None;
+        }
+        let idx = (id - 1) as usize;
+        match self.shapes.get(idx) {
+            Some(s) if s.id == id => Some(s),
+            _ => self.shapes.iter().find(|s| s.id == id),
+        }
+    }
+
+    pub(crate) fn try_reserve_objects(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
+        self.objects.try_reserve(additional)
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    pub fn shape_count(&self) -> usize {
+        self.shapes.len()
+    }
+}
+

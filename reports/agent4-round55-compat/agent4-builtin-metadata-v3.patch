@@ -1,0 +1,154 @@
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -287,6 +287,33 @@
+     Some((builtin_fn_name(method)?,builtin_fn_length(method)? as u32))
+ }
+ 
++
++/// Verified native functions whose shape-free `BuiltinMethod` value has
++/// observable, immutable own `length` and `name` descriptors. This metadata
++/// extends the existing virtual function properties; it does not add another
++/// heap, backing store or constructible-object representation.
++///
++/// Gate on an *explicit* known intrinsic family rather than accepting all
++/// methods with a guessed `builtin_fn_length`: some internal markers are not
++/// user-visible functions and some previously tabulated lengths are only
++/// approximations. Unknown functions continue to fail closed.
++pub(crate) fn core_native_function_metadata(method:&str)->Option<(String,u32)>{
++    let known=matches!(method,
++        "Number"|"String"|"Boolean"|"Function"|"Promise"|"RegExp"|"Array"|
++        "Error"|"TypeError"|"RangeError"|"ReferenceError"|"SyntaxError"|
++        "EvalError"|"URIError"|"AggregateError"|"SuppressedError"|
++        "parseInt"|"parseFloat"|"isNaN"|"isFinite"|
++        "RegExp.escape"|"RegExp.test"|"RegExp.exec"|"RegExp.compile"|"RegExp.toString"|
++        "String.fromCodePoint"|"String.fromCharCode")
++        || method.starts_with("Number.")
++        || matches!(method,"Promise.resolve"|"Promise.reject"|"Promise.all"|
++                  "Promise.race"|"Promise.allSettled"|"Promise.any"|
++                  "Promise.withResolvers"|"Promise.then"|"Promise.catch"|
++                  "Promise.finally");
++    if !known {return None;}
++    Some((builtin_fn_name(method)?,builtin_fn_length(method)? as u32))
++}
++
+ // Only virtual Object functions with registered arity participate here.
+ fn object_function_metadata(method:&str)->bool{
+     (method=="Object"||method.starts_with("Object."))&&builtin_fn_length(method).is_some()
+@@ -351,7 +378,8 @@
+     "AggregateError" => 2,
+     // Constructors.
+     "Object" | "Array" | "Function" | "Symbol" | "BigInt" | "String" | "Number" | "Boolean"
+-    | "Map" | "Set" | "Promise" | "ArrayBuffer" | "SharedArrayBuffer" | "RegExp" | "Date" => 1,
++    | "Map" | "Set" | "Promise" | "ArrayBuffer" | "SharedArrayBuffer" | "Date" => 1,
++    "RegExp" => 2,
+     "WeakMap" | "WeakSet" => 0,
+     "Proxy" | "Proxy.revocable" => 2,
+     // Global functions.
+@@ -381,6 +409,8 @@
+     | "Math.sqrt" | "Math.tan" | "Math.tanh" | "Math.trunc" => 1,
+     "Math.atan2" | "Math.hypot" | "Math.imul" | "Math.max" | "Math.min" | "Math.pow" => 2,
+     "Math.random" => 0,
++    "Number.toLocaleString" => 0,
++    "Number.toString" | "Number.toFixed" | "Number.toExponential" | "Number.toPrecision" => 1,
+     "String.valueOf" | "Number.valueOf" | "Boolean.valueOf" | "Symbol.valueOf" | "Symbol.toString" | "String.toString" |
+     "String.trim" | "String.trimStart" | "String.trimEnd"
+     | "String.isWellFormed" | "String.toWellFormed" => 0,
+@@ -691,7 +721,7 @@
+                     if self.temporal_builtin_deleted.contains(&(method.clone(),n.clone())) {
+                         // A deleted own function name/length exposes the
+                         // inherited Function.prototype defaults.
+-                        if method.starts_with("Reflect.")||method.starts_with("Atomics.")||object_function_metadata(method){
++                        if method.starts_with("Reflect.")||method.starts_with("Atomics.")||core_native_function_metadata(method).is_some()||object_function_metadata(method){
+                             if n=="name"{return Ok(Value::String(String::new()));}
+                             if n=="length"{return Ok(Value::Int(0));}
+                         }
+@@ -1241,6 +1271,10 @@
+                 if self.cur_strict(){return Err("TypeError: read-only Date.prototype".into());}
+                 return Ok(false);
+             }
++            if method=="Number"&&matches!(n.as_str(),"MAX_VALUE"|"MIN_VALUE"|"MAX_SAFE_INTEGER"|"MIN_SAFE_INTEGER"|"EPSILON"|"NaN"|"POSITIVE_INFINITY"|"NEGATIVE_INFINITY"){
++                if self.cur_strict(){return Err("TypeError: read-only Number intrinsic".into());}
++                return Ok(false);
++            }
+             if method=="Object" && Self::object_static_key(&n){
+                 let o=self.object_static_properties()?;
+                 return self.set_prop_object(o,&key,val);
+@@ -1249,7 +1283,7 @@
+                 if self.cur_strict(){return Err("TypeError: read-only intrinsic property".into());}
+                 return Ok(false);
+             }
+-            if (((method.starts_with("Reflect.") || method.starts_with("Atomics.")) && builtin_fn_length(method).is_some())||object_function_metadata(method)) &&
++            if (((method.starts_with("Reflect.") || method.starts_with("Atomics.")) && builtin_fn_length(method).is_some())||core_native_function_metadata(method).is_some()||object_function_metadata(method)) &&
+                 matches!(n.as_str(),"name"|"length") &&
+                 !self.temporal_builtin_deleted.contains(&(method.clone(),n)){
+                 if self.cur_strict(){return Err("TypeError: read-only intrinsic property".into());}
+@@ -1762,9 +1796,11 @@
+ 
+         if let Value::BuiltinMethod{method,..}=&obj {
+             if method=="Date"&&matches!(&key,PropKey::Name(n) if n=="prototype"){return Ok(false);}
++            if method=="Number"&&matches!(&key,PropKey::Name(n) if matches!(n.as_str(),"MAX_VALUE"|"MIN_VALUE"|"MAX_SAFE_INTEGER"|"MIN_SAFE_INTEGER"|"EPSILON"|"NaN"|"POSITIVE_INFINITY"|"NEGATIVE_INFINITY")){return Ok(false);}
+             if crate::vm::helpers::is_typed_array_name(method)&&matches!(&key,PropKey::Name(n) if n=="BYTES_PER_ELEMENT"){return Ok(false);}
+             if crate::runtime::temporal::function_metadata(method).is_some() || collection_function_metadata(method).is_some() ||
+                 (method.starts_with("Atomics.") && builtin_fn_length(method).is_some()) ||
++                core_native_function_metadata(method).is_some() ||
+                 (method.starts_with("Reflect.") && builtin_fn_length(method).is_some()) ||object_function_metadata(method) {
+                 if let PropKey::Name(n)=&key {
+                     if matches!(n.as_str(),"name"|"length") {
+@@ -2093,6 +2129,18 @@
+                     heap_get_mut(&mut self.heap,r)?.fields=vec![value,Value::Bool(!tag),Value::Bool(false),Value::Bool(true)];
+                     return Ok(Value::Object(r));
+                 }
++                if method=="Number" && matches!(k.as_str(),
++                    "MAX_VALUE"|"MIN_VALUE"|"MAX_SAFE_INTEGER"|"MIN_SAFE_INTEGER"|
++                    "EPSILON"|"NaN"|"POSITIVE_INFINITY"|"NEGATIVE_INFINITY") {
++                    let value=self.vm_get_prop(obj.clone(),Value::String(k.clone()))?;
++                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
++                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
++                        vec![crate::vm::helpers::dynamic_field_type();4],0,
++                        crate::ir::types::ElemKind::PackedObject);
++                    let d=self.heap.allocate(ds,4);
++                    heap_get_mut(&mut self.heap,d)?.fields=vec![value,Value::Bool(false),Value::Bool(false),Value::Bool(false)];
++                    return Ok(Value::Object(d));
++                }
+                 if method=="Uint8Array"&&matches!(k.as_str(),"fromBase64"|"fromHex"){
+                     let ds=self.heap.create_shape("PropertyDescriptor".into(),vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
+                         vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
+@@ -2148,7 +2196,7 @@
+                         crate::runtime::temporal::function_metadata(method)
+                         .or_else(||collection_function_metadata(method))
+                         .or_else(|| {
+-                            if !method.starts_with("Object.") && !method.starts_with("Reflect.") && !method.starts_with("Atomics.") && method!="Object" && !matches!(method.as_str(),"Proxy"|"Proxy.revocable") {return None;}
++                            if !method.starts_with("Object.") && !method.starts_with("Reflect.") && !method.starts_with("Atomics.") && core_native_function_metadata(method).is_none() && method!="Object" && !matches!(method.as_str(),"Proxy"|"Proxy.revocable") {return None;}
+                             Some((builtin_fn_name(method)?,builtin_fn_length(method)? as u32))
+                         })
+                     {
+@@ -2910,7 +2958,7 @@
+             keys.extend(["apply","construct","defineProperty","deleteProperty","get","getOwnPropertyDescriptor","getPrototypeOf","has","isExtensible","ownKeys","preventExtensions","set","setPrototypeOf"].into_iter().map(|s|Value::String(s.into())));
+             keys.push(Value::Symbol(crate::runtime::symbol::well_known_symbol("toStringTag").unwrap()));
+         }else if let Value::BuiltinMethod{method,..}=&target{
+-            if !method.starts_with("Reflect.") && !method.starts_with("Atomics.") {
++            if !method.starts_with("Reflect.") && !method.starts_with("Atomics.") && core_native_function_metadata(method).is_none(){
+                 return Err("TypeError: Reflect.ownKeys exotic target requires dispatch".into());
+             }
+             keys.extend(["length","name"].into_iter().filter(|k|!self.temporal_builtin_deleted.contains(&(method.clone(),(*k).into()))).map(|k|Value::String(k.into())));
+@@ -2942,8 +2990,8 @@
+             Value::Null | Value::Undefined => {
+                 return Err(format!("TypeError: Object.getOwnPropertyNames of {obj:?}"))
+             }
+-            Value::BuiltinMethod{method,..} if method.starts_with("Atomics.")
+-                && builtin_fn_length(method).is_some()=>{
++            Value::BuiltinMethod{method,..} if (method.starts_with("Atomics.")
++                && builtin_fn_length(method).is_some()) || core_native_function_metadata(method).is_some()=>{
+                 // Built-in functions expose nonenumerable own length and name.
+                 // Deletion is reflected by the canonical native-function tombstones.
+                 names.extend(["length","name"].iter()
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4514,6 +4514,7 @@
+                         crate::vm::ops_objects::collection_function_metadata(method).is_some() ||
+                         (method.starts_with("Atomics.") &&
+                          crate::vm::ops_objects::builtin_fn_length(method).is_some()) ||
++                        crate::vm::ops_objects::core_native_function_metadata(method).is_some() ||
+                         matches!(method.as_str(),"Reflect"|"Proxy"|"Proxy.revocable"|"Array"|"Date") ||
+                         crate::vm::helpers::is_typed_array_name(method) || method=="TypedArray" ||
+                         ((method.starts_with("Object.") || method=="Object" || method.starts_with("Reflect.")) &&

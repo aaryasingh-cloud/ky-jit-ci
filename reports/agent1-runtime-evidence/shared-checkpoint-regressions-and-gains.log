@@ -1,0 +1,68 @@
+test/built-ins/Object/defineProperty/15.2.3.6-4-531-16.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-4-531-16.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-4-540-10.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-4-540-10.js strict mode pass
+test/built-ins/Object/keys/order-after-define-property-with-function.js default fail
+test/built-ins/Reflect/apply/arguments-list-is-not-array-like-but-still-valid.js default fail
+test/built-ins/Reflect/apply/arguments-list-is-not-array-like-but-still-valid.js strict mode fail
+test/built-ins/Object/defineProperty/15.2.3.6-2-39.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-39.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-43.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-43.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-44.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-44.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-45.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-45.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-46.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-46.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-47.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-47.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-48.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-2-48.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-132.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-132.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-133.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-133.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-134.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-134.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-135.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-135.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-160.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-160.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-211.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-211.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-212.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-212.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-213.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-213.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-214.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-214.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-241.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-241.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-242.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-242.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-243.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-243.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-244.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-244.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-26.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-26.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-27.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-27.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-28.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-28.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-29.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-29.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-79.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-79.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-80.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-80.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-81.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-81.js strict mode pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-82.js default pass
+test/built-ins/Object/defineProperty/15.2.3.6-3-82.js strict mode pass
+test/built-ins/Proxy/apply/trap-is-undefined-target-is-proxy.js default pass
+test/built-ins/Proxy/apply/trap-is-undefined-target-is-proxy.js strict mode pass
+test/built-ins/Proxy/ownKeys/call-parameters-object-getownpropertysymbols.js default pass
+test/built-ins/Proxy/ownKeys/call-parameters-object-getownpropertysymbols.js strict mode pass
+binary 0cb284b5d47f8f9e36366cb9d6defd0624383124768a7c9ded191a5dbff7c504 results {'pass': 64, 'fail': 3}

@@ -1,0 +1,28 @@
+function check(condition,label){if(!condition)throw new Error(label);}
+var s="A😀é中🚀Z";
+check(s.length===8,"UTF-16 length");
+check(s.codePointAt(0)===65,"ASCII code point");
+check(s.codePointAt(1)===0x1F600,"supplementary code point");
+check(s.codePointAt(2)===0xDE00,"low surrogate codePointAt");
+check(s.codePointAt(3)===0xE9,"accent");
+check(s.codePointAt(5)===0x1F680,"rocket code point");
+check(s.codePointAt(6)===0xDE80,"rocket low surrogate");
+check(s.codePointAt(-1)===undefined,"negative codePointAt undefined");
+check(s.codePointAt(999)===undefined,"large codePointAt undefined");
+check(s.at(0)==="A","first code unit");
+check(s.at(1)==="\uD83D","high surrogate in at");
+check(s.at(2)==="\uDE00","low surrogate in at");
+check(s.at(-1)==="Z","negative last code unit");
+check(s.at(-3)==="\uD83D","negative supplementary high surrogate");
+check(s.at(-2)==="\uDE80","negative supplementary low surrogate");
+check(s.at(-100)===undefined,"negative at out of bounds");
+check(s.at(100)===undefined,"positive at out of bounds");
+check("".at(0)===undefined,"empty string at");
+check("".codePointAt(0)===undefined,"empty codePointAt");
+check("\uD800".codePointAt(0)===0xD800,"unpaired high code point");
+check("\uDC00".codePointAt(0)===0xDC00,"unpaired low code point");
+check("\uD800".at(-1)==="\uD800","unpaired high at");
+check("\uDC00".at(0)==="\uDC00","unpaired low at");
+check(s.codePointAt(1.9)===0x1F600,"fractional codePointAt truncation");
+check(s.at(-1.9)==="Z","negative fractional at truncation");
+print("AGENT3_UNICODE_INDEXED_READS_OK");

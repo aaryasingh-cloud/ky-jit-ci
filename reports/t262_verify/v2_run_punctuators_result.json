@@ -1,0 +1,24 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/punctuators",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 11,
+ "skipped": 0,
+ "run": 11,
+ "passed": 11,
+ "failed": 0,
+ "overall_pct": 100.0,
+ "overall_incl_skips_pct": 100.0,
+ "positive": {
+  "run": 1,
+  "passed": 1,
+  "pct": 100.0
+ },
+ "negative": {
+  "run": 10,
+  "passed": 10,
+  "pct": 100.0
+ },
+ "time_s": 0.0,
+ "categories": {}
+}

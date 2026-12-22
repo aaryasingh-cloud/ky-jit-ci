@@ -1,0 +1,303 @@
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -39,6 +39,7 @@
+ pub mod ops_exceptions;
+ pub mod ops_iter;
+ pub mod ops_objects;
++pub mod ops_legacy_object;
+ pub mod ops_strings;
+ pub mod osr;
+ pub mod source;
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4379,6 +4379,24 @@
+             "Reflect.apply"|"Reflect.construct"=>{
+                 self.vm_reflect_call(module,method,&argv)
+             }
++            // Bulk port from the older reference interpreter's
++            // `property_ops::{property_define_many,property_descriptor_from}`.
++            // The bridge stays in the canonical VM and rejects unrooted
++            // guest-callback continuations instead of running AST fallback.
++            "Object.defineProperties" => Ok(BuiltinOutcome::Direct(self.vm_legacy_define_many(
++                argv.first().cloned().unwrap_or(Value::Undefined),
++                argv.get(1).cloned().unwrap_or(Value::Undefined),
++            )?)),
++            "Object.hasOwn" => Ok(BuiltinOutcome::Direct(self.vm_legacy_has_own(
++                argv.first().cloned().unwrap_or(Value::Undefined),
++                argv.get(1).cloned().unwrap_or(Value::Undefined),
++            )?)),
++            "Object.getOwnPropertyDescriptors" => Ok(BuiltinOutcome::Direct(self.vm_legacy_own_descriptors(
++                argv.first().cloned().unwrap_or(Value::Undefined),
++            )?)),
++            "Object.fromEntries" => Ok(BuiltinOutcome::Direct(self.vm_legacy_from_entries(
++                argv.first().cloned().unwrap_or(Value::Undefined),
++            )?)),
+             "Object.defineProperty" => {
+                 let (obj, key, desc) = match (argv.first(), argv.get(1), argv.get(2)) {
+                     (Some(o), Some(k), Some(d)) => (o.clone(), k.clone(), d.clone()),
+@@ -4836,20 +4854,37 @@
+                     };
+                     set_proto_link(heap_get_mut(&mut self.heap, *o)?, p);
+                 }
+-                if let Some(pv) = props {
+-                    if matches!(pv, Value::Object(_)) {
+-                        // Define each own enumerable property of the props
+-                        // object as a data property (DefineOwnProperty loop).
+-                        let keys = self.vm_enum_own_keys(pv.clone())?;
+-                        if let Value::Object(ka) = keys {
+-                            let kfields = heap_get(&self.heap, ka)?.fields.clone();
+-                            for k in kfields {
+-                                let desc = self.vm_object_get_own_property_descriptor(pv.clone(), k.clone())?;
+-                                if !matches!(desc, Value::Undefined) {
+-                                    let _ = self.vm_object_define_property(obj.clone(), k, desc);
++                if let Some(pv) = props.filter(|p|!matches!(p,Value::Undefined)) {
++                    // The reference interpreter invokes ObjectDefineProperties
++                    // with actual *descriptor values*, not own descriptors of
++                    // the properties object. Reuse the two-phase bulk port.
++                    // The reference-interpreter descriptor conversion is
++                    // authoritative for callback-free sources. Genuine guest
++                    // descriptor getter callbacks require the current VM's
++                    // resumable guest-call ABI; preserve the pre-existing
++                    // register-VM Object.create behavior *only* for that
++                    // explicit not-yet-migrated case, without ever invoking
++                    // the reference AST interpreter. The two-phase bulk
++                    // validator makes no target mutations before signaling
++                    // this condition. Agent2/3 must replace this bounded
++                    // compatibility path with a real rooted continuation.
++                    match self.vm_legacy_define_many(obj.clone(),pv.clone()){
++                        Ok(_)=>{},
++                        Err(ref e) if e=="descriptor getter requires guest continuation"=>{
++                            if matches!(pv,Value::Object(_)) {
++                                let keys=self.vm_enum_own_keys(pv.clone())?;
++                                if let Value::Object(ka)=keys {
++                                    let kfields=heap_get(&self.heap,ka)?.fields.clone();
++                                    for k in kfields {
++                                        let desc=self.vm_object_get_own_property_descriptor(pv.clone(),k.clone())?;
++                                        if !matches!(desc,Value::Undefined){
++                                            let _=self.vm_object_define_property(obj.clone(),k,desc);
++                                        }
++                                    }
+                                 }
+                             }
+-                        }
++                        },
++                        Err(e)=>return Err(e),
+                     }
+                 }
+                 Ok(BuiltinOutcome::Direct(obj))
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -392,7 +392,8 @@
+     | "Object.getOwnPropertyNames" | "Object.getOwnPropertySymbols" | "Object.freeze" | "Object.seal" | "Object.preventExtensions"
+     | "Object.isExtensible" | "Object.isSealed" | "Object.isFrozen" => 1,
+     "Object.getOwnPropertyDescriptor" | "Object.assign" | "Object.setPrototypeOf"
+-    | "Object.create" | "Object.is" | "Object.defineProperties" => 2,
++    | "Object.create" | "Object.is" | "Object.defineProperties" | "Object.hasOwn" => 2,
++    "Object.fromEntries" | "Object.getOwnPropertyDescriptors" => 1,
+     "Object.defineProperty" => 3,
+     "Reflect.getPrototypeOf"|"Reflect.isExtensible"|"Reflect.ownKeys"|"Reflect.preventExtensions"=>1,
+     "Reflect.get"|"Reflect.getOwnPropertyDescriptor"|"Reflect.has"|"Reflect.deleteProperty"|"Reflect.setPrototypeOf"|"Reflect.construct"=>2,
+@@ -519,14 +520,14 @@
+     /// length; holes and OOB fall through to the prototype chain. Strings:
+     /// integer index reads a code unit, "length" the UTF-16 length.
+     pub(crate) fn object_static_key(name:&str)->bool{
+-        matches!(name,"keys"|"getPrototypeOf"|"defineProperty"|"getOwnPropertyDescriptor"|"create"|"getOwnPropertyNames"|"getOwnPropertySymbols"|"assign"|"setPrototypeOf"|"freeze"|"is"|"entries"|"values"|"seal"|"preventExtensions"|"isExtensible"|"isSealed"|"isFrozen")
++        matches!(name,"keys"|"getPrototypeOf"|"defineProperty"|"defineProperties"|"hasOwn"|"fromEntries"|"getOwnPropertyDescriptors"|"getOwnPropertyDescriptor"|"create"|"getOwnPropertyNames"|"getOwnPropertySymbols"|"assign"|"setPrototypeOf"|"freeze"|"is"|"entries"|"values"|"seal"|"preventExtensions"|"isExtensible"|"isSealed"|"isFrozen")
+     }
+     // Materialize just the Object constructor's implemented static methods.
+     // Native call identity remains unchanged; canonical heap properties hold
+     // their mutable descriptors and are traced by the VM's existing GC.
+     pub(crate) fn object_static_properties(&mut self)->Result<ObjectRef,String>{
+         if let Some(o)=self.object_static_storage{return Ok(o);}
+-        let names=["keys","getPrototypeOf","defineProperty","getOwnPropertyDescriptor","create","getOwnPropertyNames","getOwnPropertySymbols","assign","setPrototypeOf","freeze","is","entries","values","seal","preventExtensions","isExtensible","isSealed","isFrozen"];
++        let names=["keys","getPrototypeOf","defineProperty","defineProperties","hasOwn","fromEntries","getOwnPropertyDescriptors","getOwnPropertyDescriptor","create","getOwnPropertyNames","getOwnPropertySymbols","assign","setPrototypeOf","freeze","is","entries","values","seal","preventExtensions","isExtensible","isSealed","isFrozen"];
+         let Value::Object(o)=self.vm_new_object()? else{unreachable!()};
+         crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap,o)?,None);
+         for n in names{
+--- /dev/null
++++ b/src/vm/ops_legacy_object.rs
+@@ -0,0 +1,184 @@
++//! Agent 4 Round 57: bounded bulk migration from the older reference interpreter.
++//!
++//! Source algorithm: `src/reference/interpreter/property_ops.rs`, especially
++//! `property_descriptor_from`, `property_define_many`, `property_current`.
++//! This is a port of the *algorithms*, not an AST-interpreter fallback: every
++//! actual property access and definition uses the existing canonical JX VM
++//! heap/shape/accessor and descriptor operations. A custom getter, Proxy
++//! trap or user-defined ToPrimitive requires a resumable guest callback;
++//! until that ABI is integrated, those paths fail closed with a non-spec
++//! diagnostic rather than pretending the operation completed.
++
++use crate::reference::interpreter::{Value, ObjectRef};
++use crate::runtime::object::PropertyDesc;
++use crate::vm::helpers::{heap_get, prop_key, prop_key_name};
++use crate::vm::interpreter::Interpreter;
++use crate::vm::ops_classes::PropOutcome;
++
++impl Interpreter {
++    /// `ToPropertyDescriptor` (ECMA-262 §6.2.6.5), restricted to VM-native
++    /// non-observable property reads. Import the reference interpreter's
++    /// field-presence distinction; an absent field is NOT `undefined`.
++    pub(crate) fn vm_legacy_descriptor_from(&mut self, value:&Value)->Result<PropertyDesc,String>{
++        if !self.reflect_object(value) {
++            return Err("TypeError: property descriptor must be an object".into());
++        }
++        let mut d=PropertyDesc::default();
++        for key in ["enumerable","configurable","value","writable","get","set"] {
++            let k=Value::String(key.into());
++            let present=match self.vm_has_prop_until_proxy(value.clone(),&k)? {
++                Ok(found)=>found,
++                Err(_)=>return Err("descriptor property presence requires guest proxy callback".into()),
++            };
++            if !present{continue;}
++            let raw=match self.vm_get_until_proxy(value.clone(),&k,value.clone())? {
++                Ok(PropOutcome::Value(v))=>v,
++                Ok(PropOutcome::Getter(..))|Err(_)=>return Err("descriptor getter requires guest continuation".into()),
++            };
++            match key {
++                "enumerable"=>d.enumerable=Some(crate::vm::helpers::to_boolean_heap(&self.heap,&raw)),
++                "configurable"=>d.configurable=Some(crate::vm::helpers::to_boolean_heap(&self.heap,&raw)),
++                "writable"=>d.writable=Some(crate::vm::helpers::to_boolean_heap(&self.heap,&raw)),
++                "value"=>d.value=Some(raw),
++                "get" | "set"=>{
++                    if !matches!(raw,Value::Undefined)&&!self.reflect_callable(&raw){
++                        return Err(format!("TypeError: descriptor {key} is not callable"));
++                    }
++                    if key=="get"{d.get=Some(raw);}else{d.set=Some(raw);}
++                }
++                _=>unreachable!(),
++            }
++        }
++        if d.accessor()&&d.data(){return Err("TypeError: invalid property descriptor".into());}
++        Ok(d)
++    }
++
++    /// The reference interpreter's `property_define_many`: enumerate own
++    /// keys, read only enumerable property *values*, validate ALL descriptor
++    /// records, then apply in original key order. Validation failure cannot
++    /// partially mutate the target, unlike an eager per-field loop.
++    pub(crate) fn vm_legacy_define_many(&mut self,target:Value,properties:Value)->Result<Value,String>{
++        let Value::Object(target_ref)=target.clone() else {
++            if !self.reflect_object(&target){return Err("TypeError: Object.defineProperties target must be an object".into());}
++            return Err("Object.defineProperties native callable target descriptor continuation required".into());
++        };
++        if matches!(properties,Value::Null|Value::Undefined){
++            return Err("TypeError: cannot convert null or undefined to object".into());
++        }
++        // ToObject on Boolean/Number/Symbol wrappers has no enumerable own
++        // properties. String exotic code units ARE enumerable and their
++        // values are not descriptor objects (must throw TypeError).
++        if !self.reflect_object(&properties) {
++            match &properties {
++                Value::String(s) if !s.is_empty()=>return Err("TypeError: property descriptor must be an object".into()),
++                Value::Utf16String(u) if !u.is_empty()=>return Err("TypeError: property descriptor must be an object".into()),
++                _=>return Ok(target),
++            }
++        }
++        if self.vm_is_proxy(&properties){
++            return Err("Object.defineProperties source Proxy.ownKeys requires guest continuation".into());
++        }
++        let key_array=self.vm_reflect_own_keys(properties.clone())?;
++        let Value::Object(ka)=key_array else{return Err("invalid enumerable key array".into());};
++        let keys=heap_get(&self.heap,ka)?.fields.clone();
++        if keys.len()>16_384 {return Err("RangeError: property definition key budget exceeded".into());}
++        let mut normalized:Vec<(String,PropertyDesc)>=Vec::new();
++        for key in keys {
++            if !self.vm_prop_is_enumerable(properties.clone(),key.clone())?{continue;}
++            let raw=match self.vm_get_until_proxy(properties.clone(),&key,properties.clone())?{
++                Ok(PropOutcome::Value(v))=>v,
++                Ok(PropOutcome::Getter(..))|Err(_)=>return Err("Object.defineProperties enumerable getter requires guest continuation".into()),
++            };
++            let desc=self.vm_legacy_descriptor_from(&raw)?;
++            let name=prop_key_name(&prop_key(&key)?);
++            normalized.push((name,desc));
++        }
++        for (name,desc) in normalized {
++            match self.vm_apply_normalized_descriptor(target_ref,&name,&desc)? {
++                Some(true)=>{},
++                Some(false)=>return Err("TypeError: cannot define property".into()),
++                None=>return Err("Object.defineProperties exotic DefineOwnProperty continuation required".into()),
++            }
++        }
++        Ok(target)
++    }
++
++    /// `Object.hasOwn(O,P)` with ToObject; primitive non-null values are
++    /// valid, including String exotic own indices. The descriptor lookup is
++    /// canonical and does not invoke a prototype or inherited accessor.
++    pub(crate) fn vm_legacy_has_own(&mut self,source:Value,key:Value)->Result<Value,String>{
++        if matches!(source,Value::Null|Value::Undefined){
++            return Err("TypeError: cannot convert null or undefined to object".into());
++        }
++        if self.vm_is_proxy(&source){
++            return Err("Object.hasOwn Proxy.getOwnPropertyDescriptor requires guest continuation".into());
++        }
++        let key=match prop_key(&key){
++            Ok(k)=>Value::String(prop_key_name(&k)),
++            Err(e)=>return Err(e),
++        };
++        Ok(Value::Bool(self.vm_has_own_prop(source,key)?))
++    }
++
++    /// `Object.getOwnPropertyDescriptors(O)`: own strings + symbols, each
++    /// standard descriptor materialized through the VM's existing algorithm.
++    pub(crate) fn vm_legacy_own_descriptors(&mut self,source:Value)->Result<Value,String>{
++        if matches!(source,Value::Null|Value::Undefined){
++            return Err("TypeError: cannot convert null or undefined to object".into());
++        }
++        if self.vm_is_proxy(&source){
++            return Err("Object.getOwnPropertyDescriptors Proxy.ownKeys requires guest continuation".into());
++        }
++        let keys=if self.reflect_object(&source){
++            let key_array=self.vm_reflect_own_keys(source.clone())?;
++            let Value::Object(k)=key_array else{return Err("invalid own key array".into());};
++            heap_get(&self.heap,k)?.fields.clone()
++        }else{
++            let key_array=self.vm_object_get_own_property_names(source.clone())?;
++            let Value::Object(k)=key_array else{return Err("invalid own key array".into());};
++            heap_get(&self.heap,k)?.fields.clone()
++        };
++        let value=self.vm_new_object()?;
++        let Value::Object(new_ref)=value.clone() else {unreachable!()};
++        for key in keys {
++            let desc=self.vm_object_get_own_property_descriptor(source.clone(),key.clone())?;
++            if matches!(desc,Value::Undefined){continue;}
++            let name=prop_key_name(&prop_key(&key)?);
++            let d=PropertyDesc{value:Some(desc),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default()};
++            match self.vm_apply_normalized_descriptor(new_ref,&name,&d)?{
++                Some(true)=>{},
++                Some(false)=>return Err("TypeError: descriptor result cannot be written".into()),
++                None=>return Err("own descriptors canonical property definition unavailable".into()),
++            }
++        }
++        Ok(value)
++    }
++
++    /// Object.fromEntries, for arrays of pairs. The legacy interpreter uses
++    /// GetIterator + IteratorClose; the current VM's `spread_args` supports
++    /// canonical Array and String iteration but not arbitrary guest iterators.
++    /// Do not pretend custom iterator getters/callbacks succeeded.
++    pub(crate) fn vm_legacy_from_entries(&mut self,entries:Value)->Result<Value,String>{
++        if matches!(entries,Value::Null|Value::Undefined){
++            return Err("TypeError: Object.fromEntries requires an iterable".into());
++        }
++        let list=self.vm_spread_args_value(entries)?;
++        let object=self.vm_new_object()?;
++        let Value::Object(root)=object.clone() else {unreachable!()};
++        if list.len()>16_384{return Err("RangeError: entry iteration budget exceeded".into());}
++        for entry in list {
++            if !self.reflect_object(&entry){return Err("TypeError: iterator entry must be an object".into());}
++            if self.vm_is_proxy(&entry){return Err("Object.fromEntries guest property getter continuation required".into());}
++            let k=self.vm_get_prop(entry.clone(),Value::String("0".into()))?;
++            let v=self.vm_get_prop(entry,Value::String("1".into()))?;
++            let name=prop_key_name(&prop_key(&k)?);
++            let d=PropertyDesc{value:Some(v),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default()};
++            match self.vm_apply_normalized_descriptor(root,&name,&d)?{
++                Some(true)=>{},
++                Some(false)=>return Err("TypeError: Object.fromEntries cannot create property".into()),
++                None=>return Err("Object.fromEntries exotic property continuation required".into()),
++            }
++        }
++        Ok(object)
++    }
++}

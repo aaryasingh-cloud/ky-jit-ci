@@ -1,0 +1,22 @@
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/class/method/constructor.js	fallback	jx: ssa: fallback: class `C` member `` is private/computed/field-initialised, not lowered by the SSA path | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/class/static/generator-prototype.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/class/static/getter-prototype.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/class/static/method-prototype.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/class/static/setter-prototype.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/object/accessor/getter-super.js	fallback	jx: ssa: fallback: object-literal getter entries are parsed but not lowered by the SSA path | interpreter: super.m() called outside a class method
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/object/accessor/getter.js	fallback	jx: ssa: fallback: `Symbol(...)` is not supported by the SSA path | interpreter: TypeError: Cannot convert a Symbol value to a number
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/object/accessor/setter-super.js	fallback	jx: ssa: fallback: object-literal setter entries are parsed but not lowered by the SSA path | interpreter: super.m() called outside a class method
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/to-name-side-effects/class.js	fallback	jx: ssa: fallback: class `C` member `` is private/computed/field-initialised, not lowered by the SSA path | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/to-name-side-effects/numbers-class.js	fallback	jx: ssa: fallback: class `C` member `` is private/computed/field-initialised, not lowered by the SSA path | interpreter: TypeError: value is not a function
+
+/home/kumarr/extraction/dataset/test262/test/language/computed-property-names/to-name-side-effects/object.js	fallback	jx: ssa: fallback: computed property keys | interpreter: TypeError: value is not a function
+

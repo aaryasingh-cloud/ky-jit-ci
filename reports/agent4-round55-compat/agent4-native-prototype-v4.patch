@@ -1,0 +1,52 @@
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4028,32 +4028,29 @@
+                 let en = own && self.vm_prop_is_enumerable(receiver, key)?;
+                 Ok(BuiltinOutcome::Direct(Value::Bool(en)))
+             }
+-            // `Object.prototype.isPrototypeOf(v)` — walk v's proto chain.
++            // `Object.prototype.isPrototypeOf(v)` traverses [[Prototype]]
++            // for ordinary heap objects AND builtin native function objects.
++            // Bare BuiltinMethod values represent callable intrinsics whose
++            // actual immediate prototype is Function.prototype (or the
++            // Error/TypedArray constructor chain), not `null`. Reuse the
++            // canonical GetPrototypeOf semantic helper; never synthesize a
++            // parallel object or dereference a raw allocation address.
+             "ObjectProto.isPrototypeOf" => {
+-                let proto = match &receiver {
+-                    Value::Object(o) => Some(*o),
+-                    _ => None,
+-                };
+-                let mut cur = match argv.first() {
+-                    Some(Value::Object(o)) => crate::vm::helpers::proto_of(
+-                        crate::vm::helpers::heap_get(&self.heap, *o)?,
+-                    ),
+-                    _ => None,
+-                };
++                let mut current = argv.first().cloned().unwrap_or(Value::Undefined);
+                 let mut result = false;
+-                let mut hops = 0usize;
+-                while let (Some(p), Some(target)) = (cur, proto) {
+-                    hops += 1;
+-                    if hops > 256 {
++                for _ in 0..256 {
++                    if !matches!(current, Value::Object(_) | Value::BuiltinMethod{..}) {
+                         break;
+                     }
+-                    if p == target {
+-                        result = true;
++                    let parent=self.vm_object_get_prototype_of(current.clone())?;
++                    if matches!(parent,Value::Null) || parent==current {
+                         break;
+                     }
+-                    cur = crate::vm::helpers::proto_of(
+-                        crate::vm::helpers::heap_get(&self.heap, p)?,
+-                    );
++                    if parent==receiver {
++                        result=true;
++                        break;
++                    }
++                    current=parent;
+                 }
+                 Ok(BuiltinOutcome::Direct(Value::Bool(result)))
+             }

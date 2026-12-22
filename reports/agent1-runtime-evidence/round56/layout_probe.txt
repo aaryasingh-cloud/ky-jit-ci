@@ -1,0 +1,6 @@
+Value 32
+HeapObject 40
+PhysicalObjectSlot 40
+GcHandle 24
+GcHandleSlot 16
+ObjectHeader 24

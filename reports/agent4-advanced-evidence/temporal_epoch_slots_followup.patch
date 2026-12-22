@@ -1,0 +1,91 @@
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -298,6 +298,8 @@
+     pub temporal_builtin_deleted: std::collections::HashSet<(String,String)>,
+     /// Canonical heap-backed own properties for migrated native statics.
+     pub(crate) native_static_objects: std::collections::HashMap<String,ObjectRef>,
++    /// Native epoch-bearing Temporal slots, independent of guest property shape.
++    pub(crate) temporal_epoch_slots: std::collections::HashMap<usize,crate::runtime::temporal::NativeTemporal>,
+     /// Properties deleted from an object that the builtin-method fast path
+     /// (`builtin_method_for`) would otherwise re-serve — e.g.
+     /// `delete Array.prototype[Symbol.iterator]`. Keyed by the object's heap
+@@ -362,6 +364,7 @@
+             property_attrs: std::collections::HashMap::new(),
+             temporal_builtin_deleted: std::collections::HashSet::new(),
+             native_static_objects: std::collections::HashMap::new(),
++            temporal_epoch_slots: std::collections::HashMap::new(),
+             deleted_builtin_props: std::collections::HashSet::new(),
+             suspended_gens: std::collections::HashMap::new(),
+             gen_run: None,
+--- a/src/vm/helpers.rs
++++ b/src/vm/helpers.rs
+@@ -1511,6 +1511,12 @@
+     }
+ 
+     for r in interp.native_static_objects.values_mut(){remap_ref_mut(r,remap);}
++    let slots=std::mem::take(&mut interp.temporal_epoch_slots);
++    for (old,slot) in slots{
++        if let Some(new)=remap.get(old).copied().filter(|i|*i!=usize::MAX){
++            interp.temporal_epoch_slots.insert(new,slot);
++        }
++    }
+     // Per-object metadata keyed by heap index moves with its object; an entry
+     // whose object died describes nothing and is dropped.
+     let attrs = std::mem::take(&mut interp.property_attrs);
+@@ -1601,6 +1607,7 @@
+         }
+     }
+ 
++    interp.temporal_epoch_slots.retain(|i,_|live.get(*i).copied().unwrap_or(false));
+     stats.fields_freed = sweep_dead_fields(&mut interp.heap, &live);
+     stats
+ }
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -1724,6 +1724,9 @@
+         self.heap.get_mut(obj).fields = values;
+         let proto = self.builtin_proto_for(&format!("Temporal.{name}"));
+         crate::vm::helpers::set_proto_link(self.heap.get_mut(obj),Some(proto));
++        if matches!(name,"Instant"|"ZonedDateTime"){
++            self.temporal_epoch_slots.insert(obj.0,native);
++        }
+         Ok(Value::Object(obj))
+     }
+ 
+@@ -1750,6 +1753,15 @@
+             Value::Object(o) => *o,
+             _ => return Err("TypeError: Temporal input must be an object or string".into()),
+         };
++        if let Some(slot)=self.temporal_epoch_slots.get(&object.0){
++            if slot.constructor_name()==name{return Ok(slot.clone());}
++            if allow_bag && name=="Instant"{
++                if let NativeTemporal::ZonedDateTime(z)=slot{return Ok(NativeTemporal::Instant(z.to_instant()));}
++            }
++        }
++        if name=="Instant" || (!allow_bag && name=="ZonedDateTime"){
++            return Err("TypeError: incompatible Temporal receiver".into());
++        }
+         let shape = crate::vm::helpers::shape_name_of(&self.heap,object);
+         if shape.as_deref()==Some("BigInt") {
+             return Err("TypeError: Temporal input must not be a BigInt primitive".into());
+@@ -5495,14 +5507,12 @@
+     fn instant_convert_next(&mut self,module:&BytecodeModule,state:InstantConvertState,v:Value)->Result<BuiltinOutcome,String>{
+         use crate::runtime::temporal::NativeTemporal;
+         if let Value::Object(o)=&v{
+-            match shape_name(self,*o).as_deref(){
+-                Some("Temporal.Instant")=>{let i=self.instant_native_receiver(v)?;return self.instant_convert_done(module,state,i);},
+-                Some("Temporal.ZonedDateTime")=>{
+-                    let NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",v,false)? else{return Err("TypeError: invalid ZonedDateTime".into());};
+-                    return self.instant_convert_done(module,state,z.to_instant());
+-                },
+-                _=>{},
+-            }
++            let instant=match self.temporal_epoch_slots.get(&o.0){
++                Some(NativeTemporal::Instant(i))=>Some(i.clone()),
++                Some(NativeTemporal::ZonedDateTime(z))=>Some(z.to_instant()),
++                _=>None,
++            };
++            if let Some(i)=instant{return self.instant_convert_done(module,state,i);}
+         }
+         if self.reflect_object(&v){
+             return self.reflect_callback(module,ReflectContinuation::InstantConvert(state),

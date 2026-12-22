@@ -1,0 +1,385 @@
+--- a/src/lower/semantic_to_bytecode.rs
++++ b/src/lower/semantic_to_bytecode.rs
+@@ -13709,22 +13709,26 @@
+                         // prototype, this = the current instance.
+                         if let Expr::Var(n) = &**obj {
+                             if n == "super" {
+-                                let k = self.member_key(prop, *computed)?;
+-                                let arr = self.lower_args_array(args)?;
++                                // Capture the reference before argument side effects. GetThisBinding
++                                // precedes the key expression, which can change the home prototype.
++                                let this = self.lower_var_value("this")?;
++                                let key = self.member_key(prop, *computed)?;
++                                let base = self.super_home_reg()?;
++                                let get = self.iteration_intrinsic("«super-get»");
++                                let method = self.alloc_reg();
++                                self.emit(Instr::Call { dst: method, callee: get, args: vec![base, key, this] });
+                                 let dst = self.alloc_reg();
+-                                // A STATIC member's `[[HomeObject]]` is the
+-                                // class itself, so `super.m()` resolves against
+-                                // `GetProto(class)`. `SuperMethodCall` derives
+-                                // the instance rule at runtime, so the static
+-                                // case hands it the home object explicitly
+-                                // (node: `class F extends E { static s() {
+-                                // return super.s(); } }`).
+-                                let home = if self.super_static || self.env_extra.contains("«home-object»") {
+-                                    Some(self.super_home_reg()?)
++                                if has_spread {
++                                    let args = self.lower_args_array(args)?;
++                                    self.emit(Instr::CallThisSpread { dst, callee: method, this, args });
+                                 } else {
+-                                    None
+-                                };
+-                                self.emit(Instr::SuperMethodCall { dst, key: k, args: arr, home });
++                                    let mut argv = Vec::with_capacity(args.len());
++                                    for (i, arg) in args.iter().enumerate() {
++                                        let value = self.lower_expr(arg)?;
++                                        argv.push(self.pin_before(value, &args[i + 1..]));
++                                    }
++                                    self.emit(Instr::CallThis { dst, callee: method, this, args: argv });
++                                }
+                                 return Ok(dst);
+                             }
+                         }
+diff --git a/src/bin/jx.rs b/src/bin/jx.rs
+--- a/src/bin/jx.rs
++++ b/src/bin/jx.rs
+@@ -1536,6 +1536,7 @@
+             // refusal to build the module at all — keeps the diagnostic this
+             // path always had: the route widens what is attempted, never a
+             // verdict.
++            #[cfg(feature="llvm-backend")]
+             if metal_bytecode_route_enabled()
+                 && matches!(tier,CliTier::Hybrid|CliTier::MetalOnly)
+             {
+diff --git a/tests/astra_super_effects_13.rs b/tests/astra_super_effects_13.rs
+new file mode 100644
+index 0000000..7712580
+--- /dev/null
++++ b/tests/astra_super_effects_13.rs
+@@ -0,0 +1,104 @@
++//! Checks that superclass method lookup precedes argument side effects.
++#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
++use jx_ir::{backend::baseline::CompiledUnit, frontend::parse_script_only,
++    lower::semantic_to_bytecode::BytecodeLowerer, runtime::value::Value,
++    vm::{interpreter::Interpreter, verify::verify_module}};
++
++fn check(source: &str, expected: i32) {
++    let module = BytecodeLowerer::lower_program(&parse_script_only(source).unwrap()).unwrap().module;
++    verify_module(&module).unwrap();
++    let read_out = |vm: &Interpreter| {
++        let Value::Object(global) = vm.global_env.clone().unwrap() else { panic!("missing global") };
++        let object = jx_ir::vm::helpers::heap_get(&vm.heap, global).unwrap();
++        let shape = vm.heap.get_shape(object.shape_id).unwrap();
++        let slot = shape.field_names.iter().position(|name| name == "out").unwrap();
++        object.fields[slot].clone()
++    };
++    let mut vm = Interpreter::new();
++    vm.run(&module).unwrap();
++    let vm_result = read_out(&vm);
++    let mut native = Interpreter::new();
++    CompiledUnit::compile(&module).unwrap().run_program(&mut native).unwrap();
++    let native_result = read_out(&native);
++    assert_eq!((vm_result, native_result), (Value::Int(expected), Value::Int(expected)));
++}
++
++#[test]
++fn getter_spread() {
++    check(r#"
++var n=0;
++class A { get m(){ n=n*10+1; return function(x,y){return n*10+this.v+x+y}; } }
++class B extends A { f(){ this.v=1; return super.m(...args()); } }
++function args(){n=n*10+2; n=n*10+3; return [1,2];}
++var out=new B().f();
++"#, 1234);
++}
++
++#[test]
++fn computed_base() {
++    check(r#"
++class A { m(){return 1;} }
++class B extends A { f(){return super[key()](arg());} }
++var n=0;
++function key(){Object.setPrototypeOf(B.prototype,{m(x){return 20+x;}}); n++; return "m";}
++function arg(){return n+2;}
++var out=new B().f();
++"#, 23);
++}
++
++#[test]
++fn static_receiver() {
++    check(r#"
++class A { static m(x){return this.v+x;} }
++class B extends A { static f(){return super.m(change());} }
++B.v=40;
++function change(){ A.m=function(){return 0;}; return 2; }
++var out=B.f();
++"#, 42);
++}
++
++#[test]
++fn getter_abrupt() {
++    check(r#"
++var out=0;
++class A { get m(){throw 7;} }
++class B extends A { f(){return super.m(out=100);} }
++try { new B().f(); } catch(e){out+=e;}
++"#, 7);
++}
++
++#[test]
++fn proxy_receiver() {
++    check(r#"
++var out=0;
++class A {}
++class B extends A { f(){return super.m(out=out*10+2);} }
++var b=new B();
++Object.setPrototypeOf(B.prototype,new Proxy({}, {get(t,k,r){
++    out=r===b ? 1 : 9;
++    return function(x){return x*10+(this===b?3:0);};
++}}));
++out=b.f();
++"#, 123);
++}
++
++#[test]
++fn noncallable() {
++    check(r#"
++var out=0;
++class A { get m(){out=1; return null;} }
++class B extends A { f(){return super.m(out=out*10+2);} }
++try {new B().f();} catch(e){if(!(e instanceof TypeError)) out=-1;}
++"#, 12);
++}
++
++#[test]
++fn nested_inherited() {
++    check(r#"
++var out=0;
++class A { m(x,y){return x*100+y*10+this.z;} }
++class B extends A {}
++class C extends B { f(){this.z=3;return super.m(++out, ++out);} }
++out=new C().f();
++"#, 123);
++}
+--- a/src/backend/baseline/emitter.rs
++++ b/src/backend/baseline/emitter.rs
+@@ -103,6 +103,8 @@
+     pub ret: usize,
+     /// `jx_bl_prop_load` — the guarded own-data load lane (IC first).
+     pub prop_load: usize,
++    /// Dedicated lexical read entry, absent for the generic control build.
++    pub lexical_read: Option<usize>,
+     /// `jx_bl_prop_store` — the guarded own-data store lane (IC first).
+     pub prop_store: usize,
+     /// `jx_bl_alloc` — ordinary-object allocation on the shared heap.
+@@ -1262,15 +1264,29 @@
+             asm.mov_r_imm64(r::RAX, 0);
+             asm.store_mem_r(r::R12, pay_off(*dst) + 8, r::RAX);
+         }
++        Instr::GetEnv { dst, name } | Instr::GetEnvStrict { dst, name } => {
++            if let Some(entry) = helpers.lexical_read {
++                // SysV: ctx, packed PC, name register, destination, strict flag.
++                // The helper owns the cold continuation, including VM parking.
++                asm.mov_r_r(r::RDI, r::RBX);
++                asm.mov_r_imm64(r::RSI, pack_pc(pc.block, pc.offset));
++                asm.mov_r_imm32(r::RDX, *name);
++                asm.mov_r_imm32(r::RCX, *dst);
++                asm.mov_r_imm32(r::R8, matches!(instr, Instr::GetEnvStrict { .. }) as u32);
++                asm.call_abs(entry);
++                asm.test_rr(r::RAX, r::RAX);
++                asm.jcc_label(cc::NE, bail);
++            } else {
++                emit_helper_op(asm, helpers, pc, bail);
++            }
++        }
+         Instr::GetThis { .. }
+         | Instr::GetSelfClosure { .. }
+         | Instr::GetGlobalEnv { .. }
+-        | Instr::GetEnv { .. }
+         | Instr::SetEnv { .. }
+         | Instr::GetCurEnv { .. }
+         | Instr::PushEnv { .. }
+         | Instr::PopEnv
+-        | Instr::GetEnvStrict { .. }
+         | Instr::SetEnvStrict { .. }
+         | Instr::GetEnvRef { .. }
+         | Instr::SetEnvRef { .. }
+--- a/src/backend/baseline/mod.rs
++++ b/src/backend/baseline/mod.rs
+@@ -118,7 +118,16 @@
+ /// Native abrupt-completion dispatches (throw/catch/finally transfers).
+ counters!(C_THROWS, C_FINALLY_RESUMES);
+ 
+-/// Regular handler strict reads (successful, cached subset, fallback).
++counters!(C_DIRECT_STRICT, C_DIRECT_ENV, C_DIRECT_MISS);
++
++/// Successful emitted strict and ordinary reads, then slow continuations.
++/// Unlike lexical_counts, these exclude generic-handler hits.
++pub fn direct_lexical_counts() -> (u64, u64, u64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    (C_DIRECT_STRICT.load(Relaxed), C_DIRECT_ENV.load(Relaxed), C_DIRECT_MISS.load(Relaxed))
++}
++
++/// All strict reads (successful, cached subset, fallback).
+ pub fn lexical_counts() -> (u64, u64, u64) {
+     use std::sync::atomic::Ordering::Relaxed;
+     (C_LEX_READ.load(Relaxed), C_LEX_HIT.load(Relaxed), C_LEX_FALLBACK.load(Relaxed))
+@@ -609,6 +618,9 @@
+             const_clone: jx_bl_const as usize,
+             ret: jx_bl_ret as usize,
+             prop_load: jx_bl_prop_load as usize,
++            lexical_read: (std::env::var_os("JX_BL_LEXICAL").as_deref()
++                != Some(std::ffi::OsStr::new("0")))
++                .then_some(jx_bl_lexical_read as usize),
+             prop_store: jx_bl_prop_store as usize,
+             alloc: jx_bl_alloc as usize,
+             unwind: jx_bl_unwind as usize,
+@@ -2211,6 +2223,51 @@
+             .is_some_and(|f| f.starts_with('«'))
+ }
+ 
++/// Emitted lexical reads share the interpreter memo. The probe cannot run
++/// guest code. Only the cold path may transfer control or park at this PC.
++unsafe extern "C" fn jx_bl_lexical_read(
++    ctx: *mut NativeCtx, packed: u64, name: u32, dst: u32, strict: u32,
++) -> i64 {
++    let ctx = &mut *ctx;
++    let pc = Pc::from_u64(packed);
++    // Ordinary GetEnv also implements compiler intrinsics and new.target.
++    // They must take precedence over even an exact same-named data field.
++    let eligible = strict != 0 || matches!(ctx.reg_ref(name),
++        Some(Value::String(key)) if !key.starts_with('«'));
++    if eligible {
++        let interp = &mut *ctx.interp;
++        if interp.frames.last().is_some_and(|f| std::ptr::eq(f, ctx.frame)) {
++            let fid = (*ctx.frame).func;
++            match interp.strict_slot_read(fid, pc, name) {
++                Ok(Some((value, hit))) => {
++                    if !ctx.set_reg(dst, value) {
++                        return ST_DECLINE;
++                    }
++                    bump(&C_HELPER_CALLS);
++                    if strict != 0 {
++                        bump(&C_DIRECT_STRICT);
++                        bump(&C_LEX_READ);
++                        if hit { bump(&C_LEX_HIT); }
++                    } else {
++                        bump(&C_DIRECT_ENV);
++                    }
++                    return ST_OK;
++                }
++                Err(_) if strict != 0 => {
++                    bump(&C_DIRECT_MISS);
++                    bump(&C_LEX_FALLBACK);
++                    bump(&C_HELPER_CALLS);
++                    return vm_op_inner(ctx, pc);
++                }
++                _ => {}
++            }
++        }
++    }
++    bump(&C_DIRECT_MISS);
++    if strict != 0 { bump(&C_LEX_FALLBACK); }
++    op_inner(ctx, pc, false)
++}
++
+ /// `jx_bl_op(ctx, pc)` — perform one bytecode operation through the runtime.
+ ///
+ /// The operation is read from the bytecode at `pc`, so the emitter never has
+diff --git a/tests/astra_direct_lexical.rs b/tests/astra_direct_lexical.rs
+new file mode 100644
+index 0000000..a743308
+--- /dev/null
++++ b/tests/astra_direct_lexical.rs
+@@ -0,0 +1,90 @@
++//! Run in its own test executable. Tier-1 counters are process-wide.
++#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
++use jx_ir::{
++    backend::baseline::CompiledUnit,
++    frontend::parse_script_only,
++    lower::semantic_to_bytecode::BytecodeLowerer,
++    runtime::value::Value,
++    vm::{bytecode::BytecodeModule, interpreter::Interpreter, verify::verify_module},
++};
++
++fn lower(src: &str) -> BytecodeModule {
++    let m = BytecodeLowerer::lower_program(&parse_script_only(src).unwrap())
++        .unwrap()
++        .module;
++    verify_module(&m).unwrap();
++    m
++}
++
++use jx_ir::{backend::baseline::direct_lexical_counts, vm::opcodes::Instr};
++
++#[test]
++fn emitted_reads_bypass_dispatch_on_both_opcodes() {
++    let enabled = std::env::var("JX_BL_LEXICAL").as_deref() != Ok("0")
++        && std::env::var("JX_VM_ENV_SLOT").as_deref() != Ok("0");
++    for ordinary in [false, true] {
++        let mut m = lower("var g=0; function read(){return g;} var out=0; for(var i=0;i<100;i++){g=i;out+=read();}");
++        if ordinary {
++            // The source lowerer uses strict reads for resolved identifiers.
++            // Exercise the other verified opcode with the same bound names.
++            for f in &mut m.functions {
++                // Only strict reads carry a call marker. Rebuild that
++                // metadata alongside the instruction, then verify again.
++                let blocks = &f.blocks;
++                f.markers.retain(|m| {
++                    m.kind != jx_ir::vm::bytecode::MarkerKind::Call
++                        || !matches!(
++                            blocks[m.pc.block as usize].instrs[m.pc.offset as usize],
++                            Instr::GetEnvStrict { .. }
++                        )
++                });
++                for block in &mut f.blocks {
++                    for op in &mut block.instrs {
++                        if let Instr::GetEnvStrict { dst, name } = *op {
++                            *op = Instr::GetEnv { dst, name };
++                        }
++                    }
++                }
++            }
++            verify_module(&m).unwrap();
++        }
++        let mut vm = Interpreter::new();
++        vm.run(&m).unwrap();
++        assert_eq!(read_out(&vm), Value::Int(4950));
++        let mut native = Interpreter::new();
++        let mut unit = CompiledUnit::compile(&m).unwrap();
++        let before = direct_lexical_counts();
++        unit.run_program(&mut native).unwrap();
++        let after = direct_lexical_counts();
++        let reads = if ordinary {
++            after.1 - before.1
++        } else {
++            after.0 - before.0
++        };
++        eprintln!(
++            "ordinary={ordinary} emitted={reads} slow={}",
++            after.2 - before.2
++        );
++        assert_eq!(read_out(&native), Value::Int(4950));
++        if enabled {
++            assert!(reads >= 99);
++        } else {
++            assert_eq!(reads, 0);
++        }
++    }
++}
++fn read_out(vm: &Interpreter) -> Value {
++    let Value::Object(g) = vm.global_env.clone().unwrap() else {
++        panic!()
++    };
++    let h = jx_ir::vm::helpers::heap_get(&vm.heap, g).unwrap();
++    let slot = vm
++        .heap
++        .get_shape(h.shape_id)
++        .unwrap()
++        .field_names
++        .iter()
++        .position(|n| n == "out")
++        .unwrap();
++    h.fields[slot].clone()
++}

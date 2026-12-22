@@ -1,0 +1,16 @@
+/home/kumarr/extraction/dataset/test262/test/language/block-scope/leave/for-loop-block-let-declaration-only-shadows-outer-parameter-value-2.js	parse	jx: L:C: labeled `break`/`continue` is not supported: labels are dropped by the parser
+
+/home/kumarr/extraction/dataset/test262/test/language/block-scope/leave/nested-block-let-declaration-only-shadows-outer-parameter-value-1.js	parse	jx: L:C: labeled `break`/`continue` is not supported: labels are dropped by the parser
+
+/home/kumarr/extraction/dataset/test262/test/language/block-scope/leave/nested-block-let-declaration-only-shadows-outer-parameter-value-2.js	parse	jx: L:C: labeled `break`/`continue` is not supported: labels are dropped by the parser
+
+/home/kumarr/extraction/dataset/test262/test/language/block-scope/leave/verify-context-in-labelled-block.js	parse	jx: L:C: labeled `break`/`continue` is not supported: labels are dropped by the parser
+
+/home/kumarr/extraction/dataset/test262/test/language/block-scope/leave/x-after-break-to-label.js	parse	jx: L:C: labeled `break`/`continue` is not supported: labels are dropped by the parser
+
+/home/kumarr/extraction/dataset/test262/test/language/block-scope/leave/x-before-continue.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: continue outside loop
+
+/home/kumarr/extraction/dataset/test262/test/language/block-scope/shadowing/hoisting-var-declarations-out-of-blocks.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: x is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/block-scope/syntax/for-in/mixed-values-in-iteration.js	fallback	jx: ssa: fallback: object-literal getter entries are parsed but not lowered by the SSA path | interpreter: ReferenceError: p is not defined
+

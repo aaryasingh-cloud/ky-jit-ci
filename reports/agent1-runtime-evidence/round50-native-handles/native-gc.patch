@@ -1,0 +1,469 @@
+--- a/src/gc/generational.rs
++++ b/src/gc/generational.rs
+@@ -141,6 +141,26 @@
+ /// ID could make the collector walk past a real allocation.
+ pub const INTERNAL_WEAKMAP_SHAPE_ID: u16 = FREE_SHAPE_ID - 1;
+ 
++/// Stable, generation-checked root into a single GcHeap. Numeric handle slots
++/// are not JS object IDs and may never be used with a different heap.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub struct GcHandle {
++    heap_id: u64,
++    slot: usize,
++    generation: u64,
++}
++
++#[derive(Debug, Clone, Copy)]
++struct GcHandleSlot {
++    ptr: *mut ObjectHeader,
++    generation: u64,
++}
++
++// Unique lifetime identity: two heaps may contain identical numeric handle
++// slots/generations but cannot share object identities.
++static NEXT_GC_HANDLE_HEAP_ID: AtomicU64 = AtomicU64::new(1);
++
++
+ /// The smallest block the old-gen free list tracks on its own. A remainder
+ /// smaller than this is handed out with the block it sits in rather than tracked
+ /// separately, which is what keeps the sweep's linear walk exact.
+@@ -724,13 +744,21 @@
+     pub ephemerons: Vec<EphemeronEntry>,
+     // Symbol registry (for GC)
+     pub symbol_registry: SymbolRegistry,
+-    // Explicit root set: handles, globals and stack roots the mutator pins.
++    // Legacy frame/global roots. These may be removed by address.
+     pub roots: Vec<*mut ObjectHeader>,
++    // Persistent GC handles are a distinct, indexed root table. Legacy
++    // remove_root/clear_roots cannot invalidate their positions or values.
++    handle_roots: Vec<GcHandleSlot>,
++    free_handle_slots: Vec<usize>,
++    handle_heap_id: u64,
+     // Module reference for shape info during marking
+     pub module: Option<*const Module>,
+     /// `shape_id → shape`, built once from the module so a trace does not
+     /// linear-scan the shape table per object.
+     pub shape_index: HashMap<u16, &'static Shape>,
++    /// Precise pointer-slot descriptors for native runtime shapes not in an
++    /// IR Module. Registered before allocation and immutable afterwards.
++    native_shape_masks: HashMap<u16, Vec<bool>>,
+ }
+ 
+ #[derive(Debug)]
+@@ -977,6 +1005,9 @@
+         let nursery_from = Self::allocate_space(nursery_size);
+         let nursery_to = Self::allocate_space(nursery_size);
+         let old_gen_base = Self::allocate_space(old_gen_size);
++        let handle_heap_id = NEXT_GC_HANDLE_HEAP_ID.fetch_update(
++            Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)
++        ).expect("GC heap identity space exhausted");
+ 
+         Self {
+             config,
+@@ -1013,8 +1044,12 @@
+             ephemerons: Vec::new(),
+             symbol_registry: SymbolRegistry::new(),
+             roots: Vec::new(),
++            handle_roots: Vec::new(),
++            free_handle_slots: Vec::new(),
++            handle_heap_id,
+             module: None,
+             shape_index: HashMap::new(),
++            native_shape_masks: HashMap::new(),
+         }
+     }
+ 
+@@ -1037,8 +1072,19 @@
+                     seen_ids.insert(id),
+                     "compiled module contains a reserved or duplicate GC shape ID"
+                 );
++                if let Some(mask) = self.native_shape_masks.get(&id) {
++                    assert_eq!(mask.len(), shape.field_types.len(),
++                        "compiled/native GC shape field count mismatch");
++                    assert!(shape.field_types.iter().enumerate().all(|(i, ty)|
++                        mask[i] == is_reference(ty)),
++                        "compiled/native GC pointer mask mismatch");
++                }
+             }
+         }
++        // The background marker reads shape_index while tracing. Replace
++        // it only with the marker parked; an otherwise legal hot module
++        // installation must never race a shape lookup.
++        self.park_marker();
+         self.module = Some(module);
+         self.shape_index.clear();
+         if !module.is_null() {
+@@ -1046,6 +1092,37 @@
+                 self.shape_index.insert(shape.id.0, shape);
+             }
+         }
++        self.release_park();
++    }
++
++    /// Inspect the immutable native pointer mask used by the collector.
++    pub fn native_shape_mask(&self, id: u16) -> Option<&[bool]> {
++        self.native_shape_masks.get(&id).map(Vec::as_slice)
++    }
++
++    /// Register pointer slots for a shape created by the canonical runtime
++    /// layout table. No GC collection may observe a partially installed mask.
++    /// A duplicate registration must match exactly; a module-installed shape
++    /// is checked against the same ABI before either can be used.
++    pub fn register_native_shape(&mut self, id: u16, mask: &[bool]) {
++        assert!(id != 0 && id < INTERNAL_WEAKMAP_SHAPE_ID,
++            "native GC shape ID reserved for internal layouts");
++        if let Some(existing) = self.native_shape_masks.get(&id) {
++            assert_eq!(existing.as_slice(), mask, "native GC shape mask changed");
++            return;
++        }
++        if let Some(compiled) = self.shape(id) {
++            assert_eq!(compiled.field_types.len(), mask.len(),
++                "compiled/native GC shape field count mismatch");
++            assert!(compiled.field_types.iter().enumerate().all(|(i, ty)|
++                is_reference(ty) == mask[i]),
++                "compiled/native GC pointer mask mismatch");
++        }
++        // Mutator is the only writer; park the concurrent marker before
++        // inserting into the map it consults during traversal.
++        self.park_marker();
++        self.native_shape_masks.insert(id, mask.to_vec());
++        self.release_park();
+     }
+ 
+     fn allocate_space(size: usize) -> *mut u8 {
+@@ -1251,7 +1328,10 @@
+     /// The payload a shape's instances carry, or `None` when the heap has no
+     /// module or the shape is not in it.
+     fn shape_payload(&self, shape_id: u16) -> Option<usize> {
+-        self.shape(shape_id).map(|s| s.field_types.len() * FIELD_SLOT_SIZE)
++        let count = self.shape(shape_id).map(|s| s.field_types.len())
++            .or_else(|| self.native_shape_masks.get(&shape_id).map(Vec::len))?;
++        Some(count.checked_mul(FIELD_SLOT_SIZE)
++            .expect("native GC shape payload overflow"))
+     }
+ 
+     // ------------------------------------------------------------------ layout
+@@ -1281,6 +1361,9 @@
+                 if let Some(shape) = self.shape(shape_id) {
+                     return shape.field_types.len();
+                 }
++                if let Some(mask) = self.native_shape_masks.get(&shape_id) {
++                    return mask.len();
++                }
+             }
+             (*obj).aux as usize
+         }
+@@ -1304,12 +1387,10 @@
+                     kind: elem_kind_from_flags((*obj).flags),
+                 };
+             }
+-            let count = match self.shape(shape_id) {
+-                Some(shape) => shape.field_types.len(),
+-                // A shape the module does not carry: the header's own count word,
+-                // and every slot is traced conservatively.
+-                None => (*obj).aux as usize,
+-            };
++            let count = self.shape(shape_id).map(|s| s.field_types.len())
++                .or_else(|| self.native_shape_masks.get(&shape_id).map(Vec::len))
++                // Unknown shapes retain the older conservative fallback.
++                .unwrap_or((*obj).aux as usize);
+             SlotLayout::Fields { count }
+         }
+     }
+@@ -1349,6 +1430,14 @@
+         }
+     }
+ 
++    #[inline]
++    fn shape_slot_is_reference(&self, shape_id: u16, index: usize) -> bool {
++        if let Some(shape) = self.shape(shape_id) {
++            return is_reference(&shape.field_types[index]);
++        }
++        self.native_shape_masks.get(&shape_id).map_or(true, |mask| mask[index])
++    }
++
+     // ------------------------------------------------------------- slot access
+ 
+     /// Read slot `index` of `obj`. Fields and elements share the layout, so the
+@@ -1400,6 +1489,88 @@
+         self.roots.clear();
+     }
+ 
++    /// Verify a *current allocation start*, not merely a pointer into a
++    /// semispace. A copied object's old address still lies in the nursery's
++    /// unused from-space and must never be accepted as a new strong root.
++    /// This walk is on the explicit handle-registration slow path only.
++    fn is_active_object_start(&self, object: *mut ObjectHeader) -> bool {
++        let address = object as usize;
++        if address == 0 { return false; }
++        let nursery_start = self.nursery.to as usize;
++        let nursery_top = self.nursery.current as usize;
++        let old_start = self.old_gen.base as usize;
++        let old_top = old_start + self.old_gen.used.load(Ordering::Relaxed);
++        let (mut cursor, limit) = if address >= nursery_start && address < nursery_top {
++            (nursery_start, nursery_top)
++        } else if address >= old_start && address < old_top {
++            (old_start, old_top)
++        } else {
++            return false;
++        };
++        while cursor < limit {
++            let current = cursor as *mut ObjectHeader;
++            if cursor == address {
++                return unsafe { (*current).shape_id != FREE_SHAPE_ID };
++            }
++            let bytes = self.object_size(current).max(GC_HEADER_SIZE);
++            let Some(next) = cursor.checked_add(bytes) else { return false; };
++            if next > limit { return false; }
++            cursor = next;
++        }
++        false
++    }
++
++    /// Retain a native object through future copying and old-gen compaction.
++    /// Pinned handles do not expose raw addresses as persistent identities.
++    /// All operations on a GcHeap are single-mutator operations.
++    pub fn pin_handle(&mut self, object: *mut ObjectHeader) -> GcHandle {
++        assert!(self.is_active_object_start(object),
++            "GC handle requires a live object start in this heap");
++        if self.phase() == MarkPhase::Marking {
++            // A new mutator root is an incremental-marking insertion barrier.
++            self.barrier_push(object);
++        }
++        let slot = if let Some(slot) = self.free_handle_slots.pop() {
++            self.handle_roots[slot].ptr = object;
++            slot
++        } else {
++            let slot = self.handle_roots.len();
++            self.handle_roots.push(GcHandleSlot { ptr: object, generation: 1 });
++            slot
++        };
++        GcHandle { heap_id: self.handle_heap_id,
++            slot, generation: self.handle_roots[slot].generation }
++    }
++
++    /// Resolve the current address, after any number of GC relocations.
++    /// A released or stale-generation handle returns None.
++    pub fn resolve_handle(&self, handle: GcHandle) -> Option<*mut ObjectHeader> {
++        if handle.heap_id != self.handle_heap_id { return None; }
++        let slot = self.handle_roots.get(handle.slot)?;
++        if slot.generation == handle.generation && !slot.ptr.is_null() {
++            Some(slot.ptr)
++        } else {
++            None
++        }
++    }
++
++    /// Release exactly one stable root. Reused slots have a different
++    /// generation, so a stale handle can never silently reach a new object.
++    pub fn release_handle(&mut self, handle: GcHandle) -> bool {
++        let Some(ptr) = self.resolve_handle(handle) else { return false; };
++        if self.phase() == MarkPhase::Marking {
++            // SATB: dropping the last strong root does not retroactively
++            // invalidate an ongoing major-cycle snapshot.
++            self.barrier_push(ptr);
++        }
++        let slot = &mut self.handle_roots[handle.slot];
++        slot.ptr = std::ptr::null_mut();
++        slot.generation = slot.generation.checked_add(1)
++            .expect("GC handle generation overflow");
++        self.free_handle_slots.push(handle.slot);
++        true
++    }
++
+     /// The root set, as the GC currently sees it.
+     pub fn roots(&self) -> &[*mut ObjectHeader] {
+         &self.roots
+@@ -1407,12 +1578,18 @@
+ 
+     pub fn gather_roots(&self) -> Vec<*mut ObjectHeader> {
+         let mut roots =
+-            Vec::with_capacity(self.roots.len() + self.symbol_registry.symbols.len());
++            Vec::with_capacity(self.roots.len() + self.handle_roots.len()
++                + self.symbol_registry.symbols.len());
+         for &r in &self.roots {
+             if !r.is_null() {
+                 roots.push(r);
+             }
+         }
++        for slot in &self.handle_roots {
++            if !slot.ptr.is_null() {
++                roots.push(slot.ptr);
++            }
++        }
+         // Symbol registry
+         for entry in &self.symbol_registry.symbols {
+             if !entry.obj.is_null() {
+@@ -1522,9 +1699,9 @@
+         }
+         match self.slot_layout(obj) {
+             SlotLayout::Fields { count } => {
+-                let shape = self.shape(unsafe { (*obj).shape_id });
++                let shape_id = unsafe { (*obj).shape_id };
+                 for i in 0..count {
+-                    if !Self::slot_is_reference(shape, i) {
++                    if !self.shape_slot_is_reference(shape_id, i) {
+                         continue;
+                     }
+                     let slot = self.slot_at(obj, i);
+@@ -1560,9 +1737,9 @@
+         let reach = copied.saturating_sub(GC_HEADER_SIZE) / FIELD_SLOT_SIZE;
+         match self.slot_layout(obj) {
+             SlotLayout::Fields { count } => {
+-                let shape = self.shape(unsafe { (*obj).shape_id });
++                let shape_id = unsafe { (*obj).shape_id };
+                 for i in 0..count.min(reach) {
+-                    if !Self::slot_is_reference(shape, i) {
++                    if !self.shape_slot_is_reference(shape_id, i) {
+                         continue;
+                     }
+                     let slot = self.slot_at(obj, i);
+@@ -1713,6 +1890,11 @@
+         for r in self.roots.iter_mut() {
+             *r = self.nursery.forward_of(*r);
+         }
++        for slot in &mut self.handle_roots {
++            if !slot.ptr.is_null() {
++                slot.ptr = self.nursery.forward_of(slot.ptr);
++            }
++        }
+         for e in self.symbol_registry.symbols.iter_mut() {
+             e.obj = self.nursery.forward_of(e.obj);
+         }
+@@ -2126,9 +2308,9 @@
+         let size = heap.object_size(obj);
+         match heap.slot_layout(obj) {
+             SlotLayout::Fields { count } => {
+-                let shape = heap.shape(unsafe { (*obj).shape_id });
++                let shape_id = unsafe { (*obj).shape_id };
+                 for i in 0..count {
+-                    if !Self::slot_is_reference(shape, i) {
++                    if !heap.shape_slot_is_reference(shape_id, i) {
+                         continue;
+                     }
+                     let value = unsafe { *heap.slot_at(obj, i) };
+@@ -2324,6 +2506,11 @@
+         for r in self.roots.iter_mut() {
+             *r = Self::remap_ptr(*r, forwarding, base, end);
+         }
++        for slot in &mut self.handle_roots {
++            if !slot.ptr.is_null() {
++                slot.ptr = Self::remap_ptr(slot.ptr, forwarding, base, end);
++            }
++        }
+         for e in self.symbol_registry.symbols.iter_mut() {
+             e.obj = Self::remap_ptr(e.obj, forwarding, base, end);
+         }
+@@ -2368,9 +2555,9 @@
+     ) {
+         match self.slot_layout(obj) {
+             SlotLayout::Fields { count } => {
+-                let shape = self.shape(unsafe { (*obj).shape_id });
++                let shape_id = unsafe { (*obj).shape_id };
+                 for i in 0..count {
+-                    if !Self::slot_is_reference(shape, i) {
++                    if !self.shape_slot_is_reference(shape_id, i) {
+                         continue;
+                     }
+                     let slot = self.slot_at(obj, i);
+@@ -4112,3 +4299,100 @@
+         assert_eq!(live1, live2, "deterministic live bytes");
+     }
+ }
++
++#[cfg(test)]
++mod native_handle_tests {
++    use super::*;
++
++    fn collector() -> GcHeap {
++        GcHeap::new(GcConfig {
++            nursery_size: 1 << 16, old_gen_size: 1 << 20,
++            allocation_threshold: 0, major_threshold: 0,
++            compaction_threshold: 0.0, ..Default::default()
++        })
++    }
++
++    #[test]
++    fn handles_survive_nursery_and_legacy_clear() {
++        let mut gc = collector();
++        let before = gc.allocate(8, 7, 0);
++        let handle = gc.pin_handle(before);
++        gc.clear_roots();
++        gc.collect_nursery();
++        let moved = gc.resolve_handle(handle).unwrap();
++        assert_ne!(before, moved);
++        assert!(gc.is_heap_object(moved));
++        assert_eq!(gc.object_size(moved), GC_HEADER_SIZE + FIELD_SLOT_SIZE);
++        gc.collect_nursery();
++        assert!(gc.is_heap_object(gc.resolve_handle(handle).unwrap()));
++        assert!(gc.release_handle(handle));
++        assert_eq!(gc.resolve_handle(handle), None);
++    }
++
++    #[test]
++    fn handles_remap_during_old_generation_compaction() {
++        let mut gc = collector();
++        let hole = gc.allocate_old(FIELD_SLOT_SIZE, 7, 0);
++        let live = gc.allocate_old(FIELD_SLOT_SIZE, 7, 0);
++        let handle = gc.pin_handle(live);
++        gc.collect_old_gen();
++        assert_eq!(gc.resolve_handle(handle), Some(hole));
++        assert!(gc.release_handle(handle));
++    }
++
++    #[test]
++    fn foreign_and_stale_handles_cannot_alias() {
++        let mut a = collector();
++        let mut b = collector();
++        let first = a.allocate(FIELD_SLOT_SIZE, 7, 0);
++        let second = b.allocate(FIELD_SLOT_SIZE, 7, 0);
++        let h1 = a.pin_handle(first);
++        let h2 = b.pin_handle(second);
++        assert_ne!(h1, h2);
++        assert_eq!(a.resolve_handle(h2), None);
++        assert_eq!(b.resolve_handle(h1), None);
++        assert!(!a.release_handle(h2));
++        assert!(a.release_handle(h1));
++        let again = a.pin_handle(first);
++        assert_ne!(again, h1);
++        assert_eq!(a.resolve_handle(h1), None);
++        assert_eq!(a.resolve_handle(again), Some(first));
++    }
++
++    #[test]
++    fn native_scalar_bit_patterns_survive_old_compaction_without_remap() {
++        let mut gc = collector();
++        gc.register_native_shape(11, &[false]);
++        let hole = gc.allocate_old(FIELD_SLOT_SIZE, 11, 0);
++        let survivor = gc.allocate_old(FIELD_SLOT_SIZE, 11, 0);
++        let raw_bits = survivor as usize as u64;
++        unsafe { (gc.slot_at(survivor, 0) as *mut u64).write(raw_bits); }
++        let handle = gc.pin_handle(survivor);
++        gc.collect_old_gen();
++        let now = gc.resolve_handle(handle).unwrap();
++        assert_eq!(now, hole);
++        assert_eq!(unsafe { *(gc.slot_at(now, 0) as *const u64) }, raw_bits);
++    }
++
++    #[test]
++    #[should_panic(expected = "native GC shape mask changed")]
++    fn native_shape_registration_is_immutable() {
++        let mut gc = collector();
++        gc.register_native_shape(12, &[true, false]);
++        gc.register_native_shape(12, &[true, false]);
++        gc.register_native_shape(12, &[false, true]);
++    }
++
++    #[test]
++    fn stale_from_space_addresses_are_not_valid_handle_roots() {
++        let mut gc = collector();
++        let original = gc.allocate(FIELD_SLOT_SIZE, 7, 0);
++        let pinned = gc.pin_handle(original);
++        gc.collect_nursery();
++        assert_ne!(gc.resolve_handle(pinned), Some(original));
++        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            gc.pin_handle(original);
++        })).is_err());
++        assert_eq!(gc.resolve_handle(pinned).is_some(), true);
++    }
++}

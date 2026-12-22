@@ -1,0 +1,11 @@
+
+running 6 tests
+test vm::native_root_bridge::tests::round56_frame_hidden_and_legacy_roots_are_pinned_without_duplicate_aliases ... ok
+test vm::native_root_bridge::tests::round56_interpreter_native_entry_uses_full_gc_root_census_including_realms ... ok
+test vm::native_root_bridge::tests::round56_partial_pre_entry_failure_rolls_back_issued_root_receipts ... ok
+test vm::native_root_bridge::tests::round56_producer_root_coverage_rejects_substitution_duplicates_and_omission ... ok
+test vm::native_root_bridge::tests::round56_semantic_compaction_rebinds_physical_root_and_traces_out_of_line_values ... ok
+test vm::native_root_bridge::tests::round56_stale_semantic_token_cannot_resurrect_after_generation_reuse ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 2313 filtered out; finished in 0.01s
+

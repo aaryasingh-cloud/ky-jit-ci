@@ -1,0 +1,39 @@
+/home/kumarr/extraction/dataset/test262/test/language/global-code/S10.4.1_A1_T1.js	runtime	jx: ssa: undefined variable `this` | interpreter: uncaught exception: String("Test262Error: #2: variable x has property attribute DontDelete")
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/block-decl-strict.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/decl-lex-deletion.js	fallback	jx: ssa: fallback: unary `delete` | interpreter: ReferenceError: test262let is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/decl-lex-restricted-global.js	negative-no-error	
+/home/kumarr/extraction/dataset/test262/test/language/global-code/decl-lex.js	runtime	jx: ssa: undefined variable `this` | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-func-dups.js	runtime	jx: ssa: undefined variable `f` | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-func-err-non-configurable.js	runtime	jx: ssa: undefined variable `this` | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-func-err-non-extensible.js	runtime	jx: ssa: undefined variable `this` | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-func.js	runtime	jx: ssa: undefined variable `brandNew` | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-lex-deletion.js	runtime	jx: ssa: undefined variable `test262let` | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-lex-lex.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-lex-restricted-global.js	fallback	jx: ssa: fallback: Object.defineProperty without a `value` descriptor is not supported | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-lex-var-declared-via-eval.js	runtime	jx: ssa: undefined variable `test262Var` | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-lex-var.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-lex.js	runtime	jx: ssa: undefined variable `this` | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-var-collision.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-var-err.js	runtime	jx: ssa: undefined variable `this` | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/script-decl-var.js	runtime	jx: ssa: undefined variable `this` | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/switch-case-decl-strict.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/global-code/switch-dflt-decl-strict.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+

@@ -1,0 +1,16 @@
+/home/kumarr/extraction/dataset/test262/test/language/comments/S7.4_A5.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: uu is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/comments/S7.4_A6.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: differs is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/comments/hashbang/eval-indirect.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: SyntaxError: L:C: expected `;`, found `!`
+
+/home/kumarr/extraction/dataset/test262/test/language/comments/hashbang/eval.js	runtime	jx: ssa: eval: L:C: expected `;`, found `!` | interpreter: SyntaxError: L:C: expected `;`, found `!`
+
+/home/kumarr/extraction/dataset/test262/test/language/comments/hashbang/function-constructor.js	fallback	jx: ssa: fallback: property access on a function is not supported | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/comments/hashbang/no-line-separator.js	runtime	jx: ssa: eval: L:C: expected `;`, found `!` | interpreter: SyntaxError: L:C: expected `;`, found `!`
+
+/home/kumarr/extraction/dataset/test262/test/language/comments/multi-line-asi-line-separator.js	parse	jx: L:C: expected `;`, found string literal ""
+
+/home/kumarr/extraction/dataset/test262/test/language/comments/multi-line-asi-paragraph-separator.js	parse	jx: L:C: expected `;`, found string literal ""
+

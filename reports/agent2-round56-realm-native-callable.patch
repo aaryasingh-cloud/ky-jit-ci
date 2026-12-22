@@ -1,0 +1,32 @@
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -252,8 +252,14 @@
+     matches!(n,"apply"|"construct"|"defineProperty"|"deleteProperty"|"get"|"getOwnPropertyDescriptor"|"getPrototypeOf"|"has"|"isExtensible"|"ownKeys"|"preventExtensions"|"set"|"setPrototypeOf")
+ }
+ 
+ pub fn builtin_fn_name(method: &str) -> Option<String> {
++    // Native functions carry home-realm provenance in a reversible tag.
++    // Their ECMAScript callability and standard name/length metadata are
++    // determined by the underlying builtin, never by the provenance tag.
++    // Preserve the tag on the VALUE for actual home-realm dispatch.
++    let method = crate::vm::realms::split_realm_builtin(method)
++        .map(|(_, base)| base).unwrap_or(method);
+ if method=="DateProto.[Symbol.toPrimitive]"{return Some("[Symbol.toPrimitive]".into());}
+ if matches!(method, "PromiseInternal.resolve" | "PromiseInternal.reject") {
+     return Some(String::new());
+ }
+@@ -292,8 +298,14 @@
+     (method=="Object"||method.starts_with("Object."))&&builtin_fn_length(method).is_some()
+ }
+ 
+ pub fn builtin_fn_length(method: &str) -> Option<i32> {
++    // Native functions carry home-realm provenance in a reversible tag.
++    // Their ECMAScript callability and standard name/length metadata are
++    // determined by the underlying builtin, never by the provenance tag.
++    // Preserve the tag on the VALUE for actual home-realm dispatch.
++    let method = crate::vm::realms::split_realm_builtin(method)
++        .map(|(_, base)| base).unwrap_or(method);
+     if matches!(method,"RegExp.test"|"RegExp.exec"){return Some(1);}
+     if method=="RegExp.toString"{return Some(0);}
+     if method=="RegExp.compile"{return Some(2);}
+     if method=="Date"{return Some(7);}

@@ -1,0 +1,97 @@
+{
+  "scope": "Original Round55 JS 500k allocation workload, pinned Cargo dev opt-level=1 binaries, three rotated cold runs on shared VPS; Round56 is Agent2 reconciled production pin, not newer Agent3 revision",
+  "input_sha256": "4ee1983252845bb1033e1fdacb2a147c0355df46b8efb450dde7a9713fd17dd1",
+  "binary_sha256": {
+    "round54": "f7480a12848868f934d9fddae8dcefd92429b562287553904f64d3d4e739dd04",
+    "round55": "682f2dc5b4eeee296385ff1f95754129222e9a18975be1b0253240a6b9374029",
+    "round56_reconciled": "9f8116fefc4b73627f73352b7f86fb00f3c6873c2d5fd423dfbd2214331e78ce"
+  },
+  "samples": [
+    {
+      "group": "round54",
+      "trial": 0,
+      "wall_sec": 3.44,
+      "rss_kb": 41200,
+      "stdout": "250000",
+      "stderr": "JX-TIER-ENTER: vm\nJX-TIER: vm\nWALL_SEC=3.44 RSS_KB=41200"
+    },
+    {
+      "group": "round55",
+      "trial": 0,
+      "wall_sec": 3.67,
+      "rss_kb": 82400,
+      "stdout": "250000",
+      "stderr": "JX-TIER-ENTER: vm\nJX-TIER: vm\nWALL_SEC=3.67 RSS_KB=82400"
+    },
+    {
+      "group": "round56_reconciled",
+      "trial": 0,
+      "wall_sec": 3.78,
+      "rss_kb": 56668,
+      "stdout": "250000",
+      "stderr": "JX-TIER-ENTER: vm\nJX-TIER: vm\nWALL_SEC=3.78 RSS_KB=56668"
+    },
+    {
+      "group": "round55",
+      "trial": 1,
+      "wall_sec": 3.67,
+      "rss_kb": 82852,
+      "stdout": "250000",
+      "stderr": "JX-TIER-ENTER: vm\nJX-TIER: vm\nWALL_SEC=3.67 RSS_KB=82852"
+    },
+    {
+      "group": "round56_reconciled",
+      "trial": 1,
+      "wall_sec": 3.64,
+      "rss_kb": 56524,
+      "stdout": "250000",
+      "stderr": "JX-TIER-ENTER: vm\nJX-TIER: vm\nWALL_SEC=3.64 RSS_KB=56524"
+    },
+    {
+      "group": "round54",
+      "trial": 1,
+      "wall_sec": 3.47,
+      "rss_kb": 41396,
+      "stdout": "250000",
+      "stderr": "JX-TIER-ENTER: vm\nJX-TIER: vm\nWALL_SEC=3.47 RSS_KB=41396"
+    },
+    {
+      "group": "round56_reconciled",
+      "trial": 2,
+      "wall_sec": 3.72,
+      "rss_kb": 56668,
+      "stdout": "250000",
+      "stderr": "JX-TIER-ENTER: vm\nJX-TIER: vm\nWALL_SEC=3.72 RSS_KB=56668"
+    },
+    {
+      "group": "round54",
+      "trial": 2,
+      "wall_sec": 3.34,
+      "rss_kb": 41308,
+      "stdout": "250000",
+      "stderr": "JX-TIER-ENTER: vm\nJX-TIER: vm\nWALL_SEC=3.34 RSS_KB=41308"
+    },
+    {
+      "group": "round55",
+      "trial": 2,
+      "wall_sec": 3.65,
+      "rss_kb": 82720,
+      "stdout": "250000",
+      "stderr": "JX-TIER-ENTER: vm\nJX-TIER: vm\nWALL_SEC=3.65 RSS_KB=82720"
+    }
+  ],
+  "summary": {
+    "round54": {
+      "wall_sec": 3.44,
+      "rss_kb": 41308
+    },
+    "round55": {
+      "wall_sec": 3.67,
+      "rss_kb": 82720
+    },
+    "round56_reconciled": {
+      "wall_sec": 3.72,
+      "rss_kb": 56668
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "counts": {
+    "pass": 12
+  },
+  "transitions": {
+    "pass -> pass": 12
+  },
+  "reasons": {
+    "verified_vm_execution": 12
+  },
+  "scenarios": 12,
+  "binary_sha256": "9f8116fefc4b73627f73352b7f86fb00f3c6873c2d5fd423dfbd2214331e78ce",
+  "complete": true
+}

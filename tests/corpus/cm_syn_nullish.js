@@ -1,0 +1,1 @@
+print(null ?? 5); print(0 ?? 5);

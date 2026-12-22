@@ -1,0 +1,74 @@
+{
+  "scope": "PRIVATE experimental VM-only allocation_threshold=0; major GC policy unchanged; NOT deployed or full-VM certified",
+  "source_sha256": "1f0a0f51d7980d5e768c71ab05ad108432b92f23324098502e2be3e254c8babd",
+  "candidate_sha256": "c086512cb732811860bff4e51b68dad0a6034a4f45114d70e1ab665da76838c7",
+  "control_sha256": "a0bfbf1631df1561e44c7006f3becc015f6729eb0638e4a468f36671005abadd",
+  "samples": [
+    {
+      "trial": 0,
+      "group": "control",
+      "ms": 565.865,
+      "rss_kb": 34088,
+      "details": "ALLOCATION_WORKLOAD_PASS allocations=500000 checksum=250000 compact=4 ms=565.865 current_objects=41253 physical_objects=41253 field_capacity_bytes=1320096 native_used_bytes=2640192 native_allocated_bytes=0 native_collections=2 physical_root_count=41253 record_bytes=40 value_bytes=32"
+    },
+    {
+      "trial": 0,
+      "group": "candidate",
+      "ms": 433.545,
+      "rss_kb": 36204,
+      "details": "ALLOCATION_WORKLOAD_PASS allocations=500000 checksum=250000 compact=4 ms=433.545 current_objects=41253 physical_objects=41253 field_capacity_bytes=1320096 native_used_bytes=2640192 native_allocated_bytes=0 native_collections=0 physical_root_count=41253 record_bytes=40 value_bytes=32"
+    },
+    {
+      "trial": 1,
+      "group": "candidate",
+      "ms": 485.716,
+      "rss_kb": 37232,
+      "details": "ALLOCATION_WORKLOAD_PASS allocations=500000 checksum=250000 compact=4 ms=485.716 current_objects=41253 physical_objects=41253 field_capacity_bytes=1320096 native_used_bytes=2640192 native_allocated_bytes=0 native_collections=0 physical_root_count=41253 record_bytes=40 value_bytes=32"
+    },
+    {
+      "trial": 1,
+      "group": "control",
+      "ms": 602.557,
+      "rss_kb": 35380,
+      "details": "ALLOCATION_WORKLOAD_PASS allocations=500000 checksum=250000 compact=4 ms=602.557 current_objects=41253 physical_objects=41253 field_capacity_bytes=1320096 native_used_bytes=2640192 native_allocated_bytes=0 native_collections=2 physical_root_count=41253 record_bytes=40 value_bytes=32"
+    },
+    {
+      "trial": 2,
+      "group": "control",
+      "ms": 609.449,
+      "rss_kb": 34340,
+      "details": "ALLOCATION_WORKLOAD_PASS allocations=500000 checksum=250000 compact=4 ms=609.449 current_objects=41253 physical_objects=41253 field_capacity_bytes=1320096 native_used_bytes=2640192 native_allocated_bytes=0 native_collections=2 physical_root_count=41253 record_bytes=40 value_bytes=32"
+    },
+    {
+      "trial": 2,
+      "group": "candidate",
+      "ms": 462.142,
+      "rss_kb": 36260,
+      "details": "ALLOCATION_WORKLOAD_PASS allocations=500000 checksum=250000 compact=4 ms=462.142 current_objects=41253 physical_objects=41253 field_capacity_bytes=1320096 native_used_bytes=2640192 native_allocated_bytes=0 native_collections=0 physical_root_count=41253 record_bytes=40 value_bytes=32"
+    },
+    {
+      "trial": 3,
+      "group": "candidate",
+      "ms": 539.058,
+      "rss_kb": 36252,
+      "details": "ALLOCATION_WORKLOAD_PASS allocations=500000 checksum=250000 compact=4 ms=539.058 current_objects=41253 physical_objects=41253 field_capacity_bytes=1320096 native_used_bytes=2640192 native_allocated_bytes=0 native_collections=0 physical_root_count=41253 record_bytes=40 value_bytes=32"
+    },
+    {
+      "trial": 3,
+      "group": "control",
+      "ms": 592.531,
+      "rss_kb": 34344,
+      "details": "ALLOCATION_WORKLOAD_PASS allocations=500000 checksum=250000 compact=4 ms=592.531 current_objects=41253 physical_objects=41253 field_capacity_bytes=1320096 native_used_bytes=2640192 native_allocated_bytes=0 native_collections=2 physical_root_count=41253 record_bytes=40 value_bytes=32"
+    }
+  ],
+  "summary": {
+    "control": {
+      "ms": 597.544,
+      "rss_kb": 34342.0
+    },
+    "candidate": {
+      "ms": 473.929,
+      "rss_kb": 36256.0
+    }
+  }
+}

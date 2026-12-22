@@ -1,0 +1,27 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/identifier-resolution",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 14,
+ "skipped": 0,
+ "run": 14,
+ "passed": 12,
+ "failed": 2,
+ "overall_pct": 85.71,
+ "overall_incl_skips_pct": 85.71,
+ "positive": {
+  "run": 12,
+  "passed": 11,
+  "pct": 91.67
+ },
+ "negative": {
+  "run": 2,
+  "passed": 1,
+  "pct": 50.0
+ },
+ "time_s": 0.0,
+ "categories": {
+  "fallback": 1,
+  "negative-no-error": 1
+ }
+}

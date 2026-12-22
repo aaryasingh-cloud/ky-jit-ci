@@ -1,0 +1,119 @@
+{
+  "binary_sha256": "b47646a92fbb80f92f81cbff5bd0ed011499b57fedfacb2d5b81338afaac0aa1",
+  "passed": 14,
+  "total": 14,
+  "results": [
+    {
+      "file": "error-proto-constructor.js",
+      "sha256": "0e9c162c143e0d57250fbdf81826cf07274f4ed02ea75ede5a8bd8b95bc3d56a",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "error-tostring.js",
+      "sha256": "636c8a70bc8d32447a8863915ab73926cb0c05e881aff9f3e3a774a0267efa48",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "instant-basic-array.js",
+      "sha256": "09ca9a1735b680f2226beb6a8ffbaac088032da4c7b0e181918766e9cbfd8e90",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "instant-constructor-kind.js",
+      "sha256": "dd66396e41e8de4bef1d053ec3544a29d7d6234897f2c4fd3c44185ab9925060",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "instant-epoch.js",
+      "sha256": "9f257017b34acf5c99d4a6f4917422b342ce2b62991801d00292aa52f6a878e5",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "instant-from.js",
+      "sha256": "39e3e4f3aa76ec11dea613e6c8b1fcd637b7a2ff150531828f09533910195db6",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "instant-instanceof.js",
+      "sha256": "aeb57fcb28735f792a4952b29179cf75395dddb0677cc450e5cbcabd66cb4a6c",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "instant-method.js",
+      "sha256": "acbc2a6b2cfbfe3dc49c180c2b26a96c33c1aad2986a2cfbf735d10ef341390b",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "regexp-exec.js",
+      "sha256": "6cdc6c4caa813598e591ce3d92df9c874f728ea02997789f68c9d4a7ac86b3f0",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "regexp-kind.js",
+      "sha256": "a03d6d71edffdf8c9a2f75a9ba8a45e41eaaeca56f492858cd802c9e6296b20f",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "regexp-throws-typeerror.js",
+      "sha256": "d5998b0864249420dd39411dea4957641fe508061437793f38d360189af289ab",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "syntaxerror-proto-constructor.js",
+      "sha256": "c0302d830d7713f2fc4333c5f23926754dcda7c1de9f37252332930fe8cca34a",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "temporal-throws-syntaxerror.js",
+      "sha256": "56ed06c4cb2caec43527757e061578ea2e9267dfc3fd3d5cb277bf89eaddfff5",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    {
+      "file": "typeerror-proto-constructor.js",
+      "sha256": "114ec42d14152d9e52d1c8732976c4c662c50ed8117beadda7f7d6bedcfcc9eb",
+      "pass": true,
+      "code": 0,
+      "stdout": "42",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    }
+  ]
+}

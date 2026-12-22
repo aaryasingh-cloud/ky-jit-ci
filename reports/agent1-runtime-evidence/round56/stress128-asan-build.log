@@ -1,0 +1,75 @@
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+    --> /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/gc/generational.rs:1041:53
+     |
+1041 |         let handle_heap_id = NEXT_GC_HANDLE_HEAP_ID.fetch_update(
+     |                                                     ^^^^^^^^^^^^
+     |
+     = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+     |
+1041 -         let handle_heap_id = NEXT_GC_HANDLE_HEAP_ID.fetch_update(
+1041 +         let handle_heap_id = NEXT_GC_HANDLE_HEAP_ID.try_update(
+     |
+
+warning: variable does not need to be mutable
+   --> /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/layout.rs:257:38
+    |
+257 |         let new_layout = if let Some(mut layout) = from_layout {
+    |                                      ----^^^^^^
+    |                                      |
+    |                                      help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/measurements.rs:95:13
+   |
+95 |         let mut inner = self.inner.lock().unwrap();
+   |             ----^^^^^
+   |             |
+   |             help: remove this `mut`
+
+warning: unused variable: `name`
+   --> /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:125:36
+    |
+125 |     pub fn define_shape(&mut self, name: &str, fields: &[(&str, bool)]) -> LayoutShapeId {
+    |                                    ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `shape_id`
+   --> /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:357:13
+    |
+357 |         let shape_id = LayoutShapeId(0); // Strings also use shape_id 0 (distinguished by flags)
+    |             ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_shape_id`
+
+warning: variable does not need to be mutable
+   --> /root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round56/round56-native-stress-128-seeds.rs:938:9
+    |
+938 |     let mut module=ir::Module{shapes:vec![ir::Shape{
+    |         ----^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: unused variable: `owner_before`
+   --> /root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round56/round56-native-stress-128-seeds.rs:863:13
+    |
+863 |         let owner_before: std::collections::HashSet<_> = gc.roots().iter().map(|&o| o as usize).collect();
+    |             ^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_owner_before`
+
+warning: unused variable: `nulls`
+   --> /root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round56/round56-native-stress-128-seeds.rs:876:13
+    |
+876 |         let nulls = gc.roots().iter().filter(|o| o.is_null()).count();
+    |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_nulls`
+
+warning: returned pointer of `as_ptr` call is never null, so checking it for null will always return false
+  --> /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:22:9
+   |
+22 |         self.0.as_ptr().is_null()
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(useless_ptr_null_checks)]` on by default
+
+warning: 9 warnings emitted
+

@@ -1,0 +1,88 @@
+NATIVE_MOVING_GC_ROOT_AND_CHILD_PASS
+NATIVE_REMEMBERED_SET_PASS
+LATIN1_UTF16_MOVING_GC_BYTES_PRESERVED
+WEAKMAP_SHAPE7_MODULE_COLLISION_PREVENTED
+WEAKMAP_WEAK_EPHEMERON_LIVENESS_PASS
+NATIVE_GC_TWELVE_MINOR_ONE_MAJOR_GRAPH_STRESS_PASS
+STABLE_GENERATIONAL_HANDLES_AND_LEGACY_ROOT_ISOLATION_PASS
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:321:22:
+interpreter Value requires an explicit typed native GC bridge
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:277:22:
+native GC slot/reference representation mismatch
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:274:21:
+invalid or released native GC handle
+TYPED_NATIVE_SLOTS_AND_MOVING_ALLOCATION_BARRIER_PASS
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/gc/generational.rs:1590:9:
+GC handle requires a live object start in this heap
+STALE_SEMISPACE_ADDRESS_REJECTED
+HANDLE_HEAP_IDENTITY_ISOLATION_PASS
+HANDLE_OLD_GEN_COMPACTION_RELOCATION_PASS
+NATIVE_TYPED_96_NODE_MULTI_GENERATION_CHAIN_PASS
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/gc/generational.rs:1112:21:
+compiled/native GC pointer mask mismatch
+PRECISE_NATIVE_SCALAR_REFERENCE_MASK_PASS
+PRECISE_SCALAR_BITS_UNCHANGED_DURING_OLD_COMPACTION_PASS
+CONCURRENT_MARKER_HANDLE_SATB_CHAIN_PASS
+OLD_TO_YOUNG_NATIVE_SLOT_BARRIER_PASS
+NATIVE_READ_RETURNS_STRONGLY_ROOTED_HANDLE_PASS
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:206:18:
+native GC slot/reference representation mismatch
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:206:18:
+native GC slot/reference representation mismatch
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:181:17:
+native array index out of bounds
+NATIVE_ARRAY_SLOT_TYPE_BITS_BOUNDS_PASS
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:203:22:
+missing or released native value handle
+
+thread 'main' (2489482) panicked at /mnt/sharedata/worktrack/agent1-round56-20261129/source/src/runtime/heap.rs:163:14:
+missing or released native owner handle
+NATIVE_CROSS_HEAP_STORE_REJECTED_ATOMICALLY
+OLD_GEN_OVERSIZED_FREE_BLOCK_WALK_PASS
+PROMOTION_OVERSIZED_OLD_BLOCK_WALK_PASS
+OVERSIZED_OLD_ARRAY_LOGICAL_LENGTH_PASS
+DEAD_REMEMBERED_OWNER_CLEARED_BEFORE_MINOR_PASS
+DEAD_REMEMBERED_OWNER_COMPACTION_SAFE_PASS
+PROMOTED_ARRAY_PADDED_OLD_GEN_LENGTH_PASS
+SEED_STAGE seed=0 stage=before_major roots=43 unique_children=43 unique_owners=43
+SEED_STAGE seed=0 stage=after_major roots=43 unique_children=43 unique_owners=43 nulls=0 old_used=1376
+SEED_STAGE seed=1 stage=before_major roots=43 unique_children=43 unique_owners=43
+SEED_STAGE seed=1 stage=after_major roots=43 unique_children=43 unique_owners=43 nulls=0 old_used=4096
+SEED_STAGE seed=2 stage=before_major roots=42 unique_children=42 unique_owners=42
+SEED_STAGE seed=2 stage=after_major roots=42 unique_children=42 unique_owners=42 nulls=0 old_used=1344
+SEED_STAGE seed=3 stage=before_major roots=43 unique_children=43 unique_owners=43
+SEED_STAGE seed=3 stage=after_major roots=43 unique_children=43 unique_owners=43 nulls=0 old_used=4096
+SEED_STAGE seed=4 stage=before_major roots=43 unique_children=43 unique_owners=43
+SEED_STAGE seed=4 stage=after_major roots=43 unique_children=43 unique_owners=43 nulls=0 old_used=1376
+SEED_STAGE seed=5 stage=before_major roots=42 unique_children=42 unique_owners=42
+SEED_STAGE seed=5 stage=after_major roots=42 unique_children=42 unique_owners=42 nulls=0 old_used=4096
+SEED_STAGE seed=6 stage=before_major roots=43 unique_children=43 unique_owners=43
+SEED_STAGE seed=6 stage=after_major roots=43 unique_children=43 unique_owners=43 nulls=0 old_used=1376
+SEED_STAGE seed=7 stage=before_major roots=43 unique_children=43 unique_owners=43
+SEED_STAGE seed=7 stage=after_major roots=43 unique_children=43 unique_owners=43 nulls=0 old_used=4096
+SEED_STAGE seed=8 stage=before_major roots=42 unique_children=42 unique_owners=42
+SEED_STAGE seed=8 stage=after_major roots=42 unique_children=42 unique_owners=42 nulls=0 old_used=1344
+SEED_STAGE seed=9 stage=before_major roots=43 unique_children=43 unique_owners=43
+SEED_STAGE seed=9 stage=after_major roots=43 unique_children=43 unique_owners=43 nulls=0 old_used=4096
+SEED_STAGE seed=10 stage=before_major roots=43 unique_children=43 unique_owners=43
+SEED_STAGE seed=10 stage=after_major roots=43 unique_children=43 unique_owners=43 nulls=0 old_used=1376
+SEED_STAGE seed=11 stage=before_major roots=42 unique_children=42 unique_owners=42
+SEED_STAGE seed=11 stage=after_major roots=42 unique_children=42 unique_owners=42 nulls=0 old_used=4096
+REMEMBERED_SET_SEEDED_MIXED_MAJOR_MINOR_STRESS_PASS
+PROMOTION_BYTE_LENGTH_NEIGHBOR_INTACT_PASS
+UNALIGNED_RAW_GC_PAYLOAD_ROUNDS_UP_PASS
+RAW_GC_PAYLOAD_BOUNDARY_16_SEEDS_PASS
+INCREMENTAL_MAJOR_HANDLE_ROOT_INSERT_REMOVE_PASS
+MODULE_DUPLICATE_RESERVED_SHAPES_REJECTED_ATOMICALLY
+RUNTIME_SHAPE_ARRAY_INVALID_INPUTS_REJECTED
+NATIVE_GC_PAYLOAD_BRIDGE_PASS

@@ -1,0 +1,27 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/block-scope",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 145,
+ "skipped": 0,
+ "run": 145,
+ "passed": 137,
+ "failed": 8,
+ "overall_pct": 94.48,
+ "overall_incl_skips_pct": 94.48,
+ "positive": {
+  "run": 43,
+  "passed": 35,
+  "pct": 81.4
+ },
+ "negative": {
+  "run": 102,
+  "passed": 102,
+  "pct": 100.0
+ },
+ "time_s": 0.2,
+ "categories": {
+  "parse": 5,
+  "fallback": 3
+ }
+}

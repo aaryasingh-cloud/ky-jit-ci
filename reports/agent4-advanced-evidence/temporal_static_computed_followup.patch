@@ -1,0 +1,34 @@
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -1691,7 +1691,9 @@
+             Instr::GetElem { dst, arr, idx } => {
+                 let (dst, arr, idx) = (*dst, *arr, *idx);
+                 let (a, i) = (self.get_reg(arr)?, self.get_reg(idx)?);
+-                if self.vm_is_proxy(&a){
++                let native_static=matches!(&a,Value::BuiltinMethod{method,..} if
++                    crate::vm::ops_classes::is_constructible_builtin(method) && method.starts_with("Temporal."));
++                if native_static || self.vm_is_proxy(&a){
+                     let strict=self.cur_strict();
+                     let outcome=self.vm_proxy_opcode(module,"Reflect.get",vec![a,i],strict)?;
+                     match outcome{
+@@ -1718,7 +1720,8 @@
+                         crate::runtime::property_key::canonical_index(&crate::vm::helpers::prop_key_name(&k)).is_none());
+                 let sparse=matches!(&a,Value::Object(o) if self.heap.array_length_override(*o).is_some());
+                 let arguments = matches!(&a,Value::Object(o) if self.heap.get_shape(self.heap.get(*o).shape_id).is_some_and(|s|s.name=="Arguments"));
+-                if indexed || named_array || sparse || arguments {
++                let class_static=matches!(&a,Value::Object(o) if crate::vm::helpers::is_class(&self.heap,*o));
++                if indexed || named_array || sparse || arguments || class_static {
+                     match self.vm_get_prop_or_accessor(a,i)? {
+                         crate::vm::ops_classes::PropOutcome::Value(v)=>{self.set_reg(dst,v)?;self.step(pc);}
+                         crate::vm::ops_classes::PropOutcome::Getter(f,recv)=>{self.prepare_call(module,f,recv,None,Vec::new())?;}
+@@ -1732,7 +1735,9 @@
+             Instr::SetElem { arr, idx, val } => {
+                 let (arr, idx, val) = (*arr, *idx, *val);
+                 let (a, i, v) = (self.get_reg(arr)?, self.get_reg(idx)?, self.get_reg(val)?);
+-                if self.vm_is_proxy(&a){
++                let native_static=matches!(&a,Value::BuiltinMethod{method,..} if
++                    crate::vm::ops_classes::is_constructible_builtin(method) && method.starts_with("Temporal."));
++                if native_static || self.vm_is_proxy(&a){
+                     let strict=self.cur_strict();
+                     let outcome=self.vm_proxy_opcode(module,"Reflect.set",vec![a,i,v],strict)?;
+                     match outcome{

@@ -1,0 +1,308 @@
+{
+  "old": {
+    "counts": {
+      "pass": 3700,
+      "fail": 299,
+      "unverified": 75
+    },
+    "binary_sha256": "e006bc4990c7df2cf066bd0b615c42b661b5011ebed93d1033a5425a73806f0c",
+    "complete": true
+  },
+  "new": {
+    "counts": {
+      "pass": 3738,
+      "fail": 261,
+      "unverified": 75
+    },
+    "binary_sha256": "fd012531744cda43caa770c35949dcbf036a4c1b526aee3d08511b1bef324177",
+    "complete": true
+  },
+  "transitions": {
+    "pass -> pass": 3696,
+    "fail -> fail": 257,
+    "unverified -> unverified": 75,
+    "pass -> fail": 4,
+    "fail -> pass": 42
+  },
+  "groups": {
+    "Array/length": {
+      "pass -> pass": 48,
+      "fail -> fail": 10,
+      "unverified -> unverified": 2
+    },
+    "Object/defineProperty": {
+      "pass -> pass": 2100,
+      "fail -> fail": 146,
+      "pass -> fail": 4
+    },
+    "Object/freeze": {
+      "pass -> pass": 96,
+      "fail -> pass": 4,
+      "fail -> fail": 4
+    },
+    "Object/getOwnPropertyNames": {
+      "pass -> pass": 86,
+      "fail -> fail": 4
+    },
+    "Object/isExtensible": {
+      "pass -> pass": 74,
+      "fail -> fail": 2
+    },
+    "Object/isFrozen": {
+      "pass -> pass": 118
+    },
+    "Object/isSealed": {
+      "pass -> pass": 66
+    },
+    "Object/keys": {
+      "pass -> pass": 116,
+      "fail -> fail": 2
+    },
+    "Object/preventExtensions": {
+      "pass -> pass": 66,
+      "fail -> pass": 8,
+      "fail -> fail": 4
+    },
+    "Object/seal": {
+      "pass -> pass": 130,
+      "fail -> pass": 30,
+      "fail -> fail": 26
+    },
+    "Object/setPrototypeOf": {
+      "pass -> pass": 22,
+      "fail -> fail": 2
+    },
+    "Proxy": {
+      "unverified -> unverified": 73,
+      "pass -> pass": 476,
+      "fail -> fail": 57
+    },
+    "Reflect/apply": {
+      "pass -> pass": 18
+    },
+    "Reflect/construct": {
+      "pass -> pass": 20
+    },
+    "Reflect/defineProperty": {
+      "pass -> pass": 24
+    },
+    "Reflect/deleteProperty": {
+      "pass -> pass": 22
+    },
+    "Reflect/get": {
+      "pass -> pass": 22
+    },
+    "Reflect/getOwnPropertyDescriptor": {
+      "pass -> pass": 26
+    },
+    "Reflect/getPrototypeOf": {
+      "pass -> pass": 20
+    },
+    "Reflect/has": {
+      "pass -> pass": 20
+    },
+    "Reflect/isExtensible": {
+      "pass -> pass": 16
+    },
+    "Reflect/ownKeys": {
+      "pass -> pass": 26
+    },
+    "Reflect/preventExtensions": {
+      "pass -> pass": 20
+    },
+    "Reflect/set": {
+      "pass -> pass": 36
+    },
+    "Reflect/setPrototypeOf": {
+      "pass -> pass": 28
+    }
+  },
+  "losses": [
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-4-39.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-4-39.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-4-42.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-4-42.js",
+      "strict mode"
+    ]
+  ],
+  "gains": [
+    [
+      "test/built-ins/Object/freeze/15.2.3.9-2-d-6.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/freeze/15.2.3.9-2-d-6.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/freeze/15.2.3.9-2-d-8.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/freeze/15.2.3.9-2-d-8.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/preventExtensions/15.2.3.10-3-10.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/preventExtensions/15.2.3.10-3-10.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/preventExtensions/15.2.3.10-3-18.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/preventExtensions/15.2.3.10-3-18.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/preventExtensions/15.2.3.10-3-20.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/preventExtensions/15.2.3.10-3-20.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/preventExtensions/15.2.3.10-3-8.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/preventExtensions/15.2.3.10-3-8.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/object-seal-o-is-a-date-object.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/object-seal-o-is-a-date-object.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/object-seal-o-is-an-error-object.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/object-seal-o-is-an-error-object.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-aggregateerror.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-aggregateerror.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-date.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-date.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-error.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-error.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-evalerror.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-evalerror.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-map.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-map.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-rangeerror.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-rangeerror.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-referenceerror.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-referenceerror.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-set.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-set.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-syntaxerror.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-syntaxerror.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-typeerror.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-typeerror.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-urierror.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-urierror.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-weakmap.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-weakmap.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-weakset.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/seal/seal-weakset.js",
+      "strict mode"
+    ]
+  ]
+}

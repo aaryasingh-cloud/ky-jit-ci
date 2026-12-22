@@ -1,0 +1,17 @@
+
+running 12 tests
+test vm::helpers::vm_gc_tests::builtin_method_receivers_are_roots ... ok
+test vm::helpers::vm_gc_tests::compaction_rebounds_the_arena_and_remaps_indices ... ok
+test vm::helpers::vm_gc_tests::dead_objects_are_reclaimed_and_live_ones_survive ... ok
+test vm::helpers::vm_gc_tests::hidden_roots_are_treated_as_live ... ok
+test vm::helpers::vm_gc_tests::index_keyed_side_tables_follow_their_objects ... ok
+test vm::helpers::vm_gc_tests::maybe_collect_respects_the_budget ... ok
+test vm::helpers::vm_gc_tests::prototype_links_survive_collection ... ok
+test vm::helpers::vm_gc_tests::proxy_and_array_sidecar_flags_survive_actual_compaction ... ok
+test vm::helpers::vm_gc_tests::real_program_garbage_is_reclaimed ... ok
+test vm::helpers::vm_gc_tests::stale_indices_do_not_panic_and_refuse_compaction ... ok
+test vm::helpers::vm_gc_tests::stress_live_set_survives_repeated_collections ... ok
+test vm::helpers::vm_gc_tests::suspended_generator_frames_are_roots ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 2009 filtered out; finished in 0.03s
+

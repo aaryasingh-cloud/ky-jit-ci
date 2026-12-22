@@ -1,0 +1,280 @@
+{
+  "kind": "isolated_strict_VM_only_candidate",
+  "utc": "2026-11-29T13:06:24.037981+00:00",
+  "binary": "/mnt/sharedata/cargo-target/agent4-round55-compat-20261129/jx-legacy-string-v11",
+  "baseline_sha256": "746c48036313a1c63068a306ab8606c57cd2bbf93f3b802d33ed0079db624f67",
+  "candidate_sha256": "4fb0c2b32bf104385ef7fef9cb8b7fe1d83f7e1b96dea7d121dae76dae5f2c49",
+  "scenarios": 5630,
+  "prior_verified": 3578,
+  "after_verified": 3950,
+  "new_verified_gains": 372,
+  "prior_pass_losses": 0,
+  "families": [
+    {
+      "family": "Object.defineProperties",
+      "scenarios": 1264,
+      "before": 1166,
+      "after": 1166,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "Object.create",
+      "scenarios": 640,
+      "before": 566,
+      "after": 566,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "Object.hasOwn",
+      "scenarios": 124,
+      "before": 118,
+      "after": 118,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "Object.fromEntries",
+      "scenarios": 50,
+      "before": 30,
+      "after": 30,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "Object.getOwnPropertyDescriptors",
+      "scenarios": 36,
+      "before": 30,
+      "after": 30,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "Atomics",
+      "scenarios": 778,
+      "before": 342,
+      "after": 342,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "Number",
+      "scenarios": 680,
+      "before": 536,
+      "after": 536,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "Error",
+      "scenarios": 186,
+      "before": 62,
+      "after": 62,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "Object-getOwnPropertyDescriptor",
+      "scenarios": 620,
+      "before": 498,
+      "after": 512,
+      "gain": 14,
+      "lost": 0
+    },
+    {
+      "family": "String.previous.at",
+      "scenarios": 22,
+      "before": 14,
+      "after": 14,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "String.previous.charat",
+      "scenarios": 60,
+      "before": 30,
+      "after": 30,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "String.previous.charcodeat",
+      "scenarios": 50,
+      "before": 20,
+      "after": 20,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "String.previous.codepointat",
+      "scenarios": 32,
+      "before": 22,
+      "after": 22,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "String.previous.indexof",
+      "scenarios": 94,
+      "before": 32,
+      "after": 32,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "String.previous.lastindexof",
+      "scenarios": 50,
+      "before": 20,
+      "after": 20,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "String.previous.iswellformed",
+      "scenarios": 16,
+      "before": 6,
+      "after": 6,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "String.previous.towellformed",
+      "scenarios": 16,
+      "before": 6,
+      "after": 6,
+      "gain": 0,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.startsWith",
+      "scenarios": 42,
+      "before": 12,
+      "after": 34,
+      "gain": 22,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.endsWith",
+      "scenarios": 54,
+      "before": 12,
+      "after": 46,
+      "gain": 34,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.includes",
+      "scenarios": 54,
+      "before": 12,
+      "after": 46,
+      "gain": 34,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.repeat",
+      "scenarios": 32,
+      "before": 8,
+      "after": 28,
+      "gain": 20,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.concat",
+      "scenarios": 44,
+      "before": 2,
+      "after": 26,
+      "gain": 24,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.toUpperCase",
+      "scenarios": 52,
+      "before": 2,
+      "after": 30,
+      "gain": 28,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.toLowerCase",
+      "scenarios": 60,
+      "before": 6,
+      "after": 38,
+      "gain": 32,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.toLocaleUpperCase",
+      "scenarios": 52,
+      "before": 2,
+      "after": 30,
+      "gain": 28,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.toLocaleLowerCase",
+      "scenarios": 56,
+      "before": 2,
+      "after": 34,
+      "gain": 32,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.normalize",
+      "scenarios": 28,
+      "before": 8,
+      "after": 22,
+      "gain": 14,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.split",
+      "scenarios": 240,
+      "before": 4,
+      "after": 46,
+      "gain": 42,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.replace",
+      "scenarios": 108,
+      "before": 10,
+      "after": 26,
+      "gain": 16,
+      "lost": 0
+    },
+    {
+      "family": "String.migrated.replaceAll",
+      "scenarios": 90,
+      "before": 0,
+      "after": 32,
+      "gain": 32,
+      "lost": 0
+    }
+  ],
+  "frozen": {
+    "pass": 1314
+  },
+  "owner_gates": {
+    "relational364": {
+      "pass": 364
+    },
+    "temporal18": {
+      "pass": 18
+    },
+    "pad52": {
+      "pass": 52
+    },
+    "trim350": {
+      "pass": 350
+    },
+    "reflect20": {
+      "pass": 20
+    },
+    "regexp274": {
+      "pass": 256,
+      "unverified": 18
+    }
+  },
+  "production_merged": false,
+  "full_104193_certified": false
+}

@@ -1,0 +1,2 @@
+/home/kumarr/extraction/dataset/test262/test/language/rest-parameters/with-new-target.js	fallback	jx: ssa: fallback: parameter `...a` is a default/rest/destructuring parameter, not lowered by the SSA path | interpreter: ReferenceError: arguments is not defined
+

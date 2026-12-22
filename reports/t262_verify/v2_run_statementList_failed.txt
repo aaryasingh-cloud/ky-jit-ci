@@ -1,0 +1,48 @@
+/home/kumarr/extraction/dataset/test262/test/language/statementList/block-let-declaration.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: b is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/block-regexp-literal-flags.js	parse	jx: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/block-regexp-literal.js	parse	jx: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/block-with-statment-let-declaration.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: b is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/block-with-statment-regexp-literal-flags.js	parse	jx: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/block-with-statment-regexp-literal.js	parse	jx: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/class-let-declaration.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: b is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/class-regexp-literal-flags.js	parse	jx: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/class-regexp-literal.js	parse	jx: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-block-let-declaration.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: b is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-block-regexp-literal-flags.js	runtime	jx: ssa: eval: L:C: unexpected token `/` | interpreter: SyntaxError: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-block-regexp-literal.js	runtime	jx: ssa: eval: L:C: unexpected token `/` | interpreter: SyntaxError: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-block-with-statment-let-declaration.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: b is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-block-with-statment-regexp-literal-flags.js	runtime	jx: ssa: eval: L:C: unexpected token `/` | interpreter: SyntaxError: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-block-with-statment-regexp-literal.js	runtime	jx: ssa: eval: L:C: unexpected token `/` | interpreter: SyntaxError: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-class-let-declaration.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: b is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-class-regexp-literal-flags.js	runtime	jx: ssa: eval: L:C: unexpected token `/` | interpreter: SyntaxError: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-class-regexp-literal.js	runtime	jx: ssa: eval: L:C: unexpected token `/` | interpreter: SyntaxError: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-fn-let-declaration.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: b is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-fn-regexp-literal-flags.js	runtime	jx: ssa: eval: L:C: unexpected token `/` | interpreter: SyntaxError: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/eval-fn-regexp-literal.js	runtime	jx: ssa: eval: L:C: unexpected token `/` | interpreter: SyntaxError: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/fn-let-declaration.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: b is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/fn-regexp-literal-flags.js	parse	jx: L:C: unexpected token `/`
+
+/home/kumarr/extraction/dataset/test262/test/language/statementList/fn-regexp-literal.js	parse	jx: L:C: unexpected token `/`
+

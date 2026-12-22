@@ -1,0 +1,411 @@
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-a-following-parameter-is-named-arguments-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-a-following-parameter-is-named-arguments-arrow-func-declare-arguments-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-a-preceding-parameter-is-named-arguments-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-a-preceding-parameter-is-named-arguments-arrow-func-declare-arguments-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-body-cntns-arguments-func-decl-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-body-cntns-arguments-func-decl-arrow-func-declare-arguments-assign.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-body-cntns-arguments-lex-bind-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-body-cntns-arguments-lex-bind-arrow-func-declare-arguments-assign.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-body-cntns-arguments-var-bind-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-body-cntns-arguments-var-bind-arrow-func-declare-arguments-assign.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-no-pre-existing-arguments-bindings-are-present-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/arrow-fn-no-pre-existing-arguments-bindings-are-present-arrow-func-declare-arguments-assign.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-decl-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-func-expr-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-meth-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/async-gen-named-func-expr-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/cptn-nrml-empty-var.js	runtime	jx: ssa: eval: L:C: expected `;`, found end of input | interpreter: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/cptn-thrw-prim.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: throw 1 must throw SyntaxError. Actual: Error: u
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-decl-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/func-expr-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-decl-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-named-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-func-expr-nameless-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/gen-meth-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/lex-env-distinct-cls.js	runtime	jx: ssa: undefined variable `xNonStrict` | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/lex-env-distinct-const.js	runtime	jx: ssa: undefined variable `xNonStrict` | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/lex-env-distinct-let.js	runtime	jx: ssa: undefined variable `xNonStrict` | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/lex-env-no-init-cls.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/lex-env-no-init-const.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/lex-env-no-init-let.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-a-following-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-a-following-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-a-preceding-parameter-is-named-arguments-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-a-preceding-parameter-is-named-arguments-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-fn-body-cntns-arguments-func-decl-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-fn-body-cntns-arguments-func-decl-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-fn-body-cntns-arguments-lex-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-fn-body-cntns-arguments-lex-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-fn-body-cntns-arguments-var-bind-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-fn-body-cntns-arguments-var-bind-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-no-pre-existing-arguments-bindings-are-present-declare-arguments-and-assign.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/meth-no-pre-existing-arguments-bindings-are-present-declare-arguments.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/new.target-fn.js	runtime	jx: ssa: `new` is only supported on a class: the callee is not a class constructor | interpreter: ReferenceError: new is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/non-string-object.js	fallback	jx: ssa: fallback: eval with a value that is not a compile-time string is not supported: the runtime (T0) path needs a string the compiler can prove is one | interpreter: uncaught exception: String("T
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/non-string-primitive.js	fallback	jx: ssa: fallback: eval with a value that is not a compile-time string is not supported: the runtime (T0) path needs a string the compiler can prove is one | interpreter: uncaught exception: String("T
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/parse-failure-1.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: eval(\"x = 1; x\\u000A++\") must throw a SyntaxE
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/parse-failure-2.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/parse-failure-3.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: continue must throw SyntaxError. Actual Error: c
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/parse-failure-4.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: break must throw SyntaxError. Actual: Error: bre
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/parse-failure-5.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: return must throw SyntaxError. Actual: Test262Er
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/parse-failure-6.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/strict-caller-function-context.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/strict-caller-global.js	negative-no-error	
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/strictness-override.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/super-call-fn.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/super-call-method.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/switch-case-decl-eval-source-is-strict-nostrict.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/switch-case-decl-eval-source-is-strict-onlystrict.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/switch-case-decl-onlystrict.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/switch-dflt-decl-eval-source-is-strict-nostrict.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/switch-dflt-decl-eval-source-is-strict-onlystrict.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/switch-dflt-decl-onlystrict.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-func-init-local-new-delete.js	runtime	jx: ReferenceError: initial is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-func-init-local-new.js	runtime	jx: ReferenceError: initial is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-func-init-local-update.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-func-non-strict.js	runtime	jx: ReferenceError: fun is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-global-lex-non-strict.js	negative-no-error	
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-lower-lex-non-strict.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-var-init-global-new.js	runtime	jx: ssa: undefined variable `x` | interpreter: ReferenceError: x is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-var-init-local-exstng.js	runtime	jx: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-var-init-local-new-delete.js	runtime	jx: ReferenceError: x is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-var-init-local-new.js	runtime	jx: ReferenceError: x is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-var-non-strict.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-var-strict-caller-2.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-var-strict-caller-3.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-var-strict-caller.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/direct/var-env-var-strict-source.js	runtime	jx: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/cptn-nrml-empty-var.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: SyntaxError: L:C: expected `;`, found end of input
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/lex-env-distinct-cls.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/lex-env-distinct-const.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/lex-env-distinct-let.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/lex-env-no-init-cls.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/lex-env-no-init-const.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/lex-env-no-init-let.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/non-definable-global-function.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/non-definable-global-generator.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/parse-failure-1.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/parse-failure-2.js	negative-no-error	
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/parse-failure-3.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/parse-failure-4.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/parse-failure-5.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1.2: return must throw SyntaxError. Actual: Test262Er
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/parse-failure-6.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/realm.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: ReferenceError: $262 is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/super-prop.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/switch-case-decl-strict.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/switch-dflt-decl-strict.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/var-env-func-non-strict.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: ReferenceError: fun is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/var-env-func-strict.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: ReferenceError: fun is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/var-env-global-lex-non-strict.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: Cannot read properties of undefined (reading 'constructor')
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/var-env-var-init-global-new.js	fallback	jx: ssa: fallback: call target is not a function | interpreter: ReferenceError: x is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/eval-code/indirect/var-env-var-non-strict.js	fallback	jx: ssa: fallback: calling a class method without a receiver is not supported by the SSA lowering: call it as `o.m(...)` or `g.call(o, ...)` | interpreter: ReferenceError: x is not defined
+

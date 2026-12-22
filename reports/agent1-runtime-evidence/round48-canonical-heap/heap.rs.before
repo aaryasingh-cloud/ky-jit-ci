@@ -1,0 +1,391 @@
+// JX-IR Runtime Heap — M2 Allocation/Layout Measurement
+//
+// Extends the generational GC heap with layout-aware allocation and measurement hooks.
+// This module provides the allocation API used by the VM and native code.
+
+use crate::gc::generational::{GcHeap, GcConfig, ObjectHeader, GC_HEADER_SIZE};
+use crate::runtime::layout::{LayoutTable, ObjectLayout, LayoutShapeId, FieldLayout, PropertyKey, OBJECT_HEADER_SIZE};
+use crate::runtime::measurements::MeasurementCollector;
+use crate::ir::types::ElemKind;
+use std::ptr::NonNull;
+
+/// Object reference returned by allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectRef(pub NonNull<ObjectHeader>);
+
+impl ObjectRef {
+    pub fn as_ptr(&self) -> *mut ObjectHeader {
+        self.0.as_ptr()
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.0.as_ptr().is_null()
+    }
+}
+
+/// Array kind for allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayKind {
+    PackedSmi,
+    PackedFloat64,
+    PackedDouble,
+    PackedObject,
+    HoleySmi,
+    HoleyFloat64,
+    HoleyDouble,
+    HoleyObject,
+    Dictionary,
+}
+
+impl From<ArrayKind> for ElemKind {
+    fn from(kind: ArrayKind) -> Self {
+        match kind {
+            ArrayKind::PackedSmi => ElemKind::PackedSmi,
+            ArrayKind::PackedFloat64 => ElemKind::PackedFloat64,
+            ArrayKind::PackedDouble => ElemKind::PackedDouble,
+            ArrayKind::PackedObject => ElemKind::PackedObject,
+            ArrayKind::HoleySmi => ElemKind::HoleySmi,
+            ArrayKind::HoleyFloat64 => ElemKind::HoleyFloat64,
+            ArrayKind::HoleyDouble => ElemKind::HoleyDouble,
+            ArrayKind::HoleyObject => ElemKind::HoleyObject,
+            ArrayKind::Dictionary => ElemKind::Dictionary,
+        }
+    }
+}
+
+/// Runtime heap with layout integration.
+pub struct Heap {
+    /// The underlying generational GC heap.
+    gc: GcHeap,
+    /// Layout table for object shapes.
+    layout_table: LayoutTable,
+    /// Measurement collector.
+    measurements: MeasurementCollector,
+}
+
+impl Heap {
+    /// Create a new runtime heap with default GC config.
+    pub fn new() -> Self {
+        Self::with_config(GcConfig::default())
+    }
+
+    /// Create a new runtime heap with custom GC config.
+    pub fn with_config(config: GcConfig) -> Self {
+        Self {
+            gc: GcHeap::new(config),
+            layout_table: LayoutTable::new(),
+            measurements: MeasurementCollector::new(),
+        }
+    }
+
+    /// Get a reference to the GC heap.
+    pub fn gc(&self) -> &GcHeap {
+        &self.gc
+    }
+
+    /// Get a mutable reference to the GC heap.
+    pub fn gc_mut(&mut self) -> &mut GcHeap {
+        &mut self.gc
+    }
+
+    /// Get a reference to the layout table.
+    pub fn layout_table(&self) -> &LayoutTable {
+        &self.layout_table
+    }
+
+    /// Get a mutable reference to the layout table.
+    pub fn layout_table_mut(&mut self) -> &mut LayoutTable {
+        &mut self.layout_table
+    }
+
+    /// Get a reference to the measurement collector.
+    pub fn measurements(&self) -> &MeasurementCollector {
+        &self.measurements
+    }
+
+    /// Set the module reference for GC shape info.
+    pub fn set_module(&mut self, module: *const crate::ir::Module) {
+        self.gc.set_module(module);
+    }
+
+    /// Define a new object shape and return its ShapeId.
+    pub fn define_shape(&mut self, name: &str, fields: &[(&str, bool)]) -> LayoutShapeId {
+        let next = self.layout_table.next_shape_id;
+        assert!((1..=u16::MAX as u32).contains(&next), "GC shape ID exceeds u16 limit");
+        let shape_id = LayoutShapeId(next);
+        self.layout_table.next_shape_id = next + 1;
+
+        let field_layouts: Vec<FieldLayout> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, (name, is_gc_ref))| FieldLayout::new_inline(name.to_string(), i, *is_gc_ref))
+            .collect();
+
+        self.layout_table.get_or_create(shape_id, &field_layouts);
+        shape_id
+    }
+
+    /// Allocate an object with the given shape and field values.
+    /// Returns an ObjectRef to the allocated object.
+    pub fn allocate_object(&mut self, shape_id: LayoutShapeId, fields: &[crate::reference::interpreter::Value]) -> ObjectRef {
+        // The GC header stores only 16 bits; rejecting invalid IDs here avoids
+        // aliasing a different shape when tracing the resulting object.
+        assert_ne!(shape_id.0, 0, "GC object shape 0 is reserved");
+        let shape_id_u16 = u16::try_from(shape_id.0).expect("GC shape ID exceeds u16 limit");
+
+        // Get or create layout
+        let layout = self.layout_table.get_or_create(shape_id, &[]).clone();
+
+        // Calculate size from layout
+        let size = layout.size;
+
+        // Allocate in GC heap
+        let flags = 0u16;
+        let obj_ptr = self.gc.allocate(size, shape_id_u16, flags);
+
+        if obj_ptr.is_null() {
+            return ObjectRef(NonNull::new(std::ptr::null_mut()).unwrap());
+        }
+
+        // Initialize fields
+        let slots_ptr = unsafe { (obj_ptr as *mut u8).add(OBJECT_HEADER_SIZE) as *mut *mut ObjectHeader };
+        for (i, value) in fields.iter().enumerate() {
+            if i < layout.fields.len() {
+                let field = &layout.fields[i];
+                if field.is_fixed_offset {
+                    let slot = unsafe { slots_ptr.add(i) };
+                    // Convert Value to ObjectHeader pointer (simplified - in reality this would use the tagged representation)
+                    unsafe { *slot = self.value_to_ptr(value); }
+                }
+            }
+        }
+
+        // Record measurement
+        self.measurements.record_allocation(shape_id, size);
+
+        ObjectRef(NonNull::new(obj_ptr).unwrap())
+    }
+
+    /// Allocate an array with the given kind and length.
+    pub fn allocate_array(&mut self, kind: ArrayKind, length: usize) -> ObjectRef {
+        let elem_kind: ElemKind = kind.into();
+        let shape_id = LayoutShapeId(0); // Array shape ID is 0
+
+        // Create array layout
+        let layout = ObjectLayout::new_array(shape_id, OBJECT_HEADER_SIZE, elem_kind, length);
+        let size = layout.size;
+
+        // Allocate in GC heap
+        let flags = elem_kind as u16;
+        let obj_ptr = self.gc.allocate(size, 0, flags);
+
+        if obj_ptr.is_null() {
+            return ObjectRef(NonNull::new(std::ptr::null_mut()).unwrap());
+        }
+
+        // Initialize array elements to undefined/zero
+        let slots_ptr = unsafe { (obj_ptr as *mut u8).add(OBJECT_HEADER_SIZE) as *mut *mut ObjectHeader };
+        for i in 0..length {
+            let slot = unsafe { slots_ptr.add(i) };
+            unsafe { *slot = std::ptr::null_mut(); }
+        }
+
+        // Record measurement
+        self.measurements.record_array_allocation(elem_kind, length, size);
+
+        ObjectRef(NonNull::new(obj_ptr).unwrap())
+    }
+
+    /// Allocate a string with the given length and encoding.
+    pub fn allocate_string(&mut self, len: usize, is_latin1: bool) -> ObjectRef {
+        let shape_id = LayoutShapeId(0); // Strings also use shape_id 0 (distinguished by flags)
+        let layout = ObjectLayout::new_string(OBJECT_HEADER_SIZE, len, is_latin1);
+        let size = layout.size;
+
+        let flags = if is_latin1 { 0x100 } else { 0x200 }; // Custom flags for string type
+        let obj_ptr = self.gc.allocate(size, 0, flags);
+
+        if obj_ptr.is_null() {
+            return ObjectRef(NonNull::new(std::ptr::null_mut()).unwrap());
+        }
+
+        // Record measurement
+        self.measurements.record_string_allocation(is_latin1, len, size);
+
+        ObjectRef(NonNull::new(obj_ptr).unwrap())
+    }
+
+    /// Get the layout for a shape.
+    pub fn get_layout(&self, shape_id: LayoutShapeId) -> Option<&ObjectLayout> {
+        self.layout_table.get(shape_id)
+    }
+
+    /// Perform a shape transition (add a property to an object).
+    pub fn transition_shape(&mut self, from: LayoutShapeId, key: PropertyKey, field_name: &str, is_gc_ref: bool) -> LayoutShapeId {
+        let field = FieldLayout::new_inline(field_name.to_string(), 0, is_gc_ref); // Index will be set in transition
+        self.layout_table.transition(from, key, field)
+    }
+
+    /// Convert a Value to an ObjectHeader pointer (simplified).
+    fn value_to_ptr(&self, value: &crate::reference::interpreter::Value) -> *mut ObjectHeader {
+        use crate::reference::interpreter::Value;
+        match value {
+            Value::Object(_obj_ref) => {
+                // In a real implementation, this would map the ObjectRef to the actual heap pointer
+                std::ptr::null_mut()
+            }
+            _ => std::ptr::null_mut(), // Non-object values are stored inline, not as pointers
+        }
+    }
+
+    /// Trigger a minor GC collection.
+    pub fn collect_nursery(&mut self) {
+        self.gc.collect_nursery();
+    }
+
+    /// Trigger a major GC collection step.
+    pub fn mark_slice(&mut self) -> bool {
+        self.gc.mark_slice()
+    }
+
+    /// Get the actual collection pause statistics from this heap's collector.
+    pub fn pause_stats(&self) -> &crate::gc::generational::PauseStats {
+        self.gc.pause_stats()
+    }
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::layout::PropertyKey;
+
+    #[test]
+    fn test_heap_creation() {
+        let heap = Heap::new();
+        assert_eq!(heap.layout_table().len(), 0);
+    }
+
+    #[test]
+    fn pause_stats_reflect_the_underlying_collector() {
+        let mut heap = Heap::new();
+        assert!(std::ptr::eq(heap.pause_stats(), heap.gc().pause_stats()));
+        let before = heap.pause_stats().samples;
+        heap.collect_nursery();
+        assert_eq!(heap.pause_stats().samples, before + 1);
+        assert_eq!(heap.pause_stats().samples, heap.gc().pause_stats().samples);
+        assert!(std::ptr::eq(heap.pause_stats(), heap.gc().pause_stats()));
+    }
+
+    #[test]
+    fn shape_ids_reserve_zero_for_array_and_string_layouts() {
+        let mut heap = Heap::new();
+        let first = heap.define_shape("One", &[("value", false)]);
+        let second = heap.define_shape("Two", &[("next", true)]);
+        assert_eq!(first, LayoutShapeId(1));
+        assert_eq!(second, LayoutShapeId(2));
+        assert!(heap.get_layout(LayoutShapeId(0)).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "GC shape ID exceeds u16 limit")]
+    fn reject_shape_id_that_would_alias_gc_header() {
+        let mut heap = Heap::new();
+        heap.layout_table.next_shape_id = (u16::MAX as u32) + 1;
+        heap.define_shape("Invalid", &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "GC shape ID exceeds u16 limit")]
+    fn reject_oversized_shape_at_allocation() {
+        let mut heap = Heap::new();
+        heap.allocate_object(LayoutShapeId(65536), &[]);
+    }
+
+    #[test]
+    fn test_define_shape() {
+        let mut heap = Heap::new();
+        let shape_id = heap.define_shape("Point", &[("x", false), ("y", false), ("next", true)]);
+
+        assert_eq!(shape_id.0, 1); // zero is reserved for arrays/strings
+        let layout = heap.get_layout(shape_id).unwrap();
+        assert_eq!(layout.fields.len(), 3);
+        assert_eq!(layout.gc_ref_offsets.len(), 1); // Only "next" is a GC ref
+    }
+
+    #[test]
+    fn test_allocate_object() {
+        let mut heap = Heap::new();
+        let shape_id = heap.define_shape("Point", &[("x", false), ("y", false)]);
+
+        use crate::reference::interpreter::Value;
+        let fields = vec![Value::Int(10), Value::Int(20)];
+        let obj_ref = heap.allocate_object(shape_id, &fields);
+
+        assert!(!obj_ref.is_null());
+
+        // Check measurement was recorded
+        let report = heap.measurements().generate_report();
+        assert!(report.object_size_distribution.contains_key("shape_0"));
+    }
+
+    #[test]
+    fn test_allocate_array() {
+        let mut heap = Heap::new();
+
+        // PackedSmi array
+        let arr = heap.allocate_array(ArrayKind::PackedSmi, 10);
+        assert!(!arr.is_null());
+
+        let report = heap.measurements().generate_report();
+        assert!(report.array_size_distribution.iter().any(|(k, _)| k.contains("PackedSmi")));
+
+        // PackedObject array
+        let arr2 = heap.allocate_array(ArrayKind::PackedObject, 5);
+        assert!(!arr2.is_null());
+    }
+
+    #[test]
+    fn test_allocate_string() {
+        let mut heap = Heap::new();
+
+        // Latin1 string
+        let s1 = heap.allocate_string(10, true);
+        assert!(!s1.is_null());
+
+        // UTF-16 string
+        let s2 = heap.allocate_string(10, false);
+        assert!(!s2.is_null());
+
+        let report = heap.measurements().generate_report();
+        assert_eq!(report.string_size_distribution.len(), 2);
+    }
+
+    #[test]
+    fn test_shape_transition() {
+        let mut heap = Heap::new();
+        let shape_id = heap.define_shape("Point", &[("x", false)]);
+
+        let new_shape_id = heap.transition_shape(
+            shape_id,
+            PropertyKey::String("y".to_string()),
+            "y",
+            false,
+        );
+
+        assert_ne!(new_shape_id, shape_id);
+
+        let old_layout = heap.get_layout(shape_id).unwrap();
+        assert_eq!(old_layout.fields.len(), 1);
+
+        let new_layout = heap.get_layout(new_shape_id).unwrap();
+        assert_eq!(new_layout.fields.len(), 2);
+        assert_eq!(new_layout.field_offset("x"), Some(OBJECT_HEADER_SIZE + 0));
+        assert_eq!(new_layout.field_offset("y"), Some(OBJECT_HEADER_SIZE + 8));
+    }
+}

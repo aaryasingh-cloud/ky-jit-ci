@@ -1,0 +1,76 @@
+/home/kumarr/extraction/dataset/test262/test/language/import/import-attributes/json-idempotency-indirect_FIXTURE.js	runtime	jx: ssa: undefined variable `value` | interpreter: ReferenceError: value is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-attributes/text-javascript_FIXTURE.js	parse	jx: L:C: expected `;`, found `{`
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/deferred-namespace-object/deferred_ns_export_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/deferred-namespace-object/dep2_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/errors/get-other-while-dep-evaluating-async/dep-1-tla_FIXTURE.js	runtime	jx: ssa: undefined variable `resolveFirst` | interpreter: ReferenceError: resolveFirst is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/errors/get-other-while-dep-evaluating-async/dep-1.1_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: first is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/errors/get-other-while-evaluating-async/dep-1-tla_FIXTURE.js	runtime	jx: ssa: undefined variable `resolveFirst` | interpreter: ReferenceError: resolveFirst is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/errors/get-other-while-evaluating-async/dep-1.1_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: ReferenceError: first is not defined
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/errors/module-throws/throws_FIXTURE.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: Object(ObjectRef(14))
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/errors/syntax-error/syntax-error_FIXTURE.js	parse	jx: L:C: expected `;`, found identifier `syntax`
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-sync/dep-1.1_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-sync/dep-1.2_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-sync/dep-1_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-sync/dep-2_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/async-cycle-dependency-of-deferred-module/a-tla_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/async-cycle-dependency-of-deferred-module/b_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/async-cycle-dependency-of-deferred-module/c_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/async-cycle-dependency-of-deferred-module/d_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/async-cycle-dependency-of-deferred-module/middle_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/async-cycle-dependency-of-deferred-module/resolve-blocker_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-1_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-2.1.1-tla_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-2.1_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-2.2-tla_FIXTURE.js	fallback	jx: ssa: fallback: `Promise.resolve(...)` is not supported by the SSA path | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-2.2.1_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-2_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-3_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-4.1-tla_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-4_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/flattening-order/dep-5_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/import-defer-async-module/tla_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/import-defer-transitive-async-module/imports-tla_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/import-defer-transitive-async-module/tla_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/sync-dependency-of-deferred-async-module/dep_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/sync-dependency-of-deferred-async-module/imports-tla-with-dep_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-top-level-await/sync-dependency-of-deferred-async-module/tla-with-dep_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-triggers/dep-then_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+
+/home/kumarr/extraction/dataset/test262/test/language/import/import-defer/evaluation-triggers/dep_FIXTURE.js	runtime	jx: ssa: undefined variable `globalThis` | interpreter: Cannot read properties of undefined (reading 'push')
+

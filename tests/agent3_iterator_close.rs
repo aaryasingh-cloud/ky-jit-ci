@@ -1,0 +1,9 @@
+use jx_ir::runtime::value::Value;
+use jx_ir::vm::source::run_source;
+fn check(src:&str){assert_eq!(run_source(src),Ok(Value::Bool(true)));}
+#[test] fn proxy_return_get_and_call(){check("var n=0,o={},it=new Proxy({next:function(){return {done:false,value:1};}},{get:function(t,k,r){if(k==='return'){n++;return function(){if(this===it)n++;return {};};}return t[k];}});o[Symbol.iterator]=function(){return it;};for(var x of o)break;return n===2;");}
+#[test] fn bound_return_is_callable(){check("var n=0,o={},r={};o[Symbol.iterator]=function(){return {next:function(){return {done:false,value:1};},return:function(){if(this===r)n++;return {};}.bind(r)};};for(var x of o)break;return n===1;");}
+#[test] fn callable_proxy_return(){check("var n=0,o={};o[Symbol.iterator]=function(){return {next:function(){return {done:false,value:1};},return:new Proxy(function(){return {};},{apply:function(t,r,a){n++;return t();}})};};for(var x of o)break;return n===1;");}
+#[test] fn bigint_close_result_rejected(){check("var o={};o[Symbol.iterator]=function(){return {next:function(){return {done:false,value:1};},return:function(){return 1n;}};};try{for(var x of o)break;}catch(e){return e.name==='TypeError';}return false;");}
+#[test] fn original_throw_wins_over_proxy_close(){check("var a={},b={},n=0,o={};o[Symbol.iterator]=function(){return new Proxy({next:function(){return {done:false,value:1};}},{get:function(t,k){if(k==='return'){n++;throw b;}return t[k];}});};try{for(var x of o)throw a;}catch(e){return e===a&&n===1;}return false;");}
+#[test] fn close_throw_clears_continuation(){check("var a={},b={},n=0,o={};o[Symbol.iterator]=function(){return {next:function(){return {done:false,value:1};},get return(){throw b;}};};try{for(var x of o)throw a;}catch(e){if(e!==a)return false;}var p={};p[Symbol.iterator]=function(){return {next:function(){return {done:false,value:1};},return:function(){n++;return {};}};};for(var x of p)break;return n===1;");}

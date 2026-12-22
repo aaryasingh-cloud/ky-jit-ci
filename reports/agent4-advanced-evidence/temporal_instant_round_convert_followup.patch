@@ -1,0 +1,234 @@
+--- a/src/runtime/temporal.rs
++++ b/src/runtime/temporal.rs
+@@ -745,3 +745,33 @@
+         })
+     }
+ }
++
++/// Prepared options reused by both execution tiers. Field reads and
++/// observable conversions remain in their respective guest-call adapters.
++#[derive(Debug,Clone,Default)]
++pub struct InstantRound {
++    increment:Option<temporal_rs::options::RoundingIncrement>,
++    mode:Option<temporal_rs::options::RoundingMode>,
++    unit:Option<temporal_rs::options::Unit>,
++}
++impl InstantRound {
++    pub const KEYS:[&'static str;3]=["roundingIncrement","roundingMode","smallestUnit"];
++    pub fn increment(&mut self,n:f64)->Result<(),String>{
++        let n=n.trunc();
++        if !n.is_finite()||n<1.0||n>1_000_000_000.0{return Err("RangeError: invalid increment".into());}
++        self.increment=Some(temporal_rs::options::RoundingIncrement::try_new(n as u32).map_err(|e|format!("RangeError: {e}"))?);Ok(())
++    }
++    pub fn text(&mut self,field:usize,s:&str)->Result<(),String>{
++        match field{
++            1=>self.mode=Some(s.parse().map_err(|e|format!("RangeError: {e}"))?),
++            2=>self.unit=Some(external_unit(s)?),
++            _=>return Err("InternalError: invalid Instant rounding option".into()),
++        }Ok(())
++    }
++    pub fn finish(self,instant:Instant)->Result<Instant,String>{
++        if self.unit.is_none(){return Err("RangeError: smallestUnit required".into());}
++        let mut options=temporal_rs::options::RoundingOptions::default();
++        options.increment=self.increment;options.rounding_mode=self.mode;options.smallest_unit=self.unit;
++        instant.round(options).map_err(|e|format!("RangeError: {e}"))
++    }
++}
+--- a/src/reference/interpreter.rs
++++ b/src/reference/interpreter.rs
+@@ -14113,6 +14113,23 @@
+         }
+         if op=="round" {
+             let option=first()?;
++            if let NativeTemporal::Instant(i)=&native{
++                use crate::runtime::temporal::InstantRound;
++                let mut prepared=InstantRound::default();
++                match option{
++                    Value::String(s)=>prepared.text(2,&s)?,
++                    v if self.temporal_object_value(&v)=>{
++                        for (field,key) in InstantRound::KEYS.into_iter().enumerate(){
++                            let raw=self.get_prop(v.clone(),Value::String(key.into()))?;
++                            if matches!(raw,Value::Undefined){continue;}
++                            if field==0{prepared.increment(self.temporal_integer(&raw,false)?)?;}
++                            else{prepared.text(field,&self.temporal_option_string(&raw)?)?;}
++                        }
++                    },
++                    _=>return Err("TypeError: round options required".into()),
++                }
++                return self.temporal_wrap_native(NativeTemporal::Instant(prepared.finish(i.clone())?));
++            }
+             let mut rounding=RoundingOptions::default();
+             match option{
+                 Value::String(s)=>rounding.smallest_unit=Some(external_unit(&s)?),
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -3295,6 +3295,35 @@
+         if method == "ThrowTypeError" {
+             return Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError", "restricted arguments callee")?));
+         }
++        if method=="«InstantPrimitive»" || method=="«InstantRoundNumber»"{
++            let value=argv.first().cloned().unwrap_or(Value::Undefined);
++            let marker=if method=="«InstantPrimitive»"{"InstantPrimitive"}else{"TemporalEpoch:RoundNumber"};
++            if self.reflect_object(&value){
++                return self.reflect_key_lookup(module,marker.into(),vec![Value::Undefined,value],0);
++            }
++            return Ok(BuiltinOutcome::Direct(value));
++        }
++        if let Some(op)=method.strip_prefix("Temporal.Instant."){
++            if matches!(op,"from"|"compare"|"equals"){
++                let (left,operand,remaining)=if op=="equals"{
++                    (Some(self.instant_native_receiver(receiver)?),argv.first().cloned().unwrap_or(Value::Undefined),None)
++                }else if op=="compare"{
++                    (None,argv.first().cloned().unwrap_or(Value::Undefined),Some(argv.get(1).cloned().unwrap_or(Value::Undefined)))
++                }else{(None,argv.first().cloned().unwrap_or(Value::Undefined),None)};
++                return self.instant_convert_next(module,InstantConvertState{op:op.into(),left,remaining},operand);
++            }
++            if op=="round"{
++                let instant=self.instant_native_receiver(receiver)?;
++                let source=argv.first().cloned().unwrap_or(Value::Undefined);
++                let mut prepared=crate::runtime::temporal::InstantRound::default();
++                if let Value::String(s)=&source{
++                    prepared.text(2,s)?;
++                    return Ok(BuiltinOutcome::Direct(self.temporal_wrap_native(crate::runtime::temporal::NativeTemporal::Instant(prepared.finish(instant)?))?));
++                }
++                if !self.reflect_object(&source){return Err("TypeError: round options required".into());}
++                return self.instant_round_next(module,InstantRoundState{instant,source,prepared,field:0});
++            }
++        }
+         if method=="Temporal.Instant.toString"{
+             let native=self.temporal_ext_value("Instant",receiver,false)?;
+             let crate::runtime::temporal::NativeTemporal::Instant(instant)=native else{return Err("TypeError: Instant receiver required".into());};
+@@ -4876,7 +4905,18 @@
+     field:usize,
+ }
+ #[derive(Debug,Clone)]
++pub(crate) struct InstantConvertState{
++    op:String,left:Option<temporal_rs::Instant>,remaining:Option<Value>,
++}
++#[derive(Debug,Clone)]
++pub(crate) struct InstantRoundState{
++    instant:temporal_rs::Instant,source:Value,
++    prepared:crate::runtime::temporal::InstantRound,field:usize,
++}
++#[derive(Debug,Clone)]
+ pub(crate) enum ReflectContinuation {
++    InstantConvert(InstantConvertState),
++    InstantRound{state:InstantRoundState,converted:bool},
+     InstantFormat{state:InstantFormatState,text:bool},
+     SetDone,
+     ProxyCallLookup(ProxyCallState),
+@@ -4923,6 +4963,8 @@
+             Self::ObjectProxyResult(v)=>f(v),
+             Self::SetDone|Self::ToStringTag{..}=>{},
+             Self::InstantFormat{state,..}=>f(&state.source),
++            Self::InstantRound{state,..}=>f(&state.source),
++            Self::InstantConvert(state)=>{if let Some(v)=&state.remaining{f(v);}},
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -4951,6 +4993,8 @@
+             Self::ObjectProxyResult(v)=>f(v),
+             Self::SetDone|Self::ToStringTag{..}=>{},
+             Self::InstantFormat{state,..}=>f(&mut state.source),
++            Self::InstantRound{state,..}=>f(&mut state.source),
++            Self::InstantConvert(state)=>{if let Some(v)=&mut state.remaining{f(v);}},
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values_mut(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values_mut(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -5444,6 +5488,79 @@
+             return Ok(BuiltinOutcome::Direct(v));
+         }
+         Ok(BuiltinOutcome::Direct(Value::String(self.render_val(&v))))
++    }
++    fn instant_native_receiver(&mut self,v:Value)->Result<temporal_rs::Instant,String>{
++        let crate::runtime::temporal::NativeTemporal::Instant(i)=self.temporal_ext_value("Instant",v,false)? else{return Err("TypeError: Instant receiver required".into());};Ok(i)
++    }
++    fn instant_convert_next(&mut self,module:&BytecodeModule,state:InstantConvertState,v:Value)->Result<BuiltinOutcome,String>{
++        use crate::runtime::temporal::NativeTemporal;
++        if let Value::Object(o)=&v{
++            match shape_name(self,*o).as_deref(){
++                Some("Temporal.Instant")=>{let i=self.instant_native_receiver(v)?;return self.instant_convert_done(module,state,i);},
++                Some("Temporal.ZonedDateTime")=>{
++                    let NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",v,false)? else{return Err("TypeError: invalid ZonedDateTime".into());};
++                    return self.instant_convert_done(module,state,z.to_instant());
++                },
++                _=>{},
++            }
++        }
++        if self.reflect_object(&v){
++            return self.reflect_callback(module,ReflectContinuation::InstantConvert(state),
++                Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"«InstantPrimitive»".into()},Value::Undefined,vec![v]);
++        }
++        self.instant_convert_text(module,state,v)
++    }
++    fn instant_convert_text(&mut self,module:&BytecodeModule,state:InstantConvertState,v:Value)->Result<BuiltinOutcome,String>{
++        use crate::runtime::temporal::NativeTemporal;
++        let text=match v{
++            Value::String(s)=>s,
++            Value::Utf16String(u)=>String::from_utf16(&u).map_err(|_|"RangeError: invalid Instant string")?,
++            _=>return Err("TypeError: Instant requires a string".into()),
++        };
++        let NativeTemporal::Instant(i)=NativeTemporal::parse_external("Instant",&text)? else{return Err("InternalError: invalid Instant native".into());};
++        self.instant_convert_done(module,state,i)
++    }
++    fn instant_convert_done(&mut self,module:&BytecodeModule,mut state:InstantConvertState,i:temporal_rs::Instant)->Result<BuiltinOutcome,String>{
++        if let Some(v)=state.remaining.take(){state.left=Some(i);return self.instant_convert_next(module,state,v);}
++        let out=match state.op.as_str(){
++            "from"=>self.temporal_wrap_native(crate::runtime::temporal::NativeTemporal::Instant(i))?,
++            "compare"=>Value::Int(match state.left.ok_or("missing compare operand")?.as_i128().cmp(&i.as_i128()){
++                std::cmp::Ordering::Less=>-1,std::cmp::Ordering::Equal=>0,std::cmp::Ordering::Greater=>1}),
++            "equals"=>Value::Bool(state.left.ok_or("missing equals receiver")?.as_i128()==i.as_i128()),
++            _=>return Err("InternalError: invalid Instant conversion".into()),
++        };Ok(BuiltinOutcome::Direct(out))
++    }
++    fn instant_round_next(&mut self,module:&BytecodeModule,state:InstantRoundState)->Result<BuiltinOutcome,String>{
++        use crate::vm::ops_classes::PropOutcome;
++        let Some(key)=crate::runtime::temporal::InstantRound::KEYS.get(state.field) else{
++            return Ok(BuiltinOutcome::Direct(self.temporal_wrap_native(crate::runtime::temporal::NativeTemporal::Instant(state.prepared.finish(state.instant)?))?));
++        };
++        let source=state.source.clone();let key=Value::String((*key).into());
++        if self.vm_is_proxy(&source){
++            return self.reflect_suboperation(module,ReflectContinuation::InstantRound{state,converted:false},"Reflect.get",vec![source,key]);
++        }
++        match self.vm_get_prop_or_accessor(source,key)?{
++            PropOutcome::Value(v)=>self.instant_round_accept(module,state,v,false),
++            PropOutcome::Getter(f,recv)=>self.reflect_callback(module,ReflectContinuation::InstantRound{state,converted:false},f,recv,vec![]),
++        }
++    }
++    fn instant_round_accept(&mut self,module:&BytecodeModule,mut state:InstantRoundState,v:Value,converted:bool)->Result<BuiltinOutcome,String>{
++        if converted || !matches!(v,Value::Undefined){
++            if state.field==0{
++                if !converted && self.reflect_object(&v){
++                    return self.reflect_callback(module,ReflectContinuation::InstantRound{state,converted:true},Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"«InstantRoundNumber»".into()},Value::Undefined,vec![v]);
++                }
++                if crate::vm::helpers::bigint_digits(&self.heap,&v).is_some(){return Err("TypeError: Cannot convert BigInt to number".into());}
++                let n=crate::runtime::coercion::primitive_to_number(&v).ok_or("TypeError: numeric option requires primitive")??;
++                state.prepared.increment(n)?;
++            }else if converted{
++                let text=match v{Value::String(s)=>s,Value::Utf16String(u)=>String::from_utf16(&u).map_err(|_|"RangeError: invalid rounding option")?,_=>return Err("InternalError: expected string option".into())};
++                state.prepared.text(state.field,&text)?;
++            }else{
++                return self.reflect_callback(module,ReflectContinuation::InstantRound{state,converted:true},Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"TemplateToString".into()},Value::Undefined,vec![v]);
++            }
++        }
++        state.field+=1;self.instant_round_next(module,state)
+     }
+     fn instant_format_next(&mut self,module:&BytecodeModule,state:InstantFormatState)->Result<BuiltinOutcome,String>{
+         use crate::vm::ops_classes::PropOutcome;
+@@ -5697,6 +5814,8 @@
+             }
+ 
+             ReflectContinuation::InstantFormat{state,text}=>self.instant_format_accept(module,state,v,text),
++            ReflectContinuation::InstantRound{state,converted}=>self.instant_round_accept(module,state,v,converted),
++            ReflectContinuation::InstantConvert(state)=>self.instant_convert_text(module,state,v),
+             ReflectContinuation::ToStringTag{fallback}=>{
+                 let tag=if let Value::String(s)=v{s}else{fallback};
+                 Ok(BuiltinOutcome::Direct(Value::String(format!("[object {tag}]"))))
+@@ -5720,6 +5839,7 @@
+                     if stage==0{return Err("TypeError: @@toPrimitive returned an object".into());}
+                     return self.reflect_key_lookup(module,method,args,stage+1);
+                 }
++                if method=="InstantPrimitive" || method=="TemporalEpoch:RoundNumber"{return Ok(BuiltinOutcome::Direct(v));}
+                 if method=="ToStringValue"{return self.vm_finish_string_value(v);}
+                 if method=="TemporalEpoch:Milliseconds"{return self.temporal_epoch_milliseconds(v);}
+                 if let Some(name)=method.strip_prefix("TemporalEpoch:"){

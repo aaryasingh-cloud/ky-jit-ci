@@ -1,0 +1,140 @@
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -979,22 +979,34 @@
+             NativeArg,
+         };
+ 
+-        let mut converted = Vec::with_capacity(args.len());
+-
+-        for (i, arg) in args.iter().enumerate() {
+-            // JX BigInt is represented by a shape with an exact decimal string.
+-            if i == 0 && matches!(name, "Instant" | "ZonedDateTime") {
+-                if let Value::Object(o) = arg {
+-                    if shape_name(self,*o).as_deref()==Some("BigInt") {
+-                        let digits=match heap_get(&self.heap,*o)?.fields.first() {
+-                            Some(Value::String(d))=>d,
+-                            _=>return Err("TypeError: malformed BigInt value".into())
+-                        };
+-                        let exact=digits.parse::<i128>().map_err(|_| "RangeError: Temporal epoch nanoseconds out of native bounds".to_string())?;
+-                        converted.push(NativeArg::Integer(exact));
+-                        continue;
+-                    }
+-                }
++        let count=match name{
++            "Instant"=>1,"ZonedDateTime"=>3,"PlainDate"|"PlainMonthDay"|"PlainYearMonth"=>4,
++            "PlainTime"=>6,"PlainDateTime"|"Duration"=>10,
++            _=>return Err("TypeError: unknown Temporal constructor".into()),
++        };
++        let mut converted = Vec::with_capacity(count);
++        for i in 0..count {
++            let arg=args.get(i).unwrap_or(&Value::Undefined);
++            if i==0 && matches!(name,"Instant"|"ZonedDateTime"){
++                let exact=if let Some(digits)=crate::vm::helpers::bigint_digits(&self.heap,arg){
++                    digits.parse::<i128>().map_err(|_|"RangeError: epoch nanoseconds out of range")?
++                }else{
++                    let n=match arg{
++                        Value::Bool(b)=>num_bigint::BigInt::from(u8::from(*b)),
++                        Value::String(s)=>crate::runtime::bigint::string_to_bigint(s).ok_or("SyntaxError: Cannot convert string to a BigInt")?,
++                        Value::Utf16String(u)=>{
++                            let s=String::from_utf16(u).map_err(|_|"SyntaxError: Cannot convert string to a BigInt")?;
++                            crate::runtime::bigint::string_to_bigint(&s).ok_or("SyntaxError: Cannot convert string to a BigInt")?
++                        }
++                        _=>return Err("TypeError: epoch nanoseconds must convert to BigInt".into()),
++                    };
++                    use num_traits::ToPrimitive;
++                    n.to_i128().ok_or("RangeError: epoch nanoseconds out of range")?
++                };
++                converted.push(NativeArg::Integer(exact));continue;
++            }
++            if name=="ZonedDateTime" && i==1 && matches!(arg,Value::Undefined){
++                return Err("TypeError: Temporal time zone must be a string".into());
+             }
+             if matches!(arg, Value::Undefined) {
+                 converted.push(NativeArg::Missing);
+@@ -5383,14 +5395,22 @@
+         }
+         Ok(BuiltinOutcome::Direct(Value::String(self.render_val(&v))))
+     }
++    pub(crate) fn temporal_construct_guest(&mut self,module:&BytecodeModule,name:&str,argv:Vec<Value>)->Result<BuiltinOutcome,String>{
++        if matches!(name,"Instant"|"ZonedDateTime") && argv.first().is_some_and(|v|self.reflect_object(v)){
++            let mut args=Vec::with_capacity(argv.len()+1);
++            args.push(Value::Undefined);args.extend(argv);
++            return self.reflect_key_lookup(module,format!("TemporalEpoch:{name}"),args,0);
++        }
++        Ok(BuiltinOutcome::Direct(self.temporal_construct(name,&argv)?))
++    }
+     fn reflect_key_lookup(&mut self,module:&BytecodeModule,method:String,args:Vec<Value>,stage:u8)->Result<BuiltinOutcome,String>{
+         use crate::vm::ops_classes::PropOutcome;
+         if stage>2{return Err("TypeError: Cannot convert object to primitive value".into());}
+         let obj=args[1].clone();
+         let k=match stage{
+             0=>Value::Symbol(crate::runtime::symbol::well_known_symbol("toPrimitive").unwrap()),
+-            1=>Value::String("toString".into()),
+-            _=>Value::String("valueOf".into()),
++            1=>Value::String(if method.starts_with("TemporalEpoch:"){"valueOf"}else{"toString"}.into()),
++            _=>Value::String(if method.starts_with("TemporalEpoch:"){"toString"}else{"valueOf"}.into()),
+         };
+         if self.vm_is_proxy(&obj){
+             return self.reflect_suboperation(module,ReflectContinuation::Key{method,args,stage,getter:true},"Reflect.get",vec![obj,k]);
+@@ -5406,7 +5426,7 @@
+             return self.reflect_key_lookup(module,method,args,stage+1);
+         }
+         let recv=args[1].clone();
+-        let argv=if stage==0{vec![Value::String("string".into())]}else{vec![]};
++        let argv=if stage==0{vec![Value::String(if method.starts_with("TemporalEpoch:"){"number"}else{"string"}.into())]}else{vec![]};
+         self.reflect_callback(module,ReflectContinuation::Key{method,args,stage,getter:false},f,recv,argv)
+     }
+     fn reflect_descriptor_next(&mut self,module:&BytecodeModule,target:Value,key:Value,source:Value,mut field:usize,desc:crate::runtime::object::PropertyDesc,proxy_result:Option<ProxyDescriptorState>)->Result<BuiltinOutcome,String>{
+@@ -5506,6 +5526,9 @@
+         if self.vm_is_proxy(&target){return self.vm_proxy_construct(module,target,nt,argv);}
+         if let Value::BuiltinMethod{method,..}=&target{
+             if target!=nt{return Err("TypeError: builtin newTarget continuation required".into());}
++            if let Some(name)=method.strip_prefix("Temporal."){
++                return self.temporal_construct_guest(module,name,argv);
++            }
+             return Ok(BuiltinOutcome::Direct(self.vm_construct_builtin(method,&argv)?));
+         }
+         if matches!(&target,Value::Object(o) if crate::vm::helpers::is_class(&self.heap,*o)){
+@@ -5598,6 +5621,10 @@
+                     return self.reflect_key_lookup(module,method,args,stage+1);
+                 }
+                 if method=="ToStringValue"{return self.vm_finish_string_value(v);}
++                if let Some(name)=method.strip_prefix("TemporalEpoch:"){
++                    args[1]=v;
++                    return Ok(BuiltinOutcome::Direct(self.temporal_construct(name,&args[1..])?));
++                }
+                 args[1]=if let Some(digits)=crate::vm::helpers::bigint_digits(&self.heap,&v){Value::String(digits.into())}else{crate::runtime::property_key::primitive_key(v)?};
+                 self.vm_reflect_call(module,&method,&args)
+             }
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -1159,9 +1159,11 @@
+                 }
+                 if let Value::BuiltinMethod { method, .. } = &c {
+                     if let Some(name) = method.strip_prefix("Temporal.") {
+-                        let result = self.temporal_construct(name, &argv)?;
+-                        self.set_reg(dst, result)?;
+-                        self.step(pc);
++                        match self.temporal_construct_guest(module,name,argv)?{
++                            crate::vm::ops_async::BuiltinOutcome::Direct(v)=>{self.set_reg(dst,v)?;self.step(pc);},
++                            crate::vm::ops_async::BuiltinOutcome::Pushed=>{},
++                            crate::vm::ops_async::BuiltinOutcome::Raise(v)=>self.unwind(module,v)?,
++                        }
+                         return Ok(());
+                     }
+                 }
+@@ -1243,9 +1245,11 @@
+                 }
+                 if let Value::BuiltinMethod { method, .. } = &c {
+                     if let Some(name) = method.strip_prefix("Temporal.") {
+-                        let result = self.temporal_construct(name, &argv)?;
+-                        self.set_reg(dst, result)?;
+-                        self.step(pc);
++                        match self.temporal_construct_guest(module,name,argv)?{
++                            crate::vm::ops_async::BuiltinOutcome::Direct(v)=>{self.set_reg(dst,v)?;self.step(pc);},
++                            crate::vm::ops_async::BuiltinOutcome::Pushed=>{},
++                            crate::vm::ops_async::BuiltinOutcome::Raise(v)=>self.unwind(module,v)?,
++                        }
+                         return Ok(());
+                     }
+                 }

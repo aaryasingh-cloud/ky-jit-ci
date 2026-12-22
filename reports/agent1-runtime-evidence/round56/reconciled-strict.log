@@ -1,0 +1,16 @@
+8 tier evidence controls passed
+{
+  "counts": {
+    "pass": 1314
+  },
+  "transitions": {
+    "fail -> pass": 464,
+    "pass -> pass": 850
+  },
+  "reasons": {
+    "verified_vm_execution": 1314
+  },
+  "scenarios": 1314,
+  "binary_sha256": "b47646a92fbb80f92f81cbff5bd0ed011499b57fedfacb2d5b81338afaac0aa1",
+  "complete": true
+}

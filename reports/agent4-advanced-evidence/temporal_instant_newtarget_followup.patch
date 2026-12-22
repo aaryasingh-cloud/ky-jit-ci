@@ -1,0 +1,54 @@
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -1021,7 +1021,11 @@
+                         | "Error.toString"
+                 );
+                 let use_this_arg=use_this_arg || matches!(method.as_str(),"MapIterator.next"|"SetIterator.next"|"IteratorSelf") || ["MapProto.","SetProto.","WeakMapProto.","WeakSetProto."].iter().any(|p|method.starts_with(p));
+-                let recv = if use_this_arg { this_arg.clone() } else { *receiver };
++                let temporal_receiver=method.starts_with("TemporalGetter.") ||
++                    method.strip_prefix("Temporal.").and_then(|m|m.split_once('.')).is_some_and(|(name,key)|
++                        crate::runtime::temporal::prototype_field_kind(name,key)==Some(false) ||
++                        crate::runtime::temporal::extension_method(name,key) || key=="valueOf");
++                let recv = if use_this_arg || temporal_receiver { this_arg.clone() } else { *receiver };
+                 self.call_builtin(module, &method, recv, args)
+             }
+             other => {
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -5886,8 +5886,26 @@
+     }
+ 
+     /// Common VM construction path for Reflect and builtin algorithms.
++    // Bound functions used as a newTarget need not own a prototype. Only
++    // validate their target here; prototype access remains observable below.
++    fn instant_valid_new_target(&self,target:&Value,nt:&Value)->bool{
++        let mut v=nt.clone();
++        if matches!(target,Value::BuiltinMethod{method,..} if method=="Temporal.Instant"){
++            for _ in 0..16{
++                if let Value::Object(o)=&v{
++                    if crate::vm::helpers::has_bound_function_fields(&self.heap,*o){
++                        let Ok(h)=heap_get(&self.heap,*o)else{return false;};
++                        let Some(t)=h.fields.first()else{return false;};
++                        v=t.clone();continue;
++                    }
++                }
++                break;
++            }
++        }
++        crate::vm::ops_classes::is_constructible_value(&self.heap,&v)
++    }
+     pub(crate) fn vm_construct_value(&mut self,module:&BytecodeModule,target:Value,nt:Value,argv:Vec<Value>)->Result<BuiltinOutcome,String>{
+-        if !crate::vm::ops_classes::is_constructible_value(&self.heap,&target)||!crate::vm::ops_classes::is_constructible_value(&self.heap,&nt){
++        if !crate::vm::ops_classes::is_constructible_value(&self.heap,&target)||!self.instant_valid_new_target(&target,&nt){
+             return Err("TypeError: value is not a constructor".into());
+         }
+         if self.vm_is_proxy(&target){return self.vm_proxy_construct(module,target,nt,argv);}
+@@ -6176,7 +6194,7 @@
+                 let construct=method=="Reflect.construct";
+                 let nt=if construct{args.get(2).cloned().unwrap_or_else(||target.clone())}else{Value::Undefined};
+                 if construct{
+-                    if !crate::vm::ops_classes::is_constructible_value(&self.heap,&target)||!crate::vm::ops_classes::is_constructible_value(&self.heap,&nt){
++                    if !crate::vm::ops_classes::is_constructible_value(&self.heap,&target)||!self.instant_valid_new_target(&target,&nt){
+                         return Err("TypeError: Reflect.construct requires constructors".into());
+                     }
+                 }else if !callable{return Err("TypeError: Reflect.apply target must be callable".into());}

@@ -1,0 +1,2 @@
+/home/kumarr/extraction/dataset/test262/test/language/line-terminators/comment-single-ls.js	negative-no-error	
+/home/kumarr/extraction/dataset/test262/test/language/line-terminators/comment-single-ps.js	negative-no-error	

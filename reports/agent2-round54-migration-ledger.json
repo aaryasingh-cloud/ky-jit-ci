@@ -1,0 +1,310 @@
+{
+  "updated_utc": "2026-11-29T09:56:36.809926+00:00",
+  "status": "verified_selected_VM_semantics_with_pending_realm_native_abi_and_perf",
+  "modules": [
+    {
+      "family": "Math/Number",
+      "canonical_sources": "runtime/math.rs;runtime/number.rs;runtime/coercion.rs",
+      "classification": "partial;verified_relational_coercion_selected",
+      "remaining_guest_semantics": "other ToPrimitive/ToNumeric operators, Number formatting and native callbacks",
+      "metal_abi_dependency": "native coercion completion ABI",
+      "full_family_certified": false
+    },
+    {
+      "family": "BigInt",
+      "canonical_sources": "runtime/bigint.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "primitive/valueOf; BigInt/Number; wrapper callbacks",
+      "metal_abi_dependency": "bigint identity and rooted native bridge",
+      "full_family_certified": false
+    },
+    {
+      "family": "String/UTF-16",
+      "canonical_sources": "runtime/string.rs",
+      "classification": "verified_selected",
+      "remaining_guest_semantics": "remaining string methods; ToString observables",
+      "metal_abi_dependency": "UTF-16 pin/copy and error completion",
+      "full_family_certified": false
+    },
+    {
+      "family": "RegExp/symbol protocols",
+      "canonical_sources": "runtime/regexp_protocol.rs;runtime/regexp.rs;runtime/regexp_getters.rs",
+      "classification": "partial_verified_selected",
+      "remaining_guest_semantics": "real cross realm host; custom exec and symbol protocol callback semantics",
+      "metal_abi_dependency": "real realms; rooted exec callback",
+      "full_family_certified": false
+    },
+    {
+      "family": "Temporal",
+      "canonical_sources": "runtime/temporal.rs;runtime/temporal_now.rs",
+      "classification": "partial;original_18_of_18_in_vm",
+      "remaining_guest_semantics": "other Temporal property bags, callback reentrancy and native realm roots",
+      "metal_abi_dependency": "native i128 slot rooting and realm identity",
+      "full_family_certified": false
+    },
+    {
+      "family": "Intl",
+      "canonical_sources": "runtime/intl.rs;runtime/intl_datetime.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "locale/options iterators and getters",
+      "metal_abi_dependency": "ICU lifetime and completion ABI",
+      "full_family_certified": false
+    },
+    {
+      "family": "Date",
+      "canonical_sources": "runtime/date.rs;runtime/intl_datetime.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "ToPrimitive and getters",
+      "metal_abi_dependency": "native backing and realm identity",
+      "full_family_certified": false
+    },
+    {
+      "family": "JSON",
+      "canonical_sources": "runtime/string.rs json_quote_units; VM JSON",
+      "classification": "partial",
+      "remaining_guest_semantics": "toJSON; replacer and enumerable getters",
+      "metal_abi_dependency": "suspended per-field state and allocation",
+      "full_family_certified": false
+    },
+    {
+      "family": "Array/species",
+      "canonical_sources": "runtime/collections.rs;vm/ops_arrays.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "species ctor; proxies; getters; sparse descriptor writes",
+      "metal_abi_dependency": "callback-return phase reentry",
+      "full_family_certified": false
+    },
+    {
+      "family": "TypedArrays/DataView",
+      "canonical_sources": "runtime/buffer.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "detach resize; indexed callbacks; ToIndex",
+      "metal_abi_dependency": "stable backing, safepoints",
+      "full_family_certified": false
+    },
+    {
+      "family": "ArrayBuffer/SharedArrayBuffer",
+      "canonical_sources": "runtime/buffer.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "resizing/detach; options",
+      "metal_abi_dependency": "native backing and atomics",
+      "full_family_certified": false
+    },
+    {
+      "family": "Map/Set/weak",
+      "canonical_sources": "runtime/collections.rs;vm/ops_classes.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "iterator callback; weak identity",
+      "metal_abi_dependency": "ephemeron GC and relocation",
+      "full_family_certified": false
+    },
+    {
+      "family": "Object/Reflect/Proxy",
+      "canonical_sources": "runtime/context.rs;runtime/object.rs;runtime/value.rs",
+      "classification": "partial;guest_reflect_relational_continuation",
+      "remaining_guest_semantics": "generic property descriptor callback ABI for native and IC, full Proxy fallback",
+      "metal_abi_dependency": "raw slots are not [[Get]]; owner epoch root",
+      "full_family_certified": false
+    },
+    {
+      "family": "Promise/iterator",
+      "canonical_sources": "vm/continuation.rs;vm/ops_async.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "thenables; IteratorClose; abrupt completion",
+      "metal_abi_dependency": "guest suspension and microtasks",
+      "full_family_certified": false
+    },
+    {
+      "family": "Annex B",
+      "canonical_sources": "runtime/annex_b_strings.rs",
+      "classification": "partial",
+      "remaining_guest_semantics": "HTML string wrappers and legacy realm",
+      "metal_abi_dependency": "rooted getters / host realm",
+      "full_family_certified": false
+    }
+  ],
+  "evidence": {
+    "accepted_binary_sha256": "ab9a3b9f783ef2d5ca166200857cea036a16d77582596314d03d1f685c010c0f",
+    "first_round53_binary_sha256": "c4ea957b95ec37446dea8c738719931fa67ad2da7c7752a43e2590549b9d9849",
+    "first_round53_strict_1314": {
+      "pass_count": 1304,
+      "fail_count": 10,
+      "unverified": 0,
+      "old_pass_losses": 0
+    },
+    "latest_build": {
+      "binary_sha256": "08ec2744a1f008c21b4b4fb9d238925796a69c43226a01d01831fdf911aa93c6",
+      "full1314": {
+        "pass": 1312,
+        "fail": 2,
+        "unverified": 0,
+        "prior_pass_losses": 0,
+        "recovered": 16
+      },
+      "temporal18": {
+        "pass": 16,
+        "fail": 2,
+        "unverified": 0
+      },
+      "regexp274": {
+        "pass": 256,
+        "fail": 0,
+        "unverified": 18
+      },
+      "pad52": {
+        "pass": 52,
+        "fail": 0,
+        "unverified": 0
+      },
+      "trim350": {
+        "pass": 350,
+        "fail": 0,
+        "unverified": 0
+      },
+      "reflect20": {
+        "pass": 20,
+        "fail": 0,
+        "unverified": 0
+      },
+      "linked_rust_integration": {
+        "pass": 17,
+        "fail": 0
+      },
+      "pad_utf16_differential": {
+        "compared": 2048,
+        "mismatch": 0
+      },
+      "metal_certified": false
+    },
+    "regexp_crossrealm": {
+      "pass_count": 0,
+      "fail_count": 0,
+      "unverified": 18,
+      "reason": "unsupported_host_api:$262.createRealm"
+    },
+    "round54_initial_verified": {
+      "binary_sha256": "bc0c6eb9a53669e4d50b7a39aaa61282f9382f964e6ef55d32e09ffceac1d1fe",
+      "strict1314": {
+        "pass": 1314,
+        "fail": 0,
+        "unverified": 0,
+        "prior_pass_losses": 0,
+        "recovered": 2
+      },
+      "temporal18": {
+        "pass": 18,
+        "fail": 0,
+        "unverified": 0
+      },
+      "relational364": {
+        "pass": 364,
+        "fail": 0,
+        "unverified": 0,
+        "baseline_pass": 324,
+        "recovered": 40
+      },
+      "regexp274": {
+        "pass": 256,
+        "fail": 0,
+        "unverified": 18,
+        "reason": "unsupported_host_api_createRealm"
+      },
+      "padding52": {
+        "pass": 52,
+        "fail": 0,
+        "unverified": 0
+      },
+      "trimming350": {
+        "pass": 350,
+        "fail": 0,
+        "unverified": 0
+      },
+      "reflect_construct20": {
+        "pass": 20,
+        "fail": 0,
+        "unverified": 0
+      },
+      "linked_rust_integration": {
+        "pass": 22,
+        "fail": 0
+      },
+      "utf16_padding_differential": {
+        "matched": 2048,
+        "mismatched": 0
+      },
+      "node_relational_differential": {
+        "normalized_matches": 26,
+        "comparable": 26,
+        "excluded_temporal_unavailable": 1
+      },
+      "native_metal_certified": false,
+      "real_jx_crossrealm_certified": false
+    },
+    "round54_primitive_fast_refinement": "build_and_all_targeted_replays_passed",
+    "round54_fast_verified": {
+      "binary_sha256": "5a39496d3713e454dfb0e5a60138699dccde9a6d5de2d7a652bb7c279763099f",
+      "full1314": {
+        "passed": 1314,
+        "failed": 0,
+        "unverified": 0,
+        "pass_losses": 0,
+        "recovered_from_round53": 2
+      },
+      "temporal18": {
+        "passed": 18,
+        "failed": 0,
+        "unverified": 0
+      },
+      "relational364": {
+        "passed": 364,
+        "failed": 0,
+        "unverified": 0,
+        "recovered_from_round53": 40
+      },
+      "stringPad52": {
+        "passed": 52
+      },
+      "stringTrim350": {
+        "passed": 350
+      },
+      "reflect20": {
+        "passed": 20
+      },
+      "regexp274": {
+        "passed": 256,
+        "failed": 0,
+        "unverified": 18
+      },
+      "regexp_crossrealm18": {
+        "passed": 0,
+        "failed": 0,
+        "unverified": 18,
+        "reason": "real_createRealm_host_unavailable"
+      },
+      "rust_direct_linked": {
+        "passed": 24,
+        "failed": 0,
+        "library_sha256": "b881e1af34c0cbdf48c8b2d2c213fce1081a4298adf4ed13d0d984c54cfb4b7f"
+      },
+      "node_relational_comparable": {
+        "passed": 26,
+        "comparable": 26,
+        "excluded_Temporal_Node_v22": 1
+      },
+      "node_utf16_padding": {
+        "matched": 2048,
+        "compared": 2048
+      },
+      "primitive_benchmark_median_sec": {
+        "round53": 4.18,
+        "round54_original": 4.33,
+        "round54_fast": 4.32
+      },
+      "performance_parity_certified": false,
+      "genuine_second_realm_certified": false,
+      "metal_compiled_semantics_certified": false,
+      "evidence": "/mnt/sharedata/cargo-target/agent2-round54/after-fast/matched-scenario-ledger.json"
+    }
+  },
+  "round": 54
+}

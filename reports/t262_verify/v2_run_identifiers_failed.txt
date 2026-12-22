@@ -1,0 +1,128 @@
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/other_id_continue-escaped.js	parse	jx: L:C: unexpected character `゛`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/other_id_continue.js	parse	jx: L:C: unexpected character `゛`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/other_id_start-escaped.js	parse	jx: L:C: unexpected character `゛`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/other_id_start.js	parse	jx: L:C: unexpected character `℘`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-10.0.0-class-escaped.js	parse	jx: L:C: unexpected character `૽`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-10.0.0-class.js	parse	jx: L:C: unexpected character `૽`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-10.0.0-escaped.js	parse	jx: L:C: unexpected character `૽`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-10.0.0.js	parse	jx: L:C: unexpected character `૽`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-11.0.0-class-escaped.js	parse	jx: L:C: unexpected character `߽`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-11.0.0-class.js	parse	jx: L:C: unexpected character `߽`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-11.0.0-escaped.js	parse	jx: L:C: unexpected character `߽`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-11.0.0.js	parse	jx: L:C: unexpected character `߽`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-12.0.0-class-escaped.js	parse	jx: L:C: unexpected character `຺`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-12.0.0-class.js	parse	jx: L:C: unexpected character `຺`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-12.0.0-escaped.js	parse	jx: L:C: unexpected character `຺`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-12.0.0.js	parse	jx: L:C: unexpected character `຺`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-13.0.0-class-escaped.js	parse	jx: L:C: unexpected character `୕`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-13.0.0-class.js	parse	jx: L:C: unexpected character `୕`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-13.0.0-escaped.js	parse	jx: L:C: unexpected character `୕`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-13.0.0.js	parse	jx: L:C: unexpected character `୕`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-14.0.0-class-escaped.js	parse	jx: L:C: unexpected character `࢘`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-14.0.0-class.js	parse	jx: L:C: unexpected character `࢘`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-14.0.0-escaped.js	parse	jx: L:C: unexpected character `࢘`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-14.0.0.js	parse	jx: L:C: unexpected character `࢘`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-15.0.0-class-escaped.js	parse	jx: L:C: unexpected character `໎`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-15.0.0-class.js	parse	jx: L:C: unexpected character `໎`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-15.0.0-escaped.js	parse	jx: L:C: unexpected character `໎`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-15.0.0.js	parse	jx: L:C: unexpected character `໎`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-15.1.0-class-escaped.js	parse	jx: L:C: unexpected character `・`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-15.1.0-class.js	parse	jx: L:C: unexpected character `・`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-15.1.0-escaped.js	parse	jx: L:C: unexpected character `・`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-15.1.0.js	parse	jx: L:C: unexpected character `‌`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-16.0.0-class-escaped.js	parse	jx: L:C: unexpected character `𐵪`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-16.0.0-class.js	parse	jx: L:C: unexpected character `𐵪`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-16.0.0-escaped.js	parse	jx: L:C: unexpected character `𐵪`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-16.0.0.js	parse	jx: L:C: unexpected character `𐵪`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-17.0.0-class-escaped.js	parse	jx: L:C: unexpected character `᫏`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-17.0.0-class.js	parse	jx: L:C: unexpected character `᫏`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-17.0.0-escaped.js	parse	jx: L:C: unexpected character `᫏`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-17.0.0.js	parse	jx: L:C: unexpected character `᫏`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-5.2.0-class-escaped.js	parse	jx: L:C: unexpected character `࠘`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-5.2.0-class.js	parse	jx: L:C: unexpected character `࠘`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-5.2.0-escaped.js	parse	jx: L:C: unexpected character `࠘`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-5.2.0.js	parse	jx: L:C: unexpected character `࠘`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-6.0.0-class-escaped.js	parse	jx: L:C: unexpected character `࡙`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-6.0.0-class.js	parse	jx: L:C: unexpected character `࡙`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-6.0.0-escaped.js	parse	jx: L:C: unexpected character `࡙`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-6.0.0.js	parse	jx: L:C: unexpected character `࡙`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-6.1.0-class-escaped.js	parse	jx: L:C: unexpected character `࣪`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-6.1.0-class.js	parse	jx: L:C: unexpected character `࣪`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-6.1.0-escaped.js	parse	jx: L:C: unexpected character `࣪`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-6.1.0.js	parse	jx: L:C: unexpected character `࣪`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-7.0.0-class-escaped.js	parse	jx: L:C: unexpected character `᪰`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-7.0.0-class.js	parse	jx: L:C: unexpected character `᪰`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-7.0.0-escaped.js	parse	jx: L:C: unexpected character `᪰`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-7.0.0.js	parse	jx: L:C: unexpected character `᪰`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-8.0.0-class-escaped.js	parse	jx: L:C: unexpected character `︮`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-8.0.0-class.js	parse	jx: L:C: unexpected character `︮`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-8.0.0-escaped.js	parse	jx: L:C: unexpected character `︮`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-8.0.0.js	parse	jx: L:C: unexpected character `︮`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-9.0.0-class-escaped.js	parse	jx: L:C: unexpected character `࣠`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-9.0.0-class.js	parse	jx: L:C: unexpected character `࣠`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-9.0.0-escaped.js	parse	jx: L:C: unexpected character `࣠`
+
+/home/kumarr/extraction/dataset/test262/test/language/identifiers/part-unicode-9.0.0.js	parse	jx: L:C: unexpected character `࣠`
+

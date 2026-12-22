@@ -1,0 +1,1 @@
+jx: legacy native lowering declined before entry: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table)

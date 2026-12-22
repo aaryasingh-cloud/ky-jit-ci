@@ -1,0 +1,9 @@
+
+running 4 tests
+test runtime::value::canonical_collection_tests::collection_budget_is_local_and_survives_compaction ... ok
+test runtime::value::canonical_collection_tests::canonical_heap_traces_and_compacts_all_owned_edges ... ok
+test runtime::value::canonical_collection_tests::canonical_sweep_preserves_live_data_and_shape_ids ... ok
+test runtime::value::canonical_collection_tests::shape_interner_preserves_descriptor_identity_after_compaction ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+

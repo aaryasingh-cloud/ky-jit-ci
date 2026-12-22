@@ -1,0 +1,132 @@
+{
+  "old": {
+    "pass": 3493,
+    "fail": 506,
+    "unverified": 75
+  },
+  "new": {
+    "pass": 3568,
+    "fail": 431,
+    "unverified": 75
+  },
+  "transitions": {
+    "pass -> pass": 3490,
+    "fail -> fail": 428,
+    "unverified -> unverified": 75,
+    "fail -> pass": 78,
+    "pass -> fail": 3
+  },
+  "losses": [
+    [
+      "test/built-ins/Object/keys/order-after-define-property-with-function.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Reflect/apply/arguments-list-is-not-array-like-but-still-valid.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Reflect/apply/arguments-list-is-not-array-like-but-still-valid.js",
+      "strict mode"
+    ]
+  ],
+  "groups": {
+    "Array/length": {
+      "pass -> pass": 48,
+      "fail -> fail": 10,
+      "unverified -> unverified": 2
+    },
+    "Object/defineProperty": {
+      "pass -> pass": 2046,
+      "fail -> pass": 56,
+      "fail -> fail": 148
+    },
+    "Object/freeze": {
+      "pass -> pass": 76,
+      "fail -> fail": 22,
+      "fail -> pass": 6
+    },
+    "Object/getOwnPropertyNames": {
+      "pass -> pass": 84,
+      "fail -> fail": 6
+    },
+    "Object/isExtensible": {
+      "pass -> pass": 72,
+      "fail -> fail": 4
+    },
+    "Object/isFrozen": {
+      "pass -> pass": 112,
+      "fail -> fail": 4,
+      "fail -> pass": 2
+    },
+    "Object/isSealed": {
+      "pass -> pass": 62,
+      "fail -> fail": 2,
+      "fail -> pass": 2
+    },
+    "Object/keys": {
+      "pass -> pass": 110,
+      "fail -> fail": 7,
+      "pass -> fail": 1
+    },
+    "Object/preventExtensions": {
+      "pass -> pass": 46,
+      "fail -> fail": 32
+    },
+    "Object/seal": {
+      "fail -> pass": 8,
+      "pass -> pass": 78,
+      "fail -> fail": 100
+    },
+    "Object/setPrototypeOf": {
+      "pass -> pass": 18,
+      "fail -> fail": 6
+    },
+    "Proxy": {
+      "unverified -> unverified": 73,
+      "pass -> pass": 442,
+      "fail -> pass": 4,
+      "fail -> fail": 87
+    },
+    "Reflect/apply": {
+      "pass -> pass": 16,
+      "pass -> fail": 2
+    },
+    "Reflect/construct": {
+      "pass -> pass": 20
+    },
+    "Reflect/defineProperty": {
+      "pass -> pass": 24
+    },
+    "Reflect/deleteProperty": {
+      "pass -> pass": 22
+    },
+    "Reflect/get": {
+      "pass -> pass": 22
+    },
+    "Reflect/getOwnPropertyDescriptor": {
+      "pass -> pass": 26
+    },
+    "Reflect/getPrototypeOf": {
+      "pass -> pass": 20
+    },
+    "Reflect/has": {
+      "pass -> pass": 20
+    },
+    "Reflect/isExtensible": {
+      "pass -> pass": 16
+    },
+    "Reflect/ownKeys": {
+      "pass -> pass": 26
+    },
+    "Reflect/preventExtensions": {
+      "pass -> pass": 20
+    },
+    "Reflect/set": {
+      "pass -> pass": 36
+    },
+    "Reflect/setPrototypeOf": {
+      "pass -> pass": 28
+    }
+  }
+}

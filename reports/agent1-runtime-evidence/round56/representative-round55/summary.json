@@ -1,0 +1,14 @@
+{
+  "counts": {
+    "fail": 12
+  },
+  "transitions": {
+    "pass -> fail": 12
+  },
+  "reasons": {
+    "nonzero_exit": 12
+  },
+  "scenarios": 12,
+  "binary_sha256": "682f2dc5b4eeee296385ff1f95754129222e9a18975be1b0253240a6b9374029",
+  "complete": true
+}

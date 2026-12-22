@@ -1,0 +1,3 @@
+    Blocking waiting for file lock on build directory
+   Compiling jx-ir v0.1.0 (/mnt/sharedata/worktrack/agent1-round56-20261129/source)
+error: could not compile `jx-ir` (lib test) due to 1 previous error; 404 warnings emitted

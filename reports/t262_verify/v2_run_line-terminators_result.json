@@ -1,0 +1,26 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/line-terminators",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 41,
+ "skipped": 0,
+ "run": 41,
+ "passed": 39,
+ "failed": 2,
+ "overall_pct": 95.12,
+ "overall_incl_skips_pct": 95.12,
+ "positive": {
+  "run": 17,
+  "passed": 17,
+  "pct": 100.0
+ },
+ "negative": {
+  "run": 24,
+  "passed": 22,
+  "pct": 91.67
+ },
+ "time_s": 0.1,
+ "categories": {
+  "negative-no-error": 2
+ }
+}

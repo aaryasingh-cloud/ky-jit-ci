@@ -1,0 +1,22 @@
+function check(x,m){if(!x)throw Error(m);}
+const r=new ShadowRealm(), q=new ShadowRealm();
+check(Object.getPrototypeOf(r)===ShadowRealm.prototype,"prototype");
+r.evaluate("globalThis.secret=11");
+q.evaluate("globalThis.secret=23");
+check(r.evaluate("secret")===11&&q.evaluate("secret")===23,"separate global environments");
+check(typeof globalThis.secret==="undefined","no global leak");
+let f=r.evaluate("(x)=>x+secret");
+check(f(2)===13&&f.length===1&&Object.getPrototypeOf(f)===Function.prototype,"wrapped callable");
+let g=r.evaluate("(cb)=>cb(3)+secret");
+check(g(x=>x*2)===17,"callback across membrane");
+check(g(x=>f(x))===25,"reentrant callback");
+check(r.evaluate("Symbol.for('shared')")===Symbol.for("shared"),"shared registry");
+let s=Symbol("unique");
+check(r.evaluate("x=>x")(s)===s,"symbol roundtrip");
+check(r.evaluate("123456789012345678901234567890n")===123456789012345678901234567890n,"bigint roundtrip");
+let failed=false;try{r.evaluate("({})");}catch(e){failed=e instanceof TypeError;}check(failed,"reject object result");
+failed=false;try{f({});}catch(e){failed=e instanceof TypeError;}check(failed,"reject object argument");
+failed=false;try{r.evaluate("throw Error('x')");}catch(e){failed=e instanceof TypeError;}check(failed,"wrap remote abrupt completion");
+failed=false;try{r.evaluate("let =");}catch(e){failed=e instanceof SyntaxError;}check(failed,"parse-time syntax error");
+failed=false;try{new f(1);}catch(e){failed=e instanceof TypeError;}check(failed,"wrapper is not constructor");
+print("REFERENCE_SHADOW_REALM_MEMBRANE_OK");

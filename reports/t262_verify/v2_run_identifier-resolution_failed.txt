@@ -1,0 +1,3 @@
+/home/kumarr/extraction/dataset/test262/test/language/identifier-resolution/S10.2.2_A1_T3.js	fallback	jx: ssa: fallback: `try`/`throw` (the bytecode path lowers them to the VM handler table) | interpreter: uncaught exception: String("Test262Error: #1: Scope chain disturbed")
+
+/home/kumarr/extraction/dataset/test262/test/language/identifier-resolution/assign-to-global-undefined.js	negative-no-error	

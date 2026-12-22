@@ -1,0 +1,14 @@
+
+running 9 tests
+test runtime::layout::tests::huge_array_layout_rejects_length_overflow - should panic ... ok
+test runtime::layout::tests::ordinary_shapes_do_not_reuse_reserved_or_imported_ids ... ok
+test runtime::layout::tests::test_array_layout_element_kinds ... ok
+test runtime::layout::tests::huge_utf16_layout_rejects_length_overflow - should panic ... ok
+test runtime::layout::tests::test_measurement_collection ... ok
+test runtime::layout::tests::test_object_layout_fixed_offsets ... ok
+test runtime::layout::tests::table_refuses_to_construct_reserved_array_shape_as_object - should panic ... ok
+test runtime::layout::tests::test_shape_transition_preserves_layout ... ok
+test runtime::layout::tests::test_string_layout_latin1_utf16 ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

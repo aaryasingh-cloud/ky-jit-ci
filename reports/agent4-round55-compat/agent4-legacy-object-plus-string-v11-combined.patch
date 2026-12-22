@@ -1,0 +1,614 @@
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -39,6 +39,8 @@
+ pub mod ops_exceptions;
+ pub mod ops_iter;
+ pub mod ops_objects;
++pub mod ops_legacy_object;
++pub mod ops_legacy_string;
+ pub mod ops_strings;
+ pub mod osr;
+ pub mod source;
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4379,6 +4379,24 @@
+             "Reflect.apply"|"Reflect.construct"=>{
+                 self.vm_reflect_call(module,method,&argv)
+             }
++            // Bulk port from the older reference interpreter's
++            // `property_ops::{property_define_many,property_descriptor_from}`.
++            // The bridge stays in the canonical VM and rejects unrooted
++            // guest-callback continuations instead of running AST fallback.
++            "Object.defineProperties" => Ok(BuiltinOutcome::Direct(self.vm_legacy_define_many(
++                argv.first().cloned().unwrap_or(Value::Undefined),
++                argv.get(1).cloned().unwrap_or(Value::Undefined),
++            )?)),
++            "Object.hasOwn" => Ok(BuiltinOutcome::Direct(self.vm_legacy_has_own(
++                argv.first().cloned().unwrap_or(Value::Undefined),
++                argv.get(1).cloned().unwrap_or(Value::Undefined),
++            )?)),
++            "Object.getOwnPropertyDescriptors" => Ok(BuiltinOutcome::Direct(self.vm_legacy_own_descriptors(
++                argv.first().cloned().unwrap_or(Value::Undefined),
++            )?)),
++            "Object.fromEntries" => Ok(BuiltinOutcome::Direct(self.vm_legacy_from_entries(
++                argv.first().cloned().unwrap_or(Value::Undefined),
++            )?)),
+             "Object.defineProperty" => {
+                 let (obj, key, desc) = match (argv.first(), argv.get(1), argv.get(2)) {
+                     (Some(o), Some(k), Some(d)) => (o.clone(), k.clone(), d.clone()),
+@@ -4582,6 +4600,26 @@
+                 Ok(BuiltinOutcome::Direct(self.vm_array_slice(receiver, start, end)?))
+             }
+             // --- String.prototype methods on primitive receivers ---
++            // UTF-16 method batch ported from reference interpreter (not AST execution).
++            "String.includes" | "String.startsWith" | "String.endsWith" |
++            "String.repeat" | "String.concat" | "String.normalize" |
++            "String.toLowerCase" | "String.toUpperCase" |
++            "String.toLocaleLowerCase" | "String.toLocaleUpperCase" |
++            "String.split" | "String.replace" | "String.replaceAll" => {
++                let name=method.strip_prefix("String.").expect("dispatched String method");
++                // Intrinsic TypeError/RangeError are real JavaScript throw
++                // completions that guest try/catch must observe. Unsupported
++                // guest coercion/@@symbol callbacks remain clean refusals,
++                // not fabricated exceptions or AST fallbacks.
++                match self.vm_legacy_string_builtin(name,receiver,&argv) {
++                    Ok(value)=>Ok(BuiltinOutcome::Direct(value)),
++                    Err(error) if error.starts_with("TypeError:")=>Ok(BuiltinOutcome::Raise(
++                        self.vm_make_error("TypeError",error.trim_start_matches("TypeError:").trim())?)),
++                    Err(error) if error.starts_with("RangeError:")=>Ok(BuiltinOutcome::Raise(
++                        self.vm_make_error("RangeError",error.trim_start_matches("RangeError:").trim())?)),
++                    Err(error)=>Err(error),
++                }
++            }
+             "String.charAt" => {
+                 let idx = argv.first().cloned().unwrap_or(Value::Int(0));
+                 Ok(BuiltinOutcome::Direct(self.vm_string_char_at(receiver, idx)?))
+@@ -4836,20 +4874,37 @@
+                     };
+                     set_proto_link(heap_get_mut(&mut self.heap, *o)?, p);
+                 }
+-                if let Some(pv) = props {
+-                    if matches!(pv, Value::Object(_)) {
+-                        // Define each own enumerable property of the props
+-                        // object as a data property (DefineOwnProperty loop).
+-                        let keys = self.vm_enum_own_keys(pv.clone())?;
+-                        if let Value::Object(ka) = keys {
+-                            let kfields = heap_get(&self.heap, ka)?.fields.clone();
+-                            for k in kfields {
+-                                let desc = self.vm_object_get_own_property_descriptor(pv.clone(), k.clone())?;
+-                                if !matches!(desc, Value::Undefined) {
+-                                    let _ = self.vm_object_define_property(obj.clone(), k, desc);
++                if let Some(pv) = props.filter(|p|!matches!(p,Value::Undefined)) {
++                    // The reference interpreter invokes ObjectDefineProperties
++                    // with actual *descriptor values*, not own descriptors of
++                    // the properties object. Reuse the two-phase bulk port.
++                    // The reference-interpreter descriptor conversion is
++                    // authoritative for callback-free sources. Genuine guest
++                    // descriptor getter callbacks require the current VM's
++                    // resumable guest-call ABI; preserve the pre-existing
++                    // register-VM Object.create behavior *only* for that
++                    // explicit not-yet-migrated case, without ever invoking
++                    // the reference AST interpreter. The two-phase bulk
++                    // validator makes no target mutations before signaling
++                    // this condition. Agent2/3 must replace this bounded
++                    // compatibility path with a real rooted continuation.
++                    match self.vm_legacy_define_many(obj.clone(),pv.clone()){
++                        Ok(_)=>{},
++                        Err(ref e) if e=="descriptor getter requires guest continuation"=>{
++                            if matches!(pv,Value::Object(_)) {
++                                let keys=self.vm_enum_own_keys(pv.clone())?;
++                                if let Value::Object(ka)=keys {
++                                    let kfields=heap_get(&self.heap,ka)?.fields.clone();
++                                    for k in kfields {
++                                        let desc=self.vm_object_get_own_property_descriptor(pv.clone(),k.clone())?;
++                                        if !matches!(desc,Value::Undefined){
++                                            let _=self.vm_object_define_property(obj.clone(),k,desc);
++                                        }
++                                    }
+                                 }
+                             }
+-                        }
++                        },
++                        Err(e)=>return Err(e),
+                     }
+                 }
+                 Ok(BuiltinOutcome::Direct(obj))
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -306,6 +306,15 @@
+         "RegExp.escape"|"RegExp.test"|"RegExp.exec"|"RegExp.compile"|"RegExp.toString"|
+         "String.fromCodePoint"|"String.fromCharCode")
+         || method.starts_with("Number.")
++        // These methods now execute the reference UTF-16 algorithms in the
++        // canonical JX-VM. Their function name/length descriptors are real
++        // own, non-writable/non-enumerable/configurable native metadata.
++        || matches!(method,
++            "String.includes"|"String.startsWith"|"String.endsWith"|
++            "String.repeat"|"String.concat"|"String.normalize"|
++            "String.toLowerCase"|"String.toUpperCase"|
++            "String.toLocaleLowerCase"|"String.toLocaleUpperCase"|
++            "String.split"|"String.replace"|"String.replaceAll")
+         || matches!(method,"Promise.resolve"|"Promise.reject"|"Promise.all"|
+                   "Promise.race"|"Promise.allSettled"|"Promise.any"|
+                   "Promise.withResolvers"|"Promise.then"|"Promise.catch"|
+@@ -392,7 +401,8 @@
+     | "Object.getOwnPropertyNames" | "Object.getOwnPropertySymbols" | "Object.freeze" | "Object.seal" | "Object.preventExtensions"
+     | "Object.isExtensible" | "Object.isSealed" | "Object.isFrozen" => 1,
+     "Object.getOwnPropertyDescriptor" | "Object.assign" | "Object.setPrototypeOf"
+-    | "Object.create" | "Object.is" | "Object.defineProperties" => 2,
++    | "Object.create" | "Object.is" | "Object.defineProperties" | "Object.hasOwn" => 2,
++    "Object.fromEntries" | "Object.getOwnPropertyDescriptors" => 1,
+     "Object.defineProperty" => 3,
+     "Reflect.getPrototypeOf"|"Reflect.isExtensible"|"Reflect.ownKeys"|"Reflect.preventExtensions"=>1,
+     "Reflect.get"|"Reflect.getOwnPropertyDescriptor"|"Reflect.has"|"Reflect.deleteProperty"|"Reflect.setPrototypeOf"|"Reflect.construct"=>2,
+@@ -412,11 +422,17 @@
+     "Number.toLocaleString" => 0,
+     "Number.toString" | "Number.toFixed" | "Number.toExponential" | "Number.toPrecision" => 1,
+     "String.valueOf" | "Number.valueOf" | "Boolean.valueOf" | "Symbol.valueOf" | "Symbol.toString" | "String.toString" |
+-    "String.trim" | "String.trimStart" | "String.trimEnd"
++    "String.toLowerCase" | "String.toUpperCase" | "String.toLocaleLowerCase"
++    | "String.toLocaleUpperCase" | "String.normalize"
++    | "String.trim" | "String.trimStart" | "String.trimEnd"
+     | "String.isWellFormed" | "String.toWellFormed" => 0,
+-    "String.padStart" | "String.padEnd" | "String.charAt"
++    "String.includes" | "String.startsWith" | "String.endsWith" | "String.repeat"
++    | "String.concat" | "String.localeCompare" | "String.replace"
++    | "String.replaceAll" | "String.charAt"
++    | "String.padStart" | "String.padEnd"
+     | "String.charCodeAt" | "String.codePointAt" | "String.at"
+     | "String.indexOf" | "String.lastIndexOf" => 1,
++    "String.split" | "String.replace" | "String.replaceAll" => 2,
+     "Symbol.toPrimitive" => 1,
+     // JSON.
+     "JSON.parse" => 2,
+@@ -519,14 +535,14 @@
+     /// length; holes and OOB fall through to the prototype chain. Strings:
+     /// integer index reads a code unit, "length" the UTF-16 length.
+     pub(crate) fn object_static_key(name:&str)->bool{
+-        matches!(name,"keys"|"getPrototypeOf"|"defineProperty"|"getOwnPropertyDescriptor"|"create"|"getOwnPropertyNames"|"getOwnPropertySymbols"|"assign"|"setPrototypeOf"|"freeze"|"is"|"entries"|"values"|"seal"|"preventExtensions"|"isExtensible"|"isSealed"|"isFrozen")
++        matches!(name,"keys"|"getPrototypeOf"|"defineProperty"|"defineProperties"|"hasOwn"|"fromEntries"|"getOwnPropertyDescriptors"|"getOwnPropertyDescriptor"|"create"|"getOwnPropertyNames"|"getOwnPropertySymbols"|"assign"|"setPrototypeOf"|"freeze"|"is"|"entries"|"values"|"seal"|"preventExtensions"|"isExtensible"|"isSealed"|"isFrozen")
+     }
+     // Materialize just the Object constructor's implemented static methods.
+     // Native call identity remains unchanged; canonical heap properties hold
+     // their mutable descriptors and are traced by the VM's existing GC.
+     pub(crate) fn object_static_properties(&mut self)->Result<ObjectRef,String>{
+         if let Some(o)=self.object_static_storage{return Ok(o);}
+-        let names=["keys","getPrototypeOf","defineProperty","getOwnPropertyDescriptor","create","getOwnPropertyNames","getOwnPropertySymbols","assign","setPrototypeOf","freeze","is","entries","values","seal","preventExtensions","isExtensible","isSealed","isFrozen"];
++        let names=["keys","getPrototypeOf","defineProperty","defineProperties","hasOwn","fromEntries","getOwnPropertyDescriptors","getOwnPropertyDescriptor","create","getOwnPropertyNames","getOwnPropertySymbols","assign","setPrototypeOf","freeze","is","entries","values","seal","preventExtensions","isExtensible","isSealed","isFrozen"];
+         let Value::Object(o)=self.vm_new_object()? else{unreachable!()};
+         crate::vm::helpers::set_proto_link(heap_get_mut(&mut self.heap,o)?,None);
+         for n in names{
+@@ -592,7 +608,7 @@
+                         Ok(s)=>Value::String(s),Err(_)=>Value::Utf16String(vec![*u])
+                     }).unwrap_or(Value::Undefined)
+                 }else{Value::Undefined}),
+-                PropKey::Name(n) if matches!(n.as_str(),"toString"|"valueOf"|"charAt"|"charCodeAt"|"codePointAt"|"at"|"indexOf"|"lastIndexOf"|"slice"|"substring"|"isWellFormed"|"toWellFormed")=>
++                PropKey::Name(n) if matches!(n.as_str(),"toString"|"valueOf"|"charAt"|"charCodeAt"|"codePointAt"|"at"|"indexOf"|"lastIndexOf"|"slice"|"substring"|"isWellFormed"|"toWellFormed"|"includes"|"startsWith"|"endsWith"|"repeat"|"concat"|"normalize"|"toLowerCase"|"toUpperCase"|"toLocaleLowerCase"|"toLocaleUpperCase"|"split"|"replace"|"replaceAll")=>
+                     Ok(Value::BuiltinMethod{receiver:Box::new(obj.clone()),method:format!("String.{n}")}),
+                 _=>Ok(Value::Undefined)
+             },
+@@ -618,7 +634,7 @@
+                 PropKey::Name(n)
+                     if matches!(
+                         n.as_str(),
+-                        "charAt" | "charCodeAt" | "codePointAt" | "at" | "indexOf" | "lastIndexOf" | "slice" | "substring" | "toString" | "valueOf" | "isWellFormed" | "toWellFormed"
++                        "charAt" | "charCodeAt" | "codePointAt" | "at" | "indexOf" | "lastIndexOf" | "slice" | "substring" | "toString" | "valueOf" | "isWellFormed" | "toWellFormed" | "includes" | "startsWith" | "endsWith" | "repeat" | "concat" | "normalize" | "toLowerCase" | "toUpperCase" | "toLocaleLowerCase" | "toLocaleUpperCase" | "split" | "replace" | "replaceAll"
+                     ) =>
+                 {
+                     Ok(Value::BuiltinMethod {
+--- a/src/vm/ops_classes.rs
++++ b/src/vm/ops_classes.rs
+@@ -445,6 +445,9 @@
+                     "lastIndexOf", "isWellFormed", "toWellFormed",
+                     "trim", "trimStart", "trimEnd", "trimLeft", "trimRight",
+                     "padStart", "padEnd",
++                    "includes", "startsWith", "endsWith", "repeat", "concat",
++                    "normalize", "toLowerCase", "toUpperCase", "toLocaleLowerCase",
++                    "toLocaleUpperCase", "split", "replace", "replaceAll",
+                 ] {
+                     let canonical=match m{"trimLeft"=>"trimStart","trimRight"=>"trimEnd",_=>m};
+                     keys.push(m.into());
+--- /dev/null
++++ b/src/vm/ops_legacy_object.rs
+@@ -0,0 +1,184 @@
++//! Agent 4 Round 57: bounded bulk migration from the older reference interpreter.
++//!
++//! Source algorithm: `src/reference/interpreter/property_ops.rs`, especially
++//! `property_descriptor_from`, `property_define_many`, `property_current`.
++//! This is a port of the *algorithms*, not an AST-interpreter fallback: every
++//! actual property access and definition uses the existing canonical JX VM
++//! heap/shape/accessor and descriptor operations. A custom getter, Proxy
++//! trap or user-defined ToPrimitive requires a resumable guest callback;
++//! until that ABI is integrated, those paths fail closed with a non-spec
++//! diagnostic rather than pretending the operation completed.
++
++use crate::reference::interpreter::{Value, ObjectRef};
++use crate::runtime::object::PropertyDesc;
++use crate::vm::helpers::{heap_get, prop_key, prop_key_name};
++use crate::vm::interpreter::Interpreter;
++use crate::vm::ops_classes::PropOutcome;
++
++impl Interpreter {
++    /// `ToPropertyDescriptor` (ECMA-262 §6.2.6.5), restricted to VM-native
++    /// non-observable property reads. Import the reference interpreter's
++    /// field-presence distinction; an absent field is NOT `undefined`.
++    pub(crate) fn vm_legacy_descriptor_from(&mut self, value:&Value)->Result<PropertyDesc,String>{
++        if !self.reflect_object(value) {
++            return Err("TypeError: property descriptor must be an object".into());
++        }
++        let mut d=PropertyDesc::default();
++        for key in ["enumerable","configurable","value","writable","get","set"] {
++            let k=Value::String(key.into());
++            let present=match self.vm_has_prop_until_proxy(value.clone(),&k)? {
++                Ok(found)=>found,
++                Err(_)=>return Err("descriptor property presence requires guest proxy callback".into()),
++            };
++            if !present{continue;}
++            let raw=match self.vm_get_until_proxy(value.clone(),&k,value.clone())? {
++                Ok(PropOutcome::Value(v))=>v,
++                Ok(PropOutcome::Getter(..))|Err(_)=>return Err("descriptor getter requires guest continuation".into()),
++            };
++            match key {
++                "enumerable"=>d.enumerable=Some(crate::vm::helpers::to_boolean_heap(&self.heap,&raw)),
++                "configurable"=>d.configurable=Some(crate::vm::helpers::to_boolean_heap(&self.heap,&raw)),
++                "writable"=>d.writable=Some(crate::vm::helpers::to_boolean_heap(&self.heap,&raw)),
++                "value"=>d.value=Some(raw),
++                "get" | "set"=>{
++                    if !matches!(raw,Value::Undefined)&&!self.reflect_callable(&raw){
++                        return Err(format!("TypeError: descriptor {key} is not callable"));
++                    }
++                    if key=="get"{d.get=Some(raw);}else{d.set=Some(raw);}
++                }
++                _=>unreachable!(),
++            }
++        }
++        if d.accessor()&&d.data(){return Err("TypeError: invalid property descriptor".into());}
++        Ok(d)
++    }
++
++    /// The reference interpreter's `property_define_many`: enumerate own
++    /// keys, read only enumerable property *values*, validate ALL descriptor
++    /// records, then apply in original key order. Validation failure cannot
++    /// partially mutate the target, unlike an eager per-field loop.
++    pub(crate) fn vm_legacy_define_many(&mut self,target:Value,properties:Value)->Result<Value,String>{
++        let Value::Object(target_ref)=target.clone() else {
++            if !self.reflect_object(&target){return Err("TypeError: Object.defineProperties target must be an object".into());}
++            return Err("Object.defineProperties native callable target descriptor continuation required".into());
++        };
++        if matches!(properties,Value::Null|Value::Undefined){
++            return Err("TypeError: cannot convert null or undefined to object".into());
++        }
++        // ToObject on Boolean/Number/Symbol wrappers has no enumerable own
++        // properties. String exotic code units ARE enumerable and their
++        // values are not descriptor objects (must throw TypeError).
++        if !self.reflect_object(&properties) {
++            match &properties {
++                Value::String(s) if !s.is_empty()=>return Err("TypeError: property descriptor must be an object".into()),
++                Value::Utf16String(u) if !u.is_empty()=>return Err("TypeError: property descriptor must be an object".into()),
++                _=>return Ok(target),
++            }
++        }
++        if self.vm_is_proxy(&properties){
++            return Err("Object.defineProperties source Proxy.ownKeys requires guest continuation".into());
++        }
++        let key_array=self.vm_reflect_own_keys(properties.clone())?;
++        let Value::Object(ka)=key_array else{return Err("invalid enumerable key array".into());};
++        let keys=heap_get(&self.heap,ka)?.fields.clone();
++        if keys.len()>16_384 {return Err("RangeError: property definition key budget exceeded".into());}
++        let mut normalized:Vec<(String,PropertyDesc)>=Vec::new();
++        for key in keys {
++            if !self.vm_prop_is_enumerable(properties.clone(),key.clone())?{continue;}
++            let raw=match self.vm_get_until_proxy(properties.clone(),&key,properties.clone())?{
++                Ok(PropOutcome::Value(v))=>v,
++                Ok(PropOutcome::Getter(..))|Err(_)=>return Err("Object.defineProperties enumerable getter requires guest continuation".into()),
++            };
++            let desc=self.vm_legacy_descriptor_from(&raw)?;
++            let name=prop_key_name(&prop_key(&key)?);
++            normalized.push((name,desc));
++        }
++        for (name,desc) in normalized {
++            match self.vm_apply_normalized_descriptor(target_ref,&name,&desc)? {
++                Some(true)=>{},
++                Some(false)=>return Err("TypeError: cannot define property".into()),
++                None=>return Err("Object.defineProperties exotic DefineOwnProperty continuation required".into()),
++            }
++        }
++        Ok(target)
++    }
++
++    /// `Object.hasOwn(O,P)` with ToObject; primitive non-null values are
++    /// valid, including String exotic own indices. The descriptor lookup is
++    /// canonical and does not invoke a prototype or inherited accessor.
++    pub(crate) fn vm_legacy_has_own(&mut self,source:Value,key:Value)->Result<Value,String>{
++        if matches!(source,Value::Null|Value::Undefined){
++            return Err("TypeError: cannot convert null or undefined to object".into());
++        }
++        if self.vm_is_proxy(&source){
++            return Err("Object.hasOwn Proxy.getOwnPropertyDescriptor requires guest continuation".into());
++        }
++        let key=match prop_key(&key){
++            Ok(k)=>Value::String(prop_key_name(&k)),
++            Err(e)=>return Err(e),
++        };
++        Ok(Value::Bool(self.vm_has_own_prop(source,key)?))
++    }
++
++    /// `Object.getOwnPropertyDescriptors(O)`: own strings + symbols, each
++    /// standard descriptor materialized through the VM's existing algorithm.
++    pub(crate) fn vm_legacy_own_descriptors(&mut self,source:Value)->Result<Value,String>{
++        if matches!(source,Value::Null|Value::Undefined){
++            return Err("TypeError: cannot convert null or undefined to object".into());
++        }
++        if self.vm_is_proxy(&source){
++            return Err("Object.getOwnPropertyDescriptors Proxy.ownKeys requires guest continuation".into());
++        }
++        let keys=if self.reflect_object(&source){
++            let key_array=self.vm_reflect_own_keys(source.clone())?;
++            let Value::Object(k)=key_array else{return Err("invalid own key array".into());};
++            heap_get(&self.heap,k)?.fields.clone()
++        }else{
++            let key_array=self.vm_object_get_own_property_names(source.clone())?;
++            let Value::Object(k)=key_array else{return Err("invalid own key array".into());};
++            heap_get(&self.heap,k)?.fields.clone()
++        };
++        let value=self.vm_new_object()?;
++        let Value::Object(new_ref)=value.clone() else {unreachable!()};
++        for key in keys {
++            let desc=self.vm_object_get_own_property_descriptor(source.clone(),key.clone())?;
++            if matches!(desc,Value::Undefined){continue;}
++            let name=prop_key_name(&prop_key(&key)?);
++            let d=PropertyDesc{value:Some(desc),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default()};
++            match self.vm_apply_normalized_descriptor(new_ref,&name,&d)?{
++                Some(true)=>{},
++                Some(false)=>return Err("TypeError: descriptor result cannot be written".into()),
++                None=>return Err("own descriptors canonical property definition unavailable".into()),
++            }
++        }
++        Ok(value)
++    }
++
++    /// Object.fromEntries, for arrays of pairs. The legacy interpreter uses
++    /// GetIterator + IteratorClose; the current VM's `spread_args` supports
++    /// canonical Array and String iteration but not arbitrary guest iterators.
++    /// Do not pretend custom iterator getters/callbacks succeeded.
++    pub(crate) fn vm_legacy_from_entries(&mut self,entries:Value)->Result<Value,String>{
++        if matches!(entries,Value::Null|Value::Undefined){
++            return Err("TypeError: Object.fromEntries requires an iterable".into());
++        }
++        let list=self.vm_spread_args_value(entries)?;
++        let object=self.vm_new_object()?;
++        let Value::Object(root)=object.clone() else {unreachable!()};
++        if list.len()>16_384{return Err("RangeError: entry iteration budget exceeded".into());}
++        for entry in list {
++            if !self.reflect_object(&entry){return Err("TypeError: iterator entry must be an object".into());}
++            if self.vm_is_proxy(&entry){return Err("Object.fromEntries guest property getter continuation required".into());}
++            let k=self.vm_get_prop(entry.clone(),Value::String("0".into()))?;
++            let v=self.vm_get_prop(entry,Value::String("1".into()))?;
++            let name=prop_key_name(&prop_key(&k)?);
++            let d=PropertyDesc{value:Some(v),writable:Some(true),enumerable:Some(true),configurable:Some(true),..Default::default()};
++            match self.vm_apply_normalized_descriptor(root,&name,&d)?{
++                Some(true)=>{},
++                Some(false)=>return Err("TypeError: Object.fromEntries cannot create property".into()),
++                None=>return Err("Object.fromEntries exotic property continuation required".into()),
++            }
++        }
++        Ok(object)
++    }
++}
+--- /dev/null
++++ b/src/vm/ops_legacy_string.rs
+@@ -0,0 +1,214 @@
++//! Agent4 Round 57: batch migration of UTF-16 methods from
++//! `src/reference/interpreter/utf16_string.rs` into the register JX-VM.
++//! Only primitive, callback-free algorithms are directly executed here.
++//! Observable ToPrimitive, IsRegExp @@match accessors, replacement callbacks,
++//! and RegExp symbol protocols require actual rooted guest continuations.
++//! These cases refuse rather than falling back to the AST interpreter.
++
++use crate::reference::interpreter::Value;
++use crate::vm::interpreter::Interpreter;
++use unicode_normalization::UnicodeNormalization;
++
++fn raw_primitive_units(vm:&Interpreter,v:&Value)->Result<Vec<u16>,String>{
++    if let Some(u)=v.string_units(){return Ok(u);}
++    if let Some(digits)=crate::vm::helpers::bigint_digits(&vm.heap,v){
++        return Ok(digits.encode_utf16().collect());
++    }
++    match v{
++        Value::Symbol(_)=>Err("TypeError: Cannot convert a Symbol value to a string".into()),
++        Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}|Value::TdzSentinel=>
++            Err("String method observable object ToString continuation required".into()),
++        _=>Ok(crate::vm::helpers::render(v).encode_utf16().collect()),
++    }
++}
++fn primitive_number(v:&Value)->Result<f64,String>{
++    crate::runtime::coercion::primitive_to_number(v)
++        .ok_or_else(||"String method observable object ToNumber continuation required".to_owned())?
++}
++fn string_position(v:&Value,len:usize,default:usize)->Result<usize,String>{
++    if matches!(v,Value::Undefined){return Ok(default);}
++    let n=primitive_number(v)?;
++    Ok(if n.is_nan(){0}else if n<=0.0{0}else if n>=len as f64{len}else{n.trunc() as usize})
++}
++fn repeat_bytes(source:&[u16],count:f64)->Result<Vec<u16>,String>{
++    let count=if count.is_nan(){0.0}else{count.trunc()};
++    if count<0.0||count.is_infinite(){return Err("RangeError: Invalid count value".into());}
++    if source.is_empty()||count==0.0{return Ok(Vec::new());}
++    if count>usize::MAX as f64 ||count*(source.len() as f64)>crate::runtime::string::MAX_STRING_CODE_UNITS as f64{
++        return Err("RangeError: Invalid string length".into());
++    }
++    let result_len=(count as usize)*source.len();
++    let mut result=Vec::new();
++    result.try_reserve_exact(result_len).map_err(|_|"RangeError: Invalid string length".to_owned())?;
++    for _ in 0..count as usize{result.extend_from_slice(source);}
++    Ok(result)
++}
++fn case_or_normalize(units:&[u16], mode:&str, locale:&icu_locale::LanguageIdentifier)->Vec<u16>{
++    let mut out=Vec::with_capacity(units.len());
++    let mut run=String::new();
++    let apply=|s:&str|->String{match mode{
++        "toUpperCase"=>s.to_uppercase(),
++        "toLowerCase"=>s.to_lowercase(),
++        "toLocaleUpperCase"=>icu_casemap::CaseMapper::new().uppercase_to_string(s,locale).into_owned(),
++        "toLocaleLowerCase"=>icu_casemap::CaseMapper::new().lowercase_to_string(s,locale).into_owned(),
++        "NFC"=>s.nfc().collect(),"NFD"=>s.nfd().collect(),
++        "NFKC"=>s.nfkc().collect(),"NFKD"=>s.nfkd().collect(),
++        _=>s.to_string(),
++    }};
++    // Ported from the reference interpreter: unpaired surrogates are
++    // unchanged; Unicode casing/normalization cannot turn them into U+FFFD.
++    for c in char::decode_utf16(units.iter().copied()){
++        match c{
++            Ok(c)=>run.push(c),
++            Err(e)=>{out.extend(apply(&run).encode_utf16());run.clear();out.push(e.unpaired_surrogate());}
++        }
++    }
++    out.extend(apply(&run).encode_utf16());
++    out
++}
++/// GetSubstitution for a *string* searchValue; groups don't exist.
++fn literal_substitution(template:&[u16],matched:&[u16],source:&[u16],at:usize)->Vec<u16>{
++    let mut out=Vec::with_capacity(template.len());let mut i=0usize;
++    while i<template.len(){
++        if template[i]==b'$' as u16{
++            match template.get(i+1).copied(){
++                Some(36)=>{out.push(36);i+=2;continue;},
++                Some(38)=>{out.extend_from_slice(matched);i+=2;continue;},
++                Some(96)=>{out.extend_from_slice(&source[..at]);i+=2;continue;},
++                Some(39)=>{out.extend_from_slice(&source[at+matched.len()..]);i+=2;continue;},
++                _=>{},
++            }
++        }
++        out.push(template[i]);i+=1;
++    }
++    out
++}
++impl Interpreter {
++    /// ECMAScript primitive-only String methods from the older reference
++    /// `utf16_string_method`; canonical runtime functions handle UTF-16
++    /// searches and the VM keeps all output values in its own Value model.
++    pub(crate) fn vm_legacy_string_builtin(&mut self,method:&str,recv:Value,args:&[Value])->Result<Value,String>{
++        if matches!(recv,Value::Null|Value::Undefined){
++            return Err("TypeError: nullish String.prototype receiver".into());
++        }
++        let recv=self.vm_primitive_wrapper_value(&recv);
++        let source=raw_primitive_units(self,&recv)?;
++        let first=args.first().unwrap_or(&Value::Undefined);
++        let second=args.get(1).unwrap_or(&Value::Undefined);
++        let len=source.len();
++        match method {
++            "startsWith"|"endsWith"|"includes"=>{
++                // IsRegExp must execute before searchString ToString.
++                // The regex native brand can be detected without a guest
++                // callback; other objects need resumable @@match lookup.
++                if let Value::Object(o)=first{
++                    if crate::vm::helpers::shape_name_of(&self.heap,*o).as_deref()==Some("RegExp"){
++                        return Err("TypeError: First argument must not be a RegExp".into());
++                    }
++                }
++                let needle=raw_primitive_units(self,first)?;
++                let pos=string_position(second,len,if method=="endsWith"{len}else{0})?;
++                let result=match method{
++                    "startsWith"=>crate::runtime::string::matches_at(&source,&needle,pos),
++                    "endsWith"=>pos>=needle.len()&&crate::runtime::string::matches_at(&source,&needle,pos-needle.len()),
++                    _=>crate::runtime::string::search(&source,&needle,pos,false).is_some(),
++                };
++                Ok(Value::Bool(result))
++            }
++            "repeat"=>Ok(Value::from_utf16_units(repeat_bytes(&source,primitive_number(first)?)?)),
++            "concat"=>{
++                let mut u=source;
++                for a in args{
++                    u.extend(raw_primitive_units(self,a)?);
++                    if u.len()>crate::runtime::string::MAX_STRING_CODE_UNITS{
++                        return Err("RangeError: Invalid string length".into());
++                    }
++                }
++                Ok(Value::from_utf16_units(u))
++            }
++            "normalize"=>{
++                let mode=if matches!(first,Value::Undefined){"NFC".into()}
++                    else{String::from_utf16(&raw_primitive_units(self,first)?)
++                         .map_err(|_|"RangeError: invalid normalization form")?};
++                if !matches!(mode.as_str(),"NFC"|"NFD"|"NFKC"|"NFKD"){
++                    return Err("RangeError: invalid normalization form".into());
++                }
++                Ok(Value::from_utf16_units(case_or_normalize(&source,&mode,&"en".parse().unwrap())))
++            }
++            "toLowerCase"|"toUpperCase"|"toLocaleLowerCase"|"toLocaleUpperCase"=>{
++                let locale:icu_locale::LanguageIdentifier=if method.starts_with("toLocale") && !matches!(first,Value::Undefined){
++                    let name=if let Value::Object(o)=first {
++                        let shape=crate::vm::helpers::shape_name_of(&self.heap,*o).unwrap_or_default();
++                        if shape=="Array" {
++                            let first_locale=self.vm_get_prop(first.clone(),Value::String("0".into()))?;
++                            if matches!(first_locale,Value::Undefined){"en-US".to_string()}
++                            else{String::from_utf16(&raw_primitive_units(self,&first_locale)?).map_err(|_|"RangeError: invalid language tag")?}
++                        }else{return Err("String locale list guest iterator continuation required".into());}
++                    }else{String::from_utf16(&raw_primitive_units(self,first)?)
++                        .map_err(|_|"RangeError: invalid language tag")?};
++                    let parsed:icu_locale::Locale=name.parse().map_err(|_|"RangeError: invalid language tag")?;
++                    parsed.id
++                }else{"en-US".parse().expect("valid default locale")};
++                Ok(Value::from_utf16_units(case_or_normalize(&source,method,&locale)))
++            }
++            "split"=>{
++                if matches!(first,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
++                    return Err("String.split @@split guest continuation required".into());
++                }
++                let limit=if matches!(second,Value::Undefined){usize::MAX}else{
++                    let n=primitive_number(second)?;
++                    if !n.is_finite()||n==0.0{0}else{n.trunc().rem_euclid(4294967296.0) as u32 as usize}
++                };
++                if limit==0{return self.vm_array_from_values(Vec::new());}
++                if matches!(first,Value::Undefined){return self.vm_array_from_values(vec![Value::from_utf16_units(source)]);}
++                let sep=raw_primitive_units(self,first)?;
++                let parts=if sep.is_empty(){
++                    source.iter().take(limit).map(|u|Value::from_utf16_units(vec![*u])).collect()
++                }else{
++                    let mut parts=Vec::new();let mut start=0;let mut i=0;
++                    while i+sep.len()<=source.len(){
++                        if source[i..i+sep.len()]==sep[..]{
++                            parts.push(Value::from_utf16_units(source[start..i].to_vec()));
++                            if parts.len()>=limit{return self.vm_array_from_values(parts);}
++                            i+=sep.len();start=i;
++                        }else{i+=1;}
++                    }
++                    if parts.len()<limit{parts.push(Value::from_utf16_units(source[start..].to_vec()));}
++                    parts
++                };
++                self.vm_array_from_values(parts)
++            }
++            "replace"|"replaceAll"=>{
++                if matches!(first,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
++                    return Err("String replace @@replace guest continuation required".into());
++                }
++                if self.reflect_callable(second){
++                    return Err("String callable replace guest continuation required".into());
++                }
++                let search=raw_primitive_units(self,first)?;
++                let replacement=raw_primitive_units(self,second)?;
++                let all=method=="replaceAll";
++                let mut positions=Vec::new();
++                if search.is_empty(){positions.extend(0..if all{source.len()+1}else{1});}
++                else{
++                    let mut i=0;
++                    while i+search.len()<=source.len(){
++                        if source[i..i+search.len()]==search[..]{positions.push(i);i+=search.len();if !all{break;}}
++                        else{i+=1;}
++                    }
++                }
++                if positions.is_empty(){return Ok(Value::from_utf16_units(source));}
++                let mut out=Vec::new();let mut cursor=0;
++                for at in positions{
++                    out.extend_from_slice(&source[cursor..at]);
++                    out.extend_from_slice(&literal_substitution(&replacement,&search,&source,at));
++                    cursor=at+search.len();
++                    if out.len()>crate::runtime::string::MAX_STRING_CODE_UNITS{return Err("RangeError: Invalid string length".into());}
++                }
++                out.extend_from_slice(&source[cursor..]);
++                Ok(Value::from_utf16_units(out))
++            }
++            _=>Err("unknown migrated String method".into()),
++        }
++    }
++}

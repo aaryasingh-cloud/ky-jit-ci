@@ -1,0 +1,148 @@
+[package]
+name = "jx-ir"
+version = "0.1.0"
+edition = "2021"
+description = "JX-IR — Ahead-of-Time JavaScript Compiler targeting native C speed"
+
+[lib]
+# `rlib` stays: the driver binary (`src/bin/jx.rs`) and every integration suite
+# link the library the ordinary way. `cdylib` is the C ABI surface a host
+# process (Go/Rust) dlopens to compile and run JavaScript in-process — see
+# `src/ffi.rs`. `cargo build` emits both `libjx_ir.rlib` and `libjx_ir.so`.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Non-optional: Intl CLDR data lookup (src/runtime/intl.rs,
+# src/reference/interpreter/intl_display.rs) parses JSON at runtime in the
+# default build. Already locked transitively.
+serde_json = "1.0"
+num-bigint = "=0.4.8"
+num-traits = "=0.2.19"
+ryu-js = "=1.0.4"
+# Ordered side storage for ECMAScript own property keys. Already locked transitively.
+indexmap = "=2.14.2"
+# Existing locked hashbrown 0.15: zero-allocation borrowed property-attribute lookups.
+hashbrown = "=0.15.5"
+unicode-normalization = "=0.1.26"
+corvus-regex-ecma262 = "=0.2.7"
+temporal_rs = { version = "=0.2.6", default-features = false, features = ["compiled_data"] }
+bincode = "1.3"
+serde = { version = "1.0", features = ["derive"] }
+parking_lot = "0.12"
+libc = "0.2"
+blake3 = "1.5"
+hex = "0.4"
+rand = "0.8"
+# Task 3 (wire SPP into JX-IR): jx-ir is a NEW consumer of both engines.
+#   m0  — the certifying dependence analyzer. jx-ir calls `m0::decide`
+#         IN-PROCESS to PRODUCE certificates for the loops it lowers.
+#   spp — the parallelizer. jx-ir calls SPP's public Layer 1 classification
+#         and the Layer 2 emitter's catalog to CONSUME them.
+# The artifact-only rule constrains SPP (it must not import `m0::decide`);
+# it does not constrain this crate, which is the producer on this side of
+# the boundary. Neither crate is modified.
+m0 = { path = "/home/ubuntu/projects/kyjit-deps/m0" }
+spp = { path = "/home/ubuntu/projects/kyjit-deps/spp" }
+
+# Phase 1.1 (AGENTS.md §9 Agent 2): Oxc parser adapter alongside the existing
+# frontend. Oxc supplies syntax parsing + AST allocation only; its AST is
+# translated into JX-owned semantic structures in `src/frontend/oxc_adapter.rs`
+# and never becomes the permanent JX IR (FINAL.md §2.1, §15.1 snapshot 0.156.0).
+# The existing lexer/parser/AST stay fully functional — nothing is deleted
+# (migration-matrix rows 1-3: deletion only after the Phase 1 parity gate).
+oxc_allocator = "=0.156.0"
+oxc_ast = "=0.156.0"
+# Diagnostics type of `ParserReturn::diagnostics`; already in the lock file as
+# a transitive dependency of the crates above, so this adds no download.
+oxc_diagnostics = "=0.156.0"
+oxc_parser = "=0.156.0"
+oxc_semantic = "=0.156.0"
+oxc_span = "=0.156.0"
+# Operator enums (BinaryOperator etc.) live in oxc_syntax; already in the lock
+# file as a transitive dependency of the crates above, so this adds no download.
+oxc_syntax = "=0.156.0"
+
+# LLVM backend (Phase 5): inkwell provides safe Rust bindings to LLVM.
+# inkwell 0.11.0 supports LLVM 12..=23 via feature flags; this environment has
+# LLVM 18 and 21 dev packages installed and `llvm-config` defaults to 21, so
+# bind llvm21-1 (llvm-sys 210 finds /usr/bin/llvm-config automatically).
+# Optional: only enabled when the LLVM backend is compiled.
+inkwell = { version = "0.11.0", features = ["llvm21-1-no-llvm-linking"], optional = true }
+# `disable-alltargets-init` stops llvm-sys from compiling its static
+# target-init wrappers, which would shadow libLLVM-21.so's own symbols and
+# split the target registry between the static copy and the shared lib.
+llvm-sys = { version = "211.1.1", features = ["no-llvm-linking", "disable-alltargets-init"], optional = true }
+
+# Cranelift backend (FINAL.md §18 P5 — optional second native backend).
+# Same JX-MSSA input, same JX ABI, same W^X install path as the LLVM
+# backend; only the code generator differs. `cranelift-module` +
+# `cranelift-object` give module/object emission WITHOUT `cranelift-jit`
+# (BASELINE: no runtime code generation — objects are emitted, then W^X
+# installed through `artifact::install`). Pinned to 0.122.0 because that is
+# the version vendored in the offline registry cache alongside the rest of
+# the cranelift 0.122.0 family.
+cranelift-codegen = { version = "=0.122.0", default-features = false, features = ["std", "unwind"], optional = true }
+cranelift-frontend = { version = "=0.122.0", optional = true }
+cranelift-module = { version = "=0.122.0", default-features = false, optional = true }
+cranelift-object = { version = "=0.122.0", default-features = false, optional = true }
+cranelift-native = { version = "=0.122.0", optional = true }
+icu_locale = "=2.4.0"
+icu_casemap = "=2.4.0"
+icu_decimal = "=2.4.0"
+icu_decimal_data = "=2.4.0"
+icu_provider = "=2.4.0"
+icu_pattern = "=0.5.1"
+icu_plurals = { version = "=2.4.0", features = ["unstable"] }
+icu_collator = "=2.4.0"
+icu_list = "=2.4.0"
+icu_segmenter = "=2.4.0"
+# Experimental ICU4X components (2.x-native): relativetime (Intl.RelativeTimeFormat),
+# duration (Intl.DurationFormat), displaynames (Intl.DisplayNames).
+icu_experimental = { version = "=0.7.0", default-features = false, features = ["compiled_data"] }
+# Intl.DateTimeFormat: compiled CLDR date/time patterns, names and glue.
+icu_datetime = { version = "=2.4.0", default-features = false, features = ["compiled_data", "unstable"] }
+icu_calendar = "=2.4.0"
+icu_time = "=2.4.0"
+fixed_decimal = { version = "=0.7.3", features = ["ryu"] }
+writeable = "=0.6.4"
+
+# Test-only: `tests/inbounds_bridge.rs` writes a produced certificate out as
+# JSON so the real `m0-check` binary can replay it. Already in the lock file
+# through `m0`, so this adds no new download.
+[dev-dependencies]
+serde_json = "1.0"
+tempfile = "3.8"
+chrono = "0.4"
+
+[features]
+test262-audit = []
+default = ["llvm-backend", "cranelift-backend"]
+llvm-backend = ["inkwell", "llvm-sys"]
+# Cranelift backend (FINAL.md §18 P5). Second native backend behind the same
+# JX-MSSA contract: identical input, identical JX ABI, identical acceptance
+# tests. `--backend=cranelift` selects it; LLVM stays the default
+# (`NativeBackend::default()` is `Llvm`), so enabling the feature changes
+# nothing about which backend a build uses unless it is asked for.
+cranelift-backend = [
+    "cranelift-codegen",
+    "cranelift-frontend",
+    "cranelift-module",
+    "cranelift-object",
+    "cranelift-native",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1
+debug = true
+
+# F32 experiment: VM-only artifact profile; does not change normal Release/Metal.
+[profile.release-vm-small]
+inherits = "release"
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

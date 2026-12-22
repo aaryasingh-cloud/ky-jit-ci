@@ -1,0 +1,66 @@
+# t262 baseline — CURRENT debug binary /mnt/temp/cargo-target/debug/jx
+# run 2026-11-18 UTC; runner: reports/t262_verify/t262_verify_run.py (run mode, 24 workers, 10s timeout)
+# binary sha256: first probe 00:07 = 5be27d8bbc1c51a8a65b4939f565578cfb768f6748521398cf9c21798572be3e
+#               sweep start 00:16:38 = 8198946ac20332041503ff541b014131079d643cc64121eeb7bb1a52c183ac92
+#               sweep end   00:19:08 = 657fa5ee7fcaea03b2519aeed64559114e5de1b0bda93a1dcc5ef5fbfbeb65a4
+# NOTE: binary was rebuilt concurrently during the sweep (3 distinct hashes observed);
+#       pass/fail SETS were stable across 4 expressions runs (run/check/det1/det2 all 8013/8973),
+#       only interpreter error-message text differed on 22 lines.
+# --check probe: try/throw program EXECUTES under --check (SSA lowering refuses try/throw -> interpreter
+#       fallback runs it); plain programs are parse+lower only ('ok: N function(s)' on stdout, no execution).
+#       --check expressions result == run mode: 8013/8973 (89.30% overall, 86.19% positive).
+
+== language/ (28 dirs) ==
+arguments-object           total=263    run=203    passed=194    overall=95.57  pos=95.54  (193/202) neg=100.00 (1/1) t=0.4s cats={'fallback': 8, 'runtime': 1}
+asi                        total=102    run=102    passed=94     overall=92.16  pos=88.06  (59/67) neg=100.00 (35/35) t=0.1s cats={'parse': 8}
+block-scope                total=145    run=145    passed=137    overall=94.48  pos=81.40  (35/43) neg=100.00 (102/102) t=0.5s cats={'parse': 5, 'fallback': 3}
+comments                   total=52     run=29     passed=21     overall=72.41  pos=61.90  (13/21) neg=100.00 (8/8) t=0.3s cats={'fallback': 4, 'runtime': 2, 'parse': 2}
+computed-property-names    total=48     run=48     passed=42     overall=87.50  pos=87.50  (42/48) neg=0.00   (0/0) t=0.2s cats={'fallback': 6}
+destructuring              total=19     run=19     passed=18     overall=94.74  pos=94.74  (18/19) neg=0.00   (0/0) t=0.1s cats={'runtime': 1}
+directive-prologue         total=62     run=57     passed=53     overall=92.98  pos=92.16  (47/51) neg=100.00 (6/6) t=0.3s cats={'fallback': 2, 'runtime': 2}
+eval-code                  total=347    run=295    passed=250    overall=84.75  pos=85.62  (250/292) neg=0.00   (0/3) t=1.1s cats={'runtime': 18, 'fallback': 24, 'negative-no-error': 3}
+export                     total=3      run=0      passed=0      overall=0.00   pos=0.00   (0/0) neg=0.00   (0/0) t=0.0s cats={}
+expressions                total=11218  run=8973   passed=8013   overall=89.30  pos=86.19  (5990/6950) neg=100.00 (2023/2023) t=22.3s cats={'fallback': 783, 'runtime': 90, 'timeout': 3, 'parse': 84}
+function-code              total=217    run=217    passed=158    overall=72.81  pos=72.81  (158/217) neg=0.00   (0/0) t=0.3s cats={'fallback': 57, 'runtime': 2}
+future-reserved-words      total=55     run=55     passed=55     overall=100.00 pos=100.00 (29/29) neg=100.00 (26/26) t=0.1s cats={}
+global-code                total=42     run=42     passed=31     overall=73.81  pos=62.96  (17/27) neg=93.33  (14/15) t=0.1s cats={'fallback': 5, 'negative-no-error': 1, 'runtime': 5}
+identifier-resolution      total=14     run=14     passed=12     overall=85.71  pos=91.67  (11/12) neg=50.00  (1/2) t=0.0s cats={'fallback': 1, 'negative-no-error': 1}
+identifiers                total=268    run=268    passed=204    overall=76.12  pos=57.89  (88/152) neg=100.00 (116/116) t=1.1s cats={'parse': 64}
+import                     total=191    run=68     passed=30     overall=44.12  pos=38.71  (24/62) neg=100.00 (6/6) t=0.2s cats={'runtime': 6, 'parse': 2, 'fallback': 30}
+keywords                   total=25     run=25     passed=25     overall=100.00 pos=0.00   (0/0) neg=100.00 (25/25) t=0.0s cats={}
+line-terminators           total=41     run=41     passed=39     overall=95.12  pos=100.00 (17/17) neg=91.67  (22/24) t=0.1s cats={'negative-no-error': 2}
+literals                   total=536    run=536    passed=486    overall=90.67  pos=76.74  (165/215) neg=100.00 (321/321) t=1.9s cats={'fallback': 20, 'runtime': 19, 'parse': 11}
+module-code                total=755    run=157    passed=125    overall=79.62  pos=79.62  (125/157) neg=0.00   (0/0) t=0.8s cats={'fallback': 12, 'parse': 5, 'runtime': 15}
+punctuators                total=11     run=11     passed=11     overall=100.00 pos=100.00 (1/1) neg=100.00 (10/10) t=0.0s cats={}
+reserved-words             total=27     run=26     passed=26     overall=100.00 pos=100.00 (14/14) neg=100.00 (12/12) t=0.0s cats={}
+rest-parameters            total=11     run=11     passed=10     overall=90.91  pos=90.00  (9/10) neg=100.00 (1/1) t=0.0s cats={'fallback': 1}
+source-text                total=1      run=1      passed=0      overall=0.00   pos=0.00   (0/1) neg=0.00   (0/0) t=0.0s cats={'fallback': 1}
+statementList              total=80     run=80     passed=64     overall=80.00  pos=80.00  (64/80) neg=0.00   (0/0) t=0.1s cats={'parse': 8, 'runtime': 8}
+statements                 total=9402   run=6882   passed=5792   overall=84.16  pos=79.76  (4276/5361) neg=99.67  (1516/1521) t=28.1s cats={'fallback': 554, 'parse': 446, 'timeout': 5, 'runtime': 80, 'negative-no-error': 5}
+types                      total=113    run=113    passed=94     overall=83.19  pos=81.37  (83/102) neg=100.00 (11/11) t=0.1s cats={'runtime': 3, 'fallback': 16}
+white-space                total=67     run=67     passed=66     overall=98.51  pos=98.36  (60/61) neg=100.00 (6/6) t=0.1s cats={'parse': 1}
+LANGUAGE TOTAL             total=24115  run=18485  passed=16050  overall=86.83  pos=82.95  (11788/14211) neg=99.72  (4262/4274) t=-s cats={}
+
+== built-ins (BI:) — Array/Object are seed-42 samples of 2000 via /tmp/opencode/cur_samp_<name> ==
+BI:Symbol                  total=98     run=98     passed=68     overall=69.39  pos=69.39  (68/98) neg=0.00   (0/0) t=0.1s cats={'fallback': 30}
+BI:BigInt                  total=77     run=77     passed=55     overall=71.43  pos=71.43  (55/77) neg=0.00   (0/0) t=0.1s cats={'fallback': 22}
+BI:JSON                    total=166    run=166    passed=146    overall=87.95  pos=87.95  (146/166) neg=0.00   (0/0) t=0.3s cats={'fallback': 20}
+BI:Date                    total=610    run=610    passed=569    overall=93.28  pos=93.28  (569/610) neg=0.00   (0/0) t=0.9s cats={'runtime': 21, 'fallback': 20}
+BI:Error                   total=93     run=93     passed=60     overall=64.52  pos=64.52  (60/93) neg=0.00   (0/0) t=0.1s cats={'fallback': 31, 'runtime': 2}
+BI:Map                     total=204    run=204    passed=162    overall=79.41  pos=79.41  (162/204) neg=0.00   (0/0) t=0.3s cats={'fallback': 40, 'runtime': 2}
+BI:Set                     total=383    run=383    passed=364    overall=95.04  pos=95.04  (364/383) neg=0.00   (0/0) t=0.5s cats={'fallback': 16, 'runtime': 3}
+BI:Promise                 total=732    run=317    passed=273    overall=86.12  pos=86.12  (273/317) neg=0.00   (0/0) t=3.9s cats={'fallback': 30, 'runtime': 14}
+BI:Array                   total=2000   run=1937   passed=1644   overall=84.87  pos=84.87  (1644/1937) neg=0.00   (0/0) t=12.2s cats={'fallback': 201, 'runtime': 91, 'timeout': 1}
+BI:Object                  total=2000   run=2000   passed=1745   overall=87.25  pos=87.25  (1745/2000) neg=0.00   (0/0) t=2.4s cats={'fallback': 234, 'runtime': 21}
+BI:String                  total=1223   run=1223   passed=811    overall=66.31  pos=66.31  (811/1223) neg=0.00   (0/0) t=1.6s cats={'runtime': 115, 'fallback': 292, 'parse': 5}
+BI:Number                  total=340    run=340    passed=285    overall=83.82  pos=83.82  (285/340) neg=0.00   (0/0) t=0.5s cats={'fallback': 52, 'runtime': 3}
+BI:Math                    total=327    run=327    passed=318    overall=97.25  pos=97.25  (318/327) neg=0.00   (0/0) t=0.4s cats={'fallback': 8, 'runtime': 1}
+BI:Function                total=509    run=509    passed=312    overall=61.30  pos=61.30  (312/509) neg=0.00   (0/0) t=0.7s cats={'fallback': 107, 'runtime': 22, 'parse': 68}
+BI:RegExp                  total=1879   run=1879   passed=639    overall=34.01  pos=26.50  (447/1687) neg=100.00 (192/192) t=5.3s cats={'runtime': 987, 'fallback': 150, 'parse': 103}
+
+== determinism: expressions run 4x (run, --check, det1, det2) ==
+cur_expressions        mode=run      run=8973 passed=8013 overall=89.30 pos=86.19 neg=100.00 cats={'fallback': 783, 'runtime': 90, 'timeout': 3, 'parse': 84}
+cur_check_expressions  mode=--check  run=8973 passed=8013 overall=89.30 pos=86.19 neg=100.00 cats={'fallback': 783, 'runtime': 90, 'timeout': 3, 'parse': 84}
+cur_det1               mode=run      run=8973 passed=8013 overall=89.30 pos=86.19 neg=100.00 cats={'fallback': 783, 'runtime': 90, 'timeout': 3, 'parse': 84}
+cur_det2               mode=run      run=8973 passed=8013 overall=89.30 pos=86.19 neg=100.00 cats={'fallback': 783, 'runtime': 90, 'timeout': 3, 'parse': 84}
+det1 vs det2 failed lists: IDENTICAL (diff -q clean). run vs det1: same 1713 files, 22 lines differ only in interpreter message text (concurrent rebuild).

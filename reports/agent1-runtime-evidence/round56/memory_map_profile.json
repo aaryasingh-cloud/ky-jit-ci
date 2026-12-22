@@ -1,0 +1,235 @@
+{
+  "workload_sha256": "4ee1983252845bb1033e1fdacb2a147c0355df46b8efb450dde7a9713fd17dd1",
+  "results": [
+    {
+      "group": "round54",
+      "run": 0,
+      "elapsed_sec": 3.852,
+      "peak_sample_rss_kb": 41264,
+      "peak_vmas": [
+        {
+          "region": "71df68000000-71df69bf6000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 28632,
+          "rss_kb": 28632
+        },
+        {
+          "region": "61166a134000-61166ae3e000",
+          "perms": "r-xp",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round54-physical-ordinary/pinned-round54-vm-cli",
+          "size_kb": 13352,
+          "rss_kb": 6372
+        },
+        {
+          "region": "6116683f1000-61166a134000",
+          "perms": "r--p",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round54-physical-ordinary/pinned-round54-vm-cli",
+          "size_kb": 29964,
+          "rss_kb": 2292
+        },
+        {
+          "region": "61166ae3e000-61166affa000",
+          "perms": "r--p",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round54-physical-ordinary/pinned-round54-vm-cli",
+          "size_kb": 1776,
+          "rss_kb": 1776
+        },
+        {
+          "region": "71df6c600000-71df8c600000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 524288,
+          "rss_kb": 64
+        },
+        {
+          "region": "71df69bf6000-71df6c000000",
+          "perms": "---p",
+          "path": "(anonymous)",
+          "size_kb": 36904,
+          "rss_kb": 0
+        }
+      ],
+      "executable_sha256": "f7480a12848868f934d9fddae8dcefd92429b562287553904f64d3d4e739dd04"
+    },
+    {
+      "group": "round55",
+      "run": 0,
+      "elapsed_sec": 4.916,
+      "peak_sample_rss_kb": 82708,
+      "peak_vmas": [
+        {
+          "region": "71426bffa000-714291e71000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 621020,
+          "rss_kb": 44900
+        },
+        {
+          "region": "714235870000-71426b879000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 884772,
+          "rss_kb": 25140
+        },
+        {
+          "region": "5e4dbbbc1000-5e4dbc8c9000",
+          "perms": "r-xp",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round55-physical-vm-ordinary/pinned-round55-vm-cli",
+          "size_kb": 13344,
+          "rss_kb": 6212
+        },
+        {
+          "region": "5e4db9e79000-5e4dbbbc1000",
+          "perms": "r--p",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round55-physical-vm-ordinary/pinned-round55-vm-cli",
+          "size_kb": 29984,
+          "rss_kb": 2436
+        },
+        {
+          "region": "5e4dbc8c9000-5e4dbca86000",
+          "perms": "r--p",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round55-physical-vm-ordinary/pinned-round55-vm-cli",
+          "size_kb": 1780,
+          "rss_kb": 1780
+        },
+        {
+          "region": "714294600000-7142b4600000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 524288,
+          "rss_kb": 64
+        },
+        {
+          "region": "714291e71000-714294000000",
+          "perms": "---p",
+          "path": "(anonymous)",
+          "size_kb": 34364,
+          "rss_kb": 0
+        }
+      ],
+      "executable_sha256": "682f2dc5b4eeee296385ff1f95754129222e9a18975be1b0253240a6b9374029"
+    },
+    {
+      "group": "round55",
+      "run": 1,
+      "elapsed_sec": 4.681,
+      "peak_sample_rss_kb": 83296,
+      "peak_vmas": [
+        {
+          "region": "7cf758ff4000-7cf7b1e71000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 1456628,
+          "rss_kb": 63896
+        },
+        {
+          "region": "58d92bb5b000-58d92c863000",
+          "perms": "r-xp",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round55-physical-vm-ordinary/pinned-round55-vm-cli",
+          "size_kb": 13344,
+          "rss_kb": 6688
+        },
+        {
+          "region": "7cf7b5ffd000-7cf7b7fff000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 32776,
+          "rss_kb": 4104
+        },
+        {
+          "region": "58d929e13000-58d92bb5b000",
+          "perms": "r--p",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round55-physical-vm-ordinary/pinned-round55-vm-cli",
+          "size_kb": 29984,
+          "rss_kb": 2548
+        },
+        {
+          "region": "7cf7b4b1f000-7cf7b5b20000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 16388,
+          "rss_kb": 2052
+        },
+        {
+          "region": "58d92c863000-58d92ca20000",
+          "perms": "r--p",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round55-physical-vm-ordinary/pinned-round55-vm-cli",
+          "size_kb": 1780,
+          "rss_kb": 1780
+        },
+        {
+          "region": "7cf7b8000000-7cf7d8000000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 524288,
+          "rss_kb": 64
+        },
+        {
+          "region": "7cf7b1e71000-7cf7b4000000",
+          "perms": "---p",
+          "path": "(anonymous)",
+          "size_kb": 34364,
+          "rss_kb": 0
+        }
+      ],
+      "executable_sha256": "682f2dc5b4eeee296385ff1f95754129222e9a18975be1b0253240a6b9374029"
+    },
+    {
+      "group": "round54",
+      "run": 1,
+      "elapsed_sec": 3.858,
+      "peak_sample_rss_kb": 41668,
+      "peak_vmas": [
+        {
+          "region": "7e00f4000000-7e00f5bf6000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 28632,
+          "rss_kb": 28632
+        },
+        {
+          "region": "5642de423000-5642df12d000",
+          "perms": "r-xp",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round54-physical-ordinary/pinned-round54-vm-cli",
+          "size_kb": 13352,
+          "rss_kb": 6696
+        },
+        {
+          "region": "5642dc6e0000-5642de423000",
+          "perms": "r--p",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round54-physical-ordinary/pinned-round54-vm-cli",
+          "size_kb": 29964,
+          "rss_kb": 2368
+        },
+        {
+          "region": "5642df12d000-5642df2e9000",
+          "perms": "r--p",
+          "path": "/root/extraction/dataset/data/ky-jit/ir/reports/agent1-runtime-evidence/round54-physical-ordinary/pinned-round54-vm-cli",
+          "size_kb": 1776,
+          "rss_kb": 1776
+        },
+        {
+          "region": "7e00f9200000-7e0119200000",
+          "perms": "rw-p",
+          "path": "(anonymous)",
+          "size_kb": 524288,
+          "rss_kb": 64
+        },
+        {
+          "region": "7e00f5bf6000-7e00f8000000",
+          "perms": "---p",
+          "path": "(anonymous)",
+          "size_kb": 36904,
+          "rss_kb": 0
+        }
+      ],
+      "executable_sha256": "f7480a12848868f934d9fddae8dcefd92429b562287553904f64d3d4e739dd04"
+    }
+  ],
+  "median_sample_rss_kb": {
+    "round54": 41466.0,
+    "round55": 83002.0
+  },
+  "method": "Fresh-process 30ms interval /proc/status RSS; smaps large VMA snapshot; non-optimized debug binaries; contended VPS; read-only"
+}

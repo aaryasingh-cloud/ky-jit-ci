@@ -1,0 +1,840 @@
+--- a/src/backend/baseline/mod.rs
++++ b/src/backend/baseline/mod.rs
+@@ -118,7 +118,16 @@
+ /// Native abrupt-completion dispatches (throw/catch/finally transfers).
+ counters!(C_THROWS, C_FINALLY_RESUMES);
+ 
+-/// Regular handler strict reads (successful, cached subset, fallback).
++counters!(C_DIRECT_STRICT, C_DIRECT_ENV, C_DIRECT_MISS);
++
++/// Successful emitted strict and ordinary reads, then slow continuations.
++/// Unlike lexical_counts, these exclude generic-handler hits.
++pub fn direct_lexical_counts() -> (u64, u64, u64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    (C_DIRECT_STRICT.load(Relaxed), C_DIRECT_ENV.load(Relaxed), C_DIRECT_MISS.load(Relaxed))
++}
++
++/// All strict reads (successful, cached subset, fallback).
+ pub fn lexical_counts() -> (u64, u64, u64) {
+     use std::sync::atomic::Ordering::Relaxed;
+     (C_LEX_READ.load(Relaxed), C_LEX_HIT.load(Relaxed), C_LEX_FALLBACK.load(Relaxed))
+@@ -597,18 +606,24 @@
+         let layout = discover_value_layout()
+             .ok_or_else(|| "Tier-1: unsupported Value representation".to_string())?;
+         let started = std::time::Instant::now();
++        let direct_methods = std::env::var_os("JX_BL_REGISTER_CALLS").as_deref()
++            != Some(std::ffi::OsStr::new("0"));
+         let helpers = HelperAddrs {
+             op: jx_bl_op as usize,
+             op_nolane: jx_bl_op_nolane as usize,
+             vm_op: jx_bl_vm_op as usize,
+             gc_poll: jx_bl_gc_poll as usize,
+-            call: jx_bl_call as usize,
++            direct_methods,
++            call: if direct_methods { jx_bl_register_call as usize } else { jx_bl_call as usize },
+             to_bool: jx_bl_to_bool as usize,
+             release: jx_bl_release as usize,
+             mov: jx_bl_mov as usize,
+             const_clone: jx_bl_const as usize,
+             ret: jx_bl_ret as usize,
+             prop_load: jx_bl_prop_load as usize,
++            lexical_read: (std::env::var_os("JX_BL_LEXICAL").as_deref()
++                != Some(std::ffi::OsStr::new("0")))
++                .then_some(jx_bl_lexical_read as usize),
+             prop_store: jx_bl_prop_store as usize,
+             alloc: jx_bl_alloc as usize,
+             unwind: jx_bl_unwind as usize,
+@@ -2211,6 +2226,51 @@
+             .is_some_and(|f| f.starts_with('«'))
+ }
+ 
++/// Emitted lexical reads share the interpreter memo. The probe cannot run
++/// guest code. Only the cold path may transfer control or park at this PC.
++unsafe extern "C" fn jx_bl_lexical_read(
++    ctx: *mut NativeCtx, packed: u64, name: u32, dst: u32, strict: u32,
++) -> i64 {
++    let ctx = &mut *ctx;
++    let pc = Pc::from_u64(packed);
++    // Ordinary GetEnv also implements compiler intrinsics and new.target.
++    // They must take precedence over even an exact same-named data field.
++    let eligible = strict != 0 || matches!(ctx.reg_ref(name),
++        Some(Value::String(key)) if !key.starts_with('«'));
++    if eligible {
++        let interp = &mut *ctx.interp;
++        if interp.frames.last().is_some_and(|f| std::ptr::eq(f, ctx.frame)) {
++            let fid = (*ctx.frame).func;
++            match interp.strict_slot_read(fid, pc, name) {
++                Ok(Some((value, hit))) => {
++                    if !ctx.set_reg(dst, value) {
++                        return ST_DECLINE;
++                    }
++                    bump(&C_HELPER_CALLS);
++                    if strict != 0 {
++                        bump(&C_DIRECT_STRICT);
++                        bump(&C_LEX_READ);
++                        if hit { bump(&C_LEX_HIT); }
++                    } else {
++                        bump(&C_DIRECT_ENV);
++                    }
++                    return ST_OK;
++                }
++                Err(_) if strict != 0 => {
++                    bump(&C_DIRECT_MISS);
++                    bump(&C_LEX_FALLBACK);
++                    bump(&C_HELPER_CALLS);
++                    return vm_op_inner(ctx, pc);
++                }
++                _ => {}
++            }
++        }
++    }
++    bump(&C_DIRECT_MISS);
++    if strict != 0 { bump(&C_LEX_FALLBACK); }
++    op_inner(ctx, pc, false)
++}
++
+ /// `jx_bl_op(ctx, pc)` — perform one bytecode operation through the runtime.
+ ///
+ /// The operation is read from the bytecode at `pc`, so the emitter never has
+@@ -3361,6 +3421,41 @@
+     ordinary && shape.flags == 0
+ }
+ 
++counters!(C_REGISTER_CALLS, C_REGISTER_METHODS);
++
++/// Successful frame pushes from caller registers, and the fused method subset.
++pub fn register_call_counts() -> (u64, u64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    (C_REGISTER_CALLS.load(Relaxed), C_REGISTER_METHODS.load(Relaxed))
++}
++
++/// Match the interpreter's ordinary-closure admission. FLAG_CLOSURE alone
++/// also brands special callable objects which require runtime dispatch.
++fn register_target(interp: &Interpreter, callee: &Value) -> Option<(usize, Option<Value>)> {
++    match callee {
++        Value::Closure { func, .. } => Some((*func, None)),
++        Value::Object(o) => {
++            let h = heap_get(&interp.heap, *o).ok()?;
++            if !interp.closure_call_shapes[..interp.closure_call_shapes_n].contains(&h.shape_id)
++                || h.flags & crate::runtime::object::PROXY_INSTANCE != 0
++            {
++                return None;
++            }
++            let Value::Int(fid) = h.fields.first()? else { return None };
++            let env = match h.fields.get(1)? {
++                Value::Object(o) => Some(Value::Object(*o)),
++                _ => None,
++            };
++            Some((usize::try_from(*fid).ok()?, env))
++        }
++        _ => None,
++    }
++}
++
++unsafe extern "C" fn jx_bl_register_call(ctx: *mut NativeCtx, pc: u64) -> i64 {
++    call_inner::<true>(ctx, pc)
++}
++
+ /// `jx_bl_call(ctx, pc)` — call lowering.
+ ///
+ /// A call to a Tier-1 compiled closure is a direct native call on a frame
+@@ -3370,6 +3465,10 @@
+ /// generator, or a function Tier-1 did not compile — is executed by the
+ /// shared runtime handler on the JX-VM.
+ unsafe extern "C" fn jx_bl_call(ctx: *mut NativeCtx, pc: u64) -> i64 {
++    call_inner::<false>(ctx, pc)
++}
++
++unsafe fn call_inner<const DIRECT: bool>(ctx: *mut NativeCtx, pc: u64) -> i64 {
+     let ctx = &mut *ctx;
+     bump(&C_HELPER_CALLS);
+     let pc = Pc::from_u64(pc);
+@@ -3381,42 +3480,85 @@
+     let Some(instr) = func.instr_at(pc) else {
+         return ST_DECLINE;
+     };
++    // A synthetic one-op VM frame has no caller arguments. Keep the
++    // original activation rooted while constructing its argument objects.
++    if matches!(instr, Instr::RestArgs { .. } | Instr::MakeArguments { .. }) {
++        let Some(frame) = interp.frames.last() else { return ST_DECLINE };
++        if !std::ptr::eq(frame, ctx.frame) { return ST_DECLINE; }
++        let (dst, result) = match instr {
++            Instr::RestArgs { dst, skip } => {
++                let values = frame.args.get(*skip as usize..).unwrap_or(&[]).to_vec();
++                (*dst, interp.vm_array_from_values(values))
++            }
++            Instr::MakeArguments { dst } => {
++                let params = crate::vm::helpers::decode_mapped_arguments(&func.name);
++                if params.as_ref().is_some_and(|p| p.len() != func.param_count as usize) {
++                    return ST_DECLINE;
++                }
++                (*dst, interp.vm_make_arguments(params.as_deref()))
++            }
++            _ => return ST_DECLINE,
++        };
++        return match result {
++            Ok(v) => if ctx.set_reg(dst, v) { ST_OK } else { ST_DECLINE },
++            Err(_) => ST_DECLINE,
++        };
++    }
+     let is_new = matches!(instr, Instr::New { .. });
+-    let (dst, callee_reg, this_val): (Reg, Reg, Value) = match instr {
+-        Instr::Call { dst, callee, .. } => (*dst, *callee, Value::Undefined),
+-        Instr::CallThis { dst, callee, this, .. } => {
+-            let Some(t) = ctx.reg(*this) else {
+-                return ST_DECLINE;
+-            };
+-            (*dst, *callee, t)
+-        }
+-        Instr::New { dst, ctor, .. } => (*dst, *ctor, Value::Undefined),
++    let method_call = matches!(instr, Instr::CallMethodConst { .. });
++    let (dst, callee_reg, this_val, args) = match instr {
++        Instr::Call { dst, callee, args } => (*dst, *callee, Value::Undefined, args),
++        Instr::CallThis { dst, callee, this, args } => {
++            let Some(t) = ctx.reg(*this) else { return ST_DECLINE };
++            (*dst, *callee, t, args)
++        }
++        Instr::New { dst, ctor, args } => (*dst, *ctor, Value::Undefined, args),
++        Instr::CallMethodConst { dst, obj, args, .. } if DIRECT => {
++            let Some(t) = ctx.reg(*obj) else { return ST_DECLINE };
++            (*dst, *obj, t, args)
++        }
+         _ => return ST_DECLINE,
+     };
+-    let args: Vec<Reg> = match instr {
+-        Instr::Call { args, .. }
+-        | Instr::CallThis { args, .. }
+-        | Instr::New { args, .. } => args.clone(),
+-        _ => return ST_DECLINE,
+-    };
+-    let Some(callee) = ctx.reg(callee_reg) else {
+-        return ST_DECLINE;
+-    };
+-    // DEBUG
+-    if std::env::var_os("JX_BL_DEBUG").is_some() {
+-        eprintln!("DBG jx_bl_call: caller_fid={} pc={:?} callee={:?} callee_reg={} is_new={} args={:?}", 
+-            (*ctx.frame).func, pc, callee, callee_reg, is_new, args);
+-    }
+-    let mut argv: Vec<Value> = Vec::with_capacity(args.len());
+-    for r in &args {
+-        match ctx.reg(*r) {
+-            Some(v) => argv.push(v),
+-            None => return ST_DECLINE,
++    // Fused bytecode already evaluated its arguments. Only a positive,
++    // effect-free data lookup can bypass the VM's pending getter protocol.
++    let callee = if let Instr::CallMethodConst { method, .. } = instr {
++        let Value::Object(o) = &this_val else { return vm_op_inner(ctx, pc) };
++        let Some(name) = key_name(ctx, emitter::pack_key_src(KEY_REG_NONE, *method)) else {
++            return vm_op_inner(ctx, pc);
++        };
++        let Some(v) = interp.try_fast_ordinary_own_load_name(*o, name).or_else(|| {
++            inherited_plain_data(interp, *o, heap_get(&interp.heap, *o).ok()?, name)
++        }) else { return vm_op_inner(ctx, pc) };
++        v
++    } else {
++        let Some(v) = ctx.reg(callee_reg) else { return ST_DECLINE };
++        v
++    };
++    let target = if DIRECT && !is_new && interp.realms.len() <= 1
++        && interp.frames.last().is_some_and(|f| std::ptr::eq(f, ctx.frame))
++        && matches!(this_val, Value::Object(_) | Value::Undefined | Value::Null)
++    {
++        register_target(interp, &callee)
++    } else {
++        None
++    };
++    if method_call && target.is_none() {
++        return vm_op_inner(ctx, pc);
++    }
++    // Keep the old argument copy in the control arm for matched ablation.
++    let copied = if DIRECT { None } else { Some(args.clone()) };
++    let args = copied.as_ref().unwrap_or(args);
++    let mut argv = Vec::new();
++    if target.is_none() {
++        argv.reserve(args.len());
++        for &r in args {
++            let Some(v) = ctx.reg(r) else { return ST_DECLINE };
++            argv.push(v);
+         }
+     }
+ 
+     // ---- native-to-native fast path --------------------------------------
+-    if let Some(fid) = closure_fid(interp, &callee) {
++    if let Some(fid) = target.as_ref().map(|t| t.0).or_else(|| closure_fid(interp, &callee)) {
+         // An arrow has [[Call]] but not [[Construct]]: `new` keeps the VM.
+         let arrow = module
+             .functions
+@@ -3476,10 +3618,18 @@
+                 if !ctx.refresh_frame() {
+                     return ST_DECLINE;
+                 }
+-                if interp
+-                    .prepare_call(module, callee, this_arg, ctor_this, argv)
+-                    .is_err()
+-                {
++                let from_regs = target.is_some();
++                if let Some((_, env)) = target {
++                    let flags = interp.call_flags_for(fid);
++                    if flags.is_gen || flags.is_async {
++                        return vm_op_inner(ctx, pc);
++                    }
++                    if interp.prepare_register_call(module, callee, this_arg, fid, env, args).is_err() {
++                        return vm_op_inner(ctx, pc);
++                    }
++                    bump(&C_REGISTER_CALLS);
++                    if method_call { bump(&C_REGISTER_METHODS); }
++                } else if interp.prepare_call(module, callee, this_arg, ctor_this, argv).is_err() {
+                     return vm_op_inner(ctx, pc);
+                 }
+                 // The callee's suspended completions live on the unit's
+@@ -3507,7 +3657,9 @@
+                 // the Rust local above, which a collection during the call
+                 // would have left stale.
+                 let instance = interp.frames.last().and_then(|f| f.ctor_this.clone());
+-                interp.frames.pop();
++                if let Some(mut frame) = interp.frames.pop() {
++                    if from_regs { interp.recycle_guest_buffers(&mut frame); }
++                }
+                 (*ctx.unit).pending_native.borrow_mut().pop();
+                 bump(&C_NATIVE_CALLS);
+                 // `prepare_call` pushed a frame, which can reallocate
+--- a/src/backend/baseline/emitter.rs
++++ b/src/backend/baseline/emitter.rs
+@@ -91,6 +91,8 @@
+     pub gc_poll: usize,
+     /// `jx_bl_call` — call lowering (native-to-native fast path).
+     pub call: usize,
++    /// Only emit fused method calls when the guarded call entry is installed.
++    pub direct_methods: bool,
+     /// `jx_bl_to_bool` — ToBoolean of one register, 0/1 in `rax`.
+     pub to_bool: usize,
+     /// `jx_bl_release` — drop the current occupant of a register.
+@@ -103,6 +105,8 @@
+     pub ret: usize,
+     /// `jx_bl_prop_load` — the guarded own-data load lane (IC first).
+     pub prop_load: usize,
++    /// Dedicated lexical read entry, absent for the generic control build.
++    pub lexical_read: Option<usize>,
+     /// `jx_bl_prop_store` — the guarded own-data store lane (IC first).
+     pub prop_store: usize,
+     /// `jx_bl_alloc` — ordinary-object allocation on the shared heap.
+@@ -1247,7 +1251,12 @@
+         }
+ 
+         // ---- calls / closures ------------------------------------------
+-        Instr::Call { .. } | Instr::CallThis { .. } | Instr::New { .. } => {
++        Instr::CallMethodConst { .. } if helpers.direct_methods => {
++            emit_gc_poll(asm, helpers);
++            emit_call(asm, helpers, pc, bail);
++        }
++        Instr::RestArgs { .. } | Instr::MakeArguments { .. }
++        | Instr::Call { .. } | Instr::CallThis { .. } | Instr::New { .. } => {
+             emit_gc_poll(asm, helpers);
+             emit_call(asm, helpers, pc, bail);
+         }
+@@ -1262,15 +1271,29 @@
+             asm.mov_r_imm64(r::RAX, 0);
+             asm.store_mem_r(r::R12, pay_off(*dst) + 8, r::RAX);
+         }
++        Instr::GetEnv { dst, name } | Instr::GetEnvStrict { dst, name } => {
++            if let Some(entry) = helpers.lexical_read {
++                // SysV: ctx, packed PC, name register, destination, strict flag.
++                // The helper owns the cold continuation, including VM parking.
++                asm.mov_r_r(r::RDI, r::RBX);
++                asm.mov_r_imm64(r::RSI, pack_pc(pc.block, pc.offset));
++                asm.mov_r_imm32(r::RDX, *name);
++                asm.mov_r_imm32(r::RCX, *dst);
++                asm.mov_r_imm32(r::R8, matches!(instr, Instr::GetEnvStrict { .. }) as u32);
++                asm.call_abs(entry);
++                asm.test_rr(r::RAX, r::RAX);
++                asm.jcc_label(cc::NE, bail);
++            } else {
++                emit_helper_op(asm, helpers, pc, bail);
++            }
++        }
+         Instr::GetThis { .. }
+         | Instr::GetSelfClosure { .. }
+         | Instr::GetGlobalEnv { .. }
+-        | Instr::GetEnv { .. }
+         | Instr::SetEnv { .. }
+         | Instr::GetCurEnv { .. }
+         | Instr::PushEnv { .. }
+         | Instr::PopEnv
+-        | Instr::GetEnvStrict { .. }
+         | Instr::SetEnvStrict { .. }
+         | Instr::GetEnvRef { .. }
+         | Instr::SetEnvRef { .. }
+--- a/src/vm/ops_calls.rs
++++ b/src/vm/ops_calls.rs
+@@ -2674,7 +2674,7 @@
+             }
+         };
+         self.prepare_call_body(
+-            module, callee, this_val, ctor_this, args, ctor_class, is_super_ctor_call, fid, env,
++            module, callee, this_val, ctor_this, args, ctor_class, is_super_ctor_call, fid, env, None,
+         )
+     }
+ 
+@@ -2703,7 +2703,18 @@
+         env: Option<Value>,
+     ) -> Result<(), String> {
+         self.prepare_call_body(
+-            module, callee, this_val, ctor_this, args, ctor_class, is_super_ctor_call, fid, env,
++            module, callee, this_val, ctor_this, args, ctor_class, is_super_ctor_call, fid, env, None,
++        )
++    }
++
++    /// Read arguments from the live caller, never from a raw frame pointer.
++    /// The caller admits only synchronous same-realm ordinary closures.
++    pub(crate) fn prepare_register_call(
++        &mut self, module: &BytecodeModule, callee: Value, this_val: Value,
++        fid: usize, env: Option<Value>, sources: &[crate::vm::opcodes::Reg],
++    ) -> Result<(), String> {
++        self.prepare_call_body(
++            module, callee, this_val, None, Vec::new(), None, false, fid, env, Some(sources),
+         )
+     }
+ 
+@@ -2722,6 +2733,7 @@
+         is_super_ctor_call: bool,
+         fid: usize,
+         env: Option<Value>,
++        sources: Option<&[crate::vm::opcodes::Reg]>,
+     ) -> Result<(), String> {
+         // Call-depth limit (mirrors the reference interpreter's 8000): deep
+         // non-tail recursion ends in a clean RangeError, never an unbounded
+@@ -2844,7 +2856,25 @@
+         // them behind is exact. Both `regs` and `args` are GC roots
+         // (`Frame::gc_roots` scans both), so a moved value stays precisely
+         // rooted.
+-        let frame_args = if flags.keeps_args {
++        let frame_args = if let Some(sources) = sources {
++            // No guest allocation here. Copy each supplied argument directly
++            // to its parameter slot, before frames.reserve can move the caller.
++            // Only rest/arguments observers need a second, complete copy.
++            let caller = self.frames.last().ok_or("missing register caller")?;
++            let mut retained = if flags.keeps_args {
++                self.reusable_guest_args.pop().unwrap_or_default()
++            } else {
++                Vec::new()
++            };
++            retained.clear();
++            for (i, &src) in sources.iter().enumerate() {
++                let v = caller.regs.get(src as usize).ok_or("invalid call argument register")?;
++                if i < nparams { regs.push(crate::vm::ops_objects::clone_value(v)); }
++                if flags.keeps_args { retained.push(crate::vm::ops_objects::clone_value(v)); }
++            }
++            regs.resize(count, Value::Undefined);
++            retained
++        } else if flags.keeps_args {
+             unsafe {
+                 let base = regs.as_mut_ptr();
+                 for (i, arg) in args.iter().take(given).enumerate() {
+--- a/src/vm/interpreter.rs
++++ b/src/vm/interpreter.rs
+@@ -9407,7 +9407,7 @@
+     /// dead values first so GC root census, moving compaction and object
+     /// lifetimes are unchanged.
+     #[inline]
+-    fn recycle_guest_buffers(&mut self, completed: &mut Frame) {
++    pub(crate) fn recycle_guest_buffers(&mut self, completed: &mut Frame) {
+         const MAX_SLOTS: usize = 4096;
+         const MAX_SPARES: usize = 8;
+         // Release owning payloads inline for EVERY recycled-size buffer, not
+--- a/src/lower/semantic_to_bytecode.rs
++++ b/src/lower/semantic_to_bytecode.rs
+@@ -13709,22 +13709,26 @@
+                         // prototype, this = the current instance.
+                         if let Expr::Var(n) = &**obj {
+                             if n == "super" {
+-                                let k = self.member_key(prop, *computed)?;
+-                                let arr = self.lower_args_array(args)?;
++                                // Capture the reference before argument side effects. GetThisBinding
++                                // precedes the key expression, which can change the home prototype.
++                                let this = self.lower_var_value("this")?;
++                                let key = self.member_key(prop, *computed)?;
++                                let base = self.super_home_reg()?;
++                                let get = self.iteration_intrinsic("«super-get»");
++                                let method = self.alloc_reg();
++                                self.emit(Instr::Call { dst: method, callee: get, args: vec![base, key, this] });
+                                 let dst = self.alloc_reg();
+-                                // A STATIC member's `[[HomeObject]]` is the
+-                                // class itself, so `super.m()` resolves against
+-                                // `GetProto(class)`. `SuperMethodCall` derives
+-                                // the instance rule at runtime, so the static
+-                                // case hands it the home object explicitly
+-                                // (node: `class F extends E { static s() {
+-                                // return super.s(); } }`).
+-                                let home = if self.super_static || self.env_extra.contains("«home-object»") {
+-                                    Some(self.super_home_reg()?)
++                                if has_spread {
++                                    let args = self.lower_args_array(args)?;
++                                    self.emit(Instr::CallThisSpread { dst, callee: method, this, args });
+                                 } else {
+-                                    None
+-                                };
+-                                self.emit(Instr::SuperMethodCall { dst, key: k, args: arr, home });
++                                    let mut argv = Vec::with_capacity(args.len());
++                                    for (i, arg) in args.iter().enumerate() {
++                                        let value = self.lower_expr(arg)?;
++                                        argv.push(self.pin_before(value, &args[i + 1..]));
++                                    }
++                                    self.emit(Instr::CallThis { dst, callee: method, this, args: argv });
++                                }
+                                 return Ok(dst);
+                             }
+                         }
+--- a/src/bin/jx.rs
++++ b/src/bin/jx.rs
+@@ -1537,6 +1537,7 @@
+             // refusal to build the module at all — keeps the diagnostic this
+             // path always had: the route widens what is attempted, never a
+             // verdict.
++            #[cfg(feature="llvm-backend")]
+             if metal_bytecode_route_enabled()
+                 && matches!(tier,CliTier::Hybrid|CliTier::MetalOnly)
+             {
+diff --git a/tests/astra_super_effects_13.rs b/tests/astra_super_effects_13.rs
+new file mode 100644
+index 0000000..7712580
+--- /dev/null
++++ b/tests/astra_super_effects_13.rs
+@@ -0,0 +1,104 @@
++//! Checks that superclass method lookup precedes argument side effects.
++#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
++use jx_ir::{backend::baseline::CompiledUnit, frontend::parse_script_only,
++    lower::semantic_to_bytecode::BytecodeLowerer, runtime::value::Value,
++    vm::{interpreter::Interpreter, verify::verify_module}};
++
++fn check(source: &str, expected: i32) {
++    let module = BytecodeLowerer::lower_program(&parse_script_only(source).unwrap()).unwrap().module;
++    verify_module(&module).unwrap();
++    let read_out = |vm: &Interpreter| {
++        let Value::Object(global) = vm.global_env.clone().unwrap() else { panic!("missing global") };
++        let object = jx_ir::vm::helpers::heap_get(&vm.heap, global).unwrap();
++        let shape = vm.heap.get_shape(object.shape_id).unwrap();
++        let slot = shape.field_names.iter().position(|name| name == "out").unwrap();
++        object.fields[slot].clone()
++    };
++    let mut vm = Interpreter::new();
++    vm.run(&module).unwrap();
++    let vm_result = read_out(&vm);
++    let mut native = Interpreter::new();
++    CompiledUnit::compile(&module).unwrap().run_program(&mut native).unwrap();
++    let native_result = read_out(&native);
++    assert_eq!((vm_result, native_result), (Value::Int(expected), Value::Int(expected)));
++}
++
++#[test]
++fn getter_spread() {
++    check(r#"
++var n=0;
++class A { get m(){ n=n*10+1; return function(x,y){return n*10+this.v+x+y}; } }
++class B extends A { f(){ this.v=1; return super.m(...args()); } }
++function args(){n=n*10+2; n=n*10+3; return [1,2];}
++var out=new B().f();
++"#, 1234);
++}
++
++#[test]
++fn computed_base() {
++    check(r#"
++class A { m(){return 1;} }
++class B extends A { f(){return super[key()](arg());} }
++var n=0;
++function key(){Object.setPrototypeOf(B.prototype,{m(x){return 20+x;}}); n++; return "m";}
++function arg(){return n+2;}
++var out=new B().f();
++"#, 23);
++}
++
++#[test]
++fn static_receiver() {
++    check(r#"
++class A { static m(x){return this.v+x;} }
++class B extends A { static f(){return super.m(change());} }
++B.v=40;
++function change(){ A.m=function(){return 0;}; return 2; }
++var out=B.f();
++"#, 42);
++}
++
++#[test]
++fn getter_abrupt() {
++    check(r#"
++var out=0;
++class A { get m(){throw 7;} }
++class B extends A { f(){return super.m(out=100);} }
++try { new B().f(); } catch(e){out+=e;}
++"#, 7);
++}
++
++#[test]
++fn proxy_receiver() {
++    check(r#"
++var out=0;
++class A {}
++class B extends A { f(){return super.m(out=out*10+2);} }
++var b=new B();
++Object.setPrototypeOf(B.prototype,new Proxy({}, {get(t,k,r){
++    out=r===b ? 1 : 9;
++    return function(x){return x*10+(this===b?3:0);};
++}}));
++out=b.f();
++"#, 123);
++}
++
++#[test]
++fn noncallable() {
++    check(r#"
++var out=0;
++class A { get m(){out=1; return null;} }
++class B extends A { f(){return super.m(out=out*10+2);} }
++try {new B().f();} catch(e){if(!(e instanceof TypeError)) out=-1;}
++"#, 12);
++}
++
++#[test]
++fn nested_inherited() {
++    check(r#"
++var out=0;
++class A { m(x,y){return x*100+y*10+this.z;} }
++class B extends A {}
++class C extends B { f(){this.z=3;return super.m(++out, ++out);} }
++out=new C().f();
++"#, 123);
++}
+diff --git a/tests/astra_direct_lexical.rs b/tests/astra_direct_lexical.rs
+new file mode 100644
+index 0000000..a743308
+--- /dev/null
++++ b/tests/astra_direct_lexical.rs
+@@ -0,0 +1,90 @@
++//! Run in its own test executable. Tier-1 counters are process-wide.
++#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
++use jx_ir::{
++    backend::baseline::CompiledUnit,
++    frontend::parse_script_only,
++    lower::semantic_to_bytecode::BytecodeLowerer,
++    runtime::value::Value,
++    vm::{bytecode::BytecodeModule, interpreter::Interpreter, verify::verify_module},
++};
++
++fn lower(src: &str) -> BytecodeModule {
++    let m = BytecodeLowerer::lower_program(&parse_script_only(src).unwrap())
++        .unwrap()
++        .module;
++    verify_module(&m).unwrap();
++    m
++}
++
++use jx_ir::{backend::baseline::direct_lexical_counts, vm::opcodes::Instr};
++
++#[test]
++fn emitted_reads_bypass_dispatch_on_both_opcodes() {
++    let enabled = std::env::var("JX_BL_LEXICAL").as_deref() != Ok("0")
++        && std::env::var("JX_VM_ENV_SLOT").as_deref() != Ok("0");
++    for ordinary in [false, true] {
++        let mut m = lower("var g=0; function read(){return g;} var out=0; for(var i=0;i<100;i++){g=i;out+=read();}");
++        if ordinary {
++            // The source lowerer uses strict reads for resolved identifiers.
++            // Exercise the other verified opcode with the same bound names.
++            for f in &mut m.functions {
++                // Only strict reads carry a call marker. Rebuild that
++                // metadata alongside the instruction, then verify again.
++                let blocks = &f.blocks;
++                f.markers.retain(|m| {
++                    m.kind != jx_ir::vm::bytecode::MarkerKind::Call
++                        || !matches!(
++                            blocks[m.pc.block as usize].instrs[m.pc.offset as usize],
++                            Instr::GetEnvStrict { .. }
++                        )
++                });
++                for block in &mut f.blocks {
++                    for op in &mut block.instrs {
++                        if let Instr::GetEnvStrict { dst, name } = *op {
++                            *op = Instr::GetEnv { dst, name };
++                        }
++                    }
++                }
++            }
++            verify_module(&m).unwrap();
++        }
++        let mut vm = Interpreter::new();
++        vm.run(&m).unwrap();
++        assert_eq!(read_out(&vm), Value::Int(4950));
++        let mut native = Interpreter::new();
++        let mut unit = CompiledUnit::compile(&m).unwrap();
++        let before = direct_lexical_counts();
++        unit.run_program(&mut native).unwrap();
++        let after = direct_lexical_counts();
++        let reads = if ordinary {
++            after.1 - before.1
++        } else {
++            after.0 - before.0
++        };
++        eprintln!(
++            "ordinary={ordinary} emitted={reads} slow={}",
++            after.2 - before.2
++        );
++        assert_eq!(read_out(&native), Value::Int(4950));
++        if enabled {
++            assert!(reads >= 99);
++        } else {
++            assert_eq!(reads, 0);
++        }
++    }
++}
++fn read_out(vm: &Interpreter) -> Value {
++    let Value::Object(g) = vm.global_env.clone().unwrap() else {
++        panic!()
++    };
++    let h = jx_ir::vm::helpers::heap_get(&vm.heap, g).unwrap();
++    let slot = vm
++        .heap
++        .get_shape(h.shape_id)
++        .unwrap()
++        .field_names
++        .iter()
++        .position(|n| n == "out")
++        .unwrap();
++    h.fields[slot].clone()
++}
+diff --git a/tests/astra_guest_registers.rs b/tests/astra_guest_registers.rs
+new file mode 100644
+index 0000000..5ef6b5a
+--- /dev/null
++++ b/tests/astra_guest_registers.rs
+@@ -0,0 +1,132 @@
++//! Run in its own test executable. Tier-1 counters are process-wide.
++#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
++use jx_ir::{
++    backend::baseline::CompiledUnit,
++    frontend::parse_script_only,
++    lower::semantic_to_bytecode::BytecodeLowerer,
++    runtime::value::Value,
++    vm::{bytecode::BytecodeModule, interpreter::Interpreter, verify::verify_module},
++};
++
++fn lower(src: &str) -> BytecodeModule {
++    let m = BytecodeLowerer::lower_program(&parse_script_only(src).unwrap())
++        .unwrap()
++        .module;
++    verify_module(&m).unwrap();
++    m
++}
++
++#[test]
++fn guest_calls_match_node_and_vm() {
++    let enabled = std::env::var("JX_BL_REGISTER_CALLS").as_deref() != Ok("0");
++    for (case, source, expected) in [
++        (
++            "own",
++            r#"var o={x:3,f:function(a){return this.x+a;}};var out=0;for(var i=0;i<50;i++){out+=o.f(2);}"#,
++            250,
++        ),
++        (
++            "inherited",
++            r#"function A(){this.x=3;} A.prototype.f=function(a){return this.x+a;};var o=new A();var out=0;for(var i=0;i<50;i++){out+=o.f(2);}"#,
++            250,
++        ),
++        (
++            "replace",
++            r#"var o={f:function(){return 1;}};var out=o.f();o.f=function(){return 2;};out=10*out+o.f();"#,
++            12,
++        ),
++        (
++            "getter",
++            r#"var n=0;var o={get f(){n++;return function(){return this.x;};},x:4};var out=o.f()*10+n;"#,
++            41,
++        ),
++        (
++            "proxy",
++            r#"var count=0;var o=new Proxy({}, {get:function(t,k,r){count++;return function(){return this===o?3:7;};}});var out=o.f()*10+count;"#,
++            31,
++        ),
++        (
++            "rest",
++            r#"function f(a,...r){return a+r.length*10+r[1];}var out=f(1,2,3);"#,
++            24,
++        ),
++        (
++            "args",
++            r#"function f(a){return arguments.length+arguments[2]+a;}var out=f(3,4,5);"#,
++            11,
++        ),
++        (
++            "default_arg",
++            r#"function f(a=4,b=2){return a+b;}var out=f(undefined,5);"#,
++            9,
++        ),
++        (
++            "recurse",
++            r#"function f(n){return n<2?1:n*f(n-1);}var out=f(8);"#,
++            40320,
++        ),
++        (
++            "captured",
++            r#"function make(x){return function(y){return x+y;};}var f=make(6);var out=f(4);"#,
++            10,
++        ),
++        (
++            "strict_this",
++            r#"function f(){"use strict";return this===undefined?1:0;}var out=f();"#,
++            1,
++        ),
++        (
++            "bound",
++            r#"function f(x){return this.y+x;}var a=f.bind({y:4});var out=a(2)+f.call({y:3},1)+f.apply({y:5},[6]);"#,
++            21,
++        ),
++        ("ctor", r#"function A(x){this.x=x;}var out=new A(9).x;"#, 9),
++        (
++            "throws",
++            r#"var n=0;var o={f:function(){n++;throw 3;}};var out=0;try{o.f();}catch(e){out=n*10+e;}"#,
++            13,
++        ),
++        (
++            "strings",
++            r#"function f(a,b){return a.length+b.length;}var out=0;for(var i=0;i<50;i++){out+=f("abc","defg");}"#,
++            350,
++        ),
++    ] {
++        let m = lower(source);
++        let mut vm = Interpreter::new();
++        vm.run(&m).unwrap();
++        assert_eq!(read_out(&vm), Value::Int(expected), "{case} VM");
++        let mut native = Interpreter::new();
++        let mut unit = CompiledUnit::compile(&m).unwrap();
++        let before = jx_ir::backend::baseline::register_call_counts();
++        unit.run_program(&mut native).unwrap();
++        let after = jx_ir::backend::baseline::register_call_counts();
++        let (calls, methods) = (after.0 - before.0, after.1 - before.1);
++        eprintln!("{case} calls={calls} methods={methods}");
++        assert_eq!(read_out(&native), Value::Int(expected), "{case} Tier1");
++        if !enabled {
++            assert_eq!(calls, 0);
++        }
++        if enabled && matches!(case, "own" | "inherited") {
++            assert_eq!(methods, 50);
++        }
++        if matches!(case, "proxy" | "getter") {
++            assert_eq!(methods, 0);
++        }
++    }
++}
++fn read_out(vm: &Interpreter) -> Value {
++    let Value::Object(g) = vm.global_env.clone().unwrap() else {
++        panic!()
++    };
++    let h = jx_ir::vm::helpers::heap_get(&vm.heap, g).unwrap();
++    let slot = vm
++        .heap
++        .get_shape(h.shape_id)
++        .unwrap()
++        .field_names
++        .iter()
++        .position(|n| n == "out")
++        .unwrap();
++    h.fields[slot].clone()
++}

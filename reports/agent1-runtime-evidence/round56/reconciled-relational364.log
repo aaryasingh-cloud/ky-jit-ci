@@ -1,0 +1,9 @@
+8 tier evidence controls passed
+{
+  "complete": true,
+  "scenarios": 364,
+  "counts": {
+    "pass": 364
+  },
+  "binary_sha256": "b47646a92fbb80f92f81cbff5bd0ed011499b57fedfacb2d5b81338afaac0aa1"
+}

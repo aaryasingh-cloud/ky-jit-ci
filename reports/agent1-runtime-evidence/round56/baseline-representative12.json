@@ -1,0 +1,774 @@
+[
+  {
+    "file": "test/built-ins/Temporal/Instant/argument.js",
+    "scenario": "default",
+    "source_sha256": "6884e243c615d51c2fd0a31a30736f7752c8b825c765e4482c04e73947ca6d80",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "4a2eaeca9ef28ee067b06f1fa6fdaf6273b69efde46835517e66b9f3700004b6",
+    "original_offset": 6140,
+    "original_length": 620,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 16.51,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "46babeb20f8d2af0db2a89a6c16d59450745d4f393029928b1be505beaa6c7c6",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "c5b6736716c7d9f992f8e6b4cff7f341145e06dcf882d2bb223b90eafe6e6d0b",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 16.47,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "c5b6736716c7d9f992f8e6b4cff7f341145e06dcf882d2bb223b90eafe6e6d0b",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_0cc358ebd432cc74ba2e97b2\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/Temporal/Instant/argument.js",
+    "scenario": "strict mode",
+    "source_sha256": "6884e243c615d51c2fd0a31a30736f7752c8b825c765e4482c04e73947ca6d80",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "ff2d785728f376dc581c784f4a77119778412e9bbf75dfef2ecb6743a38f096b",
+    "original_offset": 6154,
+    "original_length": 620,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 16.58,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "57c85a28ab9b741f71d02b1d746ecbcefa2a49a7132672438296ea6d3d1785a8",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "b27e159467c649133de5c3cc705c269c44d29faa6fcfbfc1224258c381f0def3",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 16.44,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "b27e159467c649133de5c3cc705c269c44d29faa6fcfbfc1224258c381f0def3",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_7edccb595828c3af394f5fe6\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/Temporal/Instant/basic.js",
+    "scenario": "default",
+    "source_sha256": "3d9d36427fbf76f7d87dedc3f007077a2d0faffe7ddfa839c6dfa22e11480955",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "855c5a7d3b3cc9916b16105ef8a54466174755a772aeb072970a20aa27743807",
+    "original_offset": 6140,
+    "original_length": 1980,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 32.73,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "ab076123c827d0f179c5d34991dac6d10c50b7418be46353576e10edabe2af7f",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "2e5cd998a8de9a62b970d8816419a4cea0b4ea5fa12106c7843fb543edff4b77",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 33.19,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "2e5cd998a8de9a62b970d8816419a4cea0b4ea5fa12106c7843fb543edff4b77",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_3cc27ac965bc7ea9610c165c\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/Temporal/Instant/basic.js",
+    "scenario": "strict mode",
+    "source_sha256": "3d9d36427fbf76f7d87dedc3f007077a2d0faffe7ddfa839c6dfa22e11480955",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "9545eed993f8ce987260f8180fdd2f33a0b2c886b585c6e79283f556915ec7c8",
+    "original_offset": 6154,
+    "original_length": 1980,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 32.56,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "f540419f06a593fb9da4f3eb6b48d82b27a929138e862f476befb8654a065b29",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "0872ae888c37678c4dedada6de56425d5f79535aec93e0a471f9579a0091421a",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 32.35,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "0872ae888c37678c4dedada6de56425d5f79535aec93e0a471f9579a0091421a",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_761433467aea1c87c4f9e02c\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/Temporal/Now/instant/not-a-constructor.js",
+    "scenario": "default",
+    "source_sha256": "34778b0085f7d253967bee2553a66bc193856c8c18037cdb7a493bb56062393a",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "9cb3c265633e447533a13ce52c39fc4235182fe972efdf00e6b326243b6cb135",
+    "original_offset": 6685,
+    "original_length": 580,
+    "includes": [
+      "isConstructor.js",
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "88c9814c82de852cbf045867d4fc3809f62464c670c15a0d95fee12e177be3c8",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 32.35,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "88f4a1edd42c4558a7d4351b997e43eeb59d3b0520498afc1dab2f0ac3bac59f",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e478e9aa14cb1b2a107f11fcd885f42e58672ca9bf2da0e099ca5c13d9f74f6b",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 35.66,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e478e9aa14cb1b2a107f11fcd885f42e58672ca9bf2da0e099ca5c13d9f74f6b",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_1df3106797443788f7400b85\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/Temporal/Now/instant/not-a-constructor.js",
+    "scenario": "strict mode",
+    "source_sha256": "34778b0085f7d253967bee2553a66bc193856c8c18037cdb7a493bb56062393a",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "8adecf29fa0f5fcf7f4958a299395d5ca6d1f9110f2e6dc5c5e7b4a467d56d63",
+    "original_offset": 6699,
+    "original_length": 580,
+    "includes": [
+      "isConstructor.js",
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "88c9814c82de852cbf045867d4fc3809f62464c670c15a0d95fee12e177be3c8",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 64.51,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "a4a3981a51a6eba588d5c12d64b8b613e4497e5ada1ed8c25d0f785a8c0ca29e",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "8c284790ed48cd5da1f2b0264ac1cc406018fb9b1ca143924738b2c58da6551a",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 36.24,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "8c284790ed48cd5da1f2b0264ac1cc406018fb9b1ca143924738b2c58da6551a",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_39dd6d6507e9f5dba1008edd\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/Temporal/Now/plainDateISO/timezone-wrong-type.js",
+    "scenario": "default",
+    "source_sha256": "5eb8a72d96c45052d095707951d0c58d28649849c22eccfa07abbf50de359718",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "908baaf0def5033b1687f89f56496b7bb5c059e7ad0df4b428a75edb93e6c3d2",
+    "original_offset": 6140,
+    "original_length": 1147,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 66.97,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "bfd0ed8e2aaaa47bdb40239ff557b212541ebbf133241a1bf114c9d6b99ff896",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "d5fff833be5b03e5e074fac5b374fd7292e11e8b18cb9856d22f4e4009fa749b",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 34.24,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "d5fff833be5b03e5e074fac5b374fd7292e11e8b18cb9856d22f4e4009fa749b",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_02d56d327748c6b065a270e6\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/Temporal/Now/plainDateISO/timezone-wrong-type.js",
+    "scenario": "strict mode",
+    "source_sha256": "5eb8a72d96c45052d095707951d0c58d28649849c22eccfa07abbf50de359718",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "f4b9289668f1b029794eb5997e33e40636fb89fdc2ac083680ba91c6c7f11437",
+    "original_offset": 6154,
+    "original_length": 1147,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 65.68,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "f81090cf58779a59bce33811ca31b57a9d9ae9db9bb6420957297e3f279e5240",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "b868caa0da67b11af183cd17b3f0dc16752fb021277c2aa19dfcd7cf5ec9b990",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 34.43,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "b868caa0da67b11af183cd17b3f0dc16752fb021277c2aa19dfcd7cf5ec9b990",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_c9550543083a81c52c12b255\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/RegExp/prototype/exec/not-a-constructor.js",
+    "scenario": "default",
+    "source_sha256": "a90532b27139d6cbd5ba26a3956f36fcada6d56cf369866d438262e3bea83381",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "78d0e59b8f036849633522ff37159c16ff138f62a99969a4e8a1dec404389c28",
+    "original_offset": 6685,
+    "original_length": 903,
+    "includes": [
+      "isConstructor.js",
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "88c9814c82de852cbf045867d4fc3809f62464c670c15a0d95fee12e177be3c8",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 33.66,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "b9d6a97becd3d781591706d1880a4287d9f4e656dc816f57219665b4f30af6c9",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "c9f45cb62fa618c3e1c3f1ba90a8749cdbaf6817388372faa179939ab2a13aac",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 33.34,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "c9f45cb62fa618c3e1c3f1ba90a8749cdbaf6817388372faa179939ab2a13aac",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_9d76eb952c9f797d4c44301a\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/RegExp/prototype/exec/not-a-constructor.js",
+    "scenario": "strict mode",
+    "source_sha256": "a90532b27139d6cbd5ba26a3956f36fcada6d56cf369866d438262e3bea83381",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "87af58335123164a488d0f93c9f3244a095171441e094ef4b8bd5ea2bcb47218",
+    "original_offset": 6699,
+    "original_length": 903,
+    "includes": [
+      "isConstructor.js",
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "88c9814c82de852cbf045867d4fc3809f62464c670c15a0d95fee12e177be3c8",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 35.1,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "2d11476f8a98634a7ac1f4bbc120d71dc95d097122cd7d9b325a8c5af2898e79",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "c34a0a56225ce5b397dccdcdc22e33ad9c91173de2a9040a7680c054adecac1f",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 19.84,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "c34a0a56225ce5b397dccdcdc22e33ad9c91173de2a9040a7680c054adecac1f",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_eb333f03a9769c7a9ffb2a11\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/RegExp/prototype/test/y-fail-lastindex-no-write.js",
+    "scenario": "default",
+    "source_sha256": "56d39eefe6fe6c5a83eaeb2462462ecdb54817758e11697176d9f66ffa9c1b91",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "1e021f8c540c2d99b3bc8064fe4137b15612660dd0b785d04a603cfdb6173388",
+    "original_offset": 6140,
+    "original_length": 953,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 34.54,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "ed3292e05b719f3463d55b931b3f80a2a454dfa3fdd9680578bb4a656480bfcb",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "15d1b0e8840c6222eb6ed2af987293e8740a26387366fbc905af3589a62b1aa4",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 32.34,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "15d1b0e8840c6222eb6ed2af987293e8740a26387366fbc905af3589a62b1aa4",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_e8bb8bed5b711ae4c5c9838f\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  },
+  {
+    "file": "test/built-ins/RegExp/prototype/test/y-fail-lastindex-no-write.js",
+    "scenario": "strict mode",
+    "source_sha256": "56d39eefe6fe6c5a83eaeb2462462ecdb54817758e11697176d9f66ffa9c1b91",
+    "flags": [],
+    "negative": {},
+    "compiled_sha256": "e488c7cd4342d851541b455e5e6ea40b8564585093ee79653008c22b64b50c4e",
+    "original_offset": 6154,
+    "original_length": 953,
+    "includes": [
+      "assert.js",
+      "sta.js"
+    ],
+    "header_sha256": "fb500645cfb4f66f97907a7e0c2bf376d086904de5be550b637066a8d8900673",
+    "execution": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 16.16,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "witness_compiled_sha256": "36f0e08f6b84f55bee6d06aa703bb9aa7627f16d7350d28fcee80ae11580f71e",
+    "witness": {
+      "code": 0,
+      "timeout": false,
+      "truncated": false,
+      "stdout_bytes_sha256": "82497a897a22bd9b699ffa1ac0d6f0d7ec61c47460c25d11b390bb19b02181cb",
+      "stderr_bytes_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "ms": 32.37,
+      "tier_evidence": {
+        "entered": [
+          "vm"
+        ],
+        "completed": [
+          "vm"
+        ],
+        "backend": []
+      },
+      "stdout_sha256": "82497a897a22bd9b699ffa1ac0d6f0d7ec61c47460c25d11b390bb19b02181cb",
+      "stderr_sha256": "dabaf1b61058040e9f790181cacfb1fd640d8fa892a40f45e0376bec49817a25",
+      "stdout_tail": "JX_AUDIT_COMPLETE_47acc7db6ae55dfc5a769a02\n",
+      "stderr_tail": "JX-TIER-ENTER: vm\nJX-TIER: vm\n"
+    },
+    "status": "pass",
+    "reason": "verified_vm_execution",
+    "trusted_status": "pass",
+    "trusted_reason": "original_and_completion_witness_agree",
+    "old_status": "pass",
+    "old_reason": "verified_vm_execution"
+  }
+]

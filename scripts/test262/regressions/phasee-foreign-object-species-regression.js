@@ -1,0 +1,18 @@
+var foreign=$262.createRealm().global;
+var foreign2=$262.createRealm().global;
+var C=function(){this.created=7;};
+var F=foreign.Object;
+if(F[Symbol.species]!==undefined) throw Error('foreign Object unexpectedly has species');
+F[Symbol.species]=C;
+if(F[Symbol.species]!==C) throw Error('foreign Object species assignment missing');
+var d=Object.getOwnPropertyDescriptor(F,Symbol.species);
+if(!d||d.value!==C||!d.writable||!d.enumerable||!d.configurable) throw Error('foreign Object species own descriptor incorrect');
+if(foreign2.Object[Symbol.species]!==undefined) throw Error('species leaked into second realm');
+var callCount=0;
+var own={get:function(){callCount++}};
+Object.defineProperty(Array,Symbol.species,own);
+var source=[];source.constructor=F;
+var dest=source.concat();
+if(Object.getPrototypeOf(dest)!==C.prototype)throw Error('array species constructor ignored');
+if(callCount!==0)throw Error('primary intrinsic array species getter invoked');
+print('PHASEE_FOREIGN_OBJECT_SPECIES_OK');

@@ -1,0 +1,15 @@
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+    --> /root/extraction/dataset/data/ky-jit/ir/src/gc/generational.rs:1041:53
+     |
+1041 |         let handle_heap_id = NEXT_GC_HANDLE_HEAP_ID.fetch_update(
+     |                                                     ^^^^^^^^^^^^
+     |
+     = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+     |
+1041 -         let handle_heap_id = NEXT_GC_HANDLE_HEAP_ID.fetch_update(
+1041 +         let handle_heap_id = NEXT_GC_HANDLE_HEAP_ID.try_update(
+     |
+
+warning: 1 warning emitted
+

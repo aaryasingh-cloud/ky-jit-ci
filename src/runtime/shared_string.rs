@@ -1,0 +1,483 @@
+// Immutable ECMAScript string storage. Clones share ownership of the backing
+// allocation. UTF-8 views are cached only for well-formed strings.
+use std::borrow::Borrow;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clones_share_storage_and_index_utf16() {
+        let s = SharedString::from("Aé😀Z");
+        let copy = s.clone();
+        assert!(Arc::ptr_eq(&s.0, &copy.0));
+        assert_eq!(s.len_units(), 5);
+        assert_eq!(
+            (0..5).map(|i| s.unit(i).unwrap()).collect::<Vec<_>>(),
+            vec![65, 233, 0xd83d, 0xde00, 90]
+        );
+        assert_eq!(s.unit(5), None);
+        assert_eq!(s.as_str(), "Aé😀Z");
+    }
+
+    #[test]
+    fn compact_latin1_and_lossless_surrogates() {
+        let s = SharedString::from("éÿ");
+        assert!(matches!(&*s.0, Storage::Latin1 { .. }));
+        assert_eq!(s.unit(1), Some(255));
+        let u = SharedUtf16::from(vec![0xd800, 65, 0xdc00]);
+        let v = u.clone();
+        assert!(Arc::ptr_eq(&u.0, &v.0));
+        assert_eq!(&*v, &[0xd800, 65, 0xdc00]);
+    }
+
+    #[test]
+    fn units_preserve_unpaired_surrogates_and_share_singletons() {
+        let a = SharedString::from_units(vec![65]).unwrap();
+        let b = SharedString::from("A");
+        assert!(a.is_shared_with(&b));
+        let wide = SharedString::from_units(vec![0xd83d, 0xde00]).unwrap();
+        assert_eq!(wide.units().collect::<Vec<_>>(), vec![0xd83d, 0xde00]);
+        let invalid = SharedString::from_units(vec![0xd800, 65]).unwrap_err();
+        assert_eq!(&*invalid, &[0xd800, 65]);
+    }
+
+    #[test]
+    fn slicing_and_concatenation_preserve_utf16() {
+        let s = SharedString::from("A😀é");
+        assert_eq!(s.code_point_at(1), Some(0x1f600));
+        assert_eq!(s.code_point_at(2), Some(0xde00));
+        assert_eq!(&*s.slice_units(1..2).unwrap_err(), &[0xd83d]);
+        assert_eq!(s.slice_units(1..3).unwrap().as_str(), "😀");
+        let joined = SharedString::from("é").concat(&SharedString::from("😀"));
+        assert_eq!(joined.as_str(), "é😀");
+        assert!(s.slice_units(0..4).unwrap().is_shared_with(&s));
+    }
+
+    #[test]
+    fn equality_and_hash_match_str() {
+        use std::collections::hash_map::DefaultHasher;
+        let a = SharedString::from("héllo");
+        let b = SharedString::from(String::from("héllo"));
+        let hash = |v: &dyn Fn(&mut DefaultHasher)| {
+            let mut h = DefaultHasher::new();
+            v(&mut h);
+            h.finish()
+        };
+        assert_eq!(a, b);
+        assert_eq!(hash(&|h| a.hash(h)), hash(&|h| "héllo".hash(h)));
+    }
+
+    #[test]
+    fn serde_preserves_original_wire_shapes() {
+        let a = SharedString::from("hé😀");
+        assert_eq!(serde_json::to_string(&a).unwrap(), "\"hé😀\"");
+        let b = SharedUtf16::from(vec![0xd800, 65]);
+        assert_eq!(serde_json::to_string(&b).unwrap(), "[55296,65]");
+    }
+}
+
+#[derive(Debug)]
+enum Storage {
+    Ascii(String),
+    Latin1 {
+        units: Box<[u8]>,
+        utf8: OnceLock<String>,
+    },
+    Utf16 {
+        units: Box<[u16]>,
+        utf8: OnceLock<String>,
+    },
+}
+
+/// A well-formed JavaScript string. The UTF-16 index is established at
+/// construction, and UTF-8 views are materialized lazily for Rust APIs.
+#[derive(Clone)]
+pub struct SharedString(Arc<Storage>);
+
+impl SharedString {
+    fn single_latin1(unit: u8) -> Self {
+        static UNITS: OnceLock<[SharedString; 256]> = OnceLock::new();
+        UNITS.get_or_init(|| {
+            std::array::from_fn(|i| {
+                if i < 128 {
+                    Self(Arc::new(Storage::Ascii(char::from(i as u8).to_string())))
+                } else {
+                    Self(Arc::new(Storage::Latin1 {
+                        units: Box::from([i as u8]),
+                        utf8: OnceLock::new(),
+                    }))
+                }
+            })
+        })[unit as usize]
+            .clone()
+    }
+
+    pub fn from_units(units: Vec<u16>) -> Result<Self, SharedUtf16> {
+        if units.len() == 1 && units[0] <= 255 {
+            return Ok(Self::single_latin1(units[0] as u8));
+        }
+        if units.iter().all(|&u| u <= 255) {
+            let storage = if units.iter().all(|&u| u < 128) {
+                Storage::Ascii(units.iter().map(|&u| char::from(u as u8)).collect())
+            } else {
+                Storage::Latin1 {
+                    units: units.iter().map(|&u| u as u8).collect(),
+                    utf8: OnceLock::new(),
+                }
+            };
+            return Ok(Self(Arc::new(storage)));
+        }
+        if char::decode_utf16(units.iter().copied()).any(|c| c.is_err()) {
+            Err(SharedUtf16::from(units))
+        } else {
+            Ok(Self(Arc::new(Storage::Utf16 {
+                units: units.into_boxed_slice(),
+                utf8: OnceLock::new(),
+            })))
+        }
+    }
+
+    /// Read a Unicode code point at a UTF-16 offset, retaining lone surrogates.
+    pub fn code_point_at(&self, index: usize) -> Option<u32> {
+        let a = u32::from(self.unit(index)?);
+        if (0xd800..0xdc00).contains(&a) {
+            if let Some(b) = index
+                .checked_add(1)
+                .and_then(|i| self.unit(i))
+                .map(u32::from)
+            {
+                if (0xdc00..0xe000).contains(&b) {
+                    return Some(0x10000 + ((a - 0xd800) << 10) + b - 0xdc00);
+                }
+            }
+        }
+        Some(a)
+    }
+
+    /// A range may split a surrogate pair, so the result can be ill-formed.
+    pub fn slice_units(&self, range: std::ops::Range<usize>) -> Result<Self, SharedUtf16> {
+        let end = range.end.min(self.len_units());
+        let start = range.start.min(end);
+        if start == 0 && end == self.len_units() {
+            return Ok(self.clone());
+        }
+        match &*self.0 {
+            Storage::Ascii(s) => Ok(Self::from(&s[start..end])),
+            Storage::Latin1 { units, .. } => {
+                Self::from_units(units[start..end].iter().copied().map(u16::from).collect())
+            }
+            Storage::Utf16 { units, .. } => Self::from_units(units[start..end].to_vec()),
+        }
+    }
+
+    fn append_latin1(&self, output: &mut Vec<u8>) -> bool {
+        match &*self.0 {
+            Storage::Ascii(s) => output.extend_from_slice(s.as_bytes()),
+            Storage::Latin1 { units, .. } => output.extend_from_slice(units),
+            Storage::Utf16 { .. } => return false,
+        }
+        true
+    }
+
+    pub fn concat(&self, other: &Self) -> Self {
+        if self.len_units() == 0 {
+            return other.clone();
+        }
+        if other.len_units() == 0 {
+            return self.clone();
+        }
+        if let (Storage::Ascii(a), Storage::Ascii(b)) = (&*self.0, &*other.0) {
+            let mut result = String::with_capacity(a.len() + b.len());
+            result.push_str(a);
+            result.push_str(b);
+            return Self::from(result);
+        }
+        if !matches!(&*self.0, Storage::Utf16 { .. }) && !matches!(&*other.0, Storage::Utf16 { .. })
+        {
+            let mut result = Vec::with_capacity(self.len_units() + other.len_units());
+            self.append_latin1(&mut result);
+            other.append_latin1(&mut result);
+            return Self(Arc::new(Storage::Latin1 {
+                units: result.into_boxed_slice(),
+                utf8: OnceLock::new(),
+            }));
+        }
+        let units = self.units().chain(other.units()).collect::<Vec<_>>();
+        // Concatenating well-formed strings preserves well-formedness.
+        Self(Arc::new(Storage::Utf16 {
+            units: units.into_boxed_slice(),
+            utf8: OnceLock::new(),
+        }))
+    }
+
+    pub fn units(&self) -> impl ExactSizeIterator<Item = u16> + '_ {
+        (0..self.len_units()).map(|i| self.unit(i).unwrap())
+    }
+}
+
+impl From<String> for SharedString {
+    fn from(s: String) -> Self {
+        if s.len() == 1 {
+            return Self::single_latin1(s.as_bytes()[0]);
+        }
+        if s.len() == 2 {
+            let mut chars = s.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                if (c as u32) <= 255 {
+                    return Self::single_latin1(c as u8);
+                }
+            }
+        }
+        if s.is_ascii() {
+            return Self(Arc::new(Storage::Ascii(s)));
+        }
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let utf8 = OnceLock::new();
+        let storage = if units.iter().all(|&u| u <= 255) {
+            Storage::Latin1 {
+                units: units.iter().map(|&u| u as u8).collect(),
+                utf8,
+            }
+        } else {
+            Storage::Utf16 {
+                units: units.into_boxed_slice(),
+                utf8,
+            }
+        };
+        Self(Arc::new(storage))
+    }
+}
+
+impl From<&str> for SharedString {
+    fn from(s: &str) -> Self {
+        if s.len() == 1 {
+            return Self::single_latin1(s.as_bytes()[0]);
+        }
+        Self::from(s.to_owned())
+    }
+}
+
+impl SharedString {
+    #[inline]
+    pub fn len_units(&self) -> usize {
+        match &*self.0 {
+            Storage::Ascii(s) => s.len(),
+            Storage::Latin1 { units, .. } => units.len(),
+            Storage::Utf16 { units, .. } => units.len(),
+        }
+    }
+
+    #[inline]
+    pub fn unit(&self, index: usize) -> Option<u16> {
+        match &*self.0 {
+            Storage::Ascii(s) => s.as_bytes().get(index).copied().map(u16::from),
+            Storage::Latin1 { units, .. } => units.get(index).copied().map(u16::from),
+            Storage::Utf16 { units, .. } => units.get(index).copied(),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match &*self.0 {
+            Storage::Ascii(s) => s,
+            Storage::Latin1 { units, utf8 } => {
+                utf8.get_or_init(|| units.iter().map(|&u| char::from(u)).collect())
+            }
+            Storage::Utf16 { units, utf8 } => {
+                utf8.get_or_init(|| String::from_utf16(units).expect("well-formed string storage"))
+            }
+        }
+    }
+
+    pub fn is_shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for SharedString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl Borrow<str> for SharedString {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+impl fmt::Debug for SharedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+impl fmt::Display for SharedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+impl PartialEq for SharedString {
+    fn eq(&self, other: &Self) -> bool {
+        if self.is_shared_with(other) {
+            return true;
+        }
+        match (&*self.0, &*other.0) {
+            (Storage::Ascii(a), Storage::Ascii(b)) => a == b,
+            (Storage::Ascii(a), Storage::Latin1 { units: b, .. })
+            | (Storage::Latin1 { units: b, .. }, Storage::Ascii(a)) => a.as_bytes() == b.as_ref(),
+            (Storage::Latin1 { units: a, .. }, Storage::Latin1 { units: b, .. }) => a == b,
+            (Storage::Utf16 { units: a, .. }, Storage::Utf16 { units: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+impl Eq for SharedString {}
+impl Hash for SharedString {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state)
+    }
+}
+impl serde::Serialize for SharedString {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+impl<'de> serde::Deserialize<'de> for SharedString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+/// Lossless UTF-16 storage for strings containing unpaired surrogates.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SharedUtf16(Arc<[u16]>);
+
+impl From<Vec<u16>> for SharedUtf16 {
+    fn from(units: Vec<u16>) -> Self {
+        Self(units.into())
+    }
+}
+impl Deref for SharedUtf16 {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        &self.0
+    }
+}
+impl serde::Serialize for SharedUtf16 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(self.0.as_ref(), serializer)
+    }
+}
+impl<'de> serde::Deserialize<'de> for SharedUtf16 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <Vec<u16> as serde::Deserialize>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl Default for SharedString {
+    fn default() -> Self {
+        Self::from("")
+    }
+}
+impl AsRef<str> for SharedString {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl From<&String> for SharedString {
+    fn from(s: &String) -> Self {
+        Self::from(s.as_str())
+    }
+}
+impl From<SharedString> for String {
+    fn from(s: SharedString) -> Self {
+        s.as_str().to_owned()
+    }
+}
+impl PartialEq<str> for SharedString {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+impl PartialEq<&str> for SharedString {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+impl PartialEq<String> for SharedString {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other
+    }
+}
+impl SharedUtf16 {
+    pub fn as_slice(&self) -> &[u16] {
+        &self.0
+    }
+}
+impl From<&[u16]> for SharedUtf16 {
+    fn from(units: &[u16]) -> Self {
+        Self(Arc::from(units))
+    }
+}
+
+impl FromIterator<char> for SharedString {
+    fn from_iter<T: IntoIterator<Item = char>>(iter: T) -> Self {
+        Self::from(iter.into_iter().collect::<String>())
+    }
+}
+impl PartialEq<SharedString> for String {
+    fn eq(&self, other: &SharedString) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+impl FromIterator<u16> for SharedUtf16 {
+    fn from_iter<T: IntoIterator<Item = u16>>(iter: T) -> Self {
+        Self::from(iter.into_iter().collect::<Vec<_>>())
+    }
+}
+impl PartialEq<Vec<u16>> for SharedUtf16 {
+    fn eq(&self, other: &Vec<u16>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl PartialEq<SharedUtf16> for Vec<u16> {
+    fn eq(&self, other: &SharedUtf16) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<'a> FromIterator<&'a char> for SharedString {
+    fn from_iter<T: IntoIterator<Item = &'a char>>(iter: T) -> Self {
+        iter.into_iter().copied().collect()
+    }
+}
+impl<'a> FromIterator<&'a str> for SharedString {
+    fn from_iter<T: IntoIterator<Item = &'a str>>(iter: T) -> Self {
+        Self::from(iter.into_iter().collect::<String>())
+    }
+}
+impl FromIterator<String> for SharedString {
+    fn from_iter<T: IntoIterator<Item = String>>(iter: T) -> Self {
+        Self::from(iter.into_iter().collect::<String>())
+    }
+}
+impl std::ops::Add<&SharedString> for SharedString {
+    type Output = Self;
+    fn add(self, other: &SharedString) -> Self {
+        self.concat(other)
+    }
+}
+impl std::ops::Add<&String> for SharedString {
+    type Output = Self;
+    fn add(self, other: &String) -> Self {
+        self.concat(&Self::from(other))
+    }
+}
+impl AsRef<std::ffi::OsStr> for SharedString {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.as_str().as_ref()
+    }
+}

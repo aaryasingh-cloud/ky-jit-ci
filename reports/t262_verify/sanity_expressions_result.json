@@ -1,0 +1,29 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/expressions",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 11218,
+ "skipped": 2245,
+ "run": 8973,
+ "passed": 6177,
+ "failed": 2796,
+ "overall_pct": 68.84,
+ "overall_incl_skips_pct": 55.06,
+ "positive": {
+  "run": 6950,
+  "passed": 4154,
+  "pct": 59.77
+ },
+ "negative": {
+  "run": 2023,
+  "passed": 2023,
+  "pct": 100.0
+ },
+ "time_s": 19.9,
+ "categories": {
+  "fallback": 2395,
+  "runtime": 315,
+  "timeout": 2,
+  "parse": 84
+ }
+}

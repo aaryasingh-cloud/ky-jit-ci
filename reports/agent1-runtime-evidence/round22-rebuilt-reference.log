@@ -1,0 +1,32 @@
+round22 reference-only 128 {'pass': 128}
+round22 reference-only 256 {'pass': 256}
+round22 reference-only 384 {'pass': 384}
+round22 reference-only 512 {'pass': 512}
+round22 reference-only 640 {'pass': 640}
+round22 reference-only 768 {'pass': 768}
+round22 reference-only 896 {'pass': 896}
+round22 reference-only 1024 {'pass': 1024}
+round22 reference-only 1152 {'pass': 1152}
+round22 reference-only 1280 {'pass': 1280}
+round22 reference-only 1408 {'pass': 1408}
+round22 reference-only 1536 {'pass': 1536}
+round22 reference-only 1664 {'pass': 1664}
+round22 reference-only 1792 {'pass': 1792}
+round22 reference-only 1920 {'pass': 1920}
+round22 reference-only 2048 {'pass': 2048}
+round22 reference-only 2176 {'pass': 2176}
+round22 reference-only 2304 {'pass': 2304}
+round22 reference-only 2432 {'pass': 2432}
+round22 reference-only 2560 {'pass': 2560}
+round22 reference-only 2688 {'pass': 2686, 'fail': 2}
+round22 reference-only 2816 {'pass': 2814, 'fail': 2}
+round22 reference-only 2944 {'pass': 2934, 'fail': 2, 'unverified': 8}
+round22 reference-only 3072 {'pass': 3062, 'fail': 2, 'unverified': 8}
+round22 reference-only 3200 {'pass': 3188, 'fail': 2, 'unverified': 10}
+round22 reference-only 3328 {'pass': 3314, 'fail': 4, 'unverified': 10}
+round22 reference-only 3456 {'pass': 3442, 'fail': 4, 'unverified': 10}
+round22 reference-only 3584 {'pass': 3542, 'fail': 4, 'unverified': 38}
+round22 reference-only 3712 {'pass': 3648, 'fail': 4, 'unverified': 60}
+round22 reference-only 3840 {'pass': 3766, 'fail': 4, 'unverified': 70}
+round22 reference-only 3968 {'pass': 3884, 'fail': 6, 'unverified': 78}
+round22 reference-only 4074 {'pass': 3977, 'fail': 14, 'unverified': 83}

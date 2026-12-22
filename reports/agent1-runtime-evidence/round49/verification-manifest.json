@@ -1,0 +1,29 @@
+{
+  "generated_utc": "2026-11-29T06:10:31.271574+00:00",
+  "status": "ACTIVE_INTEGRATED_CERTIFICATION_PENDING",
+  "source_hashes_sha256": {
+    "src/runtime/value.rs": "3718bc30456ba2e50a6c58e8daad939c635da7e40846f8c056afcd4de7d92307",
+    "src/runtime/object.rs": "a7dffbf40d77f4dff4131d99a7b8d066a40904dc3fcf512e67ebaa0643973006",
+    "src/runtime/heap.rs": "5a0a6886139637f84eb8ddbebe3df7b8ee8ba435c0e469834b01159ceee32bb2",
+    "src/runtime/layout.rs": "4071568d28e1f3d082f8ba1c90e1725c37dded0bc2fb289bb9450683d7af360c",
+    "src/gc/generational.rs": "6128c0789314981c3f77d60a563b63278441b6ebcdc2613d2e62e84bbd4543cb",
+    "src/vm/helpers.rs": "17161985ae1685e7cf5b3eccad124db82416c6e3b708d2beefc4b4feb67bfe49",
+    "src/vm/interpreter.rs": "0c34af9bda79e9f078893f0bfe806bf27f9b32dc5e731a07db7edda229963e39",
+    "src/vm/ops_objects.rs": "944a0ef20fba0cc9528bc43d8e08963ee25f3b1431d6645a3fe055182d4989a0"
+  },
+  "evidence_hashes_sha256": {
+    "all-canonical-tests.log": "1482328433c3b95822d0fe0f95c2b04c107c4dee766528126fb98c9bcad930be",
+    "layout-direct-tests.log": "0743f17c5719c78bd94eb9459ba91d575230b6631d8859a847cfe650e901ba2c",
+    "bridge-direct-results.log": "9108ca35459209acf57df874664ccccda8e9075e92962048833e3f6a70950bec",
+    "repomix-agent1-runtime-final.md": "aa4b6a4ee49760e50c80271134333a0434b5547a3f81a05f4277320db34e5bec",
+    "STATUS.md": "fd6c903ee110f8627bf74e20315fe7c8c52b53a55331a5d9750c92e36ed89c9d"
+  },
+  "direct_tests": {
+    "canonical_source": "19 passed",
+    "layout_source": "9 passed",
+    "real_gc_native_source": "9 named checks passed"
+  },
+  "full_cargo_verification": "PENDING / see final-*.log",
+  "test262_improvement_claim": null,
+  "repomix_version": "1.19.0"
+}

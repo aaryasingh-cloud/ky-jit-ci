@@ -1,0 +1,4 @@
+526ee79dc2c21f2b5e94d3543188ad8d3bae011a9bc25e9a65dce1ff12a46998  src/runtime/value.rs
+ea347e0862161c1c2e6ec4a166bf08528e1697267f741bbcc1fa98e4eaa6bf19  src/vm/ops_classes.rs
+289c9cd81472ea5c0dc33fd4ec1515a4e7074d6875c09bd76172ea56ca61390c  src/vm/ops_objects.rs
+7a5fd3fce959f2e18f2d93d79ec7905aca04d3069e04a086709633f3a3339a4b  src/vm/native_transfer.rs

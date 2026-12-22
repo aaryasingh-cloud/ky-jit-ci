@@ -1,0 +1,27 @@
+--- a/src/lower/semantic_to_bytecode.rs
++++ b/src/lower/semantic_to_bytecode.rs
+@@ -11518,20 +11518,10 @@
+                 }
+                 n.clone()
+             }
+-            Expr::Member { obj, prop, computed: false } => {
+-                if let Expr::Var(o) = &**obj {
+-                    if o == "Temporal"
+-                        && !self.vars.contains_key(o)
+-                        && !self.captured.contains(o)
+-                        && self.global_kind(o).is_none()
+-                    {
+-                        if let Expr::Lit(Literal::Str(p)) = &**prop {
+-                            return Some(format!("Temporal.{p}"));
+-                        }
+-                    }
+-                }
+-                return None;
+-            }
++            // Member constructors must resolve the actual property value.
++            // The generic New/NewSpread instructions already support Temporal
++            // builtins and also respect replacement/deletion of the property.
++            Expr::Member { .. } => return None,
+             _ => return None,
+         };
+         if crate::vm::helpers::is_constructible_name(&name)

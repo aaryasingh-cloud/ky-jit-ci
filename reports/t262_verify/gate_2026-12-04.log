@@ -1,0 +1,20 @@
+== jx test262 regression gate ==
+jx: /mnt/sharedata/cargo-target/debug/jx
+sha256 start: d1fdcad28f5a6d48ddc30249599c60b52e9f3c9fb722ab560e2706c714070a0f
+sha256 end:   d1fdcad28f5a6d48ddc30249599c60b52e9f3c9fb722ab560e2706c714070a0f
+list: /root/extraction/dataset/data/ky-jit/ir/reports/t262_verify/regression_list.txt (1100 tests)
+results: PASS=1092 FAIL=8 SKIP=0  pass-rate=99.27% (of 1100 run)
+kernel fannkuch   expected=-29539    got=-29539    OK
+kernel fib        expected=832040    got=832040    OK
+kernel mandelbrot expected=97350000  got=97350000  OK
+kernel nbody      expected=-5902     got=-5902     OK
+kernel spectral   expected=0         got=0         OK
+wall: 6.5s
+-- delta vs baseline /root/extraction/dataset/data/ky-jit/ir/reports/t262_verify/regression_baseline.txt --
+newly-passing: 3
+  + /home/azureuser/dataset/test262/test/language/expressions/async-generator/eval-body-proto-realm.js  (was FAIL/runtime, now PASS)
+  + /home/azureuser/dataset/test262/test/language/expressions/less-than/S11.8.1_A4.12_T1.js  (was FAIL/runtime, now PASS)
+  + /home/azureuser/dataset/test262/test/language/expressions/tagged-template/cache-realm.js  (was FAIL/runtime, now PASS)
+newly-failing: 0
+kernel mismatches: 0
+VERDICT: OK

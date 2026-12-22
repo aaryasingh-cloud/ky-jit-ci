@@ -1,0 +1,395 @@
+{
+  "old": {
+    "counts": {
+      "pass": 3493,
+      "fail": 506,
+      "unverified": 75
+    },
+    "binary_sha256": "67f77a7a47c33be1a83e90ed0f983136b8860624fe2cadafe5446f69c1628506",
+    "complete": true
+  },
+  "new": {
+    "counts": {
+      "pass": 3546,
+      "fail": 453,
+      "unverified": 75
+    },
+    "binary_sha256": "a80659bfbc69ed57ca0f9a28147a1cd7137f37ce517f33ea8e432209653db590",
+    "complete": true
+  },
+  "transitions": {
+    "pass -> pass": 3486,
+    "fail -> fail": 446,
+    "unverified -> unverified": 75,
+    "fail -> pass": 60,
+    "pass -> fail": 7
+  },
+  "groups": {
+    "Array/length": {
+      "pass -> pass": 48,
+      "fail -> fail": 10,
+      "unverified -> unverified": 2
+    },
+    "Object/defineProperty": {
+      "pass -> pass": 2042,
+      "fail -> pass": 56,
+      "fail -> fail": 148,
+      "pass -> fail": 4
+    },
+    "Object/freeze": {
+      "pass -> pass": 76,
+      "fail -> fail": 28
+    },
+    "Object/getOwnPropertyNames": {
+      "pass -> pass": 84,
+      "fail -> fail": 6
+    },
+    "Object/isExtensible": {
+      "pass -> pass": 72,
+      "fail -> fail": 4
+    },
+    "Object/isFrozen": {
+      "pass -> pass": 112,
+      "fail -> fail": 6
+    },
+    "Object/isSealed": {
+      "pass -> pass": 62,
+      "fail -> fail": 4
+    },
+    "Object/keys": {
+      "pass -> pass": 110,
+      "fail -> fail": 7,
+      "pass -> fail": 1
+    },
+    "Object/preventExtensions": {
+      "pass -> pass": 46,
+      "fail -> fail": 32
+    },
+    "Object/seal": {
+      "fail -> fail": 108,
+      "pass -> pass": 78
+    },
+    "Object/setPrototypeOf": {
+      "pass -> pass": 18,
+      "fail -> fail": 6
+    },
+    "Proxy": {
+      "unverified -> unverified": 73,
+      "pass -> pass": 442,
+      "fail -> pass": 4,
+      "fail -> fail": 87
+    },
+    "Reflect/apply": {
+      "pass -> pass": 16,
+      "pass -> fail": 2
+    },
+    "Reflect/construct": {
+      "pass -> pass": 20
+    },
+    "Reflect/defineProperty": {
+      "pass -> pass": 24
+    },
+    "Reflect/deleteProperty": {
+      "pass -> pass": 22
+    },
+    "Reflect/get": {
+      "pass -> pass": 22
+    },
+    "Reflect/getOwnPropertyDescriptor": {
+      "pass -> pass": 26
+    },
+    "Reflect/getPrototypeOf": {
+      "pass -> pass": 20
+    },
+    "Reflect/has": {
+      "pass -> pass": 20
+    },
+    "Reflect/isExtensible": {
+      "pass -> pass": 16
+    },
+    "Reflect/ownKeys": {
+      "pass -> pass": 26
+    },
+    "Reflect/preventExtensions": {
+      "pass -> pass": 20
+    },
+    "Reflect/set": {
+      "pass -> pass": 36
+    },
+    "Reflect/setPrototypeOf": {
+      "pass -> pass": 28
+    }
+  },
+  "losses": [
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-4-531-16.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-4-531-16.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-4-540-10.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-4-540-10.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/keys/order-after-define-property-with-function.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Reflect/apply/arguments-list-is-not-array-like-but-still-valid.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Reflect/apply/arguments-list-is-not-array-like-but-still-valid.js",
+      "strict mode"
+    ]
+  ],
+  "gains": [
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-39.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-39.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-43.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-43.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-44.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-44.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-45.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-45.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-46.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-46.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-47.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-47.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-48.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-2-48.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-132.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-132.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-133.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-133.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-134.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-134.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-135.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-135.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-160.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-160.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-211.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-211.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-212.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-212.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-213.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-213.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-214.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-214.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-241.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-241.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-242.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-242.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-243.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-243.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-244.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-244.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-26.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-26.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-27.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-27.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-28.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-28.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-29.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-29.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-79.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-79.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-80.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-80.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-81.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-81.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-82.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/defineProperty/15.2.3.6-3-82.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-undefined-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/apply/trap-is-undefined-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/call-parameters-object-getownpropertysymbols.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/call-parameters-object-getownpropertysymbols.js",
+      "strict mode"
+    ]
+  ]
+}

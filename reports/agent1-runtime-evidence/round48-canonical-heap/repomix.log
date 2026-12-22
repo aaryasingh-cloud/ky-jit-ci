@@ -1,0 +1,46 @@
+
+📦 Repomix v1.19.0
+
+No custom config found at repomix.config.ts, repomix.config.mts, repomix.config.cts, repomix.config.js, repomix.config.mjs, repomix.config.cjs, repomix.config.json5, repomix.config.jsonc, repomix.config.json or global config at /root/.config/repomix/repomix.config.ts, /root/.config/repomix/repomix.config.mts, /root/.config/repomix/repomix.config.cts, /root/.config/repomix/repomix.config.js, /root/.config/repomix/repomix.config.mjs, /root/.config/repomix/repomix.config.cjs, /root/.config/repomix/repomix.config.json5, /root/.config/repomix/repomix.config.jsonc, /root/.config/repomix/repomix.config.json.
+You can add a config file for additional settings. Please check https://github.com/yamadashy/repomix for more information.
+[K[?25l⠋ Initializing...
+[K[1A[K[?25l⠙ Searching for files...
+[K[1A[K[?25l⠹ Searching for files...
+[K[1A[K[?25l⠸ Searching for files...
+[K[1A[K[?25l⠼ Processing file... (6/6) src/vm/helpers.rs
+[K[1A[K[?25l⠴ Processing file... (6/6) src/vm/helpers.rs
+[K[1A[K[?25l⠦ Processing file... (6/6) src/vm/helpers.rs
+[K[1A[K[?25l⠧ Processing file... (6/6) src/vm/helpers.rs
+[K[1A[K[?25l⠇ Generating output...
+[K[1A[K[?25l⠏ Generating output...
+[K[1A[K[?25l⠋ Generating output...
+[K[1A[K[?25l⠙ Writing output file...
+[K[1A[K[?25l⠹ Writing output file...
+[K[1A[K[?25l⠸ Calculating metrics... (6/6) src/vm/helpers.rs
+[K[1A[K[?25l✔ Packing completed successfully!
+[?25h
+📈 Top 5 Files by Token Count:
+──────────────────────────────
+1.  src/gc/generational.rs (38,976 tokens, 165,267 chars, 52.2%)
+2.  src/vm/helpers.rs (22,241 tokens, 87,461 chars, 29.8%)
+3.  src/runtime/layout.rs (4,045 tokens, 16,778 chars, 5.4%)
+4.  src/runtime/value.rs (3,729 tokens, 15,115 chars, 5%)
+5.  src/runtime/heap.rs (3,246 tokens, 13,520 chars, 4.3%)
+
+🔎 Security Check:
+──────────────────
+✔ No suspicious files detected.
+
+
+📊 Pack Summary:
+────────────────
+  Total Files: 6 files
+ Total Tokens: 74,734 tokens
+  Total Chars: 308,354 chars
+       Output: reports/agent1-runtime-evidence/round48-canonical-heap/repomix-runtime.md
+     Security: ✔ No suspicious files detected
+
+🎉 All Done!
+Your repository has been successfully packed.
+
+💡 Repomix is now available in your browser! Try it at https://repomix.com

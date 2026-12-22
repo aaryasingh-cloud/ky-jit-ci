@@ -1,0 +1,192 @@
+--- a/src/runtime/temporal.rs
++++ b/src/runtime/temporal.rs
+@@ -775,3 +775,24 @@
+         instant.round(options).map_err(|e|format!("RangeError: {e}"))
+     }
+ }
++
++/// Prepared DifferenceSettings shared across reference and VM guest adapters.
++#[derive(Debug,Clone,Default)]
++pub struct PreparedDifference {
++    largest:Option<temporal_rs::options::Unit>,
++    rounding:InstantRound,
++}
++impl PreparedDifference {
++    pub const KEYS:[&'static str;4]=["largestUnit","roundingIncrement","roundingMode","smallestUnit"];
++    pub fn increment(&mut self,n:f64)->Result<(),String>{self.rounding.increment(n)}
++    pub fn text(&mut self,field:usize,s:&str)->Result<(),String>{
++        if field==0{self.largest=Some(external_unit(s)?);Ok(())}
++        else{self.rounding.text(field-1,s)}
++    }
++    pub fn finish(self)->temporal_rs::options::DifferenceSettings{
++        let mut settings=temporal_rs::options::DifferenceSettings::default();
++        settings.largest_unit=self.largest;settings.smallest_unit=self.rounding.unit;
++        settings.increment=self.rounding.increment;settings.rounding_mode=self.rounding.mode;
++        settings
++    }
++}
+--- a/src/reference/interpreter.rs
++++ b/src/reference/interpreter.rs
+@@ -13813,28 +13813,17 @@
+     fn temporal_ext_settings(
+         &mut self, option: Option<&Value>,
+     ) -> Result<temporal_rs::options::DifferenceSettings,String> {
+-        use temporal_rs::options::{DifferenceSettings,RoundingIncrement,RoundingMode};
+-        use crate::runtime::temporal::external_unit;
+-        let mut settings = DifferenceSettings::default();
+-        let Some(value)=option else {return Ok(settings)};
+-        if matches!(value,Value::Undefined){return Ok(settings);}
+-        if !self.temporal_object_value(value) {return Err("TypeError: Temporal options must be an object".into());}
+-        for key in ["largestUnit","roundingIncrement","roundingMode","smallestUnit"] {
++        use crate::runtime::temporal::PreparedDifference;
++        let mut settings=PreparedDifference::default();
++        let Some(value)=option.filter(|v|!matches!(v,Value::Undefined)) else{return Ok(settings.finish());};
++        if !self.temporal_object_value(value){return Err("TypeError: Temporal options must be an object".into());}
++        for (field,key) in PreparedDifference::KEYS.into_iter().enumerate(){
+             let raw=self.get_prop(value.clone(),Value::String(key.into()))?;
+             if matches!(raw,Value::Undefined){continue;}
+-            match key {
+-                "roundingIncrement"=>{
+-                    let n=self.temporal_integer(&raw,false)?;
+-                    if n<1.0 || n>1_000_000_000.0 {return Err("RangeError: invalid rounding increment".into());}
+-                    settings.increment=Some(RoundingIncrement::try_new(n as u32).map_err(|e|e.to_string())?);
+-                }
+-                "roundingMode"=>settings.rounding_mode=Some(self.temporal_option_string(&raw)?.parse::<RoundingMode>().map_err(|e|format!("RangeError: {e}"))?),
+-                "largestUnit"=>settings.largest_unit=Some(external_unit(&self.temporal_option_string(&raw)?)?),
+-                "smallestUnit"=>settings.smallest_unit=Some(external_unit(&self.temporal_option_string(&raw)?)?),
+-                _=>unreachable!(),
+-            }
+-        }
+-        Ok(settings)
++            if field==1{settings.increment(self.temporal_integer(&raw,false)?)?;}
++            else{settings.text(field,&self.temporal_option_string(&raw)?)?;}
++        }
++        Ok(settings.finish())
+     }
+ 
+     fn temporal_ext_method(
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -3316,13 +3316,13 @@
+             return Ok(BuiltinOutcome::Direct(value));
+         }
+         if let Some(op)=method.strip_prefix("Temporal.Instant."){
+-            if matches!(op,"from"|"compare"|"equals"){
+-                let (left,operand,remaining)=if op=="equals"{
++            if matches!(op,"from"|"compare"|"equals"|"until"|"since"){
++                let (left,operand,remaining)=if matches!(op,"equals"|"until"|"since"){
+                     (Some(self.instant_native_receiver(receiver)?),argv.first().cloned().unwrap_or(Value::Undefined),None)
+                 }else if op=="compare"{
+                     (None,argv.first().cloned().unwrap_or(Value::Undefined),Some(argv.get(1).cloned().unwrap_or(Value::Undefined)))
+                 }else{(None,argv.first().cloned().unwrap_or(Value::Undefined),None)};
+-                return self.instant_convert_next(module,InstantConvertState{op:op.into(),left,remaining},operand);
++                return self.instant_convert_next(module,InstantConvertState{op:op.into(),left,remaining,options:argv.get(1).cloned().unwrap_or(Value::Undefined)},operand);
+             }
+             if op=="round"{
+                 let instant=self.instant_native_receiver(receiver)?;
+@@ -4918,7 +4918,7 @@
+ }
+ #[derive(Debug,Clone)]
+ pub(crate) struct InstantConvertState{
+-    op:String,left:Option<temporal_rs::Instant>,remaining:Option<Value>,
++    op:String,left:Option<temporal_rs::Instant>,remaining:Option<Value>,options:Value,
+ }
+ #[derive(Debug,Clone)]
+ pub(crate) struct InstantRoundState{
+@@ -4926,7 +4926,13 @@
+     prepared:crate::runtime::temporal::InstantRound,field:usize,
+ }
+ #[derive(Debug,Clone)]
++pub(crate) struct InstantDifferenceState{
++    left:temporal_rs::Instant,right:temporal_rs::Instant,since:bool,source:Value,
++    prepared:crate::runtime::temporal::PreparedDifference,field:usize,
++}
++#[derive(Debug,Clone)]
+ pub(crate) enum ReflectContinuation {
++    InstantDifference{state:InstantDifferenceState,converted:bool},
+     InstantConvert(InstantConvertState),
+     InstantRound{state:InstantRoundState,converted:bool},
+     InstantFormat{state:InstantFormatState,text:bool},
+@@ -4976,7 +4982,8 @@
+             Self::SetDone|Self::ToStringTag{..}=>{},
+             Self::InstantFormat{state,..}=>f(&state.source),
+             Self::InstantRound{state,..}=>f(&state.source),
+-            Self::InstantConvert(state)=>{if let Some(v)=&state.remaining{f(v);}},
++            Self::InstantConvert(state)=>{if let Some(v)=&state.remaining{f(v);}f(&state.options);},
++            Self::InstantDifference{state,..}=>f(&state.source),
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -5006,7 +5013,8 @@
+             Self::SetDone|Self::ToStringTag{..}=>{},
+             Self::InstantFormat{state,..}=>f(&mut state.source),
+             Self::InstantRound{state,..}=>f(&mut state.source),
+-            Self::InstantConvert(state)=>{if let Some(v)=&mut state.remaining{f(v);}},
++            Self::InstantConvert(state)=>{if let Some(v)=&mut state.remaining{f(v);}f(&mut state.options);},
++            Self::InstantDifference{state,..}=>f(&mut state.source),
+             Self::ArgsLength(state)|Self::ArgsElement(state)=>state.visit_values_mut(&mut f),
+             Self::ArgsNumber{state,object,..}=>{state.visit_values_mut(&mut f);f(object);},
+             Self::Key{args,..}=>{for v in args{f(v);}},
+@@ -5532,6 +5540,13 @@
+     }
+     fn instant_convert_done(&mut self,module:&BytecodeModule,mut state:InstantConvertState,i:temporal_rs::Instant)->Result<BuiltinOutcome,String>{
+         if let Some(v)=state.remaining.take(){state.left=Some(i);return self.instant_convert_next(module,state,v);}
++        if matches!(state.op.as_str(),"until"|"since"){
++            let left=state.left.ok_or("missing Instant difference receiver")?;
++            let prepared=crate::runtime::temporal::PreparedDifference::default();
++            if !matches!(state.options,Value::Undefined) && !self.reflect_object(&state.options){return Err("TypeError: Temporal options must be an object".into());}
++            let field=if matches!(state.options,Value::Undefined){4}else{0};
++            return self.instant_difference_next(module,InstantDifferenceState{left,right:i,since:state.op=="since",source:state.options,prepared,field});
++        }
+         let out=match state.op.as_str(){
+             "from"=>self.temporal_wrap_native(crate::runtime::temporal::NativeTemporal::Instant(i))?,
+             "compare"=>Value::Int(match state.left.ok_or("missing compare operand")?.as_i128().cmp(&i.as_i128()){
+@@ -5539,6 +5554,40 @@
+             "equals"=>Value::Bool(state.left.ok_or("missing equals receiver")?.as_i128()==i.as_i128()),
+             _=>return Err("InternalError: invalid Instant conversion".into()),
+         };Ok(BuiltinOutcome::Direct(out))
++    }
++    fn instant_difference_next(&mut self,module:&BytecodeModule,state:InstantDifferenceState)->Result<BuiltinOutcome,String>{
++        use crate::vm::ops_classes::PropOutcome;
++        use crate::runtime::temporal::NativeTemporal;
++        let Some(key)=crate::runtime::temporal::PreparedDifference::KEYS.get(state.field) else{
++            let value=NativeTemporal::Instant(state.left).difference_with_settings(&NativeTemporal::Instant(state.right),state.since,state.prepared.finish())?;
++            return Ok(BuiltinOutcome::Direct(self.temporal_wrap_native(value)?));
++        };
++        let source=state.source.clone();let key=Value::String((*key).into());
++        if self.vm_is_proxy(&source){
++            return self.reflect_suboperation(module,ReflectContinuation::InstantDifference{state,converted:false},"Reflect.get",vec![source,key]);
++        }
++        match self.vm_get_prop_or_accessor(source,key)?{
++            PropOutcome::Value(v)=>self.instant_difference_accept(module,state,v,false),
++            PropOutcome::Getter(f,recv)=>self.reflect_callback(module,ReflectContinuation::InstantDifference{state,converted:false},f,recv,vec![]),
++        }
++    }
++    fn instant_difference_accept(&mut self,module:&BytecodeModule,mut state:InstantDifferenceState,v:Value,converted:bool)->Result<BuiltinOutcome,String>{
++        if converted || !matches!(v,Value::Undefined){
++            if state.field==1{
++                if !converted && self.reflect_object(&v){
++                    return self.reflect_callback(module,ReflectContinuation::InstantDifference{state,converted:true},Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"«InstantRoundNumber»".into()},Value::Undefined,vec![v]);
++                }
++                if crate::vm::helpers::bigint_digits(&self.heap,&v).is_some(){return Err("TypeError: Cannot convert BigInt to number".into());}
++                let n=crate::runtime::coercion::primitive_to_number(&v).ok_or("TypeError: numeric option requires primitive")??;
++                state.prepared.increment(n)?;
++            }else if converted{
++                let text=match v{Value::String(s)=>s,Value::Utf16String(u)=>String::from_utf16(&u).map_err(|_|"RangeError: invalid difference option")?,_=>return Err("InternalError: expected string option".into())};
++                state.prepared.text(state.field,&text)?;
++            }else{
++                return self.reflect_callback(module,ReflectContinuation::InstantDifference{state,converted:true},Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"TemplateToString".into()},Value::Undefined,vec![v]);
++            }
++        }
++        state.field+=1;self.instant_difference_next(module,state)
+     }
+     fn instant_round_next(&mut self,module:&BytecodeModule,state:InstantRoundState)->Result<BuiltinOutcome,String>{
+         use crate::vm::ops_classes::PropOutcome;
+@@ -5826,6 +5875,7 @@
+             ReflectContinuation::InstantFormat{state,text}=>self.instant_format_accept(module,state,v,text),
+             ReflectContinuation::InstantRound{state,converted}=>self.instant_round_accept(module,state,v,converted),
+             ReflectContinuation::InstantConvert(state)=>self.instant_convert_text(module,state,v),
++            ReflectContinuation::InstantDifference{state,converted}=>self.instant_difference_accept(module,state,v,converted),
+             ReflectContinuation::ToStringTag{fallback}=>{
+                 let tag=if let Value::String(s)=v{s}else{fallback};
+                 Ok(BuiltinOutcome::Direct(Value::String(format!("[object {tag}]"))))

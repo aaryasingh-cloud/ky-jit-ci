@@ -1,0 +1,32 @@
+round32 vm-only 128 {'pass': 128}
+round32 vm-only 256 {'pass': 248, 'fail': 8}
+round32 vm-only 384 {'pass': 368, 'fail': 16}
+round32 vm-only 512 {'pass': 488, 'fail': 24}
+round32 vm-only 640 {'pass': 600, 'fail': 40}
+round32 vm-only 768 {'pass': 720, 'fail': 48}
+round32 vm-only 896 {'pass': 836, 'fail': 60}
+round32 vm-only 1024 {'pass': 964, 'fail': 60}
+round32 vm-only 1152 {'pass': 1092, 'fail': 60}
+round32 vm-only 1280 {'pass': 1220, 'fail': 60}
+round32 vm-only 1408 {'pass': 1346, 'fail': 62}
+round32 vm-only 1536 {'pass': 1470, 'fail': 66}
+round32 vm-only 1664 {'pass': 1580, 'fail': 84}
+round32 vm-only 1792 {'pass': 1708, 'fail': 84}
+round32 vm-only 1920 {'pass': 1836, 'fail': 84}
+round32 vm-only 2048 {'pass': 1920, 'fail': 128}
+round32 vm-only 2176 {'pass': 2038, 'fail': 138}
+round32 vm-only 2304 {'pass': 2156, 'fail': 148}
+round32 vm-only 2432 {'pass': 2282, 'fail': 150}
+round32 vm-only 2560 {'pass': 2406, 'fail': 154}
+round32 vm-only 2688 {'pass': 2530, 'fail': 158}
+round32 vm-only 2816 {'pass': 2656, 'fail': 160}
+round32 vm-only 2944 {'pass': 2762, 'fail': 182}
+round32 vm-only 3072 {'pass': 2886, 'fail': 186}
+round32 vm-only 3200 {'pass': 3000, 'fail': 198, 'unverified': 2}
+round32 vm-only 3328 {'pass': 3128, 'fail': 198, 'unverified': 2}
+round32 vm-only 3456 {'pass': 3256, 'fail': 198, 'unverified': 2}
+round32 vm-only 3584 {'pass': 3350, 'fail': 204, 'unverified': 30}
+round32 vm-only 3712 {'pass': 3448, 'fail': 212, 'unverified': 52}
+round32 vm-only 3840 {'pass': 3543, 'fail': 235, 'unverified': 62}
+round32 vm-only 3968 {'pass': 3647, 'fail': 251, 'unverified': 70}
+round32 vm-only 4074 {'pass': 3744, 'fail': 255, 'unverified': 75}

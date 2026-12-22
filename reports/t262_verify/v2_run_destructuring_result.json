@@ -1,0 +1,27 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/destructuring",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 19,
+ "skipped": 0,
+ "run": 19,
+ "passed": 16,
+ "failed": 3,
+ "overall_pct": 84.21,
+ "overall_incl_skips_pct": 84.21,
+ "positive": {
+  "run": 19,
+  "passed": 16,
+  "pct": 84.21
+ },
+ "negative": {
+  "run": 0,
+  "passed": 0,
+  "pct": 0.0
+ },
+ "time_s": 0.0,
+ "categories": {
+  "fallback": 2,
+  "runtime": 1
+ }
+}

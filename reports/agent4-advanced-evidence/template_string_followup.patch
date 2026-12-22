@@ -1,0 +1,84 @@
+--- a/src/lower/semantic_to_bytecode.rs
++++ b/src/lower/semantic_to_bytecode.rs
+@@ -10724,6 +10724,16 @@
+                 Some(binop) => self.lower_compound(target, binop, value),
+             },
+             Expr::Call { callee, args } => {
++                if matches!(callee.as_ref(),Expr::Var(n) if n=="\u{fdd2}") {
++                    if args.len()!=1{return Err("InternalError: invalid template substitution".into());}
++                    let value=self.lower_expr(&args[0])?;
++                    let name=self.str_reg("«template.ToString»");
++                    let f=self.alloc_reg();
++                    self.emit(Instr::GetEnv{dst:f,name});
++                    let dst=self.alloc_reg();
++                    self.emit(Instr::Call{dst,callee:f,args:vec![value]});
++                    return Ok(dst);
++                }
+                 if let Some((head,rest))=Self::optional_parts(e){return Ok(self.lower_optional_chain(head,rest)?.0);}
+                 if Self::optional_parts(callee).is_some()
+                     || matches!(callee.as_ref(),Expr::Var(n) if n==crate::reference::frontend_lower::OPT_CHAIN_HOLE)
+--- a/src/vm/ops_calls.rs
++++ b/src/vm/ops_calls.rs
+@@ -373,6 +373,9 @@
+     pub fn vm_get_env(&mut self, name: Value) -> Result<Value, String> {
+         // Compiler-only lexical meta-property. Resolve before ordinary
+         // with/property lookup: new.target cannot be shadowed by a property.
++        if matches!(&name, Value::String(s) if s == "«template.ToString»") {
++            return Ok(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"TemplateToString".into()});
++        }
+         if matches!(&name, Value::String(s) if s == "«new.target»") {
+             return self.vm_get_new_target();
+         }
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4269,14 +4269,18 @@
+                 Ok(BuiltinOutcome::Direct(Value::String(text)))
+             }
+             // --- Global conversion functions ---
+-            "String" => {
+-                let s = match argv.first() {
+-                    None | Some(Value::Undefined) => "undefined".to_string(),
+-                    // `render_val` (not `helpers::render`) so an error object
+-                    // stringifies as "Name: message", as node does.
+-                    Some(v) => self.render_val(v),
+-                };
+-                Ok(BuiltinOutcome::Direct(Value::String(s)))
++            "String"|"TemplateToString" => {
++                if argv.is_empty() && method=="String"{
++                    return Ok(BuiltinOutcome::Direct(Value::String(String::new())));
++                }
++                let v=argv.first().cloned().unwrap_or(Value::Undefined);
++                if self.reflect_object(&v){
++                    return self.reflect_key_lookup(module,"ToStringValue".into(),vec![Value::Undefined,v],0);
++                }
++                if matches!(v,Value::Symbol(_)) && method=="String" {
++                    return Ok(BuiltinOutcome::Direct(Value::String(self.render_val(&v))));
++                }
++                self.vm_finish_string_value(v)
+             }
+             "BigInt.asIntN"|"BigInt.asUintN"=>{
+                 let raw=crate::vm::helpers::as_f64(argv.first().unwrap_or(&Value::Undefined))?;
+@@ -5370,6 +5374,15 @@
+             }
+         }
+     }
++    fn vm_finish_string_value(&self,v:Value)->Result<BuiltinOutcome,String>{
++        if matches!(v,Value::Symbol(_)){
++            return Err("TypeError: Cannot convert a Symbol value to a string".into());
++        }
++        if matches!(v,Value::String(_)|Value::Utf16String(_)){
++            return Ok(BuiltinOutcome::Direct(v));
++        }
++        Ok(BuiltinOutcome::Direct(Value::String(self.render_val(&v))))
++    }
+     fn reflect_key_lookup(&mut self,module:&BytecodeModule,method:String,args:Vec<Value>,stage:u8)->Result<BuiltinOutcome,String>{
+         use crate::vm::ops_classes::PropOutcome;
+         if stage>2{return Err("TypeError: Cannot convert object to primitive value".into());}
+@@ -5584,6 +5597,7 @@
+                     if stage==0{return Err("TypeError: @@toPrimitive returned an object".into());}
+                     return self.reflect_key_lookup(module,method,args,stage+1);
+                 }
++                if method=="ToStringValue"{return self.vm_finish_string_value(v);}
+                 args[1]=if let Some(digits)=crate::vm::helpers::bigint_digits(&self.heap,&v){Value::String(digits.into())}else{crate::runtime::property_key::primitive_key(v)?};
+                 self.vm_reflect_call(module,&method,&args)
+             }

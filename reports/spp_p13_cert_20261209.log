@@ -1,0 +1,84 @@
+
+running 14 tests
+test p13_a1_integrated_files_exist ... ok
+test p13_a2_opt_in_wiring_present ... ok
+test p13_a3_binary_is_built_from_the_integrated_tree ... P13 certified binary: /mnt/kyvelix-builds/target-p15/debug/jx
+  sha256=3e241d2137588f7b7595c2d88bf5999b7e708a3ce7d8980f216e4c08b99eebad
+  built_after_all_8_integrated_files=true
+ok
+test p13_b1_cross_binary_manifest_902 ... P13 cross-binary manifests vs frozen baseline:
+  manifest-128 scenarios=128 match=127 regressions=0 improvements=1
+      +/home/azureuser/dataset/test262/test/language/expressions/async-generator/eval-body-proto-realm.js baseline=FAIL now=PASS
+  manifest-654 scenarios=654 match=652 regressions=0 improvements=2
+      +/home/azureuser/dataset/test262/test/language/expressions/less-than/S11.8.1_A4.12_T1.js baseline=FAIL now=PASS
+      +/home/azureuser/dataset/test262/test/language/expressions/tagged-template/cache-realm.js baseline=FAIL now=PASS
+  manifest-120 scenarios=120 match=120 regressions=0 improvements=0
+  total=902 regressions=0 improvements=3
+ok
+test p13_c1_fifteen_differential_fixtures_full_checksums ... P13 differential fixtures (native off == native on):
+  stripe_stride3           checksum=-1146802752  strategy=Scalar     entries=1
+  even_odd_avx2            checksum=1893150720   strategy=Avx2       entries=1
+  negative_stride          checksum=-1420395264  strategy=Scalar     entries=1
+  dynamic_stride_offset    checksum=-595451968   strategy=Scalar     entries=1
+  nested_matrix_rowmajor   checksum=612594720    strategy=Scalar     entries=1
+  large_matrix_rowmajor    checksum=1875935232   strategy=Avx2       entries=1
+  neighbor_halo            checksum=-881714176   strategy=Scalar     entries=1
+  nested_halo_2d           checksum=696178048    strategy=Scalar     entries=1
+  single_iteration         checksum=-243813215   strategy=Scalar     entries=1
+  two_calls_same_buffer    checksum=-1146802752  strategy=Scalar     entries=2
+  parallel2_large          checksum=674801574    strategy=Parallel2  entries=1
+  adjacent_pair_fill       checksum=1049661796   strategy=Scalar     entries=1
+  stride5_gap              checksum=-949802304   strategy=Scalar     entries=1
+  offset_shifted           checksum=206586402    strategy=Scalar     entries=1
+  halo_stride3             checksum=2032157424   strategy=Scalar     entries=1
+
+ok
+test p13_d1_kernel_checksums_unchanged ... ok
+test p13_e1_opt_in_ab_on_eligible_shapes ... P13 SPP-native opt-in A/B (JX_SPP_NATIVE_AFFINE on/off):
+  stripe_stride3           A/B=identical  JX-SPP-P11 strategy=Scalar iterations=30
+  even_odd_avx2            A/B=identical  JX-SPP-P11 strategy=Avx2 iterations=2048
+  negative_stride          A/B=identical  JX-SPP-P11 strategy=Scalar iterations=16
+  dynamic_stride_offset    A/B=identical  JX-SPP-P11 strategy=Scalar iterations=10
+  nested_matrix_rowmajor   A/B=identical  JX-SPP-P11 strategy=Scalar iterations=32
+  large_matrix_rowmajor    A/B=identical  JX-SPP-P11 strategy=Avx2 iterations=32768
+  neighbor_halo            A/B=identical  JX-SPP-P11 strategy=Scalar iterations=32
+  nested_halo_2d           A/B=identical  JX-SPP-P11 strategy=Scalar iterations=32
+  single_iteration         A/B=identical  JX-SPP-P11 strategy=Scalar iterations=1
+  two_calls_same_buffer    A/B=identical  JX-SPP-P11 strategy=Scalar iterations=30 | JX-SPP-P11 strategy=Scalar iterations=30
+  parallel2_large          A/B=identical  JX-SPP-P11 strategy=Parallel2 iterations=1000001
+  adjacent_pair_fill       A/B=identical  JX-SPP-P11 strategy=Scalar iterations=100
+  stride5_gap              A/B=identical  JX-SPP-P11 strategy=Scalar iterations=20
+  offset_shifted           A/B=identical  JX-SPP-P11 strategy=Scalar iterations=30
+  halo_stride3             A/B=identical  JX-SPP-P11 strategy=Scalar iterations=30
+
+ok
+test p13_e2_opt_in_with_unusable_checker_fails_closed ... ok
+test p13_f1_unsupported_shapes_fall_back_to_vm ... P13 fail-closed refusals (no native entry, no wrong answer):
+  single_constant_write    VM fallback, checksum=-1439875072
+  overlapping_pair         VM fallback, checksum=-1439875071
+  callback_in_loop         VM fallback, checksum=296539232
+  quadratic_index          VM fallback, checksum=-425621440
+  float64_receiver         VM fallback, checksum=296539232
+  out_of_bounds            VM fallback, checksum=6680135
+  loop_carried_stencil     VM fallback, checksum=-2084392457
+  zero_trip_count          VM fallback, checksum=1029948160
+  nonconstant_rhs          VM fallback, checksum=1944562390
+  descending_loop          VM fallback, checksum=2066793984
+
+ok
+test p13_f2_opt_in_never_changes_an_answer ... P13 opt-in invariance: 24 cases, VM and native agree on every one
+ok
+test p15_g1_theorem_cache_reuses_across_buffers_and_trip_counts ... P15 theorem cache (one independent check per distinct theorem):
+  same4 (same buffer, same n x4)   checker_execs=1
+  vary4 (same buffer, n=10/20/25/30) checker_execs=1
+  new4  (4 fresh 90-element buffers) checker_execs=1
+
+ok
+test p15_g2_extent_and_domain_boundaries_are_misses_not_hits ... P15 key boundaries: extent and capped-domain misses are separate theorems, answers unchanged
+ok
+test p15_g3_missing_lease_and_shape_substitution_fail_closed ... P15 adversarial: no lease -> no native entry; substituted shape -> own theorem
+ok
+test p15_g4_key_excludes_runtime_identity_and_includes_schemas ... P15 key: symbolic subject + schema versions + content-hashed checker
+ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 399.43s

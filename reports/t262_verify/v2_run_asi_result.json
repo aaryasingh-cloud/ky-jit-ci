@@ -1,0 +1,27 @@
+{
+ "dir": "/home/kumarr/extraction/dataset/test262/test/language/asi",
+ "jx": "/mnt/sharedata/cargo-target/release/jx",
+ "mode": "run",
+ "total": 102,
+ "skipped": 0,
+ "run": 102,
+ "passed": 90,
+ "failed": 12,
+ "overall_pct": 88.24,
+ "overall_incl_skips_pct": 88.24,
+ "positive": {
+  "run": 67,
+  "passed": 55,
+  "pct": 82.09
+ },
+ "negative": {
+  "run": 35,
+  "passed": 35,
+  "pct": 100.0
+ },
+ "time_s": 0.1,
+ "categories": {
+  "parse": 8,
+  "fallback": 4
+ }
+}

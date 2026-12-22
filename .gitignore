@@ -1,0 +1,17 @@
+# Rust builds and transient local development files
+/target/
+**/target/
+*.rs.bk
+*.swp
+*.swo
+*.orig
+*.rej
+*.profraw
+*.profdata
+.DS_Store
+.env
+.env.*
+!.env.example
+# Python benchmark / verification bytecode
+__pycache__/
+*.py[cod]

@@ -1,0 +1,74 @@
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -714,8 +714,8 @@
+                 }
+ 
+                 (m, PropKey::Name(n))
+-                    if m.starts_with("Temporal.")
+-                        && matches!(n.as_str(), "from" | "compare") =>
++                    if (m.starts_with("Temporal.") && matches!(n.as_str(), "from" | "compare"))
++                        || (m=="Temporal.Instant" && matches!(n.as_str(),"fromEpochMilliseconds"|"fromEpochNanoseconds")) =>
+                 {
+                     Ok(Value::BuiltinMethod {
+                         receiver: Box::new(Value::Null),
+@@ -1859,6 +1859,14 @@
+                     let r=self.heap.allocate(ds,4);
+                     let value=if tag{Value::String("Reflect".into())}else{Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("Reflect.{k}")}};
+                     heap_get_mut(&mut self.heap,r)?.fields=vec![value,Value::Bool(!tag),Value::Bool(false),Value::Bool(true)];
++                    return Ok(Value::Object(r));
++                }
++                if method=="Temporal.Instant" && matches!(k.as_str(),"fromEpochMilliseconds"|"fromEpochNanoseconds"){
++                    let ds=self.heap.create_shape("PropertyDescriptor".into(),
++                        vec!["value".into(),"writable".into(),"enumerable".into(),"configurable".into()],
++                        vec![crate::vm::helpers::dynamic_field_type();4],0,crate::ir::types::ElemKind::PackedObject);
++                    let r=self.heap.allocate(ds,4);
++                    heap_get_mut(&mut self.heap,r)?.fields=vec![Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{method}.{k}")},Value::Bool(true),Value::Bool(false),Value::Bool(true)];
+                     return Ok(Value::Object(r));
+                 }
+                 if method=="Proxy"&&k=="revocable"{
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -3295,6 +3295,16 @@
+         if method == "ThrowTypeError" {
+             return Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError", "restricted arguments callee")?));
+         }
++        if method=="Temporal.Instant.fromEpochNanoseconds" {
++            return self.temporal_construct_guest(module,"Instant",argv);
++        }
++        if method=="Temporal.Instant.fromEpochMilliseconds" {
++            let value=argv.first().cloned().unwrap_or(Value::Undefined);
++            if self.reflect_object(&value){
++                return self.reflect_key_lookup(module,"TemporalEpoch:Milliseconds".into(),vec![Value::Undefined,value],0);
++            }
++            return self.temporal_epoch_milliseconds(value);
++        }
+         if let Some(op)=method.strip_prefix("Temporal.Now.") {
+             use crate::runtime::temporal_now::{evaluate_value,NowResult};
+             let value=match evaluate_value(op,argv.first())?{
+@@ -5412,6 +5422,18 @@
+         }
+         Ok(BuiltinOutcome::Direct(Value::String(self.render_val(&v))))
+     }
++    fn temporal_epoch_milliseconds(&mut self,v:Value)->Result<BuiltinOutcome,String>{
++        if crate::vm::helpers::bigint_digits(&self.heap,&v).is_some(){
++            return Err("TypeError: Cannot convert BigInt to number".into());
++        }
++        let n=crate::runtime::coercion::primitive_to_number(&v)
++            .ok_or("TypeError: epoch milliseconds requires primitive conversion")??;
++        if !n.is_finite() || n.fract()!=0.0 || n.abs()>8_640_000_000_000_000.0{
++            return Err("RangeError: epoch milliseconds must be an in-range integer".into());
++        }
++        let instant=temporal_rs::Instant::from_epoch_milliseconds(n as i64).map_err(|e|format!("RangeError: {e}"))?;
++        Ok(BuiltinOutcome::Direct(self.temporal_wrap_native(crate::runtime::temporal::NativeTemporal::Instant(instant))?))
++    }
+     pub(crate) fn temporal_construct_guest(&mut self,module:&BytecodeModule,name:&str,argv:Vec<Value>)->Result<BuiltinOutcome,String>{
+         if matches!(name,"Instant"|"ZonedDateTime") && argv.first().is_some_and(|v|self.reflect_object(v)){
+             let mut args=Vec::with_capacity(argv.len()+1);
+@@ -5638,6 +5660,7 @@
+                     return self.reflect_key_lookup(module,method,args,stage+1);
+                 }
+                 if method=="ToStringValue"{return self.vm_finish_string_value(v);}
++                if method=="TemporalEpoch:Milliseconds"{return self.temporal_epoch_milliseconds(v);}
+                 if let Some(name)=method.strip_prefix("TemporalEpoch:"){
+                     args[1]=v;
+                     return Ok(BuiltinOutcome::Direct(self.temporal_construct(name,&args[1..])?));

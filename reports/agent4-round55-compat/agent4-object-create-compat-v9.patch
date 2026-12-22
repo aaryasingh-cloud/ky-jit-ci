@@ -1,0 +1,38 @@
+--- a/src/vm/ops_async.rs
++++ b/src/vm/ops_async.rs
+@@ -4858,7 +4858,34 @@
+                     // The reference interpreter invokes ObjectDefineProperties
+                     // with actual *descriptor values*, not own descriptors of
+                     // the properties object. Reuse the two-phase bulk port.
+-                    self.vm_legacy_define_many(obj.clone(),pv)?;
++                    // The reference-interpreter descriptor conversion is
++                    // authoritative for callback-free sources. Genuine guest
++                    // descriptor getter callbacks require the current VM's
++                    // resumable guest-call ABI; preserve the pre-existing
++                    // register-VM Object.create behavior *only* for that
++                    // explicit not-yet-migrated case, without ever invoking
++                    // the reference AST interpreter. The two-phase bulk
++                    // validator makes no target mutations before signaling
++                    // this condition. Agent2/3 must replace this bounded
++                    // compatibility path with a real rooted continuation.
++                    match self.vm_legacy_define_many(obj.clone(),pv.clone()){
++                        Ok(_)=>{},
++                        Err(ref e) if e=="descriptor getter requires guest continuation"=>{
++                            if matches!(pv,Value::Object(_)) {
++                                let keys=self.vm_enum_own_keys(pv.clone())?;
++                                if let Value::Object(ka)=keys {
++                                    let kfields=heap_get(&self.heap,ka)?.fields.clone();
++                                    for k in kfields {
++                                        let desc=self.vm_object_get_own_property_descriptor(pv.clone(),k.clone())?;
++                                        if !matches!(desc,Value::Undefined){
++                                            let _=self.vm_object_define_property(obj.clone(),k,desc);
++                                        }
++                                    }
++                                }
++                            }
++                        },
++                        Err(e)=>return Err(e),
++                    }
+                 }
+                 Ok(BuiltinOutcome::Direct(obj))
+             }

@@ -1,0 +1,118 @@
+{
+  "old": {
+    "pass": 3676,
+    "fail": 323,
+    "unverified": 75
+  },
+  "new": {
+    "pass": 3700,
+    "fail": 299,
+    "unverified": 75
+  },
+  "transitions": {
+    "pass -> pass": 3676,
+    "fail -> fail": 299,
+    "unverified -> unverified": 75,
+    "fail -> pass": 24
+  },
+  "losses": [],
+  "groups": {
+    "Array/length": {
+      "pass -> pass": 48,
+      "fail -> fail": 10,
+      "unverified -> unverified": 2
+    },
+    "Object/defineProperty": {
+      "pass -> pass": 2102,
+      "fail -> fail": 146,
+      "fail -> pass": 2
+    },
+    "Object/freeze": {
+      "pass -> pass": 94,
+      "fail -> fail": 8,
+      "fail -> pass": 2
+    },
+    "Object/getOwnPropertyNames": {
+      "pass -> pass": 84,
+      "fail -> fail": 4,
+      "fail -> pass": 2
+    },
+    "Object/isExtensible": {
+      "pass -> pass": 72,
+      "fail -> fail": 2,
+      "fail -> pass": 2
+    },
+    "Object/isFrozen": {
+      "pass -> pass": 116,
+      "fail -> pass": 2
+    },
+    "Object/isSealed": {
+      "pass -> pass": 64,
+      "fail -> pass": 2
+    },
+    "Object/keys": {
+      "pass -> pass": 114,
+      "fail -> fail": 2,
+      "fail -> pass": 2
+    },
+    "Object/preventExtensions": {
+      "pass -> pass": 64,
+      "fail -> fail": 12,
+      "fail -> pass": 2
+    },
+    "Object/seal": {
+      "pass -> pass": 126,
+      "fail -> pass": 4,
+      "fail -> fail": 56
+    },
+    "Object/setPrototypeOf": {
+      "pass -> pass": 18,
+      "fail -> pass": 4,
+      "fail -> fail": 2
+    },
+    "Proxy": {
+      "unverified -> unverified": 73,
+      "pass -> pass": 476,
+      "fail -> fail": 57
+    },
+    "Reflect/apply": {
+      "pass -> pass": 18
+    },
+    "Reflect/construct": {
+      "pass -> pass": 20
+    },
+    "Reflect/defineProperty": {
+      "pass -> pass": 24
+    },
+    "Reflect/deleteProperty": {
+      "pass -> pass": 22
+    },
+    "Reflect/get": {
+      "pass -> pass": 22
+    },
+    "Reflect/getOwnPropertyDescriptor": {
+      "pass -> pass": 26
+    },
+    "Reflect/getPrototypeOf": {
+      "pass -> pass": 20
+    },
+    "Reflect/has": {
+      "pass -> pass": 20
+    },
+    "Reflect/isExtensible": {
+      "pass -> pass": 16
+    },
+    "Reflect/ownKeys": {
+      "pass -> pass": 26
+    },
+    "Reflect/preventExtensions": {
+      "pass -> pass": 20
+    },
+    "Reflect/set": {
+      "pass -> pass": 36
+    },
+    "Reflect/setPrototypeOf": {
+      "pass -> pass": 28
+    }
+  }
+}

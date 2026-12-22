@@ -1,0 +1,951 @@
+// JX-VM Iteration / Enumeration Operations — for-of / for-in (Phase C,
+// spec/bytecode-semantics.md §1.5/§1.8).
+//
+// Canonical semantics, matching the reference interpreter
+// (`reference/interpreter.rs` ForOf/ForIn + `make_iterator`/`iterator_next`):
+//
+//   - `get_iterator rd, ro` — GetIterator. Arrays get a LIVE array iterator
+//     (each `next()` re-reads the target's current backing store, so elements
+//     appended during the loop are visited, as in node); strings get a string
+//     iterator over their chars; a Generator object is its own iterator (its
+//     `next` is the `Generator.next` builtin); any other object is asked for
+//     `obj[Symbol.iterator]()` — a real call that may push a callee frame —
+//     and anything without a callable `Symbol.iterator` is a TypeError
+//     ("value is not iterable"), exactly like node. Primitives other than
+//     strings (and null/undefined) are a TypeError too.
+//   - `iterator_done rd, rres` — the `next()` result must be an object
+//     (TypeError otherwise, as in node); `rd = ToBoolean(rres.done)`.
+//   - `enum_keys rd, ro` — for-in key collection: own enumerable string keys
+//     of `ro` and then each prototype's (each key once, own first), skipping
+//     internal `«…»` and symbol keys; arrays also enumerate their element
+//     indices; a string primitive enumerates its indices; null/undefined and
+//     the other primitives enumerate nothing (no throw, per ES §14.7.5.7).
+//
+// No panics: every malformed input returns `Err`.
+
+use crate::reference::interpreter::{ObjectRef, Value};
+use crate::vm::bytecode::BytecodeModule;
+use crate::vm::helpers::{heap_get, heap_get_mut, is_array, obj_flags, proto_of, set_proto_link, to_boolean_heap, FLAG_ARRAY};
+use crate::vm::interpreter::Interpreter;
+use crate::vm::opcodes::Reg;
+
+/// The well-known `Symbol.iterator` id, identical to the reference
+/// interpreter's `well_known_symbol("iterator")`.
+pub const SYMBOL_ITERATOR: u64 = u64::MAX - 2;
+
+/// Reorder one object's own string keys into ES [[OwnPropertyKeys]] order:
+/// canonical array indices first in ascending numeric order, then every
+/// other key in its existing (creation) order. The sort is stable, so two
+/// non-index keys keep their relative order and an index key keeps its
+/// position among the indices.
+pub(crate) fn order_own_keys(keys: &mut Vec<String>) {
+    if keys.len() < 2 {
+        return;
+    }
+    // Fast path: already ordered (the common case — an object literal's
+    // keys are usually all non-index, or all index and ascending).
+    let mut seen_nonindex = false;
+    let mut ordered = true;
+    let mut prev: Option<i64> = None;
+    for k in keys.iter() {
+        match crate::vm::helpers::canonical_array_index(k) {
+            Some(i) => {
+                // An index key after a non-index key is out of order.
+                if seen_nonindex {
+                    ordered = false;
+                    break;
+                }
+                if let Some(p) = prev {
+                    if i <= p {
+                        ordered = false;
+                        break;
+                    }
+                }
+                prev = Some(i);
+            }
+            None => seen_nonindex = true,
+        }
+    }
+    if ordered {
+        return;
+    }
+    keys.sort_by(|a, b| {
+        let (ia, ib) = (
+            crate::vm::helpers::canonical_array_index(a),
+            crate::vm::helpers::canonical_array_index(b),
+        );
+        match (ia, ib) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    });
+}
+
+/// Shape name of a heap object ("Generator", "ArrayIterator", …), if any.
+fn shape_name(vm: &Interpreter, o: ObjectRef) -> Option<String> {
+    let h = heap_get(&vm.heap, o).ok()?;
+    vm.heap.get_shape(h.shape_id).map(|s| s.name.clone())
+}
+
+// ── Tier-0 for-of fast paths ───────────────────────────────────────────────
+//
+// The for-of loop's bytecode is fixed (`GetIterator` → one `GetProp "next"`
+// → `CallThis next()` → `IteratorDone` → `GetProp "value"` per step, plus the
+// abrupt-completion `IteratorClose`), and every one of those opcodes resolves
+// through the ordinary property machinery. Two of them are pure overhead for
+// a plain array/string loop that observes nothing of the iterator record:
+//
+//  * the element read is a full `Get(arr, "123")` — an owned key String, a
+//    PropKey conversion, a shape resolution and an indexed-accessor probe for
+//    a dense slot that is one `Vec` index away;
+//  * every step allocates a fresh iterator-result object, and every string
+//    step re-encoded the WHOLE source into a `Vec<u16>`.
+//
+// Neither is observable, so both are taken only behind guards that keep the
+// generic path as the correctness floor:
+//
+//  * `ArrayIterator` keeps its shape name (so `%ArrayIteratorPrototype%`, its
+//    `next`/`return` methods and the `IteratorClose` protocol are untouched),
+//    but the INTERNAL iterator adds two slots: a «fast» marker and a reusable
+//    iterator-result object. The marker is only set by `vm_get_iterator` on an
+//    iterator the guest can never reach — a loop-private record whose
+//    `@@iterator` still resolves to the pristine `%Array.prototype%` builtin.
+//    A guest-held iterator (`arr[Symbol.iterator]()`) keeps the 3-slot shape
+//    and the spec-mandated fresh result object per `next()`.
+//  * the internal result object is safe to recycle because the bytecode reads
+//    exactly two data properties of it and never hands it to guest code: an
+//    iterable whose result objects, `next`, `return` or `done` getter are
+//    observable takes the generic path from `vm_get_iterator` onwards.
+//  * the array lane reads `fields[i]` directly only when the array has no
+//    named-property sidecar, and treats the internal hole marker as a miss —
+//    byte-identical to `Get(arr, i)` (the marker is what an installed
+//    indexed accessor leaves behind, so the generic path's own accessor probe
+//    still answers for those; see `fast_array_step`);
+//  * the live length and the element come from ONE borrow of the target, and
+//    the iterator record (target, cursor, kind, marker, recyclable result) is
+//    read in one borrow of the iterator, so a step resolves each handle once
+//    instead of four to ten times. The recyclable result handle is reused only
+//    on a lane that ran no guest code (a GC can only fire at an interpreter
+//    safepoint, i.e. inside a callback, and a Rust-held ObjectRef is not a
+//    root), so a lane that called back into JavaScript re-reads the slot.
+
+/// Slot of the internal ArrayIterator's «fast» marker (`Value::Bool(true)`).
+const ARRAY_ITER_FAST: usize = 3;
+/// Slot of the internal ArrayIterator's reusable iterator-result object.
+const ARRAY_ITER_RESULT: usize = 4;
+/// Slot of the StringIterator's precomputed UTF-16 view.
+const STRING_ITER_UNITS: usize = 2;
+/// Slot of the internal StringIterator's «fast» marker (`Value::Bool(true)`).
+const STRING_ITER_FAST: usize = 3;
+/// Slot of the internal StringIterator's reusable iterator-result object.
+const STRING_ITER_RESULT: usize = 4;
+
+/// A one-byte ASCII string: the UTF-16 code unit IS the UTF-8 byte.
+#[inline]
+fn ascii_unit_string(b: u8) -> String {
+    let mut s = String::with_capacity(1);
+    s.push(b as char);
+    s
+}
+
+/// One string-iterator step over a UTF-16 code-unit view.
+///
+/// A surrogate pair is consumed as one code point, an unpaired surrogate as
+/// its own value, exactly like `Value::from_utf16_units` renders it.
+#[inline]
+fn string_iter_step(units: &[u16], pos: usize) -> (Value, bool, usize) {
+    match units.get(pos) {
+        Some(&first) => {
+            let count = if (0xD800..=0xDBFF).contains(&first)
+                && matches!(units.get(pos + 1), Some(&u) if (0xDC00..=0xDFFF).contains(&u))
+            {
+                2
+            } else {
+                1
+            };
+            (
+                Value::from_utf16_units(units[pos..pos + count].to_vec()),
+                false,
+                count,
+            )
+        }
+        None => (Value::Undefined, true, 0),
+    }
+}
+
+/// The `«units»` slot of a fresh StringIterator: the UTF-16 view its steps
+/// use, built ONCE instead of re-encoding the source on every `next()`
+/// (which made a loop O(len²)):
+///
+///  * `Bool(false)` — an ASCII source: the unit index IS the byte index, so
+///    no view is needed at all;
+///  * `Utf16String(u)` — a non-ASCII UTF-8 source: its unit view;
+///  * `Bool(true)` — the source is already a `Utf16String`, so `fields[0]`
+///    IS the view and nothing is copied.
+fn string_units_view(source: &Value) -> Value {
+    match source {
+        Value::String(s) => {
+            if s.is_ascii() {
+                Value::Bool(false)
+            } else {
+                Value::Utf16String(s.encode_utf16().collect())
+            }
+        }
+        Value::Utf16String(_) => Value::Bool(true),
+        _ => Value::Undefined,
+    }
+}
+
+/// Outcome of `iterator_done`: the boolean directly, or a getter frame the
+/// interpreter must push (the getter's result is the `done` value).
+pub enum DoneStep {
+    Done(bool),
+    Getter(Value, Value),
+}
+
+impl Interpreter {
+    /// `get_iterator rd, ro`. Returns `Ok(true)` when a callee frame was
+    /// pushed (the `obj[Symbol.iterator]()` call — `rd` is then written by
+    /// the return path, like `Call`); `Ok(false)` when `rd` was written
+    /// directly here.
+    pub fn vm_get_iterator(
+        &mut self,
+        module: &BytecodeModule,
+        dst: Reg,
+        obj: Value,
+    ) -> Result<bool, String> {
+        use crate::vm::ops_async::BuiltinOutcome;
+        use crate::vm::ops_classes::PropOutcome;
+        // `@@iterator` is resolved EXACTLY ONCE here and shared by both the
+        // elision test below and the generic call at the bottom, so the
+        // resolution stays observable exactly as many times as before (a
+        // getter, a Proxy get-trap in the prototype chain or any other
+        // guest-visible resolution still runs once, never twice).
+        let key = Value::Symbol(SYMBOL_ITERATOR);
+        // Captured BEFORE any call: a getter (or a getter's own callee) pushes
+        // frames, and the parking slot belongs to THIS frame, not to the one
+        // that is about to run.
+        let caller = self.frames.len().checked_sub(1).ok_or("missing iterator caller")?;
+        let resolved: Option<Value> = match &obj {
+            Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. }
+                if !self.vm_is_proxy(&obj) =>
+            {
+                match self.vm_get_prop_or_accessor(obj.clone(), key.clone())? {
+                    PropOutcome::Value(v) => Some(v),
+                    // A getter supplies the method: park on it exactly like
+                    // the generic call path does, with the receiver retained.
+                    PropOutcome::Getter(f, recv) => match self.call_function_value(module, f, recv, Vec::new())? {
+                        BuiltinOutcome::Direct(v) => Some(v),
+                        BuiltinOutcome::Pushed => {
+                            self.frames[caller].pending_mcall = Some((dst, obj, Vec::new()));
+                            return Ok(true);
+                        }
+                        BuiltinOutcome::Raise(v) => { self.unwind(module, v)?; return Ok(true); }
+                    },
+                }
+            }
+            _ => None,
+        };
+        // Tier-0 fast lane: a plain array whose `@@iterator` still resolves to
+        // the pristine `%Array.prototype%` builtin gets an INTERNAL array
+        // iterator (same shape name, same prototype, two extra private slots)
+        // instead of running that builtin. Everything observable — the
+        // resolution itself, the `next`/`return` lookups, the close protocol
+        // and the result objects — stays byte-identical, and every non-plain
+        // case falls through to the generic path below.
+        if let Some(f) = &resolved {
+            if self.pristine_array_iterator_method(f) && self.elidable_array_receiver(&obj) {
+                let iter=self.make_fast_array_iterator(obj.clone());
+                self.set_reg(dst, iter)?;
+                return Ok(false);
+            }
+        }
+        match &obj {
+            Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. } => {
+                let outcome = if self.vm_is_proxy(&obj) {
+                    self.vm_proxy_opcode(module, "Reflect.get", vec![obj.clone(), key], false)?
+                } else {
+                    // Not a Proxy, so the resolution above always produced the
+                    // method; a `None` here is unreachable and degrades to the
+                    // same TypeError a missing `@@iterator` raises.
+                    match resolved {
+                        Some(f) => BuiltinOutcome::Direct(f),
+                        None => BuiltinOutcome::Direct(Value::Undefined),
+                    }
+                };
+                match outcome {
+                    BuiltinOutcome::Direct(f) => self.vm_get_iterator_method(module, dst, obj, f),
+                    BuiltinOutcome::Pushed => {
+                        // Existing rooted call continuation retains the receiver until
+                        // the accessor (or proxy trap) supplies the iterator method.
+                        self.frames[caller].pending_mcall = Some((dst, obj, Vec::new()));
+                        Ok(true)
+                    }
+                    BuiltinOutcome::Raise(v) => { self.unwind(module, v)?; Ok(true) }
+                }
+            }
+            Value::String(_) | Value::Utf16String(_) => {
+                let it=self.make_fast_string_iterator(obj.clone());
+                self.set_reg(dst,it)?;
+                Ok(false)
+            }
+            _ => Err(format!("TypeError: value is not iterable: {obj:?}")),
+        }
+    }
+
+    pub(crate) fn vm_get_iterator_method(&mut self, module: &BytecodeModule, dst: Reg, obj: Value, f: Value) -> Result<bool, String> {
+        use crate::vm::ops_async::BuiltinOutcome;
+        if !self.reflect_callable(&f) {
+            return Err("TypeError: value is not iterable (no callable Symbol.iterator)".into());
+        }
+        match self.call_function_value(module, f, obj, Vec::new())? {
+            BuiltinOutcome::Direct(v) => { self.vm_store_iterator(dst, v)?; Ok(false) }
+            BuiltinOutcome::Pushed => Ok(true),
+            BuiltinOutcome::Raise(v) => { self.unwind(module, v)?; Ok(true) }
+        }
+    }
+
+    /// Is `f` the pristine `%Array.prototype%[@@iterator]` builtin?
+    ///
+    /// That value is an unbound `BuiltinMethod` (`ArrayProto.values`, receiver
+    /// `null`), and `strict_eq` compares it by method name. Anything else — a
+    /// guest function, a bound function, a realm-wrapped builtin — keeps the
+    /// observable call.
+    pub(crate) fn pristine_array_iterator_method(&self, f: &Value) -> bool {
+        matches!(f,
+            Value::BuiltinMethod { method, receiver }
+                if method == "ArrayProto.values" && matches!(&**receiver, Value::Null))
+    }
+
+    /// May the elided (internal) array iterator stand in for `obj`'s
+    /// `%Array.prototype%[@@iterator]` result?
+    ///
+    /// The internal iterator is identical to that result from every angle the
+    /// bytecode (and therefore the guest) can observe: the same shape name, the
+    /// same `%ArrayIteratorPrototype%`, the same lazy per-element `Get`, the
+    /// same live `length` read and the same absent `return`. So the elision is
+    /// admitted only while the receiver itself keeps that exact protocol:
+    ///
+    ///  * a real array with no Proxy wrapper (typed arrays, strings, Map/Set,
+    ///    generators, Arguments and plain objects keep their own machinery);
+    ///  * `@@iterator` resolved to the pristine builtin (checked by the caller
+    ///    on the single shared resolution).
+    ///
+    /// Replacing `Array.prototype[Symbol.iterator]` mid-loop is therefore
+    /// observed by the NEXT loop, never by this one — exactly as before,
+    /// because the loop caches its `next` method at entry.
+    pub(crate) fn elidable_array_receiver(&self, obj: &Value) -> bool {
+        let Value::Object(o) = obj else { return false };
+        let o = *o;
+        if !is_array(&self.heap, o) || self.vm_is_proxy(obj) {
+            return false;
+        }
+        crate::vm::helpers::bigint_digits(&self.heap, obj).is_none()
+    }
+
+    pub(crate) fn vm_store_iterator(&mut self, dst: Reg, value: Value) -> Result<(), String> {
+        if !matches!(value, Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. })
+            || crate::vm::helpers::bigint_digits(&self.heap, &value).is_some() {
+            return Err("TypeError: iterator is not an object".into());
+        }
+        self.set_reg(dst, value)
+    }
+
+    /// `iterator_done rd, rres` raises TypeError unless `rres` is an object;
+    /// returns ToBoolean(rres.done).
+    /// `iterator_done rd, rres` raises TypeError unless `rres` is an object;
+    /// returns ToBoolean(rres.done). An accessor `done` yields
+    /// `DoneStep::Getter`: the caller pushes the getter and applies
+    /// ToBoolean to its result (spec IteratorComplete reads `done` with
+    /// [[Get]] semantics).
+    pub fn vm_iterator_done(&mut self, res: Value) -> Result<DoneStep, String> {
+        match &res {
+            Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. }
+                if crate::vm::helpers::bigint_digits(&self.heap, &res).is_none() => {
+                // `done` is read with [[Get]] semantics: an accessor fires
+                // its getter and the getter's result is the done value
+                // (test262 for-of/iterator-next-result-done-attr.js).
+                match self.vm_get_prop_or_accessor(res.clone(), Value::String("done".into()))? {
+                    crate::vm::ops_classes::PropOutcome::Value(d) => {
+                        Ok(DoneStep::Done(to_boolean_heap(&self.heap, &d)))
+                    }
+                    crate::vm::ops_classes::PropOutcome::Getter(f, recv) => {
+                        Ok(DoneStep::Getter(f, recv))
+                    }
+                }
+            }
+            // node's message renders the *value*, not the Rust debug form:
+            // `TypeError: Iterator result undefined is not an object`
+            // (test262 for-of/iterator-next-result-type.js and the dstr
+            // `array-elem-iter-*` close families).
+            other => Err(format!(
+                "TypeError: Iterator result {} is not an object",
+                crate::vm::helpers::render(other)
+            )),
+        }
+    }
+
+    /// Own keys of `obj` in ES [[OwnPropertyKeys]] order, for the object-rest /
+/// object-spread copy (spec CopyDataProperties → `OwnPropertyKeys(rval,
+/// own)`): canonical array indices ascending, then string keys in creation
+/// order, then symbol keys in creation order.
+///
+/// This is deliberately NOT `vm_enum_keys` (which walks the prototype chain
+/// and drops symbols — that is for-in's rule) and not `vm_enum_own_keys`
+/// (which returns creation order only). Both `{...o}` and `({...r} = o)`
+/// copy own symbol-keyed properties too, firing their getters; node's
+/// `obj-rest-order.js` observes the getter order `[1, 'z', 'a',
+/// "Symbol(foo)"]`.
+pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> {
+    let mut strings: Vec<String> = Vec::new();
+    let mut symbols: Vec<String> = Vec::new();
+    if let Value::Object(o) = &obj {
+        let o = *o;
+        strings = self.own_enumerable_names(o)?;
+        order_own_keys(&mut strings);
+        // Own enumerable symbol keys. A symbol property is stored either as
+        // the data field `@@symbol:<id>` or as an accessor pair
+        // `«get»@@symbol:<id>` / `«set»@@symbol:<id>`; `property_attrs`
+        // records enumerability under the plain symbol name, exactly as
+        // `own_string_names` does for string keys.
+        let (shape_id, nfields) = {
+            let h = heap_get(&self.heap, o)?;
+            (h.shape_id, h.fields.len())
+        };
+        let field_names = self
+            .heap
+            .get_shape(shape_id)
+            .map(|s| s.field_names.clone())
+            .unwrap_or_default();
+        for (idx, n) in field_names.iter().enumerate() {
+            if idx >= nfields {
+                break;
+            }
+            let plain = match n.strip_prefix("«get»").or_else(|| n.strip_prefix("«set»")) {
+                Some(rest) => rest,
+                None => n.as_str(),
+            };
+            let is_symbol = plain.starts_with("@@symbol:") || plain.starts_with("@@sym:");
+            if !is_symbol {
+                continue;
+            }
+            if symbols.iter().any(|s| s == plain) {
+                continue;
+            }
+            let enumerable = self
+                .property_attrs
+                .get(&(o.0, plain.to_string()))
+                .map(|a| a.1)
+                // A symbol-keyed accessor installed by
+                // `Object.defineProperty` records its attrs; a plain
+                // `o[s] = v` write records none and is enumerable.
+                .unwrap_or(true);
+            if enumerable {
+                symbols.push(plain.to_string());
+            }
+        }
+        let classy = obj_flags(&self.heap, o)
+            .map(|f| f & crate::vm::helpers::FLAG_CLASS != 0)
+            .unwrap_or(false);
+        crate::vm::ops_objects::order_class_names(classy, &mut strings);
+    }
+    // A string receiver's own keys are its indices (spec
+    // StringExoticObject [[OwnPropertyKeys]]): `{...rest} = "foo"` copies
+    // "f"/"o"/"o" (test262 dstr/obj-rest-str-val.js). `length` is NOT an
+    // own key of a primitive string.
+    if let Value::String(s) = &obj {
+        for i in 0..s.chars().count() {
+            strings.push(i.to_string());
+        }
+    }
+    let mut out: Vec<Value> = strings.into_iter().map(|s| Value::String(s.into())).collect();
+    out.extend(symbols.into_iter().map(|s| Value::String(s.into())));
+    Ok(self.make_array_value(out))
+}
+
+/// `enum_keys rd, ro` — the for-in key array (see the module doc).
+    pub fn vm_enum_keys(&mut self, obj: Value) -> Result<Value, String> {
+        let mut keys: Vec<String> = Vec::new();
+        match &obj {
+            Value::Object(o) => {
+                let mut cur = Some(*o);
+                let mut hops = 0usize;
+                while let Some(c) = cur {
+                    hops += 1;
+                    if hops > 256 {
+                        break; // cycle guard, as in the reference interpreter
+                    }
+                    // for-in yields string keys only, and only enumerable
+                    // ones; internal («…), symbol (@@symbol:…) and private
+                    // (#…) keys never appear. `own_enumerable_names` also
+                    // maps `«get»<n>`/`«set»<n>` accessor slots to `<n>` and
+                    // appends array indices, so an accessor inherited from a
+                    // prototype is enumerated exactly like node does.
+                    let mut own = self.own_enumerable_names(c)?;
+                    // ES [[OwnPropertyKeys]] orders each object's own keys
+                    // integer-index-first (ascending), then the remaining
+                    // string keys in creation order. `own_enumerable_names`
+                    // returns pure creation order, so `{z:1, a:2}` plus a
+                    // later `o[1]` would enumerate `z,a,1` where node gives
+                    // `1,z,a` (test262 for-in/obj-rest-order families).
+                    if self.is_module_namespace(c){
+                        for name in &own{self.module_namespace_value(c,&crate::vm::helpers::PropKey::Name(name.clone()))?;}
+                    }else{order_own_keys(&mut own);}
+                    for n in own {
+                        if !keys.contains(&n) {
+                            keys.push(n);
+                        }
+                    }
+                    cur = proto_of(heap_get(&self.heap, c)?);
+                }
+            }
+            Value::String(s) => {
+                for i in 0..s.chars().count() {
+                    keys.push(i.to_string());
+                }
+            }
+            // null/undefined iterate zero times; other primitives have no
+            // enumerable string keys (functions' name/length are
+            // non-enumerable).
+            _ => {}
+        }
+        if let Value::Object(o) = &obj {
+            let classy = obj_flags(&self.heap, *o).map(|f| f & crate::vm::helpers::FLAG_CLASS != 0).unwrap_or(false);
+            crate::vm::ops_objects::order_class_names(classy, &mut keys);
+        }
+        Ok(self.make_array_value(keys.into_iter().map(|s| Value::String(s.into())).collect()))
+    }
+
+    /// Live ArrayIterator, holding its target, index and iteration KIND.
+    /// 'values' remains the fast-path default; keys must NOT read an
+    /// indexed property, and entries must allocate [index, value] pairs.
+    pub(crate) fn make_array_iterator(&mut self, target: Value) -> Value {
+        self.make_array_iterator_kind(target,"values")
+    }
+
+    pub(crate) fn make_array_iterator_kind(&mut self,target:Value,kind:&str)->Value{
+        debug_assert!(matches!(kind,"values"|"keys"|"entries"));
+        let shape = self.heap.create_shape(
+            "ArrayIterator".into(),
+            vec!["«target»".into(), "«pos»".into(),"«kind»".into()],
+            vec![crate::vm::helpers::dynamic_field_type();3],
+            0,crate::vm::helpers::object_elem_kind(),
+        );
+        let obj = self.heap.allocate(shape, 3);
+        let proto=self.builtin_proto_for("ArrayIterator");
+        {
+            let h = heap_get_mut(&mut self.heap, obj).expect("fresh object in range");
+            set_proto_link(h,Some(proto));
+            h.fields[0] = target;
+            h.fields[1] = Value::Number(0.0);
+            h.fields[2] = Value::String(kind.into());
+        }
+        Value::Object(obj)
+    }
+
+    /// The INTERNAL array iterator `vm_get_iterator` hands to a plain packed
+    /// array loop. Same shape name and prototype as the public
+    /// `%Array.prototype%[@@iterator]` result — so `next`, `return`, the
+    /// `%ArrayIteratorPrototype%` brand and `IteratorClose` all resolve
+    /// identically — with two private slots the public shape does not have:
+    ///
+    ///  * `«fast»` marks it as loop-private, which licenses the Tier-0 lanes
+    ///    in `vm_array_iterator_next` (dense element read, recycled result
+    ///    object). A guest-held iterator is never marked, so `it.next()` twice
+    ///    still returns two distinct result objects, as the spec requires.
+    ///  * `«result»` holds that one recyclable result object.
+    pub(crate) fn make_fast_array_iterator(&mut self, target: Value) -> Value {
+        debug_assert!(matches!(target, Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. }));
+        let shape = self.heap.create_shape(
+            "ArrayIterator".into(),
+            vec![
+                "«target»".into(),
+                "«pos»".into(),
+                "«kind»".into(),
+                "«fast»".into(),
+                "«result»".into(),
+            ],
+            vec![crate::vm::helpers::dynamic_field_type(); 5],
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        let obj = self.heap.allocate(shape, 5);
+        let proto = self.builtin_proto_for("ArrayIterator");
+        {
+            let h = heap_get_mut(&mut self.heap, obj).expect("fresh object in range");
+            set_proto_link(h, Some(proto));
+            h.fields[0] = target;
+            h.fields[1] = Value::Number(0.0);
+            h.fields[2] = Value::String("values".into());
+            h.fields[3] = Value::Bool(true);
+            h.fields[4] = Value::Undefined; // «result», created on first use
+        }
+        Value::Object(obj)
+    }
+
+    /// One array-iterator step's result object.
+    ///
+    /// `internal` distinguishes the loop-private iterator (whose result object
+    /// is unreachable from guest code, so one object is recycled) from a
+    /// guest-held one (spec: a fresh object per `next()`). `cached` is that
+    /// recyclable object as the caller already read it out of the «result»
+    /// slot in its single record borrow; `None` re-reads the slot, which is
+    /// what every lane that may have run guest code passes.
+    pub(crate) fn finish_array_iter_result(
+        &mut self,
+        iter: ObjectRef,
+        cached: Option<ObjectRef>,
+        value: Value,
+        done: bool,
+        internal: bool,
+    ) -> Result<Value, String> {
+        self.finish_iter_step_result(iter, ARRAY_ITER_RESULT, cached, value, done, internal)
+    }
+
+    /// One string-iterator step's result object (same contract as the array
+    /// lane, on the StringIterator's own reusable-result slot).
+    pub(crate) fn finish_string_iter_result(
+        &mut self,
+        iter: ObjectRef,
+        cached: Option<ObjectRef>,
+        value: Value,
+        done: bool,
+        internal: bool,
+    ) -> Result<Value, String> {
+        self.finish_iter_step_result(iter, STRING_ITER_RESULT, cached, value, done, internal)
+    }
+
+    /// A loop-private iterator's one reusable iterator-result object, created
+    /// on first use and thereafter rewritten in place.
+    ///
+    /// Safe because the bytecode reads exactly two data properties of the
+    /// result object (`done`, then `value`) and never hands it to guest code:
+    /// an iterable whose results, `next`, `return` or `done` getter are
+    /// observable takes the generic path from `vm_get_iterator` onwards.
+    pub(crate) fn finish_iter_step_result(
+        &mut self,
+        iter: ObjectRef,
+        result_slot: usize,
+        cached: Option<ObjectRef>,
+        value: Value,
+        done: bool,
+        internal: bool,
+    ) -> Result<Value, String> {
+        if !internal {
+            return self.make_iter_result(value, done);
+        }
+        // `cached` is the «result» slot the caller's record borrow already
+        // read, so the common step resolves the iterator handle once instead
+        // of twice. It is only ever `Some` on a lane that ran no guest code
+        // and allocated nothing, so the handle cannot have gone stale; an
+        // ObjectRef is a stable semantic index anyway (the collector forwards
+        // slots in place) and the object stays live because the loop-private
+        // iterator roots it.
+        let result = match cached {
+            Some(r) => r,
+            None => {
+                let existing = {
+                    let h = heap_get(&self.heap, iter)?;
+                    match h.fields.get(result_slot) {
+                        Some(Value::Object(r)) => Some(*r),
+                        _ => None,
+                    }
+                };
+                match existing {
+                    Some(r) => r,
+                    None => {
+                        let r = match self.make_iter_result(Value::Undefined, true)? {
+                            Value::Object(r) => r,
+                            _ => return Err("internal: iterator result is not an object".into()),
+                        };
+                        {
+                            let h = heap_get_mut(&mut self.heap, iter)?;
+                            if let Some(slot) = h.fields.get_mut(result_slot) {
+                                *slot = Value::Object(r);
+                            }
+                        }
+                        r
+                    }
+                }
+            }
+        };
+        {
+            let h = heap_get_mut(&mut self.heap, result)?;
+            h.fields[0] = value;
+            h.fields[1] = Value::Bool(done);
+        }
+        Ok(Value::Object(result))
+    }
+
+    /// One dense-array step: the target's live length AND the element at
+    /// `pos`, both read from a SINGLE borrow of the target.
+    ///
+    /// `Ok(None)` — the receiver is not an array — sends the whole step to the
+    /// generic path (`Get(length)` plus `Get(index)`), exactly as before. The
+    /// element half is `None` for a position that is not a plain dense data
+    /// slot: a named-property sidecar, a position beyond the dense prefix, or
+    /// the internal hole marker. That is byte-identical to `Get(arr, pos)`
+    /// deferring to the prototype chain, which is what the generic path then
+    /// does — so mutation during iteration, holes, accessors and prototype
+    /// reads all behave exactly as before.
+    ///
+    /// The guards are `get_prop_object`'s array arm MINUS its
+    /// `indexed_accessor` probe, which is provably redundant here: the only
+    /// writer that installs an indexed accessor
+    /// (`apply_dense_array_descriptor`) stores the internal hole marker in
+    /// that slot FIRST, and the marker already sends this lane to the generic
+    /// path — which performs the probe itself. A getter-bearing index
+    /// therefore answers exactly as before, without the per-step sidecar hash
+    /// probe on the (overwhelmingly common) accessor-free array.
+    pub(crate) fn fast_array_step(&self, t: ObjectRef, pos: usize) -> Result<Option<(usize, Option<Value>)>, String> {
+        let Some(h) = heap_get(&self.heap, t).ok() else { return Ok(None) };
+        // The array brand is a shape flag, so one shape resolution answers it.
+        if self.heap.get_shape(h.shape_id).map(|s| s.flags & FLAG_ARRAY != 0) != Some(true) {
+            return Ok(None);
+        }
+        // `array_length` is exactly this: the recorded override when its flag
+        // is set, the dense prefix otherwise.
+        let length = if h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0 {
+            self.heap.array_length(t)
+        } else {
+            h.fields.len()
+        };
+        // A named-property sidecar means the object left the plain-array
+        // protocol, so the element read stays generic. The length above is
+        // still exact for such an array: `get_prop_object` answers
+        // `Get(arr, "length")` with this same `array_length`.
+        let element = if h.flags & crate::runtime::object::ARRAY_NAMED_PROPERTIES != 0 {
+            None
+        } else {
+            match h.fields.get(pos) {
+                Some(v) if !matches!(v, Value::TdzSentinel) => Some(v.clone()),
+                _ => None,
+            }
+        };
+        Ok(Some((length, element)))
+    }
+
+    /// String iterator object: shape "StringIterator", fields
+    /// [«str» = the string, «pos» = 0, «units» = the cached UTF-16 view].
+    pub(crate) fn make_string_iterator(&mut self, s: &str) -> Value {
+        self.make_string_iterator_value(Value::String(s.to_owned().into()))
+    }
+
+    pub(crate) fn make_string_iterator_value(&mut self, source: Value) -> Value {
+        debug_assert!(matches!(source,Value::String(_)|Value::Utf16String(_)));
+        let units = string_units_view(&source);
+        let shape = self.heap.create_shape(
+            "StringIterator".into(),
+            vec!["«str»".into(), "«pos»".into(), "«units»".into()],
+            vec![
+                crate::vm::helpers::dynamic_field_type();
+                3
+            ],
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        let obj = self.heap.allocate(shape, 3);
+        let proto=self.builtin_proto_for("StringIterator");
+        {
+            let h = heap_get_mut(&mut self.heap, obj).expect("fresh object in range");
+            set_proto_link(h,Some(proto));
+            h.fields[0] = source;
+            h.fields[1] = Value::Number(0.0);
+            h.fields[2] = units;
+        }
+        Value::Object(obj)
+    }
+
+    /// The INTERNAL StringIterator `vm_get_iterator` hands to a string loop:
+    /// the same shape name and prototype as the public
+    /// `%String.prototype%[@@iterator]` result, plus the two private slots the
+    /// array lane uses («fast» marker, reusable result object). `next`, the
+    /// `%StringIteratorPrototype%` brand and `IteratorClose` resolve
+    /// identically.
+    pub(crate) fn make_fast_string_iterator(&mut self, source: Value) -> Value {
+        debug_assert!(matches!(source,Value::String(_)|Value::Utf16String(_)));
+        let units = string_units_view(&source);
+        let shape = self.heap.create_shape(
+            "StringIterator".into(),
+            vec![
+                "«str»".into(),
+                "«pos»".into(),
+                "«units»".into(),
+                "«fast»".into(),
+                "«result»".into(),
+            ],
+            vec![
+                crate::vm::helpers::dynamic_field_type();
+                5
+            ],
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        let obj = self.heap.allocate(shape, 5);
+        let proto=self.builtin_proto_for("StringIterator");
+        {
+            let h = heap_get_mut(&mut self.heap, obj).expect("fresh object in range");
+            set_proto_link(h,Some(proto));
+            h.fields[0] = source;
+            h.fields[1] = Value::Number(0.0);
+            h.fields[2] = units;
+            h.fields[3] = Value::Bool(true);
+            h.fields[4] = Value::Undefined; // «result», created on first use
+        }
+        Value::Object(obj)
+    }
+
+    /// IteratorNext rereads the target's live length each time, then only
+    /// Get(index) for 'values'/'entries'. The keys-only path never
+    /// invokes an indexed getter.
+    ///
+    /// The 'values'/'entries' lanes on a plain array read the live length and
+    /// the dense slot from ONE borrow of the target (see `fast_array_step`)
+    /// and recycle the result object on a loop-private iterator; both fall
+    /// back to the ordinary `Get`/`make_iter_result` path whenever a guard is
+    /// not met, so mutation during iteration, holes, accessors and prototype
+    /// reads behave exactly as before.
+    pub(crate) fn vm_array_iterator_next(&mut self, o: ObjectRef) -> Result<Value, String> {
+        // ONE borrow reads the whole iterator record: the target, the cursor,
+        // the kind, the loop-private marker AND the recyclable result object.
+        let (target,pos,kind,internal,cached)={
+            let h=heap_get(&self.heap,o)?;
+            let pos=match h.fields.get(1){
+                Some(Value::Number(p)) if *p>=0.0=>*p as usize,
+                Some(Value::Int(i)) if *i>=0=>*i as usize,
+                _=>0,
+            };
+            let kind=match h.fields.get(2){
+                Some(Value::String(k))=>match k.as_str(){
+                    "keys"=>1usize,
+                    "entries"=>2usize,
+                    _=>0,
+                },
+                _=>0,
+            };
+            let internal=h.fields.get(ARRAY_ITER_FAST)
+                .is_some_and(|v|matches!(v,Value::Bool(true)));
+            let cached=match h.fields.get(ARRAY_ITER_RESULT){
+                Some(Value::Object(r))=>Some(*r),
+                _=>None,
+            };
+            (h.fields.first().cloned().unwrap_or(Value::Undefined),pos,kind,internal,cached)
+        };
+        // A completed ArrayIterator permanently clears [[IteratedObject]].
+        // It must NOT see elements appended after a prior done:true result.
+        if matches!(target,Value::Undefined){
+            return self.finish_array_iter_result(o,cached,Value::Undefined,true,internal);
+        }
+        // The common Array path reads its live length AND the dense element
+        // from one borrow of the target; every other receiver keeps the
+        // ordinary Get(length) once per next() to honor mid-iteration
+        // mutation, and the element Get below.
+        //
+        // `pure` records that no guest code ran on this step. Only a pure step
+        // may reuse the cached result handle: a lane that called back into
+        // JavaScript may have triggered a collection, and a Rust-held
+        // ObjectRef is not a GC root, so those lanes re-read the slot.
+        let (length,element,mut pure)=match &target{
+            Value::Object(t)=>match self.fast_array_step(*t,pos)?{
+                Some((length,element))=>(length,element,true),
+                None=>(self.iterator_length(&target)?,None,false),
+            },
+            _=>(self.iterator_length(&target)?,None,false),
+        };
+        let cached=if pure {cached}else{None};
+        if pos>=length {
+            { let h=heap_get_mut(&mut self.heap,o)?; h.fields[0]=Value::Undefined; } // latch IteratorComplete
+            return self.finish_array_iter_result(o,cached,Value::Undefined,true,internal);
+        }
+        let value=match kind{
+            1=>Value::Number(pos as f64),
+            2=>{
+                // 'entries' allocates the [index, value] pair per step; the
+                // value half takes the same dense read as 'values'.
+                let element=match element{
+                    Some(v)=>v,
+                    None=>{
+                        pure=false;
+                        self.vm_get_prop(target.clone(),Value::String(pos.to_string().into()))?
+                    }
+                };
+                self.vm_array_from_values(vec![Value::Number(pos as f64),element])?
+            }
+            _=>match element{
+                Some(v)=>v,
+                None=>{
+                    pure=false;
+                    self.vm_get_prop(target.clone(),Value::String(pos.to_string().into()))?
+                }
+            },
+        };
+        { let h=heap_get_mut(&mut self.heap,o)?; h.fields[1]=Value::Number((pos+1) as f64); }
+        let cached=if pure {cached}else{None};
+        self.finish_array_iter_result(o,cached,value,false,internal)
+    }
+
+    /// The non-array arm of the ArrayIterator length read: `Get(target,
+    /// "length")` coerced to a usable bound, exactly as the generic path
+    /// answers it (an array's `length` is `array_length`, every other
+    /// receiver's is an ordinary [[Get]]).
+    fn iterator_length(&mut self,target:&Value)->Result<usize,String>{
+        let l=self.vm_get_prop(target.clone(),Value::String("length".into()))?;
+        let n=crate::runtime::coercion::primitive_to_number(&l)
+            .ok_or("VM continuation required for ArrayIterator length")??;
+        if n.is_nan() || n<=0.0{Ok(0)}
+        else{Ok(n.floor().min(9007199254740991.0) as usize)}
+    }
+
+    /// `StringIterator.next` — one step over the string's chars.
+    ///
+    /// The source, its cached unit view, the cursor, the loop-private marker
+    /// and the recyclable result object are all read inside ONE borrow, so a
+    /// step never clones the string: an ASCII source indexes its own bytes
+    /// (one byte IS one code unit) and every other kind uses the view built
+    /// once by `make_string_iterator_value`. The lane runs no guest code and
+    /// allocates nothing in the JS heap, so the cached result handle is always
+    /// safe to reuse.
+    pub(crate) fn vm_string_iterator_next(&mut self, o: ObjectRef) -> Result<Value, String> {
+        // ECMAScript strings use UTF-16 code units, including unpaired
+        // surrogate values. Advance by a full pair if present.
+        let (value,done,next_pos,internal,cached)={
+            let h=heap_get(&self.heap,o)?;
+            let pos=match h.fields.get(1){
+                Some(Value::Number(p))=>*p as usize,
+                Some(Value::Int(i)) if *i>=0=>*i as usize,
+                _=>0,
+            };
+            let internal=h.fields.get(STRING_ITER_FAST)
+                .is_some_and(|v|matches!(v,Value::Bool(true)));
+            let cached=match h.fields.get(STRING_ITER_RESULT){
+                Some(Value::Object(r))=>Some(*r),
+                _=>None,
+            };
+            let (value,done,advance)=match &h.fields.first(){
+                Some(Value::String(s)) if matches!(h.fields.get(STRING_ITER_UNITS),Some(Value::Bool(false)))=>{
+                    match s.as_bytes().get(pos){
+                        Some(&b)=>(Value::String(ascii_unit_string(b).into()),false,1),
+                        None=>(Value::Undefined,true,0),
+                    }
+                }
+                Some(Value::String(s))=>match h.fields.get(STRING_ITER_UNITS){
+                    Some(Value::Utf16String(u))=>string_iter_step(u.as_slice(),pos),
+                    _=>{
+                        let units:Vec<u16>=s.encode_utf16().collect();
+                        string_iter_step(&units,pos)
+                    }
+                },
+                Some(Value::Utf16String(u))=>string_iter_step(u,pos),
+                _=>return Err("TypeError: StringIterator malformed string data".into()),
+            };
+            (value,done,if advance>0{Some((pos+advance) as f64)}else{None},internal,cached)
+        };
+        if let Some(np)=next_pos{
+            let h=heap_get_mut(&mut self.heap,o)?;
+            h.fields[1]=Value::Number(np);
+        }
+        self.finish_string_iter_result(o,cached,value,done,internal)
+    }
+}

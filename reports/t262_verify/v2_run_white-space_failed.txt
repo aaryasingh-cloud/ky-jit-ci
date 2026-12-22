@@ -1,0 +1,4 @@
+/home/kumarr/extraction/dataset/test262/test/language/white-space/after-regular-expression-literal-zwnbsp.js	parse	jx: L:C: unexpected character `﻿`
+
+/home/kumarr/extraction/dataset/test262/test/language/white-space/mongolian-vowel-separator-eval.js	fallback	jx: ssa: fallback: String(...) on a runtime value is not supported by the SSA path | interpreter: ReferenceError: threw is not defined
+

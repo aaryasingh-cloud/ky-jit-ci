@@ -1,0 +1,389 @@
+{
+  "old": {
+    "counts": {
+      "pass": 3327,
+      "fail": 672,
+      "unverified": 75
+    },
+    "binary_sha256": "356c34eccaafbb7153f23dd5f875a076b28a014f229fe05de5ac960fe25abae7",
+    "complete": true
+  },
+  "new": {
+    "counts": {
+      "pass": 3393,
+      "fail": 606,
+      "unverified": 75
+    },
+    "binary_sha256": "c4f0803c77748627aa65eaac53bb40af972ea2f00e073bd9d67295646d1a3acc",
+    "complete": true
+  },
+  "transitions": {
+    "pass -> pass": 3327,
+    "fail -> fail": 606,
+    "unverified -> unverified": 75,
+    "fail -> pass": 66
+  },
+  "groups": {
+    "Array/length": {
+      "pass -> pass": 48,
+      "fail -> fail": 10,
+      "unverified -> unverified": 2
+    },
+    "Object/defineProperty": {
+      "pass -> pass": 2040,
+      "fail -> fail": 210
+    },
+    "Object/freeze": {
+      "pass -> pass": 76,
+      "fail -> fail": 28
+    },
+    "Object/getOwnPropertyNames": {
+      "pass -> pass": 76,
+      "fail -> fail": 6,
+      "fail -> pass": 8
+    },
+    "Object/isExtensible": {
+      "pass -> pass": 72,
+      "fail -> fail": 4
+    },
+    "Object/isFrozen": {
+      "pass -> pass": 112,
+      "fail -> fail": 6
+    },
+    "Object/isSealed": {
+      "pass -> pass": 62,
+      "fail -> fail": 4
+    },
+    "Object/keys": {
+      "pass -> pass": 101,
+      "fail -> fail": 7,
+      "fail -> pass": 10
+    },
+    "Object/preventExtensions": {
+      "pass -> pass": 46,
+      "fail -> fail": 32
+    },
+    "Object/seal": {
+      "fail -> fail": 108,
+      "pass -> pass": 78
+    },
+    "Object/setPrototypeOf": {
+      "pass -> pass": 18,
+      "fail -> fail": 6
+    },
+    "Proxy": {
+      "unverified -> unverified": 73,
+      "fail -> fail": 183,
+      "pass -> pass": 304,
+      "fail -> pass": 46
+    },
+    "Reflect/apply": {
+      "pass -> pass": 18
+    },
+    "Reflect/construct": {
+      "pass -> pass": 20
+    },
+    "Reflect/defineProperty": {
+      "pass -> pass": 24
+    },
+    "Reflect/deleteProperty": {
+      "pass -> pass": 22
+    },
+    "Reflect/get": {
+      "pass -> pass": 22
+    },
+    "Reflect/getOwnPropertyDescriptor": {
+      "pass -> pass": 26
+    },
+    "Reflect/getPrototypeOf": {
+      "pass -> pass": 20
+    },
+    "Reflect/has": {
+      "pass -> pass": 20
+    },
+    "Reflect/isExtensible": {
+      "pass -> pass": 16
+    },
+    "Reflect/ownKeys": {
+      "pass -> pass": 24,
+      "fail -> pass": 2
+    },
+    "Reflect/preventExtensions": {
+      "pass -> pass": 20
+    },
+    "Reflect/set": {
+      "pass -> pass": 34,
+      "fail -> fail": 2
+    },
+    "Reflect/setPrototypeOf": {
+      "pass -> pass": 28
+    }
+  },
+  "losses": [],
+  "gains": [
+    [
+      "test/built-ins/Object/getOwnPropertyNames/proxy-invariant-absent-not-configurable-symbol-key.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/getOwnPropertyNames/proxy-invariant-absent-not-configurable-symbol-key.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/getOwnPropertyNames/proxy-invariant-duplicate-symbol-entry.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/getOwnPropertyNames/proxy-invariant-duplicate-symbol-entry.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/getOwnPropertyNames/proxy-invariant-not-extensible-absent-symbol-key.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/getOwnPropertyNames/proxy-invariant-not-extensible-absent-symbol-key.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/getOwnPropertyNames/proxy-invariant-not-extensible-extra-symbol-key.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/getOwnPropertyNames/proxy-invariant-not-extensible-extra-symbol-key.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/keys/property-traps-order-with-proxied-array.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/keys/property-traps-order-with-proxied-array.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/keys/proxy-keys.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/keys/proxy-keys.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/keys/proxy-non-enumerable-prop-invariant-1.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/keys/proxy-non-enumerable-prop-invariant-1.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/keys/proxy-non-enumerable-prop-invariant-2.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/keys/proxy-non-enumerable-prop-invariant-2.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Object/keys/proxy-non-enumerable-prop-invariant-3.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Object/keys/proxy-non-enumerable-prop-invariant-3.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/call-parameters-object-getownpropertynames.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/call-parameters-object-getownpropertynames.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/call-parameters-object-keys.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/call-parameters-object-keys.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/extensible-return-trap-result-absent-not-configurable-keys.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/extensible-return-trap-result-absent-not-configurable-keys.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/extensible-return-trap-result.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/extensible-return-trap-result.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/not-extensible-missing-keys-throws.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/not-extensible-missing-keys-throws.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/not-extensible-new-keys-throws.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/not-extensible-new-keys-throws.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/not-extensible-return-keys.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/not-extensible-return-keys.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-all-non-configurable-keys.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-all-non-configurable-keys.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-duplicate-entries-throws.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-duplicate-entries-throws.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-duplicate-symbol-entries-throws.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-duplicate-symbol-entries-throws.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-is-abrupt.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-is-abrupt.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-not-list-object-throws.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-not-list-object-throws.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-array.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-array.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-boolean.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-boolean.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-null.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-null.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-number.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-number.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-object.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-object.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-undefined.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/return-type-throws-undefined.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-missing-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-missing-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-not-callable.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-not-callable.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-null-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-null-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-undefined-target-is-proxy.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-undefined-target-is-proxy.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-undefined.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Proxy/ownKeys/trap-is-undefined.js",
+      "strict mode"
+    ],
+    [
+      "test/built-ins/Reflect/ownKeys/return-abrupt-from-result.js",
+      "default"
+    ],
+    [
+      "test/built-ins/Reflect/ownKeys/return-abrupt-from-result.js",
+      "strict mode"
+    ]
+  ]
+}

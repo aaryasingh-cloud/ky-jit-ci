@@ -1,0 +1,53 @@
+--- a/src/vm/ops_classes.rs
++++ b/src/vm/ops_classes.rs
+@@ -140,6 +140,21 @@
+     pub fn builtin_proto_for(&mut self, method: &str) -> ObjectRef {
+         if let Some(p) = self.builtin_protos.get(method) {
+             return *p;
++        }
++        if method=="Temporal.Instant"{
++            let tag=format!("@@symbol:{}",crate::runtime::symbol::well_known_symbol("toStringTag").unwrap());
++            let keys=vec!["constructor".into(),tag.clone()];
++            let shape=self.heap.create_shape(format!("{method}Prototype"),keys,
++                vec![crate::vm::helpers::dynamic_field_type();2],0,crate::vm::helpers::object_elem_kind());
++            let obj=self.heap.allocate(shape,2);
++            let parent=self.object_prototype();
++            let h=heap_get_mut(&mut self.heap,obj).expect("fresh Temporal prototype");
++            h.fields=vec![Value::BuiltinMethod{receiver:Box::new(Value::Null),method:method.into()},Value::String(method.into())];
++            set_proto_link(h,Some(parent));
++            self.property_attrs.insert((obj.0,"constructor".into()),(true,false,true));
++            self.property_attrs.insert((obj.0,tag),(false,false,true));
++            self.builtin_protos.insert(method.into(),obj);
++            return obj;
+         }
+         // The two collection iterator prototypes share an iterator parent,
+         // but their next methods have separate internal-slot brands.
+--- a/src/vm/ops_objects.rs
++++ b/src/vm/ops_objects.rs
+@@ -444,20 +444,22 @@
+     /// integer index reads a code unit, "length" the UTF-16 length.
+     pub(crate) fn temporal_static_key(method:&str,key:&str)->bool{
+         crate::vm::ops_classes::is_constructible_builtin(method) && method.starts_with("Temporal.") &&
+-        (matches!(key,"from"|"compare") || (method=="Temporal.Instant" && matches!(key,"fromEpochMilliseconds"|"fromEpochNanoseconds")))
++        (matches!(key,"from"|"compare") || (method=="Temporal.Instant" && matches!(key,"fromEpochMilliseconds"|"fromEpochNanoseconds"|"prototype")))
+     }
+     pub(crate) fn native_static_storage(&mut self,obj:&Value,key:&PropKey)->Result<Option<ObjectRef>,String>{
+         let Value::BuiltinMethod{method,..}=obj else{return Ok(None);};
+         let PropKey::Name(key)=key else{return Ok(None);};
+         if !Self::temporal_static_key(method,key){return Ok(None);}
+         if let Some(o)=self.native_static_objects.get(method){return Ok(Some(*o));}
+-        let names=["from","compare","fromEpochMilliseconds","fromEpochNanoseconds"].into_iter()
++        let names=["from","compare","fromEpochMilliseconds","fromEpochNanoseconds","prototype"].into_iter()
+             .filter(|k|Self::temporal_static_key(method,k)).map(str::to_owned).collect::<Vec<_>>();
+         let shape=self.heap.create_shape("Object".into(),names.clone(),vec![crate::vm::helpers::dynamic_field_type();names.len()],0,crate::ir::types::ElemKind::PackedObject);
+         let o=self.heap.try_allocate(shape,names.len())?;
+         for (i,k) in names.iter().enumerate(){
+-            heap_get_mut(&mut self.heap,o)?.fields[i]=Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{method}.{k}")};
+-            self.property_attrs.insert((o.0,k.clone()),(true,false,true));
++            let value=if k=="prototype"{Value::Object(self.builtin_proto_for(method))}
++                else{Value::BuiltinMethod{receiver:Box::new(Value::Null),method:format!("{method}.{k}")}};
++            heap_get_mut(&mut self.heap,o)?.fields[i]=value;
++            self.property_attrs.insert((o.0,k.clone()),if k=="prototype"{(false,false,false)}else{(true,false,true)});
+         }
+         self.native_static_objects.insert(method.clone(),o);
+         Ok(Some(o))

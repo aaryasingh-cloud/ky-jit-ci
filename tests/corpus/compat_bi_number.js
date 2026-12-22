@@ -1,0 +1,1 @@
+print(Number("5"));

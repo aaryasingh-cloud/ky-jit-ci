@@ -1,0 +1,32 @@
+round20 vm-only 128 {'pass': 122, 'fail': 6}
+round20 vm-only 256 {'pass': 242, 'fail': 14}
+round20 vm-only 384 {'pass': 362, 'fail': 22}
+round20 vm-only 512 {'pass': 482, 'fail': 30}
+round20 vm-only 640 {'pass': 594, 'fail': 46}
+round20 vm-only 768 {'pass': 714, 'fail': 54}
+round20 vm-only 896 {'pass': 830, 'fail': 66}
+round20 vm-only 1024 {'pass': 958, 'fail': 66}
+round20 vm-only 1152 {'pass': 1086, 'fail': 66}
+round20 vm-only 1280 {'pass': 1214, 'fail': 66}
+round20 vm-only 1408 {'pass': 1340, 'fail': 68}
+round20 vm-only 1536 {'pass': 1466, 'fail': 70}
+round20 vm-only 1664 {'pass': 1578, 'fail': 86}
+round20 vm-only 1792 {'pass': 1706, 'fail': 86}
+round20 vm-only 1920 {'pass': 1834, 'fail': 86}
+round20 vm-only 2048 {'pass': 1918, 'fail': 130}
+round20 vm-only 2176 {'pass': 2036, 'fail': 140}
+round20 vm-only 2304 {'pass': 2148, 'fail': 156}
+round20 vm-only 2432 {'pass': 2258, 'fail': 174}
+round20 vm-only 2560 {'pass': 2364, 'fail': 196}
+round20 vm-only 2688 {'pass': 2468, 'fail': 220}
+round20 vm-only 2816 {'pass': 2576, 'fail': 240}
+round20 vm-only 2944 {'pass': 2650, 'fail': 294}
+round20 vm-only 3072 {'pass': 2768, 'fail': 304}
+round20 vm-only 3200 {'pass': 2880, 'fail': 318, 'unverified': 2}
+round20 vm-only 3328 {'pass': 3008, 'fail': 318, 'unverified': 2}
+round20 vm-only 3456 {'pass': 3136, 'fail': 318, 'unverified': 2}
+round20 vm-only 3584 {'pass': 3230, 'fail': 324, 'unverified': 30}
+round20 vm-only 3712 {'pass': 3316, 'fail': 344, 'unverified': 52}
+round20 vm-only 3840 {'pass': 3401, 'fail': 377, 'unverified': 62}
+round20 vm-only 3968 {'pass': 3505, 'fail': 393, 'unverified': 70}
+round20 vm-only 4074 {'pass': 3594, 'fail': 405, 'unverified': 75}
