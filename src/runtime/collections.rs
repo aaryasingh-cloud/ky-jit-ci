@@ -257,8 +257,8 @@ mod key_algo_tests{
 
     #[test]
     fn strings_hash_by_utf16_units(){
-        assert_eq!(eq(&Value::String("a".into()),&Value::Utf16String(vec![0x61].into())),Some(true));
-        assert_eq!(key_hash(&Value::String("a".into())),key_hash(&Value::Utf16String(vec![0x61].into())));
+        assert_eq!(eq(&Value::String("a".into()),&Value::Utf16String(vec![0x61])),Some(true));
+        assert_eq!(key_hash(&Value::String("a".into())),key_hash(&Value::Utf16String(vec![0x61])));
         assert_ne!(key_hash(&Value::String("a".into())),key_hash(&Value::String("b".into())));
         assert_eq!(eq(&Value::String("1".into()),&Value::Int(1)),Some(false));
     }
