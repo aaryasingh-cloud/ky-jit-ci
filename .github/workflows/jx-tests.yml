@@ -48,8 +48,12 @@ jobs:
           failed=0
           while IFS= read -r name; do
             echo "Testing $name"
-            if ! cargo test --locked --no-default-features --test "$name" -- --test-threads=1; then
-              echo "FAILED: $name"
+            if timeout --kill-after=10s 300s cargo test --locked --no-default-features --test "$name" -- --test-threads=1 > /tmp/jx-test.log 2>&1; then
+              grep 'test result:' /tmp/jx-test.log || true
+            else
+              rc=$?
+              echo "FAILED: $name (exit $rc)"
+              tail -80 /tmp/jx-test.log
               failed=1
             fi
           done < /tmp/jx-tests.txt
