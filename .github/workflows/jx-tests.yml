@@ -2,7 +2,7 @@ name: JX VM tests
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, "ci/**"]
 permissions:
   contents: read
 jobs:
@@ -58,3 +58,27 @@ jobs:
             fi
           done < /tmp/jx-tests.txt
           exit "$failed"
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build VM binary
+        run: cargo build --locked --release --no-default-features --bin jx
+      - name: Record source and binary identity
+        run: |
+          git rev-parse HEAD > target/release/source-commit.txt
+          sha256sum target/release/jx > target/release/jx.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jx-vm-linux-x64
+          path: |
+            target/release/jx
+            target/release/source-commit.txt
+            target/release/jx.sha256
+          retention-days: 7
