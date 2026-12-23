@@ -395,8 +395,133 @@ fn numeric_leaf_of(
     })
 }
 
+/// The fused numeric-leaf binary operation, specialised to the operand set the
+/// fused path admits: `Value::Int` / `Value::Float` / `Value::Number` on both
+/// sides.
+///
+/// This is [`crate::vm::helpers::num_binop`] restricted to that set. Two
+/// differences, both pure cost and neither semantic:
+///
+/// * the `Int`×`Int` arm is reproduced VERBATIM (same `i64` widening, same
+///   `wrapping_*`, same `-0.0` rules for `*`, `/`, `%`, same narrowing), so
+///   integer overflow still widens to `Float` exactly as before;
+/// * the mixed arm skips `as_f64`'s wrapper/ToNumber ladder: for these three
+///   variants `primitive_to_number` maps `Int(i) => i as f64` and
+///   `Float(n) | Number(n) => n`, and no other rung of that ladder can apply.
+///   `None` is returned for any other variant, so a caller that ever widened
+///   its operand test falls back to the canonical `num_binop` instead of
+///   guessing — the fused path can never run on an operand it has not proved
+///   numeric.
+///
+/// `tests/leaf_inline.rs` pins every arm against `num_binop` (overflow
+/// widening, `-0`, `NaN`, division and modulo by zero).
+#[inline(always)]
+pub(crate) fn leaf_binop(op: crate::vm::helpers::NumOp, a: &Value, b: &Value) -> Option<Value> {
+    use crate::vm::helpers::NumOp;
+    if let (Value::Int(x), Value::Int(y)) = (a, b) {
+        let (x, y) = (*x as i64, *y as i64);
+        return Some(match op {
+            NumOp::Add => leaf_int_or_float(x.wrapping_add(y)),
+            NumOp::Sub => leaf_int_or_float(x.wrapping_sub(y)),
+            NumOp::Mul if (x == 0 && y < 0) || (y == 0 && x < 0) => Value::Float(-0.0),
+            NumOp::Mul => leaf_int_or_float(x.wrapping_mul(y)),
+            // JS `/` always produces a double (1/2 === 0.5, never 0).
+            NumOp::Div if y == 0 => Value::Float(x as f64 / 0.0),
+            NumOp::Div => Value::Float(x as f64 / y as f64),
+            NumOp::Mod if y == 0 => Value::Float(f64::NAN),
+            NumOp::Mod => {
+                let rem = x.wrapping_rem(y);
+                if rem == 0 && x < 0 {
+                    Value::Float(-0.0)
+                } else {
+                    leaf_int_or_float(rem)
+                }
+            }
+        });
+    }
+    let x = leaf_scalar_f64(a)?;
+    let y = leaf_scalar_f64(b)?;
+    Some(Value::Float(match op {
+        NumOp::Add => x + y,
+        NumOp::Sub => x - y,
+        NumOp::Mul => x * y,
+        NumOp::Div => x / y,
+        NumOp::Mod => x % y,
+    }))
+}
+
+/// `ToNumber` for the three numeric `Value` variants, exactly as
+/// `runtime::coercion::primitive_to_number` defines them (`Int(i) => i as f64`,
+/// `Float(n) | Number(n) => n`). `None` for everything else.
+#[inline(always)]
+fn leaf_scalar_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(i) => Some(*i as f64),
+        Value::Float(n) | Value::Number(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// [`crate::vm::helpers::int_or_float`], inlined: an exact `i32` stays
+/// `Value::Int`, anything outside the `i32` range widens to `Value::Float`.
+/// A local copy so the fused leaf does not pay a cross-codegen-unit call per
+/// arithmetic op; `tests/leaf_inline.rs` pins it against the canonical
+/// function, so the two cannot drift unnoticed.
+#[inline(always)]
+fn leaf_int_or_float(i: i64) -> Value {
+    if i >= i32::MIN as i64 && i <= i32::MAX as i64 {
+        Value::Int(i as i32)
+    } else {
+        Value::Float(i as f64)
+    }
+}
+
+/// [`crate::vm::ops_objects::clone_value`], but writing the clone DIRECTLY
+/// into the caller-supplied destination slot instead of returning it by value.
+///
+/// `clone_value` returns a `Value` (32 bytes), so every use in a register-fill
+/// loop materialised the clone in a stack temporary and then copied it into the
+/// register slot — for the non-owning variants that is two stores to the
+/// temporary followed by two loads and two stores to the frame, all of it pure
+/// register-file bookkeeping. Writing through the destination pointer emits
+/// two loads and two stores with no temporary at all.
+///
+/// The discrimination is exactly `clone_value`'s: only the variants that own a
+/// heap allocation (`String`, `Utf16String`, `BuiltinMethod` — the latter owns
+/// a boxed receiver and a `String` method name) are really cloned, so the
+/// source register keeps its payload and each owner's refcount is still
+/// incremented exactly once. Every other variant owns nothing, so a bitwise
+/// copy IS the clone and the source is left completely untouched.
+///
+/// # Safety
+/// `dst` must point at an owned, initialised-or-uninitialised `Value` slot the
+/// caller is allowed to overwrite (in the register-fill loops it is spare
+/// capacity that is published only after every slot is written, so the slot is
+/// uninitialised and must not be dropped first). The caller must not drop
+/// `src`'s payload while `dst` is live; the owners are refcounted, so this is
+/// the ordinary `Clone` contract.
+#[inline(always)]
+unsafe fn write_clone_value(dst: *mut Value, src: &Value) {
+    match src {
+        Value::String(_) | Value::Utf16String(_) | Value::BuiltinMethod { .. } => {
+            dst.write(src.clone());
+        }
+        other => std::ptr::copy_nonoverlapping(other as *const Value, dst, 1),
+    }
+}
+
 impl Interpreter {
+    /// The cached numeric-leaf shape of `fid` — the fused call path's ONLY
+    /// read of the call-flag cache. Inlined so the caller's use of just this
+    /// field lets the rest of `CallFlags` die in registers instead of being
+    /// copied out of the cache on every call.
+    #[inline]
+    pub(crate) fn leaf_of(&mut self, fid: usize) -> Option<NumericLeaf> {
+        self.call_flags_for(fid).leaf
+    }
+
     /// Cached call flags for `fid`, computed on first use.
+    #[inline]
     pub(crate) fn call_flags_for(&mut self, fid: usize) -> CallFlags {
         let mod_id = self
             .module
@@ -3074,31 +3199,50 @@ impl Interpreter {
             Some(f) => f,
             None => self.call_flags_for(fid),
         };
+        // Sloppy receiver binding. The branches below are the exact same
+        // three cases, in the same order, with the same results as the
+        // former `match &this_val { … this_val.clone() … }`; the ONLY
+        // difference is ownership. That form cloned the receiver and then
+        // dropped it again (one outlined `Value::clone` plus one
+        // `drop_glue::<Value>` call per sloppy call on the undefined/null
+        // path, which is every plain call in sloppy code — the hottest
+        // receiver case there is). Testing the discriminant by reference and
+        // then MOVING the value does the same work with neither clone nor
+        // drop: the value is handed to the callee frame (or to the wrapper)
+        // exactly once, so every register keeps its original payload and the
+        // GC root set is unchanged — the frame's `this_val` slot is a root
+        // either way.
         let this_val = if flags.strict {
             this_val
-        } else {
-            match &this_val {
-                Value::Int(_)
+        } else if matches!(&this_val, Value::Undefined | Value::Null) {
+            // With no foreign realm, every guest function's home
+            // realm is zero. Avoid the per-call scan through realm
+            // ownership metadata and fetch the same canonical
+            // primary global directly. Any multi-realm interpreter
+            // retains the exact original resolution algorithm.
+            let resolved = if self.realms.len() <= 1 {
+                self.global_env.clone()
+            } else {
+                self.vm_global_for_realm(self.vm_function_home_realm(fid as u32))
+            };
+            match resolved {
+                Some(global) => global,
+                // No global object installed: keep the receiver exactly as
+                // passed, which is what `unwrap_or(this_val.clone())` did.
+                None => this_val,
+            }
+        } else if matches!(
+            &this_val,
+            Value::Int(_)
                 | Value::Float(_)
                 | Value::Number(_)
                 | Value::String(_)
                 | Value::Bool(_)
-                | Value::Symbol(_) => self.vm_wrap_primitive(this_val.clone())?,
-                Value::Undefined | Value::Null => {
-                    // With no foreign realm, every guest function's home
-                    // realm is zero. Avoid the per-call scan through realm
-                    // ownership metadata and fetch the same canonical
-                    // primary global directly. Any multi-realm interpreter
-                    // retains the exact original resolution algorithm.
-                    if self.realms.len() <= 1 {
-                        self.global_env.clone().unwrap_or(this_val.clone())
-                    } else {
-                        self.vm_global_for_realm(self.vm_function_home_realm(fid as u32))
-                            .unwrap_or(this_val.clone())
-                    }
-                },
-                _ => this_val,
-            }
+                | Value::Symbol(_)
+        ) {
+            self.vm_wrap_primitive(this_val)?
+        } else {
+            this_val
         };
         let count = callee_fn.register_count as usize;
         let mut regs = self.reusable_guest_regs.pop().unwrap_or_default();
@@ -3142,14 +3286,31 @@ impl Interpreter {
             // against the caller's register file, so a malformed operand
             // list is rejected exactly as the per-iteration `get` did.
             let given = sources.len().min(nparams);
-            if keep { args.reserve(sources.len()); }
+            // Reserve the argument list ONCE and write it through the same
+            // raw-pointer form as the register file: `push` re-loaded the
+            // length, capacity and buffer pointer on every argument and
+            // materialised each clone in a stack temporary first. The writes
+            // append after whatever the pooled buffer already held (it is
+            // empty) and `set_len` publishes them only after every slot is
+            // written, so the `push` contract is preserved exactly.
+            let args_base = if keep {
+                args.reserve(sources.len());
+                args.as_mut_ptr()
+            } else {
+                std::ptr::null_mut::<Value>()
+            };
+            let mut args_len = if keep { args.len() } else { 0 };
             unsafe {
                 let base = regs.as_mut_ptr();
                 for (i, &src) in sources.iter().enumerate() {
                     let value = caller.regs.get(src as usize).ok_or("invalid call argument register")?;
-                    if i < given { base.add(i).write(crate::vm::ops_objects::clone_value(value)); }
-                    if keep { args.push(crate::vm::ops_objects::clone_value(value)); }
+                    if i < given { write_clone_value(base.add(i), value); }
+                    if keep {
+                        write_clone_value(args_base.add(args_len), value);
+                        args_len += 1;
+                    }
                 }
+                if keep { args.set_len(args_len); }
                 // The Undefined tail is written straight into the capacity
                 // `reserve` already guaranteed, so the former `push` loop's
                 // per-slot length/capacity reload and the `resize` call's
@@ -3164,9 +3325,11 @@ impl Interpreter {
             unsafe {
                 let base = regs.as_mut_ptr();
                 for (i, arg) in args.iter().take(given).enumerate() {
-                    // Inlined clone: `Value::clone` is outlined, and the call plus
-                    // its sret copy dominated the per-argument cost.
-                    base.add(i).write(crate::vm::ops_objects::clone_value(arg));
+                    // Direct clone into the register slot: `Value::clone` is
+                    // outlined, and the `clone_value` form materialised each
+                    // clone in a stack temporary that was then copied into
+                    // the slot. `write_clone_value` writes the slot once.
+                    write_clone_value(base.add(i), arg);
                 }
                 let tail = base.add(given);
                 for i in 0..count - given {
@@ -3425,5 +3588,299 @@ mod tests {
         let closure2 = vm.vm_closure_env(0, Value::Object(env_obj2)).unwrap();
         let result = vm.vm_reflect_apply(&module, closure2, Value::Undefined, Value::Null);
         assert!(result.is_ok());
+    }
+
+    /// Bit-exact, variant-exact `Value` equality for numeric results: `NaN`
+    /// must compare equal to `NaN` (same bits) and `-0.0` must NOT compare
+    /// equal to `0.0`, so a fused result that flipped a sign or a variant is
+    /// reported instead of being hidden by `PartialEq`.
+    fn bitwise_same(a: &Value, b: &Value) -> bool {        match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x == y,
+            (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+            (Value::Number(x), Value::Number(y)) => x.to_bits() == y.to_bits(),
+            _ => false,
+        }
+    }
+
+    /// Every numeric operand shape the fused leaf can see: the `i32` ends and
+    /// the values around the widening boundary, plus the `f64` specials.
+    fn numeric_operands() -> Vec<Value> {
+        let ints = [
+            i32::MIN,
+            i32::MIN + 1,
+            -1_000_000,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            7,
+            10,
+            1000,
+            715_827_883,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let floats = [
+            -0.0,
+            0.0,
+            -0.5,
+            0.5,
+            -1.5,
+            1.5,
+            2.0,
+            3.0,
+            -2.5,
+            1e308,
+            -1e308,
+            2147483647.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let mut v: Vec<Value> = ints.iter().map(|i| Value::Int(*i)).collect();
+        v.extend(floats.iter().map(|f| Value::Float(*f)));
+        v.extend(floats.iter().map(|f| Value::Number(*f)));
+        v
+    }
+
+    /// The fused leaf's arithmetic must be `helpers::num_binop` restricted to
+    /// the numeric operand set — same result, same variant, same bits — for
+    /// every operator and every operand pair. This is the independent check
+    /// that licenses the fused call to skip `num_binop` entirely: a divergence
+    /// here would mean a fused call answering differently from the canonical
+    /// call for the same input.
+    #[test]
+    fn leaf_binop_agrees_with_num_binop_on_every_numeric_operand() {
+        use crate::vm::helpers::{num_binop, NumOp};
+        let ops = [NumOp::Add, NumOp::Sub, NumOp::Mul, NumOp::Div, NumOp::Mod];
+        let operands = numeric_operands();
+        let mut checked = 0usize;
+        for op in ops {
+            for a in &operands {
+                for b in &operands {
+                    let want = num_binop(op, a.clone(), b.clone())
+                        .expect("numeric operands never raise in num_binop");
+                    let got = leaf_binop(op, a, b)
+                        .expect("leaf_binop admits Int/Float/Number");
+                    assert!(
+                        bitwise_same(&want, &got),
+                        "{op:?}({a:?}, {b:?}): num_binop = {want:?}, leaf_binop = {got:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 5 * operands.len() * operands.len());
+    }
+
+    /// …and it must refuse everything else, in either operand position, so the
+    /// fused path can only ever run on an operand it has proved numeric. A
+    /// `Some` here would mean the fused call silently converted a value the
+    /// canonical call handles with ToPrimitive / a BigInt TypeError / a
+    /// throwing conversion.
+    #[test]
+    fn leaf_binop_refuses_every_non_numeric_operand() {
+        use crate::vm::helpers::NumOp;
+        let numeric = [Value::Int(1), Value::Float(1.0), Value::Number(1.0)];
+        let others = [
+            Value::Undefined,
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Symbol(1),
+            Value::TdzSentinel,
+            Value::Closure { func: 0, env: 0 },
+        ];
+        for op in [NumOp::Add, NumOp::Sub, NumOp::Mul, NumOp::Div, NumOp::Mod] {
+            for n in &numeric {
+                for o in &others {
+                    assert!(
+                        leaf_binop(op, n, o).is_none(),
+                        "{op:?}({n:?}, {o:?}) must not fuse"
+                    );
+                    assert!(
+                        leaf_binop(op, o, n).is_none(),
+                        "{op:?}({o:?}, {n:?}) must not fuse"
+                    );
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Register-file fill / recycle contract.
+    //
+    // The call path writes each callee register slot EXACTLY once (the
+    // supplied parameters first, then the Undefined tail) and publishes the
+    // length only afterwards, so the pooled buffer can be re-used across
+    // calls without a per-slot drop-then-refill. These tests pin the two
+    // facts that make that sound: `write_clone_value` IS `clone_value`, and
+    // the published register file holds exactly the parameters followed by
+    // Undefined.
+    // ---------------------------------------------------------------------
+
+    /// Every `Value` variant the register fill can see, including the three
+    /// that own a heap allocation.
+    fn recyclable_values() -> Vec<Value> {
+        vec![
+            Value::Undefined,
+            Value::Null,
+            Value::Bool(true),
+            Value::Int(-7),
+            Value::Float(1.5),
+            Value::Number(2.5),
+            Value::String("hello".into()),
+            Value::Utf16String(vec![0xd83d, 0xde00].into()),
+            Value::Object(crate::reference::interpreter::ObjectRef(3)),
+            Value::Symbol(99),
+            Value::Closure { func: 1, env: 2 },
+            Value::BuiltinMethod {
+                receiver: Box::new(Value::Int(1)),
+                method: "ArrayProto.push".into(),
+            },
+            Value::TdzSentinel,
+        ]
+    }
+
+    /// The direct slot write must produce exactly what `clone_value` returns,
+    /// leave the source untouched, and (for the owning variants) hand the
+    /// destination its own reference — so dropping the destination cannot
+    /// disturb the source register.
+    #[test]
+    fn write_clone_value_agrees_with_clone_value_for_every_variant() {
+        for v in recyclable_values() {
+            let expected = crate::vm::ops_objects::clone_value(&v);
+            let mut slot = std::mem::MaybeUninit::<Value>::uninit();
+            unsafe { write_clone_value(slot.as_mut_ptr(), &v) };
+            let written = unsafe { slot.assume_init() };
+            assert_eq!(written, expected, "slot write must equal clone_value");
+            assert_eq!(v, expected, "the source must be left untouched");
+            // Independent ownership: dropping the written copy first must
+            // leave the source fully usable.
+            drop(written);
+            assert_eq!(v, expected);
+        }
+    }
+
+    fn closure_for(vm: &mut Interpreter, fid: usize) -> Value {
+        let obj_shape = vm.object_shape();
+        let env_obj = vm.heap.allocate(obj_shape, 0);
+        vm.vm_closure_env(fid as u32, Value::Object(env_obj)).unwrap()
+    }
+
+    /// Two guest functions: `f0` and `f1` both take two parameters and use
+    /// four registers, so a call leaves two Undefined tail slots.
+    fn make_two_fn_module() -> BytecodeModule {
+        let func = |name: &str| BytecodeFunction {
+            name: name.into(),
+            param_count: 2,
+            register_count: 4,
+            constants: vec![],
+            blocks: vec![Block {
+                instrs: vec![Instr::Ret { val: 0 }],
+            }],
+            handlers: vec![],
+            markers: vec![],
+            src_map: vec![],
+        };
+        BytecodeModule {
+            version: crate::vm::bytecode::BYTECODE_VERSION,
+            functions: vec![func("caller_fn"), func("callee_fn")],
+            entry: 0,
+        }
+    }
+
+    /// Push a caller frame (`f0`) whose register file is `[7, 8, 9, …]`.
+    fn push_caller(vm: &mut Interpreter, module: &BytecodeModule) {
+        let callee = closure_for(vm, 0);
+        vm.prepare_call(module, callee, Value::Undefined, None, vec![Value::Int(7), Value::Int(8)])
+            .unwrap();
+        let f = vm.frames.last_mut().unwrap();
+        assert_eq!(f.regs.len(), 4);
+        f.regs[2] = Value::Int(9);
+    }
+
+    /// Without argument retention the register file is `[params…, Undefined…]`
+    /// and the argument list stays empty.
+    #[test]
+    fn register_call_fills_parameters_then_undefined_tail() {
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        push_caller(&mut vm, &module);
+        let callee = closure_for(&mut vm, 1);
+        vm.prepare_register_call(&module, callee, Value::Undefined, 1, None, &[0u32, 1, 2], Some(false))
+            .unwrap();
+        let f = vm.frames.last().unwrap();
+        assert_eq!(f.func, 1);
+        assert_eq!(
+            f.regs.as_slice(),
+            &[Value::Int(7), Value::Int(8), Value::Undefined, Value::Undefined][..],
+            "only parameter slots take arguments; the tail is Undefined"
+        );
+        assert!(f.args.is_empty(), "no argument list was requested");
+    }
+
+    /// With argument retention (`arguments` / rest) the FULL argument list is
+    /// kept — including the third source that has no parameter slot.
+    #[test]
+    fn register_call_keeps_the_full_argument_list_when_requested() {
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        push_caller(&mut vm, &module);
+        let callee = closure_for(&mut vm, 1);
+        vm.prepare_register_call(&module, callee, Value::Undefined, 1, None, &[0u32, 1, 2], Some(true))
+            .unwrap();
+        let f = vm.frames.last().unwrap();
+        assert_eq!(
+            f.regs.as_slice(),
+            &[Value::Int(7), Value::Int(8), Value::Undefined, Value::Undefined][..]
+        );
+        assert_eq!(
+            f.args.as_slice(),
+            &[Value::Int(7), Value::Int(8), Value::Int(9)][..],
+            "the whole argument list must be retained, in order"
+        );
+    }
+
+    /// Recycled buffers really are re-used: pushing, returning and calling
+    /// again must not grow the register file's capacity past the function's
+    /// size, and the second call must observe exactly the same register file
+    /// (no stale value from the previous callee leaking through).
+    #[test]
+    fn recycled_register_file_is_reused_and_holds_no_stale_values() {
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        let mut first_capacity = 0usize;
+        for round in 0..3 {
+            push_caller(&mut vm, &module);
+            let callee = closure_for(&mut vm, 1);
+            vm.prepare_register_call(&module, callee, Value::Undefined, 1, None, &[0u32, 1], Some(false))
+                .unwrap();
+            {
+                let f = vm.frames.last().unwrap();
+                assert_eq!(
+                    f.regs.as_slice(),
+                    &[Value::Int(7), Value::Int(8), Value::Undefined, Value::Undefined][..],
+                    "round {round}: a recycled buffer must hold no stale value"
+                );
+                if round == 0 {
+                    first_capacity = f.regs.capacity();
+                } else {
+                    assert_eq!(
+                        f.regs.capacity(),
+                        first_capacity,
+                        "round {round}: the register buffer must be recycled, not reallocated"
+                    );
+                }
+            }
+            // Return both frames through the ordinary completion path so the
+            // register buffers go back to the pool exactly as a guest `Ret`
+            // does.
+            let mut callee_frame = vm.frames.pop().unwrap();
+            vm.recycle_guest_buffers(&mut callee_frame);
+            let mut caller_frame = vm.frames.pop().unwrap();
+            vm.recycle_guest_buffers(&mut caller_frame);
+        }
     }
 }
