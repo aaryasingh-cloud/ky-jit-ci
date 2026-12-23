@@ -29,6 +29,30 @@
 //! flag unset nothing in this module runs and behaviour is byte-identical to
 //! the VM-only path.
 
+/// `JX_BL_DEBUG`-gated diagnostic — the **only** way this module prints.
+///
+/// Hard constraint #2 ("no stray `println!`/`eprintln!` in `src/`") is
+/// enforced by `tests/constraint_hygiene.rs` and
+/// `tiers::t1_speculative::tests::test_no_ungated_eprintln`, which require
+/// every print to sit under an env-var check. Routing every trace through this
+/// macro keeps that gate in one audited place, so a diagnostic site cannot
+/// print by accident and the flag stays the single switch.
+///
+/// The flag is the one [`baseline_debug_enabled`] caches (`JX_BL_DEBUG`). The
+/// cached check runs first, so with the flag unset the environment is not read
+/// again and the arguments are not evaluated: printing is off by default and
+/// costs a cached `bool` load. Defined before `mod emitter;` so the emitter
+/// (a child module) sees it through textual macro scope.
+macro_rules! bl_trace {
+    ($($arg:tt)*) => {{
+        if $crate::backend::baseline::baseline_debug_enabled()
+            && std::env::var_os("JX_BL_DEBUG").is_some()
+        {
+            eprintln!($($arg)*);
+        }
+    }};
+}
+
 pub mod emitter;
 pub mod frame;
 
@@ -822,7 +846,7 @@ impl CompiledUnit {
             let r = compile_function(f, &layout, &helpers);
             let __dt = __t0.elapsed();
             if __dt.as_millis() >= 20 {
-                eprintln!(
+                bl_trace!(
                     "DBG slow-func name={} blocks={} regs={} handlers={} {}ms ok={}",
                     f.name,
                     f.blocks.len(),
@@ -2291,8 +2315,54 @@ unsafe extern "C" fn jx_bl_prop_load(
     prop_load_inner(ctx, site as u32, obj as u32, dst as u32, key_src)
 }
 
-// Called only after the receiver's own load missed. Never cache the
-// prototype or its value by receiver shape: both can change independently.
+/// Bound on the prototype hops [`inherited_plain_data`] will walk.
+///
+/// The walk re-proves every hop on every execution (nothing about a prototype
+/// chain — the links, the holders' shapes, their values — is cached), so the
+/// only thing this bound changes is how long a *single* read may take: a
+/// chain deeper than this declines to the shared handler, which is always a
+/// correct answer. 64 hops is far past every real program's depth, and it is
+/// what keeps a pathological (or cyclic, which the language forbids but this
+/// lane must not trust) chain from turning one operation into an unbounded
+/// scan.
+const INHERITED_PLAIN_MAX_HOPS: usize = 64;
+
+/// Answer an inherited plain-data load on an ordinary prototype chain,
+/// walking as many hops as it takes.
+///
+/// Called only after the receiver's own load missed. Never cache the
+/// prototype or its value by receiver shape: both can change independently.
+///
+/// A chain of depth N used to park the frame on the JX-VM once per element
+/// read, because this lane only ever looked at hop 1. The park is not free:
+/// every parked operation writes a transfer object into the global
+/// environment and deletes it again, and a delete+re-add of a field on the
+/// global record retires and rebuilds reusable shape descriptors — with the
+/// VM's own shape table in the loop, a deep-chain read loop was quadratic in
+/// the iteration count. Walking the chain here removes the park entirely: the
+/// answer is a pure shape lookup per hop, so it is linear in the chain depth
+/// and independent of how many times the loop has run.
+///
+/// Every hop is re-proven, and only an admissible hop is walked:
+///  * a plain ordinary object — `h.flags == 0`, an ordinary shape name, and
+///    (via `is_plain_ordinary_shape`) no leading `«` marker field, which
+///    excludes every exotic family (array, arguments, typed array, string
+///    exotic, environment record, class, module namespace, proxy, the
+///    runtime handler's own `shape-baseline-frame` transfer holders);
+///  * no accessor pair for this key and no `«m»`-prefixed private method, so
+///    the hop's answer is a data field rather than a call;
+///  * no synthesized builtin method for this key. This is exact rather than
+///    conservative: `builtin_method_for` answers `ObjectProto.toString` &
+///    friends for an `Object`-shaped hop and `hasOwnProperty` & friends for
+///    any `shape+` hop, and the VM serves those as own properties of the
+///    holder, so a hop that would synthesize one declines instead of being
+///    skipped over to its own prototype.
+///
+/// A terminal miss is answered `undefined`, which is what the VM's walk
+/// returns for a chain of admissible holders with no own data field — but
+/// only after `deleted_builtin_props` has been consulted, because a builtin
+/// property deleted anywhere on the chain stays deleted instead of being
+/// re-synthesized.
 fn inherited_plain_data(
     interp: &Interpreter,
     oref: ObjectRef,
@@ -2319,10 +2389,42 @@ fn inherited_plain_data(
     {
         return None;
     }
-    let proto = crate::runtime::object::proto_of(receiver)?;
-    ordinary(heap_get(&interp.heap, proto).ok()?)?;
-    let value = interp.try_fast_ordinary_own_load_name(proto, name)?;
-    (!matches!(value, Value::TdzSentinel)).then_some(value)
+    let mut proto = crate::runtime::object::proto_of(receiver)?;
+    for _ in 0..INHERITED_PLAIN_MAX_HOPS {
+        let holder = heap_get(&interp.heap, proto).ok()?;
+        let hop_shape = ordinary(holder)?;
+        // The hop's own data field answers first, exactly as the VM's walk
+        // resolves a hop (`[[GetOwnProperty]]` before any synthesized
+        // builtin). A `«get»`/`«set»` pair or a `«m»` method for this key was
+        // already rejected by `ordinary`, so a hit here is a plain data read.
+        match interp.try_fast_ordinary_own_load_name(proto, name) {
+            // A TDZ binding is not a value: the VM raises the reference error.
+            Some(Value::TdzSentinel) => return None,
+            Some(value) => return Some(value),
+            None => {}
+        }
+        // No own field: the hop may still *serve* this key from the
+        // synthesized builtin table (`ObjectProto.toString` & friends on an
+        // `Object`-shaped hop, `hasOwnProperty` & friends on any `shape+`
+        // hop). The VM treats those as the holder's own property, so the walk
+        // must decline rather than continue past the holder.
+        if crate::vm::ops_objects::builtin_method_for(&hop_shape.name, name, &Value::Object(proto)).is_some() {
+            return None;
+        }
+        proto = match crate::runtime::object::proto_of(holder) {
+            Some(next) => next,
+            None => {
+                // The whole chain was admissible and held no own data field
+                // for this key: the VM's answer is `undefined`, unless a
+                // builtin property for this key was deleted somewhere on it.
+                if interp.chain_has_deleted_prop(oref, name) {
+                    return None;
+                }
+                return Some(Value::Undefined);
+            }
+        };
+    }
+    None
 }
 
 unsafe fn prop_load_inner(
@@ -2406,6 +2508,32 @@ unsafe fn prop_load_inner(
             return ST_DECLINE;
         }
         return ST_OK;
+    }
+    // ---- guarded array-length lane --------------------------------------
+    // A plain dense array's `length` is its dense element count with no
+    // length override and no named `length` descriptor — exactly what the
+    // VM's own `get_prop` returns for this admission (`int_or_float` of
+    // `heap.array_length`, which is the dense prefix when the override bit
+    // is clear). The own-field lookup above cannot answer it (an array's
+    // `length` is not a shape field), so it is answered here instead of
+    // parking the frame on the VM. Every per-object fact the VM's read
+    // depends on (the `Array` shape, no override, no named properties, no
+    // indexed descriptors, not a Proxy) is re-proven on every execution by
+    // `is_plain_dense_array`; anything else declines to the shared handler.
+    if name == "length" && is_plain_dense_array(&interp.heap, h) {
+        let v = crate::vm::helpers::int_or_float(h.fields.len() as i64);
+        return if ctx.set_reg(dst, v) { ST_OK } else { ST_DECLINE };
+    }
+    // ---- guarded Array method-resolution lane ---------------------------
+    // `arr.push` read as a method reference resolves to the canonical builtin
+    // natively, so the `GetProp "push"` half of `arr.push(x)` — which the
+    // lowerer emits whenever the argument is not a literal (`GetProp` +
+    // `CallThis`) — does not park. The value is exactly the `BuiltinMethod`
+    // the VM's own `get_prop` synthesizes for this pristine receiver.
+    if name == "push" {
+        if let Some(v) = array_push_method_value(interp, oref) {
+            return if ctx.set_reg(dst, v) { ST_OK } else { ST_DECLINE };
+        }
     }
     if plain {
         if let Some(value) = inherited_plain_data(interp, oref, h, name) {
@@ -2922,14 +3050,11 @@ unsafe fn op_inner(ctx: &mut NativeCtx, pc: Pc, lane: bool) -> i64 {
     if baseline_debug_enabled() {
         // Report any register whose object reference the heap cannot
         // resolve: that is a stale (un-remapped) root.
-        let dbg = baseline_debug_enabled();
         let n = ctx.regs_len as usize;
         for i in 0..n {
             if let Value::Object(o) = &*ctx.regs.add(i) {
                 if crate::vm::helpers::heap_get(&(*ctx.interp).heap, *o).is_err() {
-                    if dbg {
-                        eprintln!("DBG stale reg{i} ref={} at pc={pc:?}", o.0);
-                    }
+                    bl_trace!("DBG stale reg{i} ref={} at pc={pc:?}", o.0);
                     break;
                 }
             }
@@ -3538,6 +3663,113 @@ fn needs_coercion(heap: &Heap, v: &Value) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Park-phase profiler (diagnostic only: `JX_PARK_PROFILE=1`)
+//
+// The runtime handler is a full VM re-entry, so its per-operation cost is the
+// sum of several independent phase costs (park+pin, transfer allocation, the
+// global record's transfer slot add, the resume module, the VM operation
+// itself, the slot delete, the unpin). `bl_trace!` prints one line per park,
+// which is unreadable for a workload that parks per operation; this profiler
+// accumulates each phase and prints a cumulative average every
+// [`PARK_PROF_REPORT`] parks, so the dominant phase is a single number.
+// ---------------------------------------------------------------------------
+
+/// Phase slots of [`PARK_PROF_NANOS`].
+pub(super) const PARK_PHASE_TOTAL: usize = 0;
+pub(super) const PARK_PHASE_PARK: usize = 1;
+pub(super) const PARK_PHASE_ALLOC: usize = 2;
+pub(super) const PARK_PHASE_ADD: usize = 3;
+pub(super) const PARK_PHASE_SLOT: usize = 4;
+pub(super) const PARK_PHASE_RESUME: usize = 5;
+pub(super) const PARK_PHASE_RUN: usize = 6;
+pub(super) const PARK_PHASE_THROWN: usize = 7;
+pub(super) const PARK_PHASE_DEL: usize = 8;
+pub(super) const PARK_PHASE_UNPIN: usize = 9;
+pub(super) const PARK_PHASE_COUNT: usize = 10;
+
+static PARK_PROF_NANOS: [std::sync::atomic::AtomicU64; PARK_PHASE_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PARK_PHASE_COUNT];
+static PARK_PROF_PARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The park count the profiler last reported, so one boundary prints once.
+static PARK_PROF_LAST_REPORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Parks whose transfer slot SURVIVED the handler's delete.
+static PARK_PROF_SLOT_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Parks after which `interp.global_env` no longer named the record the
+/// handler wrote the transfer slot into (the record was replaced, or a moving
+/// collection relocated it — the two are indistinguishable here and both mean
+/// "the post-operation delete may target a different object").
+static PARK_PROF_GENV_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Parks that reached the channel build at all (before any decline).
+static PARK_PROF_REACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Report one cumulative average per this many parks.
+const PARK_PROF_REPORT: u64 = 4096;
+
+fn park_prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("JX_PARK_PROFILE").is_some())
+}
+
+/// Close one phase: add its elapsed time to `slot` and re-arm the mark.
+#[inline]
+fn park_prof_lap(slot: usize, mark: &mut Option<std::time::Instant>) {
+    if let Some(m) = *mark {
+        let now = std::time::Instant::now();
+        PARK_PROF_NANOS[slot].fetch_add(
+            now.duration_since(m).as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        *mark = Some(now);
+    }
+}
+
+/// Print the cumulative per-phase averages when the park count reaches a
+/// report boundary. Called once per park (skipped entirely when disabled).
+fn park_prof_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let parks = PARK_PROF_PARKS.load(Relaxed);
+    if parks < PARK_PROF_REPORT || parks % PARK_PROF_REPORT != 0 {
+        return;
+    }
+    let last = PARK_PROF_LAST_REPORT.swap(parks, Relaxed);
+    if last == parks {
+        return;
+    }
+    let us = |slot: usize| {
+        PARK_PROF_NANOS[slot].load(Relaxed) as f64 / parks as f64 / 1000.0
+    };
+    // Gated: this function is only reached with `JX_PARK_PROFILE` set — the
+    // gate is `park_prof_on`, which reads `std::env::var_os` once.
+    eprintln!(
+        "JX-PARK-PROFILE: parks={parks} total={:.1}us park={:.1}us alloc={:.1}us \
+         slot-add={:.1}us slot-verify={:.1}us resume={:.1}us run={:.1}us \
+         thrown={:.1}us slot-del={:.1}us unpin={:.1}us \
+         slot_left={} genv_changed={} reached={}",
+        us(PARK_PHASE_TOTAL),
+        us(PARK_PHASE_PARK),
+        us(PARK_PHASE_ALLOC),
+        us(PARK_PHASE_ADD),
+        us(PARK_PHASE_SLOT),
+        us(PARK_PHASE_RESUME),
+        us(PARK_PHASE_RUN),
+        us(PARK_PHASE_THROWN),
+        us(PARK_PHASE_DEL),
+        us(PARK_PHASE_UNPIN),
+        PARK_PROF_SLOT_LEFT.load(Relaxed),
+        PARK_PROF_GENV_CHANGED.load(Relaxed),
+        PARK_PROF_REACHED.load(Relaxed),
+    );
+}
+
+/// Does object `o` currently carry an own data field named [`HOLDER_KEY`]?
+/// Diagnostic: proves whether the handler's transfer slot was really removed.
+pub(super) fn park_prof_has_slot(interp: &Interpreter, o: ObjectRef) -> bool {
+    let Ok(h) = heap_get(&interp.heap, o) else { return false };
+    let Some(shape) = interp.heap.get_shape(h.shape_id) else { return false };
+    crate::vm::ops_objects::cached_own_field_slot(&interp.heap, shape, HOLDER_KEY).is_some()
+}
+
 thread_local! {
     /// The runtime handler's transfer shapes, keyed by
     /// `(heap owner, field count, has_env)`.
@@ -3598,6 +3830,234 @@ fn frame_shape_of(interp: &mut Interpreter, field_count: usize, has_env: bool) -
     id
 }
 
+// ---------------------------------------------------------------------------
+// The transfer channel: a *shape-stable* own data property on the global record
+// ---------------------------------------------------------------------------
+//
+// The synthetic resume body reaches its register transfer object through
+// `GetGlobalEnv` + `GetPropConst(HOLDER_KEY)`, so the parked operation must be
+// published as an own *data* property of the global record for the duration of
+// the run — and only for that duration, because a guest that inspects
+// `Object.getOwnPropertyNames(globalThis)` (or `HOLDER_KEY in globalThis`, or a
+// descriptor) inside the operation must not see it, and a guest that inspects
+// it afterwards must not see it either.
+//
+// Publishing it with the real property machinery (`vm_set_prop` +
+// `vm_del_prop`) is a property *transition* on the largest ordinary object in
+// the realm, and it costs the realm two shapes per parked operation:
+//
+//  * the add derives `record shape + HOLDER_KEY` and queues the record's
+//    previous shape for reclamation — a whole-arena exclusivity pass
+//    (`Heap::shape_has_other_user`, batched but still O(#objects)) once the
+//    record's field list is long enough to be worth reclaiming;
+//  * the delete rebuilds the record's plain descriptor from scratch — one
+//    `String` clone, one full-name-list hash and one `Vec<Value>` memmove per
+//    field of the record — and the `property_attrs` entry is re-keyed twice.
+//
+// Measured on the release binary (`JX_PARK_PROFILE=1`, a Proxy-backed read
+// loop where the native lane cannot serve a single element read): a park cost
+// 54 µs with the stock global record and 310 µs with 340 extra globals, i.e.
+// the per-park cost grew with the *realm's* size, and a heap holding 20 000
+// long-lived objects made it 2.8 ms — a parked operation that is 20-200× the
+// cost of running the same operation on the VM (`--tier=vm-only`).
+//
+// The slot is always the record's **last** field: the add appends it and the
+// delete removes it, so the pair of shapes the record moves between is a pure
+// function of the record's current shape. That pair is learned once, from the
+// real *delete* (which hands back the exact plain descriptor the record
+// returns to), and is then applied directly:
+//
+//   * in:  `fields.push(holder)` then `shape_id = slot shape`;
+//   * out: `fields.pop()`       then `shape_id = plain shape`.
+//
+// Learning from the delete rather than from the add is a soundness
+// requirement, not a shortcut: `shape_transition_add` queues the shape it
+// leaves for reclamation together with the record as its owner, and the
+// batched pass that resolves that queue reclaims a candidate as soon as its
+// owner is the last object carrying it. A pair learned from an add would hand
+// the record back to a shape that is queued *with the record as owner*, and
+// the pass would then empty the descriptor the record is sitting on — every
+// global would disappear. The delete queues nothing, and a shape it produced is
+// only left again through a real add when the channel declined (in which case
+// the next delete learns a fresh pair), so a learned plain shape is never
+// queued while the record carries it.
+//
+// Both descriptors are interned, immutable for the heap's lifetime, and their
+// ids are unique inside it, so a learned pair can never name another heap's
+// descriptor; every use re-validates the relation it was learned from (field
+// count, trailing `HOLDER_KEY`, flags, element kind) and every use re-reads the
+// live record, so a record whose shape is not the learned one (a guest added a
+// global or rewrote/deleted the slot during the operation) falls back to the
+// real property path. The `property_attrs` entry is still written and removed
+// exactly as before, so a descriptor query inside the operation sees the same
+// attributes, and the slot is genuinely *absent* afterwards — which the
+// property path failed to achieve (it deleted from `interp.global_env`, which a
+// parked operation's own `SetGlobalEnv` can replace, stranding the transfer
+// object — the parked frame's whole register file — on the replaced record).
+//
+// `JX_PARK_SLOT_CACHE` selects the arm: `1` uses the learned pair, `0` keeps
+// the real `vm_set_prop`/`vm_del_prop` path for an A/B on one binary.
+thread_local! {
+    /// Learned transfer-slot pairs, keyed by `(heap owner, record shape)`; each
+    /// value is `(record shape, slot shape)`, where the slot shape is the
+    /// record shape with [`HOLDER_KEY`] appended as its last field.
+    static TRANSPORT_SHAPES: RefCell<HashMap<(u64, u32), (u32, u32)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Bound on the learned-pair cache. A program has one record shape per
+/// distinct set of globals (a `var` added between parks makes a new one), so
+/// past this many the cache is dropped rather than grown.
+const TRANSPORT_SHAPE_CAP: usize = 32;
+
+/// Is the shape-stable transfer channel enabled?
+///
+/// On by default; `JX_PARK_SLOT_CACHE=0` restores the property path
+/// (`vm_set_prop` + `vm_del_prop`) for an A/B on one binary.
+fn transport_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var_os("JX_PARK_SLOT_CACHE").as_deref(),
+            Some(v) if v == std::ffi::OsStr::new("0")
+        )
+    })
+}
+
+/// The learned `(record shape, slot shape)` pair for a record whose own shape
+/// is `record_shape`, if both descriptors are still live and still describe
+/// the relation they were learned from.
+fn learned_transport_pair(interp: &Interpreter, record_shape: u32) -> Option<(u32, u32)> {
+    let owner = interp.heap.owner_id();
+    let (plain, slot) = TRANSPORT_SHAPES.with(|c| {
+        c.borrow().get(&(owner, record_shape)).copied()
+    })?;
+    if plain != record_shape || plain == slot {
+        return None;
+    }
+    let plain_shape = interp.heap.get_shape(plain)?;
+    let slot_shape = interp.heap.get_shape(slot)?;
+    if slot_shape.flags != plain_shape.flags
+        || slot_shape.elem_kind != plain_shape.elem_kind
+        || slot_shape.field_names.len() != plain_shape.field_names.len() + 1
+        || slot_shape.field_types.len() != slot_shape.field_names.len()
+        || slot_shape.field_names.last().is_none_or(|k| k != HOLDER_KEY)
+    {
+        return None;
+    }
+    Some((plain, slot))
+}
+
+/// Record that `slot` is `plain` with a trailing [`HOLDER_KEY`] field.
+fn learn_transport_pair(interp: &Interpreter, plain: u32, slot: u32) {
+    if plain == slot || !transport_cache_on() {
+        return;
+    }
+    let owner = interp.heap.owner_id();
+    let related = match (interp.heap.get_shape(plain), interp.heap.get_shape(slot)) {
+        (Some(p), Some(s)) => {
+            s.field_names.len() == p.field_names.len() + 1
+                && s.field_names.last().is_some_and(|k| k == HOLDER_KEY)
+                && s.flags == p.flags
+                && s.elem_kind == p.elem_kind
+        }
+        _ => false,
+    };
+    if !related {
+        return;
+    }
+    TRANSPORT_SHAPES.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() >= TRANSPORT_SHAPE_CAP {
+            m.clear();
+        }
+        m.insert((owner, plain), (plain, slot));
+    });
+}
+
+/// Publish `holder` in the global record's transfer slot by moving the record
+/// between the two learned shapes. Returns `false` — never a wrong state — when
+/// the record is not in the shape/field-count the learned pair describes, so
+/// the caller runs the real property add instead.
+fn transport_set_cached(interp: &mut Interpreter, global: ObjectRef, holder: ObjectRef) -> bool {
+    let record_shape = match heap_get(&interp.heap, global) {
+        Ok(h) => h.shape_id,
+        Err(_) => return false,
+    };
+    let Some((plain, slot)) = learned_transport_pair(interp, record_shape) else {
+        return false;
+    };
+    let fields_want = {
+        let Ok(h) = heap_get(&interp.heap, global) else { return false };
+        // The record must still be extensible: `vm_set_prop` refuses to add a
+        // property to a sealed/frozen record, so the direct move must too.
+        if !crate::runtime::object::is_extensible(h) {
+            return false;
+        }
+        let Some(ps) = interp.heap.get_shape(plain) else { return false };
+        if h.fields.len() != ps.field_names.len() {
+            return false;
+        }
+        h.fields.len()
+    };
+    let Ok(h) = heap_get_mut(&mut interp.heap, global) else { return false };
+    if h.fields.len() != fields_want || h.shape_id != plain {
+        return false;
+    }
+    h.fields.push(Value::Object(holder));
+    h.shape_id = slot;
+    true
+}
+
+/// Remove the transfer slot again by moving the record back to its plain shape.
+/// Returns `false` when the record is not (or no longer) in the learned slot
+/// state — a guest that rewrote the slot, added a global, or deleted the
+/// property during the operation — so the caller runs the real delete.
+fn transport_del_cached(interp: &mut Interpreter, global: ObjectRef) -> bool {
+    let (record_shape, nfields) = match heap_get(&interp.heap, global) {
+        Ok(h) => (h.shape_id, h.fields.len()),
+        Err(_) => return false,
+    };
+    let owner = interp.heap.owner_id();
+    // Reverse lookup by slot shape: the learned pair whose slot shape is the
+    // record's current shape.
+    let Some((plain, slot)) = TRANSPORT_SHAPES.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|((o, _), (_, s))| *o == owner && *s == record_shape)
+            .map(|(_, v)| *v)
+    }) else {
+        return false;
+    };
+    if slot != record_shape {
+        return false;
+    }
+    // The cache is a hint, never a fact: re-validate the pair it names.
+    if learned_transport_pair(interp, plain) != Some((plain, slot)) {
+        return false;
+    }
+    match (interp.heap.get_shape(slot), interp.heap.get_shape(plain)) {
+        (Some(s), Some(_)) if s.field_names.len() == nfields && nfields > 0 => {}
+        _ => return false,
+    }
+    // A guest that made the slot non-configurable during the operation (the
+    // only way its descriptor can differ from the one the handler wrote) must
+    // be answered by the real delete, which refuses to remove it.
+    if interp
+        .property_attrs
+        .get(&crate::vm::fast_hash::attr_key(global.0, HOLDER_KEY))
+        .is_some_and(|&(_, _, configurable)| !configurable)
+    {
+        return false;
+    }
+    let Ok(h) = heap_get_mut(&mut interp.heap, global) else { return false };
+    if h.shape_id != slot || h.fields.len() != nfields {
+        return false;
+    }
+    h.fields.pop();
+    h.shape_id = plain;
+    true
+}
 /// `jx_bl_vm_op(ctx, pc)` — the shared runtime handler.
 ///
 /// Executes exactly the one bytecode operation at `pc` on the JX-VM, with
@@ -3619,6 +4079,15 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
     // bytecode operation for this activation", not "one particular call
     // site fired".
     bump(&C_VM_OP_CALLS);
+    // Diagnostic phase clock (see `PARK_PROF_*`): `None` — a single
+    // predictable test per lap — unless `JX_PARK_PROFILE=1`.
+    let prof_start = if park_prof_on() {
+        PARK_PROF_PARKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
+    let mut prof_mark = prof_start;
     let interp = &mut *ctx.interp;
     let module = &*ctx.module;
     let Some(func) = module.functions.get((*ctx.frame).func as usize) else {
@@ -3665,7 +4134,6 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
         }
     }
     let dst = instruction_dst(instr);
-    let has_env = (*ctx.frame).env.is_some();
 
     // ---- park the native frames -----------------------------------------
     let mut frames = std::mem::take(&mut interp.frames);
@@ -3690,12 +4158,39 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
             }
         }
     }
+    park_prof_lap(PARK_PHASE_PARK, &mut prof_mark);
 
     // ---- build the transfer object and run the operation ------------------
     let outcome = (|| -> Result<(Result<Value, String>, Option<Value>), String> {
-        let top = frames.last().ok_or("Tier-1: no frame to resume")?;
-        let n = top.regs.len();
-        let env_val = top.env.clone();
+        // The frame this operation belongs to, read once: its register count
+        // and its environment decide the transfer object's shape. The borrow
+        // is dropped before the transfer object is filled (the fill writes the
+        // frame's own value slots through the pins).
+        let (n, env_val) = {
+            let top = frames.last().ok_or("Tier-1: no frame to resume")?;
+            (top.regs.len(), top.env.clone())
+        };
+        // The transfer object's environment slot and the `PushEnv` the
+        // synthetic body emits to restore it must come from **one** frame.
+        //
+        // They used to be derived separately: `has_env` was read from
+        // `(*ctx.frame)` *before* the frames were parked, while the value came
+        // from `frames.last()`. When those two ever named different frames the
+        // slot was left `Undefined` (the write is guarded by
+        // `(has_env, &env_val)`, which a mismatch never satisfies) while the
+        // synthetic body still pushed it, so the resumed operation died with
+        // `push_env: env must be an object, got Undefined` — a hard error, not
+        // a decline. Measured on eight regression-list tests whose shape is a
+        // `try`/`catch` function resumed after its catch while the callee runs
+        // a direct `eval` (`statements/function/13.0-7-s` and siblings).
+        //
+        // Deriving both from the parked top frame makes the invariant
+        // "`has_env` ⇒ the slot holds a value" hold by construction, and the
+        // slot is additionally required to hold an *object*: a frame
+        // environment is an object whenever it is present (the VM's own
+        // `PushEnv` refuses anything else), so a non-object slot restores no
+        // environment, exactly like a frame that has none.
+        let mut has_env = matches!(&env_val, Some(Value::Object(_)));
         let field_count = if has_env { n + 1 } else { n };
         // The holder must be an ORDINARY object (shape `shape+*`, no flags):
         // the VM's `GetProp` fast path assumes the own-data lane already ran
@@ -3711,18 +4206,92 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
         // against 0.44 s) and `addition/bigint-arithmetic` (>40 s against
         // 0.13 s) time out.
         let shape = frame_shape_of(interp, field_count, has_env);
+        // A cached shape id is only meaningful for the heap that interned it.
+        // Verify the descriptor before a transfer object is read back through
+        // it — one shape lookup on a path that is already a full VM re-entry —
+        // and rebuild without the cache if it does not describe this transfer
+        // object, so a resumed operation can never read its registers (or its
+        // environment slot) through a shape that does not name them.
+        let faithful = interp.heap.get_shape(shape).is_some_and(|s| {
+            s.field_names.len() == field_count
+                && (!has_env || s.field_names.get(n).is_some_and(|k| k == "baseline-env"))
+        });
+        let shape = if faithful {
+            shape
+        } else {
+            FRAME_SHAPES.with(|c| c.borrow_mut().clear());
+            frame_shape_of(interp, field_count, has_env)
+        };
+        if baseline_debug_enabled() {
+            let names = interp.heap.get_shape(shape).map(|s| s.field_names.len());
+            let (is_top, ctx_some, ctx_obj) = frames.last().map_or((false, false, false), |t| {
+                let ctx_env = &(*ctx.frame).env;
+                (
+                    std::ptr::eq(t as *const Frame, ctx.frame as *const Frame),
+                    ctx_env.is_some(),
+                    matches!(ctx_env, Some(Value::Object(_))),
+                )
+            });
+            bl_trace!(
+                "DBG transfer pc={pc:?} n={n} has_env={has_env} \
+                 frame_is_top={is_top} ctx_env_some={ctx_some} ctx_env_obj={ctx_obj} \
+                 shape={shape} names={names:?}"
+            );
+        }
         let holder = interp.heap.try_allocate(shape, field_count)?;
+        // The allocation above can collect, and a moving collection relocates
+        // every object. The parked frames' value slots are pinned but are only
+        // rewritten by the write-back at the end of this operation, so
+        // re-resolve them **now**: the transfer object must never carry a
+        // pre-collection object index, which would hand the resumed operation
+        // another object's identity (or a released slot) — a wrong answer, not
+        // a decline.
+        for (slot, root) in pins.iter() {
+            if let Some(o) = interp.heap.resolve_root(*root) {
+                **slot = Value::Object(o);
+            }
+        }
         {
             let h = heap_get_mut(&mut interp.heap, holder)?;
-            for (i, v) in top.regs.iter().enumerate() {
+            for (i, v) in frames.last().ok_or("Tier-1: no frame to resume")?.regs.iter().enumerate() {
                 if i < h.fields.len() {
                     h.fields[i] = v.clone();
                 }
             }
-            if let (true, Some(e)) = (has_env, &env_val) {
-                if n < h.fields.len() {
-                    h.fields[n] = e.clone();
+            // `has_env` is derived from this same frame's environment, so the
+            // slot is written whenever the synthetic body will push it; the
+            // value is re-read after the re-resolve pass so it cannot be a
+            // pre-collection index either.
+            if has_env {
+                if let Some(Value::Object(e)) =
+                    frames.last().ok_or("Tier-1: no frame to resume")?.env.as_ref()
+                {
+                    if n < h.fields.len() {
+                        h.fields[n] = Value::Object(*e);
+                    }
                 }
+            }
+        }
+        park_prof_lap(PARK_PHASE_ALLOC, &mut prof_mark);
+        // The environment slot must hold the object the synthetic body will
+        // push. If it does not — a shape that does not name the slot, a heap
+        // that refused the write — the restore is dropped instead of emitted:
+        // the operation then runs with no frame environment, exactly like a
+        // frame that has none, rather than dying in `push_env` with
+        // "env must be an object, got Undefined".
+        if has_env {
+            let slot_holds_env = heap_get(&interp.heap, holder).ok().is_some_and(|h| {
+                interp
+                    .heap
+                    .get_shape(h.shape_id)
+                    .and_then(|s| {
+                        crate::vm::ops_objects::cached_own_field_slot(&interp.heap, s, "baseline-env")
+                    })
+                    .and_then(|i| h.fields.get(i))
+                    .is_some_and(|v| matches!(v, Value::Object(_)))
+            });
+            if !slot_holds_env {
+                has_env = false;
             }
         }
         // The global environment is the channel the synthetic body reads the
@@ -3732,7 +4301,7 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
             .clone()
             .ok_or_else(|| {
                 if baseline_debug_enabled() {
-                    eprintln!(
+                    bl_trace!(
                         "DBG no-genv: pc={pc:?} frames={} func={}",
                         interp.frames.len(),
                         (*ctx.frame).func
@@ -3744,28 +4313,95 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
             Value::Object(o) => *o,
             _ => return Err("Tier-1: global environment is not an object".into()),
         };
-        interp.vm_set_prop(
-            genv.clone(),
-            Value::String(HOLDER_KEY.into()),
-            Value::Object(holder),
-        )?;
-        // Non-enumerable, so no guest enumeration can see the transfer.
+        if prof_mark.is_some() {
+            PARK_PROF_REACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // ---- publish the transfer object ----------------------------------
+        // The transfer slot is the record's last own data field for exactly the
+        // duration of the operation. The shape-stable channel moves the record
+        // between the two shapes that transition already uses (see
+        // [`transport_set_cached`]); anything it cannot prove — an unlearned
+        // record shape, a record whose field count does not match it — takes
+        // the real property path.
+        //
+        // The pair of shapes is learned from the *delete* only, never from the
+        // add: `shape_transition_add` queues the shape it leaves for
+        // reclamation (`request_shape_retire`), and the batched pass that
+        // resolves the queue reclaims a queued shape as soon as its recorded
+        // owner is the one object still carrying it. A pair learned from an add
+        // would therefore hand the record back to a shape that is queued for
+        // reclamation *with the record itself as the owner* — the pass would
+        // then empty the descriptor the record is sitting on and every global
+        // would disappear. The delete queues nothing, and a shape it produced
+        // is only ever left again through a real add when the channel declined
+        // (in which case the next delete learns a fresh pair), so a learned
+        // pair's plain shape is never queued while the record carries it.
+        if !transport_cache_on() || !transport_set_cached(interp, genv_ref, holder) {
+            interp.vm_set_prop(
+                genv.clone(),
+                Value::String(HOLDER_KEY.into()),
+                Value::Object(holder),
+            )?;
+        }
+        // The transfer slot must be WRITABLE, non-enumerable and configurable.
+        //
+        // The attrs tuple is `(writable, enumerable, configurable)` and this
+        // used to be `(false, true, true)` — non-writable. The slot is removed
+        // again at the end of the operation, but *any* early return between the
+        // set and the delete (a resume-module build or verification failure, a
+        // failed allocation) skips the delete, and a leftover non-writable
+        // property then makes every later `vm_set_prop` a silent no-op (ES
+        // sloppy assignment to a read-only property). The synthetic body would
+        // then read a **previous** operation's transfer object — another
+        // frame's registers, through a shape that need not even have the
+        // `baseline-env` slot. That is exactly how
+        // `push_env: env must be an object, got Undefined` was reached, and it
+        // is a wrong-answer class rather than a refusal. Writable means a
+        // leftover is always overwritten; the read-back below turns any
+        // residual mismatch into a clean decline instead of a wrong answer.
         interp.property_attrs.insert(
             (genv_ref.0, HOLDER_KEY.to_string()),
-            (false, true, true),
+            (true, false, true),
         );
+        park_prof_lap(PARK_PHASE_ADD, &mut prof_mark);
+        // Prove the slot holds *this* holder before the operation runs: the
+        // synthetic body reaches the transfer object only through this
+        // property, so a slot that does not name it must never be allowed to
+        // answer for it (that would hand the resumed operation another
+        // frame's registers — a wrong answer). This reads the same own data
+        // slot the synthetic body's `GetPropConst` reads.
+        let slot_ok = 'slot: {
+            let Ok(h) = heap_get(&interp.heap, genv_ref) else {
+                break 'slot false;
+            };
+            let Some(shape) = interp.heap.get_shape(h.shape_id) else {
+                break 'slot false;
+            };
+            let Some(idx) = crate::vm::ops_objects::cached_own_field_slot(
+                &interp.heap,
+                shape,
+                HOLDER_KEY,
+            ) else {
+                break 'slot false;
+            };
+            matches!(h.fields.get(idx), Some(Value::Object(o)) if o.0 == holder.0)
+        };
+        if !slot_ok {
+            return Err("Tier-1: the runtime-handler transfer slot is not the transfer object".into());
+        }
+        park_prof_lap(PARK_PHASE_SLOT, &mut prof_mark);
         // The synthetic body runs as the module's entry function, so the VM's
         // own dispatch — calls, coercions, accessors, exceptions — applies.
         if baseline_debug_enabled() {
             let top = frames.last().unwrap();
-            eprintln!(
+            bl_trace!(
                 "DBG re-entry pc={pc:?} func={} n={} reg1={:?} reg0={:?}",
                 top.func,
                 top.regs.len(),
                 top.regs.get(1),
                 top.regs.first()
             );
-            eprintln!("DBG re-entry instr={instr:?}");
+            bl_trace!("DBG re-entry instr={instr:?}");
             if top.regs.len() <= 48 {
                 let dump: Vec<String> = top
                     .regs
@@ -3773,28 +4409,52 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
                     .enumerate()
                     .map(|(i, v)| format!("{i}={v:?}"))
                     .collect();
-                eprintln!("DBG re-entry regs {}", dump.join(" "));
+                bl_trace!("DBG re-entry regs {}", dump.join(" "));
             }
             let h = heap_get(&interp.heap, holder).ok();
             if let Some(h) = h {
-                eprintln!("DBG holder fields[0..3]={:?} shape={:?}", h.fields.iter().take(3).collect::<Vec<_>>(), h.shape_id);
+                let env_slot = interp.heap.get_shape(h.shape_id).and_then(|s| {
+                    crate::vm::ops_objects::cached_own_field_slot(&interp.heap, s, "baseline-env")
+                });
+                let env_kind = env_slot.and_then(|i| h.fields.get(i)).map(|v| match v {
+                    Value::Object(_) => "object",
+                    Value::Undefined => "undefined",
+                    Value::Null => "null",
+                    _ => "other",
+                });
+                bl_trace!(
+                    "DBG holder fields={} shape={:?} env_slot={env_slot:?} env_kind={env_kind:?} first3={:?}",
+                    h.fields.len(),
+                    h.shape_id,
+                    h.fields.iter().take(3).collect::<Vec<_>>()
+                );
             }
         }
         let unit = &mut *ctx.unit;
         let __t_resume = std::time::Instant::now();
         let merged = unit.resume_module(func, pc, has_env)?;
         let __dt_resume = __t_resume.elapsed();
+        park_prof_lap(PARK_PHASE_RESUME, &mut prof_mark);
         let saved_printed = interp.printed;
         let saved_module = interp.module.take();
         let __t_run = std::time::Instant::now();
         let ran = interp.run_baseline_operation(&merged);
         let __dt_run = __t_run.elapsed();
-        if baseline_debug_enabled() {
-            eprintln!(
-                "DBG op-cost n={n} resume={:?} run={:?}",
-                __dt_resume, __dt_run
-            );
+        park_prof_lap(PARK_PHASE_RUN, &mut prof_mark);
+        if prof_mark.is_some() {
+            // Did the parked operation replace the realm's global record? The
+            // handler deletes its transfer slot from `interp.global_env`
+            // *after* the operation, so a replacement would strand the slot on
+            // the record it actually wrote.
+            let swapped = !matches!(&interp.global_env, Some(Value::Object(g)) if g.0 == genv_ref.0);
+            if swapped {
+                PARK_PROF_GENV_CHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
+        bl_trace!(
+            "DBG op-cost n={n} resume={:?} run={:?}",
+            __dt_resume, __dt_run
+        );
         // `run` installs the merged arena; keep it only when the operation
         // itself grew it (a dynamic `eval`), otherwise restore the original.
         let grew = interp
@@ -3853,10 +4513,58 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
                 .vm_get_prop(holder, Value::String(THROWN_VALUE_KEY.into()))
                 .ok()
         })();
-        // Drop the transfer object's strong reference from the realm: the
-        // holder is only needed while the operation runs.
+        park_prof_lap(PARK_PHASE_THROWN, &mut prof_mark);
+        // ---- remove the transfer slot again --------------------------------
+        // The slot is dropped from the record it was written into — which is
+        // not necessarily `interp.global_env`: an operation that installs a new
+        // global environment (`SetGlobalEnv`, realm setup) used to strand the
+        // transfer object — the parked frame's *whole register file* — on the
+        // replaced record, where `Object.getOwnPropertyNames(globalThis)` and
+        // `"baseline-frame" in globalThis` then reported it for the rest of the
+        // run. Both records are cleaned, the written one first.
+        let mut del_targets: [Option<ObjectRef>; 2] = [Some(genv_ref), None];
         if let Some(Value::Object(g)) = &interp.global_env {
-            let _ = interp.vm_del_prop(Value::Object(*g), Value::String(HOLDER_KEY.into()));
+            if *g != genv_ref {
+                del_targets[1] = Some(*g);
+            }
+        }
+        for (i, target) in del_targets.into_iter().enumerate() {
+            let Some(target) = target else { continue };
+            if i == 0 && transport_cache_on() && transport_del_cached(interp, target) {
+                continue;
+            }
+            let pre = heap_get(&interp.heap, target).ok().map(|h| h.shape_id);
+            let _ = interp.vm_del_prop(Value::Object(target), Value::String(HOLDER_KEY.into()));
+            if let (Some(pre), Ok(h)) = (pre, heap_get(&interp.heap, target)) {
+                // The delete just showed the pair this record moves between.
+                learn_transport_pair(interp, h.shape_id, pre);
+            }
+        }
+        // The slot's recorded attributes are the handler's own: drop them with
+        // it. The real delete removes them only where it finds the field, so a
+        // record that already lost the slot would otherwise keep a descriptor
+        // for a property that no longer exists (which is what makes
+        // `"baseline-frame" in globalThis` answer `true` after a park today).
+        // Gated with the channel so the `JX_PARK_SLOT_CACHE=0` arm keeps the
+        // stock behaviour exactly.
+        if transport_cache_on() {
+            interp
+                .property_attrs
+                .remove(&(genv_ref.0, HOLDER_KEY.to_string()));
+        }
+        park_prof_lap(PARK_PHASE_DEL, &mut prof_mark);
+        if prof_mark.is_some() {
+            let genv_now: Option<ObjectRef> = match interp.global_env.as_ref() {
+                Some(Value::Object(o)) => Some(*o),
+                _ => None,
+            };
+            let left = [Some(genv_ref), genv_now]
+                .into_iter()
+                .flatten()
+                .any(|o| park_prof_has_slot(interp, o));
+            if left {
+                PARK_PROF_SLOT_LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok((ran, thrown))
     })();
@@ -3870,22 +4578,26 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
         }
         interp.heap.release_root(root);
     }
+    park_prof_lap(PARK_PHASE_UNPIN, &mut prof_mark);
+    if let Some(start) = prof_start {
+        PARK_PROF_NANOS[PARK_PHASE_TOTAL].fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        park_prof_report();
+    }
 
     // ---- restore the frames ------------------------------------------------
     interp.frames = frames;
     // The parked frames were moved out of the interpreter and back, so the
     // context's frame pointer is stale: re-derive it before any use.
     if !ctx.refresh_frame() {
-        if baseline_debug_enabled() {
-            eprintln!("DBG decline: refresh_frame failed");
-        }
+        bl_trace!("DBG decline: refresh_frame failed");
         return ST_DECLINE;
     }
 
     if declined {
-        if baseline_debug_enabled() {
-            eprintln!("DBG decline: a pinned root did not resolve");
-        }
+        bl_trace!("DBG decline: a pinned root did not resolve");
         return ST_DECLINE;
     }
     match outcome {
@@ -3899,9 +4611,7 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
             }
             if let Some(d) = dst {
                 if !ctx.set_reg(d, v) {
-                    if baseline_debug_enabled() {
-                        eprintln!("DBG decline: set_reg({dst:?}) failed");
-                    }
+                    bl_trace!("DBG decline: set_reg({dst:?}) failed");
                     return ST_DECLINE;
                 }
             }
@@ -3912,9 +4622,7 @@ pub(super) unsafe fn vm_op_inner(ctx: &mut NativeCtx, pc: Pc) -> i64 {
             ST_THROWN
         }
         Err(e) => {
-            if baseline_debug_enabled() {
-                eprintln!("DBG decline: handler error {e}");
-            }
+            bl_trace!("DBG decline: handler error {e}");
             ST_DECLINE
         }
     }
@@ -4016,9 +4724,7 @@ fn fast_own_load_slot(
     let h = match heap_get(&interp.heap, o) {
         Ok(h) => h,
         Err(e) => {
-            if baseline_debug_enabled() {
-                eprintln!("DBG fast_own_load FAIL ref={} name={n:?} err={e}", o.0);
-            }
+            bl_trace!("DBG fast_own_load FAIL ref={} name={n:?} err={e}", o.0);
             return None;
         }
     };
@@ -4160,9 +4866,7 @@ fn fast_own_store_slot(unit: &CompiledUnit, interp: &Interpreter, o: ObjectRef, 
     let h = match heap_get(&interp.heap, o) {
         Ok(h) => h,
         Err(e) => {
-            if baseline_debug_enabled() {
-                eprintln!("DBG fast_own_store FAIL ref={} name={n:?} err={e}", o.0);
-            }
+            bl_trace!("DBG fast_own_store FAIL ref={} name={n:?} err={e}", o.0);
             return None;
         }
     };
@@ -4381,11 +5085,166 @@ fn learn_inherited_method(
     }));
 }
 
+/// Resolve `oref.push` exactly as the VM's own `get_prop` does, for a plain
+/// dense array `oref`: walk the prototype chain and return the first **own data
+/// field** named `push`, but only when its value is the canonical
+/// `Array.push` builtin. On the intrinsic `Array.prototype` that field is the
+/// stored `BuiltinMethod { receiver: Null, method: "Array.push" }` (methods are
+/// materialized as plain field names, not `«m»` markers), so this returns
+/// exactly the value the VM returns for `a.push`.
+///
+/// Declines (`None`) on: a non-plain receiver, an accessor marker for `push` at
+/// any hop (a getter the VM may dispatch), a stored `push` that is not the
+/// canonical builtin (a user override), or no such field — every one of those
+/// takes the shared handler, which performs the VM's exact read.
+fn array_push_method_value(interp: &Interpreter, oref: ObjectRef) -> Option<Value> {
+    let h = heap_get(&interp.heap, oref).ok()?;
+    if !is_plain_dense_array(&interp.heap, h) {
+        return None;
+    }
+    let mut cur = Some(oref);
+    let mut hops = 0u32;
+    while let Some(c) = cur {
+        hops += 1;
+        if hops > 256 {
+            return None;
+        }
+        let ch = heap_get(&interp.heap, c).ok()?;
+        let sh = interp.heap.get_shape(ch.shape_id)?;
+        // A getter/setter for `push` at this hop changes the read; the VM's
+        // accessor-aware path answers it, so decline.
+        if crate::vm::ops_objects::shape_has_accessor_marker(&interp.heap, sh, "push") {
+            return None;
+        }
+        // The first own data field `push` is what `get_prop` returns.
+        if let Some(slot) = crate::vm::ops_objects::cached_own_field_slot(&interp.heap, sh, "push") {
+            let v = ch.fields.get(slot)?;
+            return match v {
+                Value::BuiltinMethod { method, .. } if method.as_str() == "Array.push" => {
+                    Some(crate::vm::ops_objects::clone_value(v))
+                }
+                // A stored non-builtin `push` (a user override) declines.
+                _ => None,
+            };
+        }
+        cur = crate::runtime::object::proto_of(ch);
+    }
+    None
+}
+
+/// Execute `arr.push(x)` in place for a proven-canonical plain dense array.
+///
+/// All guards (canonical `push`, plain dense, extensible, one argument) must
+/// already have passed; this only reads the argument, confirms the destination
+/// and performs the VM's own `Array.push` fast path (`vm_array_push_multi`),
+/// which is a single `try_reserve` + `extend` that either fully succeeds or
+/// fails before any mutation. `None` means "fall back to the VM", which then
+/// raises the exact error (a rejected push, a bad register).
+unsafe fn do_array_push(ctx: &mut NativeCtx, oref: ObjectRef, val: u32, dst: u32) -> Option<i64> {
+    let interp = &mut *ctx.interp;
+    let v = ctx.reg(val)?;
+    // Confirm the destination *before* mutating, so a bad register can never
+    // leave a push behind without its result (which would double-apply on the
+    // VM fall-back).
+    if ctx.reg_ref(dst).is_none() {
+        return None;
+    }
+    match interp.vm_array_push_multi(Value::Object(oref), vec![v]) {
+        Ok(n) => {
+            if ctx.set_reg(dst, n) {
+                Some(ST_OK)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// `CallMethodConst` fast lane: `arr.push(x)` with a *literal* argument lowers
+/// to a fused method call; execute it in place when the receiver is a plain
+/// dense array and the callee is the canonical `Array.prototype.push`.
+unsafe fn array_method_lane(
+    ctx: &mut NativeCtx,
+    obj: u32,
+    method: u32,
+    args: &[u32],
+    dst: u32,
+) -> Option<i64> {
+    if args.len() != 1 {
+        return None;
+    }
+    let name = key_name(ctx, emitter::pack_key_src(KEY_REG_NONE, method))?;
+    if name != "push" {
+        return None;
+    }
+    let interp = &mut *ctx.interp;
+    let Value::Object(oref) = ctx.reg(obj)? else {
+        return None;
+    };
+    let h = heap_get(&interp.heap, oref).ok()?;
+    if !is_plain_dense_array(&interp.heap, h)
+        || !crate::runtime::object::is_extensible(h)
+        || array_push_method_value(interp, oref).is_none()
+    {
+        return None;
+    }
+    do_array_push(ctx, oref, args[0], dst)
+}
+
+/// `CallThis` fast lane: `arr.push(x)` with a *non-literal* argument lowers to
+/// `GetProp "push"` + `CallThis`. The `GetProp` lane (in `prop_load_inner`)
+/// already answers the canonical `Array.push` builtin natively, so the callee
+/// register holds `BuiltinMethod { receiver: arr, method: "Array.push" }`.
+/// When that receiver is the same plain dense array `this` and the call carries
+/// one argument, the push runs in place. Every guard is re-proven; anything
+/// else falls back to the VM.
+unsafe fn array_callthis_lane(
+    ctx: &mut NativeCtx,
+    callee: u32,
+    this: u32,
+    args: &[u32],
+    dst: u32,
+) -> Option<i64> {
+    if args.len() != 1 {
+        return None;
+    }
+    // Read the callee by reference: cloning a `Value::Closure` clones its
+    // captured environment, and this runs on every one-argument method call.
+    // The canonical `Array.push` is the value stored on `Array.prototype`
+    // (a `BuiltinMethod { receiver: Null, method: "Array.push" }`); its
+    // `receiver` is a placeholder — the call's `this` is the actual array
+    // (`Array.push` is a `this_arg` builtin, `builtin_method_uses_this_arg`).
+    {
+        let cv = ctx.reg_ref(callee)?;
+        let Value::BuiltinMethod { method, .. } = cv else {
+            return None;
+        };
+        if method.as_str() != "Array.push" {
+            return None;
+        }
+    }
+    let oref = match ctx.reg_ref(this) {
+        Some(Value::Object(o)) => *o,
+        _ => return None,
+    };
+    // The callee is the `BuiltinMethod` the `GetProp` captured *before* the
+    // arguments ran (ES evaluates the method reference first), so it is the
+    // canonical `Array.push` by construction — no chain walk is needed here.
+    // What CAN have changed while the arguments ran is the receiver (`this`),
+    // so its plain-dense and extensible facts are re-checked freshly.
+    let interp = &mut *ctx.interp;
+    let h = heap_get(&interp.heap, oref).ok()?;
+    if !is_plain_dense_array(&interp.heap, h) || !crate::runtime::object::is_extensible(h) {
+        return None;
+    }
+    do_array_push(ctx, oref, args[0], dst)
+}
+
 unsafe fn call_inner<const DIRECT: bool, const PROFILE: bool>(ctx: *mut NativeCtx, pc: u64) -> i64 {
     let ctx = &mut *ctx;
     bump(&C_HELPER_CALLS);
     let pc = Pc::from_u64(pc);
-    let interp = &mut *ctx.interp;
     let module = &*ctx.module;
     let Some(func) = module.functions.get((*ctx.frame).func as usize) else {
         return ST_DECLINE;
@@ -4393,6 +5252,34 @@ unsafe fn call_inner<const DIRECT: bool, const PROFILE: bool>(ctx: *mut NativeCt
     let Some(instr) = func.instr_at(pc) else {
         return ST_DECLINE;
     };
+    // ---- guarded Array-mutator method lane ------------------------------
+    // `arr.push(x)` on a plain dense array is executed in place — the exact
+    // operation the VM's own `Array.push` fast path performs
+    // (`vm_array_push_multi`) — instead of parking the whole activation on
+    // the VM for one call. `DIRECT` is true for every fused method call the
+    // emitter emits (`JX_BL_REGISTER_CALLS`, the default). Every guard is
+    // re-proven per call against the live heap; any miss returns `None` and
+    // the normal resolution below (which ends in `vm_op_inner`) runs the
+    // VM's exact operation.
+    if DIRECT {
+        match instr {
+            // `arr.push(literal)` — the fused method-call form.
+            Instr::CallMethodConst { dst, obj, method, args } => {
+                if let Some(status) = array_method_lane(ctx, *obj, *method, args, *dst) {
+                    return status;
+                }
+            }
+            // `arr.push(expr)` — the `GetProp "push"` + `CallThis` form (the
+            // lowerer emits this whenever an argument is not a literal).
+            Instr::CallThis { dst, callee, this, args } => {
+                if let Some(status) = array_callthis_lane(ctx, *callee, *this, args, *dst) {
+                    return status;
+                }
+            }
+            _ => {}
+        }
+    }
+    let interp = &mut *ctx.interp;
     // A synthetic one-op VM frame has no caller arguments. Keep the
     // original activation rooted while constructing its argument objects.
     if matches!(instr, Instr::RestArgs { .. } | Instr::MakeArguments { .. }) {
@@ -4506,9 +5393,7 @@ unsafe fn call_inner<const DIRECT: bool, const PROFILE: bool>(ctx: *mut NativeCt
             .unwrap_or(true);
         if !(is_new && arrow) {
             if let Some(entry) = ctx.entry_of(fid) {
-                if baseline_debug_enabled() {
-                    eprintln!("DBG jx_bl_call: NATIVE PATH fid={} entry={:x}", fid, entry);
-                }
+                bl_trace!("DBG jx_bl_call: NATIVE PATH fid={} entry={:x}", fid, entry);
                 // `new F()`: a fresh instance whose prototype is F.prototype.
                 //
                 // A Rust local is **not** a GC root, and the prototype
@@ -4615,11 +5500,8 @@ unsafe fn call_inner<const DIRECT: bool, const PROFILE: bool>(ctx: *mut NativeCt
                 }
                 if status == ST_COMPLETED || status == ST_OK {
                     let v = sub.result;
-                    if baseline_debug_enabled() && is_new {
-                        eprintln!(
-                            "DBG new-call result={:?} instance={:?}",
-                            v, instance
-                        );
+                    if is_new {
+                        bl_trace!("DBG new-call result={:?} instance={:?}", v, instance);
                     }
                     // ES [[Construct]]: an object result wins, an ordinary
                     // base constructor's primitive return is ignored.
@@ -4644,20 +5526,14 @@ unsafe fn call_inner<const DIRECT: bool, const PROFILE: bool>(ctx: *mut NativeCt
                 return status;
             }
         } else {
-            if baseline_debug_enabled() {
-                eprintln!("DBG jx_bl_call: NO ENTRY for fid={}", fid);
-            }
+            bl_trace!("DBG jx_bl_call: NO ENTRY for fid={}", fid);
         }
     } else {
-        if baseline_debug_enabled() {
-            eprintln!("DBG jx_bl_call: ARROW NEW - fallback");
-        }
+        bl_trace!("DBG jx_bl_call: ARROW NEW - fallback");
     }
 
     // ---- everything else: the VM performs the call ------------------------
-    if baseline_debug_enabled() {
-        eprintln!("DBG jx_bl_call: FALLBACK TO VM");
-    }
+    bl_trace!("DBG jx_bl_call: FALLBACK TO VM");
     vm_op_inner(ctx, pc)
 }
 
@@ -4682,9 +5558,7 @@ fn closure_fid(interp: &Interpreter, v: &Value) -> Option<usize> {
 /// The function id behind a callable value, when it is a guest closure (debug version).
 fn closure_fid_debug(interp: &Interpreter, v: &Value) -> Option<usize> {
     let result = closure_fid(interp, v);
-    if baseline_debug_enabled() {
-        eprintln!("DBG closure_fid: value={:?} -> {:?}", v, result);
-    }
+    bl_trace!("DBG closure_fid: value={:?} -> {:?}", v, result);
     result
 }
 

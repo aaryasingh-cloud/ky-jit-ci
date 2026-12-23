@@ -163,36 +163,34 @@ impl Interpreter {
         if method=="String.concat" {
             if let Value::String(base)=&receiver {
                 if argv.iter().all(|arg|matches!(arg,Value::String(_))) {
-                    if argv.is_empty(){return Ok(Value::String(base.clone().into()));}
-                    // UTF-16 code-unit length never exceeds UTF-8 byte length,
-                    // so a byte sum within the limit already proves the unit
-                    // sum is within it too. Only a byte sum past the limit
-                    // needs the exact per-part UTF-16 scan, keeping the common
-                    // concat free of the extra is_ascii/char walk per argument.
-                    let mut bytes=base.len();
+                    if argv.is_empty(){return Ok(Value::String(base.clone()));}
+                    // Exact UTF-16 code-unit length check, O(1) per operand:
+                    // `len_units` is the cached unit count for a rope and the
+                    // storage length for a flat string, so the bound is exact
+                    // and nothing is flattened. (The previous form compared
+                    // UTF-8 byte lengths as a lower-bound proxy, which would
+                    // have forced a flatten of a rope receiver on every call.)
+                    let mut units=base.len_units();
                     for arg in argv {
                         let Value::String(part)=arg else{unreachable!()};
-                        bytes=bytes.checked_add(part.len())
+                        units=units.checked_add(part.len_units())
                             .ok_or("RangeError: string too long")?;
-                    }
-                    if bytes>MAX_VM_STRING_UNITS {
-                        let mut units=vm_str_len(base) as usize;
-                        for arg in argv {
-                            let Value::String(part)=arg else{unreachable!()};
-                            units=units.checked_add(vm_str_len(part) as usize)
-                                .ok_or("RangeError: string too long")?;
-                            if units>MAX_VM_STRING_UNITS {
-                                return Err("RangeError: string too long".into());
-                            }
+                        if units>MAX_VM_STRING_UNITS {
+                            return Err("RangeError: string too long".into());
                         }
                     }
-                    let mut output=String::with_capacity(bytes);
-                    output.push_str(base);
+                    // Build the result lazily: `SharedString::concat` returns a
+                    // rope node (O(1), sharing the operands) past the small-string
+                    // threshold and an eager copy below it, so building a long
+                    // chain no longer re-copies the running prefix on every call.
+                    // The rope is byte-identical to the eager copy for every
+                    // code-unit sequence (it flattens to the same text).
+                    let mut acc = base.clone();
                     for arg in argv {
                         let Value::String(part)=arg else{unreachable!()};
-                        output.push_str(part);
+                        acc = acc.concat(part);
                     }
-                    return Ok(Value::String(output.into()));
+                    return Ok(Value::String(acc));
                 }
             }
         }
