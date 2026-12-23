@@ -334,15 +334,26 @@ fn join_param_ty(a: &Type, b: &Type) -> Type {
 /// is left untouched; only the genuine mix errors, loudly, rather than
 /// silently miscompiling either side.
 ///
+/// The *settled* proof is checked as well as the arrivals, because the two can
+/// disagree: `param_types`/`ret_types` are joins, and `F64 ⊔ JxValue` (and
+/// `F64 ⊔ ShapeObject`) is `JxValue` — integer-by-default — even though a call
+/// site demonstrably passes a double. A boundary that carries a genuine double
+/// while its settled type is not a double reads the double's raw IEEE-754 bits
+/// as an integer, so it declines (see the two checks below).
+///
 /// `calls`/`returns` are the converged per-probe records (the caller invokes
 /// this only once the fixed point has settled), so the classification is
-/// stable. Iteration is over `BTreeMap`s to keep the reported function
+/// stable; `param_tys`/`ret_tys` are the settled joins the final probe lowered
+/// with.
+/// Iteration is over `BTreeMap`s to keep the reported function
 /// deterministic.
 fn boundary_mix_error(
     prog: &LoweredProgram,
     calls: &[(FId, Vec<Type>)],
     floats: &[(FId, Vec<bool>)],
     returns: &[(FId, Type)],
+    param_tys: &HashMap<FId, Vec<Type>>,
+    ret_tys: &HashMap<FId, Type>,
 ) -> Result<(), String> {
     let name_of = |fid: FId| -> String {
         prog.functions
@@ -526,6 +537,30 @@ fn boundary_mix_error(
             ));
         }
     }
+    // Symmetrically, a function that hands back a genuine double must be typed
+    // as returning one. `ret_types` joins the returned expressions' types, and
+    // `F64 ⊔ JxValue` — and `F64 ⊔ ShapeObject` — is `JxValue`, which the
+    // caller reads as an integer, so the double's bits become the answer:
+    //
+    //     function f(x){ if (x) return -2.5; return {a: 1}; }
+    //     print(f(1));            // native: -4610560118520545280, vm: -2.5
+    //
+    // `F64 ⊔ Undefined` is `JxValue` for the same reason, and that one is not a
+    // mix this architecture can resolve either: the caller has one write, and
+    // it is the double write only when the sentinel can never arrive. So a
+    // float return whose settled return type is not a float declines.
+    for (fid, ty) in returns {
+        if !is_f64_type(ty) {
+            continue;
+        }
+        if ret_tys.get(fid).is_some_and(is_f64_type) {
+            continue;
+        }
+        return Err(format!(
+            "fallback: function `{}` returns a float but is typed to return a non-float; not supported",
+            name_of(*fid)
+        ));
+    }
     // A function whose returns mix a string and a scalar: the return is typed
     // `JxValue`, which is integer-by-default, so the string side's pointer is
     // printed as a large number and the scalar side's bits are dereferenced as
@@ -541,6 +576,56 @@ fn boundary_mix_error(
             return Err(format!(
                 "fallback: function `{}` returns both a string and a non-string value; not supported",
                 name_of(FId(*fid))
+            ));
+        }
+    }
+    // A parameter reached with a genuine double must be *typed* as a double.
+    //
+    // The parameter type is the join of every call site's argument type, and
+    // that join does not always land on the double: `F64 ⊔ JxValue` is
+    // `JxValue` — the integer-by-default top of the object sub-lattice — and so
+    // is `F64 ⊔ ShapeObject`. `JxValue` reads its register as a raw integer, so
+    // a callee whose parameter settled at `JxValue` while a call site passes a
+    // double uses the double's raw IEEE-754 bits as an integer, and a caller
+    // that reads the result back through the same `JxValue` prints those bits
+    // as the answer:
+    //
+    //     function f(x, n){ if (n <= 0) return x; return f(x, n-1); }
+    //     print(f(-2.5, 2));      // native: -4610560118520545280, vm: -2.5
+    //
+    // The recursive call is what does it: it passes the parameter itself, which
+    // is still `JxValue` on the pass that first types it, so the join never
+    // sees the double the outer call site proves and the fixed point stays at
+    // the integer-by-default top instead of climbing to `F64`. A double on
+    // *both* sides of the boundary is the only sound pairing — the callee has
+    // one representation and no tag to tell them apart — so a genuine double at
+    // any call site whose settled parameter type is not a double declines, and
+    // the bytecode VM (the correctness floor) answers the program exactly.
+    //
+    // Only doubles are rejected here. A string or an object pointer that
+    // arrives at an integer-word parameter is a different, pre-existing
+    // question: the word is copied correctly, and the shape that relies on it —
+    // a list node built with `new Node(null, …)` and `new Node(prev, …)`, where
+    // `Null ⊔ ShapeObject` is also `JxValue` — is how the object benchmarks
+    // build their structures. Rejecting it would decline every one of them, so
+    // it is left alone; only the double, whose bits are never a usable integer,
+    // is a miscompile.
+    for (fid, flags) in floats {
+        for (i, &is_float) in flags.iter().enumerate() {
+            if !is_float {
+                continue;
+            }
+            if param_tys
+                .get(fid)
+                .and_then(|p| p.get(i))
+                .is_some_and(is_f64_type)
+            {
+                continue;
+            }
+            return Err(format!(
+                "fallback: function `{}` is called with a float argument (parameter {}) but is typed to read it as a non-float; not supported",
+                name_of(*fid),
+                i
             ));
         }
     }
@@ -1804,28 +1889,6 @@ const BITWISE_NONNUM_ERR: &str =
 const BITWISE_USHR_ERR: &str =
     "fallback: `>>>` with result above 32-bit signed range";
 
-/// Rejection for `%` whose divisor the boundary proofs never pinned down.
-///
-/// Recorded through `note_type_unresolved` rather than raised on the spot: the
-/// site is lowered optimistically as the integer op so the probe pass can
-/// finish and *learn* the divisor's range from its call sites, and this is
-/// raised by `check_types_resolved` once the fixed point has converged and no
-/// further pass could have learned it. See `emit_binop`'s `Mod` arm.
-const MOD_DIVISOR_UNKNOWN_ERR: &str =
-    "fallback: `%` whose divisor is not provably non-zero and not `-1`";
-
-/// Rejection for `%` that no integer op can answer.
-///
-/// Either an operand is a computed double, or the divisor is *proven* to be
-/// zero or `-1` — and neither can change on a later pass. JS `%` is the
-/// IEEE-754 truncated remainder, which needs an `F64Mod` this IR has no op for
-/// (and no floor/trunc helper to build `a - trunc(a/b)*b` from — a formula
-/// that is unsound besides, answering `a` where JS answers NaN on a zero
-/// divisor). The VM computes the remainder correctly, so the program is routed
-/// there rather than answered wrongly or trapped.
-const MOD_UNREPRESENTABLE_ERR: &str =
-    "fallback: `%` needs the IEEE-754 truncated remainder, which this SSA cannot express";
-
 /// A bitwise operator (`&`, `|`, `^`, `<<`, `>>`, `>>>`, `~`) over an operand
 /// this SSA cannot convert to a 32-bit integer.
 ///
@@ -2376,9 +2439,9 @@ pub struct AstLowerer<'a> {
     param_array_lens: HashMap<FId, Vec<Option<i32>>>,
     /// Parallel to `call_arg_types`: for each call argument, whether it
     /// arrives as a genuine double (see `arg_arrives_float`). The int/float
-    /// boundary check needs this rather than the raw `Type`, because a `%`
-    /// whose divisor is not yet proven is typed `F64` while `emit_binop`
-    /// lowers it optimistically to an integer `I32Mod`.
+    /// boundary check reads this rather than the raw `Type` so a value whose
+    /// register representation the lowering had to work out (a `%`, say) is
+    /// classified by what `emit_binop` actually emitted for it.
     call_arg_floats: Vec<(FId, Vec<bool>)>,
     /// The per-element types (nested — see `ArrayTys`) of each array argument
     /// at every call site lowered in the pass in progress, folded into
@@ -3787,7 +3850,14 @@ impl<'a> AstLowerer<'a> {
                 // scalar is also one whose truthiness cannot be decided, and
                 // the truthiness message is the one that says what to fix.
                 self.check_types_resolved()?;
-                boundary_mix_error(&probe, &self.call_arg_types, &self.call_arg_floats, &self.return_tys)?;
+                boundary_mix_error(
+                    &probe,
+                    &self.call_arg_types,
+                    &self.call_arg_floats,
+                    &self.return_tys,
+                    &self.param_types,
+                    &self.ret_types,
+                )?;
                 return Ok(probe);
             }
             self.param_types = next_params;
@@ -3809,7 +3879,14 @@ impl<'a> AstLowerer<'a> {
         }
         let probe = self.run(prog)?;
         self.check_types_resolved()?;
-        boundary_mix_error(&probe, &self.call_arg_types, &self.call_arg_floats, &self.return_tys)?;
+        boundary_mix_error(
+            &probe,
+            &self.call_arg_types,
+            &self.call_arg_floats,
+            &self.return_tys,
+            &self.param_types,
+            &self.ret_types,
+        )?;
         Ok(probe)
     }
 
@@ -4225,6 +4302,24 @@ impl<'a> AstLowerer<'a> {
                 // return to `JxValue` — the very erasure being collected here.
                 // A function that genuinely falls off the end is seeded
                 // `Undefined` by `return_types` instead.
+                //
+                // The one case that must be recorded is a function that also
+                // returns a *double*: `function h(x){ if (x) return -2.5; }`
+                // records only the double, so the return type is `F64` while
+                // the path that falls off the end hands back the `undefined`
+                // sentinel — an integer — and `print(h(0))` printed `5e-324`,
+                // the sentinel's bits read as a double. Joining the sentinel
+                // in makes the return type `JxValue`, which is not a double, so
+                // `boundary_mix_error` declines the unit and the VM answers it.
+                // Only a float return is widened: every other function's return
+                // type stays exactly what it was.
+                let falls_back_as_float = self
+                    .return_tys
+                    .iter()
+                    .any(|(fid, ty)| *fid == self.cur_fid && is_f64_type(ty));
+                if falls_back_as_float {
+                    self.return_tys.push((self.cur_fid, Type::Undefined));
+                }
                 self.terminated = true;
             }
             self.scopes.pop();
@@ -6354,7 +6449,25 @@ impl<'a> AstLowerer<'a> {
                 NumConst::Float(f) => Some(NumConst::Float(-f)),
             },
             // Another constant global already recorded (`let B = A + 1`).
-            Expr::Var(name) => self.global_consts.get(name).copied(),
+            //
+            // A global a *function body* reaches is excluded even when it is
+            // still recorded: `<main>` is lowered before the function bodies,
+            // so a write inside one of them (`function bump(){ total =
+            // total + 1; }`) has not been seen when `<main>` reaches this
+            // fold, and `global_consts` then still holds the initialiser. The
+            // reach set, by contrast, is a fixed point across passes, so the
+            // emitted pass knows the global is written elsewhere and this
+            // answers `None` — the read then goes through the shared slot
+            // (`is_captured_global`) and sees what the call wrote. Folding the
+            // stale initialiser here is what made `String(total)` (and a
+            // template literal) answer `0` after six increments.
+            Expr::Var(name) => {
+                if self.captured_globals.contains(name.as_str()) {
+                    None
+                } else {
+                    self.global_consts.get(name).copied()
+                }
+            }
             Expr::Binary { op, left, right } => {
                 match (self.const_num(left)?, self.const_num(right)?) {
                     (NumConst::Int(a), NumConst::Int(b)) => {
@@ -6870,12 +6983,20 @@ impl<'a> AstLowerer<'a> {
                     }
                     // A top-level `let` of a compile-time constant is the one
                     // kind of global a function body may reference.
+                    //
+                    // A global a function body *reaches* is not one, however
+                    // constant its initialiser looks: the body may write it
+                    // after `<main>` folded it, so it stays out of
+                    // `global_consts` and is read and written through its
+                    // shared slot everywhere (see `is_captured_global`). The
+                    // reach set only grows and is a fixed point by the emitted
+                    // pass, so this refusal is decided on complete knowledge.
                     if self.scopes.len() == 1 {
                         match d.init.as_ref().and_then(|e| self.const_num(e)) {
-                            Some(c) => {
+                            Some(c) if !self.captured_globals.contains(&d.name) => {
                                 self.global_consts.insert(d.name.clone(), c);
                             }
-                            None => {
+                            _ => {
                                 self.global_consts.remove(&d.name);
                             }
                         }
@@ -9304,7 +9425,7 @@ impl<'a> AstLowerer<'a> {
                 // `emit_binop_vregs` produced and `lower_assign` bound.
                 let ty = match op {
                     None => self.type_of(value),
-                    Some(_) => compound_ty(&self.type_of(target), &self.type_of(value)),
+                    Some(b) => compound_ty(*b, &self.type_of(target), &self.type_of(value)),
                 };
                 Ok((v, ty, None))
             }
@@ -9602,6 +9723,76 @@ impl<'a> AstLowerer<'a> {
         Ok(out)
     }
 
+    /// `a % b` for two integer operands whose divisor is **not** provably
+    /// safe — the runtime-guarded lane.
+    ///
+    /// JS `%` is the truncated remainder: `idiv`'s remainder, except that a
+    /// zero divisor answers NaN and a zero remainder takes the dividend's sign
+    /// (`-4 % 2` is `-0`). `idiv` traps on both `b == 0` (`#DE`) and
+    /// `INT_MIN % -1` (a quotient of 2^31, which no signed 32-bit register
+    /// holds), so neither can be handed to `I32Mod` unguarded — and a trap here
+    /// would be a hard exit where node answers.
+    ///
+    /// The guard is therefore built *into the divisor*, branchlessly:
+    ///
+    /// ```text
+    /// d = b + (b == 0) + 2 * (b == -1)
+    /// ```
+    ///
+    /// `d` is `1` for those two divisor values and `b` otherwise, so the
+    /// `I32Mod` below can never trap. `a % 1` is `0`, which is exactly JS's
+    /// answer for `b == -1` (a signed zero, restored by the sign step) and a
+    /// placeholder the NaN gate overwrites for `b == 0`.
+    ///
+    /// The answer is then assembled in doubles, because `a % 0` is NaN and no
+    /// integer register holds a NaN:
+    ///
+    /// ```text
+    /// r      = a % d                       // exact for every live divisor
+    /// signed = (double) r * (1 - 2*(r == 0 && a < 0))   // -0 for a negative dividend
+    /// gate   = (1 - z) / (1 - z)           // 1 for a live divisor, NaN for b == 0
+    /// result = signed * gate
+    /// ```
+    ///
+    /// `0/0` is the one IEEE-754 division that answers NaN, so `gate` selects
+    /// it without a branch; `signed * NaN` is NaN and `signed * 1` is
+    /// `signed`. Multiplying a zero by `-1` flips its sign, which is how the
+    /// `-0` answers of `-4 % 2` and `INT_MIN % -1` are produced.
+    ///
+    /// Every step is exact: the remainder's magnitude is below the divisor's,
+    /// so it fits the integer register; `I32ToF64` of it is exact; and the two
+    /// multipliers are `±1` and `1`/NaN. The result is a double, which is what
+    /// `binary_type` types this site `F64` for.
+    fn lower_mod_guarded(&mut self, l: VReg, r: VReg) -> Result<VReg, String> {
+        let i32ty = Type::I32 { range: None };
+        let zero = self.emit(Op::ConstInt { value: 0, ty: Type::I32 { range: Some((0, 0)) } })?;
+        let neg_one =
+            self.emit(Op::ConstInt { value: -1, ty: Type::I32 { range: Some((-1, -1)) } })?;
+        // d = b + (b == 0) + 2 * (b == -1): never zero, never -1.
+        let is_zero = self.emit(Op::I32Eq { left: r, right: zero })?;
+        let is_neg_one = self.emit(Op::I32Eq { left: r, right: neg_one })?;
+        let twice = self.emit(Op::I32Add { left: is_neg_one, right: is_neg_one, ty: i32ty.clone() })?;
+        let bump = self.emit(Op::I32Add { left: is_zero, right: twice, ty: i32ty.clone() })?;
+        let divisor = self.emit(Op::I32Add { left: r, right: bump, ty: i32ty })?;
+        // The remainder of the *live* divisor — exact, and never a trap.
+        let rem = self.emit(Op::I32Mod { left: l, right: divisor })?;
+        let remf = self.emit(Op::I32ToF64 { value: rem })?;
+        // A zero remainder of a negative dividend is the double `-0`.
+        let neg_dividend = self.emit(Op::I32Lt { left: l, right: zero })?;
+        let zero_rem = self.emit(Op::I32Eq { left: rem, right: zero })?;
+        let want_neg_zero = self.emit(Op::I32And { left: neg_dividend, right: zero_rem })?;
+        let one = self.emit(Op::ConstFloat { value: 1.0, ty: Type::F64 })?;
+        let nzf = self.emit(Op::I32ToF64 { value: want_neg_zero })?;
+        let twice_nz = self.emit(Op::F64Add { left: nzf, right: nzf })?;
+        let sign = self.emit(Op::F64Sub { left: one, right: twice_nz })?;
+        let signed = self.emit(Op::F64Mul { left: remf, right: sign })?;
+        // (1 - z) / (1 - z) is 1 for a live divisor and 0/0 = NaN for a zero one.
+        let zf = self.emit(Op::I32ToF64 { value: is_zero })?;
+        let live = self.emit(Op::F64Sub { left: one, right: zf })?;
+        let nan_gate = self.emit(Op::F64Div { left: live, right: live })?;
+        self.emit(Op::F64Mul { left: signed, right: nan_gate })
+    }
+
     /// Emit the arithmetic/comparison op for `lower_binary`, given the already
     /// lowered operand VRegs `l`/`r` and the source exprs (for the proofs).
     fn emit_binop(
@@ -9746,8 +9937,10 @@ impl<'a> AstLowerer<'a> {
                 }
                 // One side a string literal, the other a plain numeric value:
                 // coerce the string through `ToNumber` at compile time and run
-                // the double path (`x - "2"` is `x - 2.0`). `%` has no `F64Mod`
-                // op, so it stays on the trap below.
+                // the double path (`x - "2"` is `x - 2.0`). `%` is excluded
+                // here and traps below: `a % "2"` reaches the heap-operand
+                // guard above, whose `ToNumber` of a string this fold does not
+                // perform, and the generic interpreter answers it.
                 let l_str = self.static_str(left);
                 let r_str = self.static_str(right);
                 if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div)
@@ -9914,17 +10107,21 @@ impl<'a> AstLowerer<'a> {
                 Ok(self.emit(Op::F64Div { left: lf, right: rf })?)
             }
             BinOp::Mod => {
-                // JS `%` is the IEEE-754 truncated remainder. This IR has no
-                // `F64Mod` op and no floor/trunc helper to build
-                // `a - trunc(a/b)*b` from — and that formula is unsound
-                // besides: it answers `a` where JS answers `NaN` on a zero
-                // divisor, `NaN` where JS answers `a` on an infinite one, and
-                // garbage wherever the quotient leaves i32 range. So the
-                // integer op is kept only where it is *provably* the same
-                // answer, and everything else is refused rather than trapped:
-                // a trap here is a hard error where node answers, because the
-                // compiled path has no replay once a guest instruction has
-                // run.
+                // JS `%` is the truncated remainder of two doubles: `a % 0` is
+                // NaN and a zero remainder takes the dividend's sign (`-4 % 2`
+                // is `-0`). The integer op `I32Mod` *is* that answer — `idiv`'s
+                // remainder carries the dividend's sign — but only where it
+                // cannot trap, so there are two integer lanes:
+                //
+                //   * a divisor a static range proves neither zero nor `-1`
+                //     takes the bare `I32Mod` (the kernel lane, unchanged);
+                //   * every other integer divisor takes `lower_mod_guarded`,
+                //     which makes the divisor safe at run time and answers NaN
+                //     and the signed zero itself.
+                //
+                // A double operand takes `Op::F64Mod`, the IEEE-754 truncated
+                // remainder the backend computes with the hardware remainder
+                // (`fprem`) and its own fix-ups — never by composition.
                 if !self.is_f64(left) && !self.is_f64(right) {
                     let dty = self.type_of(right);
                     if safe_mod_divisor(&dty) {
@@ -9933,24 +10130,23 @@ impl<'a> AstLowerer<'a> {
                         }
                         return Ok(self.emit(Op::I32Mod { left: l, right: r })?);
                     }
-                    // A divisor *proven* zero or `-1` can never become safe, so
-                    // that is final. An unproven one may still be pinned down
-                    // by a later probe pass, so the integer op is emitted
-                    // optimistically to let that pass finish and the refusal
-                    // is raised at convergence instead (see
-                    // `MOD_DIVISOR_UNKNOWN_ERR`). The IR is discarded when
-                    // `check_types_resolved` rejects, so the trapping op is
-                    // never executed.
-                    if matches!(dty, Type::I32 { range: Some(_) }) {
-                        return Err(MOD_UNREPRESENTABLE_ERR.to_string());
-                    }
-                    self.note_type_unresolved(MOD_DIVISOR_UNKNOWN_ERR);
-                    if self.is_neg_zero(op, left, right) {
-                        return Ok(self.emit(Op::ConstFloat { value: -0.0, ty: Type::F64 })?);
-                    }
-                    return Ok(self.emit(Op::I32Mod { left: l, right: r })?);
+                    return self.lower_mod_guarded(l, r);
                 }
-                Err(MOD_UNREPRESENTABLE_ERR.to_string())
+                // Reachable only with numeric operands: a heap or string
+                // operand was routed to `emit_trap_site` above, and `undefined`
+                // folded to NaN — exactly the invariant the `Div` arm above
+                // relies on for its `I32ToF64` conversion.
+                let lf = if self.is_f64(left) {
+                    l
+                } else {
+                    self.emit(Op::I32ToF64 { value: l })?
+                };
+                let rf = if self.is_f64(right) {
+                    r
+                } else {
+                    self.emit(Op::I32ToF64 { value: r })?
+                };
+                Ok(self.emit(Op::F64Mod { left: lf, right: rf })?)
             }
             BinOp::Eq | BinOp::StrictEq | BinOp::Ne | BinOp::StrictNe | BinOp::Lt | BinOp::Le
             | BinOp::Gt | BinOp::Ge => {
@@ -9982,12 +10178,12 @@ impl<'a> AstLowerer<'a> {
                 }
                 // A comparison between two strings whose text is not both
                 // known at compile time (a parameter, a field, an element, a
-                // call result, or a `s[i]` index — a charat is typed
-                // `Latin1String`, so `proves_string` covers it) is answered by
-                // a runtime helper rather than rejected: `jx_str_eq` for
-                // equality, `jx_str_cmp` for ordering. Each operand is a proven
-                // string pointer (or a 1-char string / `undefined` sentinel),
-                // so the helper compares bytes — the integer path below would
+                // call result, or a `s[i]` index the range analysis proves
+                // inside the text — such a charat is typed `Latin1String`, so
+                // `proves_string` covers it) is answered by a runtime helper
+                // rather than rejected: `jx_str_eq` for equality, `jx_str_cmp`
+                // for ordering. Each operand is a proven string pointer, so the
+                // helper compares bytes — the integer path below would
                 // order two addresses, which is the wrong answer this used to
                 // reject.
                 if self.proves_string(left) && self.proves_string(right) {
@@ -11757,7 +11953,7 @@ impl<'a> AstLowerer<'a> {
                 // Read out of the held binding *before* the scope that owns it
                 // is popped.
                 let (v, ty) = if prefix {
-                    (next, compound_ty(&cur_ty, &Type::I32 { range: Some((1, 1)) }))
+                    (next, compound_ty(step, &cur_ty, &Type::I32 { range: Some((1, 1)) }))
                 } else {
                     (self.require(&held)?, cur_ty)
                 };
@@ -13837,7 +14033,7 @@ impl<'a> AstLowerer<'a> {
                 || matches!(repr_of(rty), Repr::Str | Repr::Obj | Repr::Arr | Repr::Func))
         {
             let t = self.emit_trap_site()?;
-            return Ok((t, compound_ty(lty, rty)));
+            return Ok((t, compound_ty(op, lty, rty)));
         }
         if is_f64_type(lty) || is_f64_type(rty) {
             // A non-float operand's register holds raw integer bits, not a
@@ -13857,9 +14053,13 @@ impl<'a> AstLowerer<'a> {
                 BinOp::Sub => Op::F64Sub { left: lf, right: rf },
                 BinOp::Mul => Op::F64Mul { left: lf, right: rf },
                 BinOp::Div => Op::F64Div { left: lf, right: rf },
-                // There is no `F64Mod` op and no floor/trunc helper to build
-                // `a - floor(a/b)*b` from, so a float remainder cannot be
-                // expressed — the same rejection `emit_binop` gives.
+                // `x %= y` with a double operand: the IEEE-754 truncated
+                // remainder, the same op `emit_binop`'s `Mod` arm emits (the
+                // backend computes it with `fprem`, never by composition).
+                // This block is the *live* double path — it runs before the
+                // `Div`/`Mod` block below, which therefore only ever sees two
+                // integer-like operands.
+                BinOp::Mod => Op::F64Mod { left: lf, right: rf },
                 other => {
                     return Err(format!(
                         "fallback: compound assignment with `{}`",
@@ -13896,10 +14096,9 @@ impl<'a> AstLowerer<'a> {
         // `Div`/`Mod` never overflow, so they always took the integer op —
         // the same split `emit_binop` used. Division no longer does: JS
         // divides in IEEE-754, so it widens to the double exactly as the
-        // `+ - *` fallback below does. `Mod` keeps the integer op only under
-        // the divisor proof `safe_mod_divisor` states, and is refused
-        // otherwise — see `emit_binop`'s `Mod` arm for why a trap is not an
-        // option there.
+        // `+ - *` fallback below does. `Mod` keeps the bare integer op under
+        // the divisor proof `safe_mod_divisor` states and takes the
+        // runtime-guarded lane otherwise — see `emit_binop`'s `Mod` arm.
         if matches!(op, BinOp::Div | BinOp::Mod) {
             if op == BinOp::Div {
                 let lf = if is_f64_type(lty) {
@@ -13918,13 +14117,29 @@ impl<'a> AstLowerer<'a> {
                 if safe_mod_divisor(rty) {
                     return Ok((self.emit(Op::I32Mod { left: l, right: r })?, result_ty));
                 }
-                if matches!(rty, Type::I32 { range: Some(_) }) {
-                    return Err(MOD_UNREPRESENTABLE_ERR.to_string());
-                }
-                self.note_type_unresolved(MOD_DIVISOR_UNKNOWN_ERR);
-                return Ok((self.emit(Op::I32Mod { left: l, right: r })?, result_ty));
+                // A divisor the static range cannot pin down takes the
+                // runtime-guarded lane, exactly as `emit_binop`'s `Mod` arm
+                // does — `x %= y` must answer what `x % y` answers. The
+                // result is a double then (a zero divisor answers NaN), which
+                // is what `compound_ty` types the assignment `F64` for.
+                let v = self.lower_mod_guarded(l, r)?;
+                return Ok((v, Type::F64));
             }
-            return Err(MOD_UNREPRESENTABLE_ERR.to_string());
+            // Unreachable in practice — the widening block above answers every
+            // op as soon as either side is a double — but the *correct*
+            // answer for the double case is the same `F64Mod`, so this lane
+            // stays as the fail-closed fallback rather than an error.
+            let lf = if is_f64_type(lty) {
+                l
+            } else {
+                self.emit(Op::I32ToF64 { value: l })?
+            };
+            let rf = if is_f64_type(rty) {
+                r
+            } else {
+                self.emit(Op::I32ToF64 { value: r })?
+            };
+            return Ok((self.emit(Op::F64Mod { left: lf, right: rf })?, Type::F64));
         }
         if matches!(
             op,
@@ -14335,7 +14550,25 @@ impl<'a> AstLowerer<'a> {
         };
         let out = self.math_builtin(name, &held, args);
         self.pop_scope();
-        out
+        let (v, ty) = out?;
+        // The consumers of a `Math.<fn>` call read the type `math_call_ty`
+        // predicts (that is how `print` chooses between its integer and float
+        // writes), while the value in the register was produced by
+        // `math_builtin` from the *lowered* argument types. When the two
+        // disagree — a parameter whose call-site type is still an integer
+        // refinement but whose register holds a double is the case that was
+        // printing `4617315517961601024` — the register would be read through
+        // the wrong representation. Decline instead: the bytecode VM computes
+        // the exact JS answer.
+        if let Some(pred) = self.math_result_ty(name, args) {
+            if !Self::same_math_repr(&pred, &ty) {
+                return Err(format!(
+                    "fallback: `Math.{}` lowering produced {ty:?} where the call site reads {pred:?}",
+                    name
+                ));
+            }
+        }
+        Ok((v, ty))
     }
 
     /// Lower one builtin argument.
@@ -14389,27 +14622,39 @@ impl<'a> AstLowerer<'a> {
         let Expr::Lit(Literal::Str(name)) = prop.as_ref() else {
             return None;
         };
+        self.math_result_ty(name, args)
+    }
+
+    /// The result type `Math.<name>(args)` is predicted to carry, from the
+    /// static argument types — the single definition `math_call_ty` publishes
+    /// to consumers and `lower_math_call` cross-checks its own answer against.
+    ///
+    /// Keeping one function for both is what makes a stale argument type
+    /// *decline* instead of lying: a consumer that read `I32` here while the
+    /// lowering produced an `F64` register would print the double's bits as an
+    /// integer, so the two answers must agree or the call must not be lowered.
+    fn math_result_ty(&self, name: &str, args: &[Expr]) -> Option<Type> {
         let tys: Vec<Type> = args.iter().map(|a| self.math_arg_ty(a)).collect();
         // `min`/`max` take any number of arguments, including none — the two
         // infinities — and a pair with a double in it is selected as doubles
         // (see `math_minmax`).
-        if matches!(name.as_str(), "min" | "max") {
+        if matches!(name, "min" | "max") {
             return Some(if tys.is_empty() || tys.iter().any(is_f64_type) {
                 Type::F64
             } else {
                 Type::I32 { range: None }
             });
         }
-        if name.as_str() == "pow" {
+        if name == "pow" {
             return Some(Type::F64);
         }
-        if name.as_str() == "imul" {
+        if name == "imul" {
             return Some(Type::I32 { range: None });
         }
         // The rest take exactly one argument; an arity mismatch is the
         // lowering's clean error, so there is no type to answer here.
         let one = tys.first()?;
-        Some(match name.as_str() {
+        Some(match name {
             // An integer operand answers an integer, a double a double.
             "abs" | "sign" => {
                 if is_f64_type(one) {
@@ -14469,8 +14714,27 @@ impl<'a> AstLowerer<'a> {
     }
 
     /// True when a value of type `ty` is one the `Math` builtins can read as a
-    /// number. Anything else — a string, an object, `null` — has no numeric
-    /// reading here, so it is rejected rather than coerced into garbage.
+    /// number *whose register representation is known here*.
+    ///
+    /// The `Math` lowering is expansion, not a runtime call: every builtin
+    /// below picks an integer arm or a double arm from this type and then
+    /// emits raw integer or `F64` ops on the register. That is exact for an
+    /// integer refinement (the register holds an integer) and for an `F64`
+    /// refinement (it holds IEEE-754 bits), and it is why `Bool` is admitted —
+    /// this subset represents a boolean as the integer 0/1, so the integer arm
+    /// is the JS answer for it too.
+    ///
+    /// `JxValue`/`Bot` are *not* admitted. Those mean the register's
+    /// representation is unknown, and a value of either type can hold a double
+    /// at run time (a parameter reached through a recursive call is the common
+    /// case: the argument join of `F64` with the recursive `JxValue` settles on
+    /// `JxValue`). The integer arm would then read the double's IEEE-754 bits
+    /// as an integer — `Math.abs(x)` on `-5` answered
+    /// `4617315517961601024` (the bits of `5.0`) instead of `5`, because the
+    /// negation arm negated *as a double* while the result was typed and
+    /// printed as an integer. Declining here hands the call to the bytecode
+    /// VM, which computes the exact JS answer; a clean decline is always
+    /// better than a wrong answer.
     fn math_numeric(&self, ty: &Type) -> bool {
         matches!(
             ty,
@@ -14481,9 +14745,22 @@ impl<'a> AstLowerer<'a> {
                 | Type::OrderedF64
                 | Type::NonNaNNonNegZeroF64
                 | Type::Bool
-                | Type::JxValue
-                | Type::Bot
         )
+    }
+
+    /// True when two `Type`s are read the same way by a consumer (`print`, an
+    /// arithmetic operand, a call argument). Ranges and the f64 refinements are
+    /// ignored — `I32 { range: Some(..) }` and `I32 { range: None }` are both
+    /// integers, and `OrderedF64` and `F64` are both doubles — because only the
+    /// *representation* decides which op a consumer emits.
+    fn same_math_repr(a: &Type, b: &Type) -> bool {
+        if is_f64_type(a) && is_f64_type(b) {
+            return true;
+        }
+        if is_int_like(a) && is_int_like(b) {
+            return true;
+        }
+        a == b
     }
 
     /// Lower a synthesised expression, keeping its nodes alive for the rest of
@@ -14592,9 +14869,22 @@ impl<'a> AstLowerer<'a> {
                 m_bin(BinOp::Add, vx, m_float(0.0)),
             )
         } else {
+            // The integer arm is `x < 0 ? (0 - x) : x`, written as an explicit
+            // integer subtraction — *not* `Expr::Unary{Neg}`. Unary negation
+            // cannot keep an integer representation for a value that might be
+            // zero: an i32 cannot carry `-0`, so `-x` is lowered as a double
+            // (`F64Sub(-0.0, x)`) whenever the range does not prove `x != 0`.
+            // That made the negated arm an `F64` while the other arm stayed an
+            // integer, so the selection's result carried raw IEEE-754 bits and
+            // `print` — told by `math_call_ty` to use its integer write — wrote
+            // them out as the answer: `Math.abs(x)` on the parameter `x = -5`
+            // answered `4617315517961601024`. The subtraction here is exact for
+            // every integer (a `-INT_MIN` overflow is a checked trap, which the
+            // VM answers), and the arm that carries `-0` is never taken for
+            // zero, so no sign bit is lost.
             m_tern(
                 m_bin(BinOp::Lt, vx.clone(), m_int(0)),
-                Expr::Unary { op: UnOp::Neg, arg: Box::new(vx.clone()) },
+                m_bin(BinOp::Sub, m_int(0), vx.clone()),
                 vx,
             )
         };
@@ -15301,6 +15591,22 @@ impl<'a> AstLowerer<'a> {
                     })?;
                     return Ok((arr, Type::ArrayObject(crate::ir::types::ElemKind::HoleyObject)));
                 }
+            }
+            // A single *numeric* argument is a length (ES 23.1.1.1), not one
+            // element: `Array(6)` is six holes, and `Array(1)` is not `[1]`.
+            // Only a compile-time constant length is allocatable here, so a
+            // runtime numeric one is a clean refusal — the fall-through below
+            // would build the one-element array `[n]` and answer `length 1`,
+            // which is a wrong answer, not a fallback.
+            if matches!(
+                repr_of(&self.type_of(&args[0])),
+                Repr::Int | Repr::Float
+            ) {
+                return Err(
+                    "fallback: Array(n) with a numeric length that is not a compile-time \
+                     constant has no allocation in this IR"
+                        .to_string(),
+                );
             }
         }
         let arr = Expr::Array(args.to_vec());
@@ -16287,11 +16593,11 @@ impl<'a> AstLowerer<'a> {
                     let s = self.emit(Op::ConstString { value: "undefined".to_string() })?;
                     Op::PrintStr { value: s }
                 } else if string_arg {
-                    // A `s[i]` result is a 1-char string or the `undefined`
-                    // sentinel; `jx_print_str` tells the two apart (a real
-                    // string pointer is never the sentinel `1`), so it prints
-                    // the character or the text `undefined` — node's answer
-                    // either way.
+                    // A string-typed argument is a string pointer;
+                    // `jx_print_str` still tells a real pointer from the
+                    // `undefined` sentinel `1` (a charat out of range cannot
+                    // reach here any more — such a read is refused — but the
+                    // guard costs nothing and keeps the helper's contract).
                     Op::PrintStr { value: v }
                 } else {
                     Op::Print { value: v }
@@ -17378,7 +17684,23 @@ impl<'a> AstLowerer<'a> {
     /// numeric key aliases the string key of the same text (`o[1]` is
     /// `o['1']`), so the chain compares the integer against each field name
     /// that is itself a canonical integer. A field name that is not numeric
-    /// can never match an integer key, and a missing key reads `undefined`.
+    /// can never match an integer key, and a shape with no numeric field name
+    /// at all answers `undefined` — the one exact answer here.
+    ///
+    /// Every other key may name a field or *miss*, and a miss is `undefined`.
+    /// The chain's merge carries one representation, and `undefined` is not a
+    /// value in a numeric field's slot: its sentinel (`1`) reads as the
+    /// integer `1` in an integer slot and as `5e-324` in a double one. Typing
+    /// the read as the string a string field holds and letting the sentinel
+    /// flow — the shape a string index read used to have, until it was refused
+    /// the same way — is not enough either: `typeof o[k]` and `o[k] === undefined`
+    /// are decided from the *static* type, so a miss would be reported as the
+    /// string case. Three wrong answers for one fix is not a trade this
+    /// lowering makes, so the no-match arm refuses (see it below) and the
+    /// JX-VM — which performs ToPropertyKey, the own-property lookup and the
+    /// prototype walk exactly — answers. Before this refusal the compiled path
+    /// printed the string field's *pointer* (or the double field's raw bits)
+    /// for a hit and the bare sentinel `1` for a miss.
     fn lower_dynamic_int_field_load(&mut self, obj: &Expr, prop: &Expr) -> Result<VReg, String> {
         let (o, oty, shape) = self.lower_expr_typed(obj)?;
         self.guard_receiver_not_undef(obj, o)?;
@@ -17463,7 +17785,8 @@ impl<'a> AstLowerer<'a> {
                 .branch_with_args(hit, arm_blocks[i], args.clone(), check_blocks[i], args);
             self.terminated = false;
         }
-        // No numeric field matched: the property is missing.
+        // No numeric field matched: the property is missing, so JS answers
+        // `undefined` — the sentinel the merge parameter carries below.
         self.enter_block(check_blocks[n - 1], &check_rebinds[n - 1]);
         let u = self.emit(Op::ConstUndefined)?;
         let mut args = self.edge_args(&live_names);
@@ -17486,7 +17809,30 @@ impl<'a> AstLowerer<'a> {
         }
         self.enter_block(merge, &arm_rebinds[0]);
         self.pop_scope();
-        Ok(result_param)
+        // The chain above is exact for a key that names one of the shape's
+        // integer fields, but the no-match arm is reachable for *every*
+        // runtime key — the compare chain cannot prove a match — and that arm
+        // is `undefined`, a value the merge's one representation cannot carry
+        // (see the doc comment: the sentinel reads as `1` in an integer slot
+        // and as `5e-324` in a double one, and typing the read as the string a
+        // string field holds would make `typeof o[k]` / `o[k] === undefined`
+        // answer the string case for a miss).
+        //
+        // So the read is refused here instead of answered: refusing declines
+        // the whole function *before* entry, which runs the bytecode VM, and
+        // the VM performs ToPropertyKey, the own-property lookup and the
+        // prototype walk exactly. The chain is kept as the shape a native path
+        // would extend once the IR has a representation for `value |
+        // undefined` (or a tagged string slot), exactly as
+        // `lower_dynamic_field_store` keeps its own. Before this refusal the
+        // compiled path answered a hit with the string field's *pointer* (or a
+        // double field's raw bits) and a miss with the bare sentinel `1`.
+        Err(
+            "fallback: computed read `o[k]` on an object with a runtime numeric key is not \
+             lowered: the key may name no field, and `undefined` is not a value the field's \
+             representation can carry (the JX-VM answers exactly)"
+                .to_string(),
+        )
     }
 
     /// `obj[key] = value` on a statically-shaped object whose key is a
@@ -17920,10 +18266,12 @@ impl<'a> AstLowerer<'a> {
         {
             // An index read answers with the character. When both the text
             // and the index are compile-time known it folds to a literal; a
-            // compile-time-out-of-range index is `undefined`; anything else is
-            // a runtime `jx_str_charat`, which allocates the character (or
-            // hands back the `undefined` sentinel) — never the sentinel
-            // integer a wild read off the string's bytes would produce.
+            // compile-time-out-of-range index is `undefined`; a runtime index
+            // is lowered to `jx_str_charat` *only* when it is provably inside
+            // the text, and refused otherwise — the read may answer
+            // `undefined`, which a string register cannot carry (see
+            // `lower_string_charat`). Never the sentinel integer a wild read
+            // off the string's bytes would produce.
             if computed {
                 if let Some(c) = self.str_index_char(obj, prop) {
                     return Ok(self.emit(Op::ConstString { value: c })?);
@@ -23012,7 +23360,7 @@ impl<'a> AstLowerer<'a> {
                 // A compound assignment's value is the join of the target's
                 // and the operand's types — `I32 ⊔ F64 = F64` — which is what
                 // `emit_binop_vregs` produces and `lower_assign` binds.
-                Some(_) => compound_ty(&self.type_of(target), &self.type_of(value)),
+                Some(b) => compound_ty(*b, &self.type_of(target), &self.type_of(value)),
             },
             // `arr[i]` on a packed-smi array yields an I32; on a packed
             // double array an F64. Anything else stays `JxValue`.
@@ -23068,12 +23416,18 @@ impl<'a> AstLowerer<'a> {
                 }
                 // A string receiver: an index read answers with the character
                 // when both the text and the index are compile-time known, and
-                // `undefined` when the index is provably out of range. A
-                // runtime index is a 1-char string *or* the `undefined`
-                // sentinel; it is typed `Latin1String` so `print`, a store and
-                // a call boundary all carry it as a string, and every consumer
-                // that would dereference it recognises the sentinel (a real
-                // string pointer is never `1`) rather than faulting.
+                // `undefined` when the index is provably out of range. Any
+                // other runtime index may answer either, and the answer is
+                // `undefined` exactly when the index falls outside the text —
+                // a value a `Latin1String` register cannot carry (it holds a
+                // bare pointer, with no tag). Typing it a string is what made
+                // `typeof s[j]`, `s[j] === undefined` and `s[j].length` decide
+                // from the static type and report the character case for a
+                // miss. It is therefore typed `JxValue` — the honest "not
+                // settled" — and the read itself is refused by
+                // `lower_string_charat`; a bare `typeof s[j]` is then rejected
+                // through `note_type_unresolved`. The one runtime index that
+                // stays exact is one proven inside a compile-time-known text.
                 if self.is_string_expr(obj) {
                     if self.str_index_char(obj, prop).is_some() {
                         return Type::Latin1String;
@@ -23081,7 +23435,10 @@ impl<'a> AstLowerer<'a> {
                     if self.str_index_provably_oob(obj, prop) {
                         return Type::Undefined;
                     }
-                    return Type::Latin1String;
+                    if self.str_index_provably_in_bounds(obj, prop) {
+                        return Type::Latin1String;
+                    }
+                    return Type::JxValue;
                 }
                 if let Some(t) = self.elem_nullish_ty(obj, prop) {
                     return t;
@@ -23333,7 +23690,7 @@ impl<'a> AstLowerer<'a> {
             // representation is the target's. Without this arm the type is
             // `JxValue`, which is integer-by-default here, and `print(x++)` on
             // a double renders the IEEE-754 bits as an integer.
-            Expr::Update { prefix, arg, .. } => {
+            Expr::Update { prefix, op, arg } => {
                 let t = self.type_of(arg);
                 // The range is dropped even for the postfix form, whose value
                 // is the target's *pre-step* one: `type_of` memoises by AST
@@ -23343,7 +23700,11 @@ impl<'a> AstLowerer<'a> {
                 // is stale by the time the stepped value is read. Keeping it
                 // let the folder fold `x++ + x` to `5 + 5`.
                 if *prefix {
-                    compound_ty(&t, &Type::I32 { range: Some((1, 1)) })
+                    let step = match op {
+                        UpdateOp::Inc => BinOp::Add,
+                        UpdateOp::Dec => BinOp::Sub,
+                    };
+                    compound_ty(step, &t, &Type::I32 { range: Some((1, 1)) })
                 } else {
                     strip_range(&t)
                 }
@@ -24290,12 +24651,12 @@ impl<'a> AstLowerer<'a> {
                 Type::F64
             }
             BinOp::Mod => {
-                // Must agree with `emit_binop`, which emits `I32Mod` only when
-                // both operands are integers *and* `safe_mod_divisor` proves
-                // the divisor; every other `%` is refused there, so the type
-                // here is only ever consulted for the integer case. Typing a
-                // result `F64` while emitting `I32Mod` would make a caller
-                // read the integer as IEEE-754 bits.
+                // Must agree with `emit_binop`: `I32Mod` only when both
+                // operands are integers *and* `safe_mod_divisor` proves the
+                // divisor; every other integer divisor takes the guarded lane
+                // (a double result), and a double operand takes `F64Mod`
+                // (also a double). Typing an `I32Mod` result `F64` would make
+                // a caller read the integer as IEEE-754 bits.
                 if !self.is_f64(left)
                     && !self.is_f64(right)
                     && safe_mod_divisor(&self.type_of(right))
@@ -24467,8 +24828,9 @@ impl<'a> AstLowerer<'a> {
     /// A negative index names a property in JS (`s[-1]` is the key `"-1"`),
     /// never a character, so it is always out of range. A non-negative index is
     /// out of range only when the text is known and the index reaches or passes
-    /// its end; without the text the length is unknown and the read must be
-    /// answered at run time (`lower_string_charat`).
+    /// its end; without the text the length is unknown and the read cannot be
+    /// answered here (`lower_string_charat` refuses it unless its range proves
+    /// it inside).
     fn str_index_provably_oob(&self, obj: &Expr, prop: &Expr) -> bool {
         let Some(i) = self.const_index(prop) else {
             return false;
@@ -24482,22 +24844,72 @@ impl<'a> AstLowerer<'a> {
         }
     }
 
-    /// Lower a runtime string index `obj[i]` to a `jx_str_charat` call.
+    /// True when the string index `obj[i]` is *provably* a character of the
+    /// text, so the read can be typed `Latin1String` without a lie.
+    ///
+    /// Three things must hold: the text is compile-time known (its length is
+    /// the bound), every code unit is ASCII (so a byte, a code point and a
+    /// UTF-16 code unit are the same thing — the helper indexes bytes and
+    /// `str_index_char` indexes `char`s, and this keeps the two models in
+    /// agreement), and the index's proven integer range lies inside
+    /// `[0, len)`. A `const_index` never reaches here (`str_index_char` and
+    /// `str_index_provably_oob` answer those first), so this is the case of a
+    /// runtime index whose range analysis pins it inside the text.
+    ///
+    /// Everything else — the overwhelmingly common case — may answer
+    /// `undefined`, which no string register can carry (see
+    /// `lower_string_charat`).
+    fn str_index_provably_in_bounds(&self, obj: &Expr, prop: &Expr) -> bool {
+        let Some(text) = self.static_str(obj) else {
+            return false;
+        };
+        if !text.is_ascii() {
+            return false;
+        }
+        let len = text.len() as i32;
+        match self.range_of(prop) {
+            Some((lo, hi)) => lo >= 0 && hi < len,
+            None => false,
+        }
+    }
+
+    /// Lower a runtime string index `obj[i]` to a `jx_str_charat` call — only
+    /// when the index is *provably* inside the text (`str_index_provably_in_bounds`).
     ///
     /// The receiver is a proven string, so lowering it yields its pointer; the
     /// index is lowered as an integer (a float index is truncated toward zero,
     /// as JS coerces a property key). The helper allocates the i-th character
-    /// as a fresh 1-char string, or hands back the `undefined` sentinel when
-    /// the index is out of range — the same answer node gives. The result is
-    /// typed `Latin1String`, so `print`, a store and a call boundary carry it
-    /// as a string; every consumer that would dereference it recognises the
-    /// sentinel (a real string pointer is never `1`) rather than faulting.
+    /// as a fresh 1-char string. Because the index is proven in range, that
+    /// character is the answer and no `undefined` can come back, so typing the
+    /// result `Latin1String` is exact.
+    ///
+    /// A runtime index the range analysis cannot pin inside the text is
+    /// refused. Such a read answers `undefined` when it falls outside (and
+    /// node's property-key rules make more of them out of range than the helper
+    /// assumes: `s[1.5]`, `s[NaN]`, `s[true]` and `s["1"]` are not indices at
+    /// all), and `undefined` is not a value a `Latin1String` register can
+    /// carry — the register holds a bare pointer with no tag. The helper's
+    /// sentinel convention is not enough because three consumers decide from
+    /// the *static* type: `typeof s[i]` answered `"string"`, `s[i] === undefined`
+    /// answered `false`, and `s[i].length` answered `0` where node
+    /// throws a `TypeError`. The refusal declines the whole function *before*
+    /// entry, so the bytecode VM — which performs ToPropertyKey, the
+    /// own-property lookup and the prototype walk exactly — answers instead.
     fn lower_string_charat(&mut self, obj: &Expr, prop: &Expr) -> Result<VReg, String> {
         // A UTF-16 receiver cannot be indexed byte-wise into a Latin-1 result
         // (see `STRING_CONCAT_UTF16_ERR`); reject it rather than drop a
         // character. Unreachable today — nothing produces a UTF-16 value.
         if matches!(self.type_of(obj), Type::UTF16String) {
             return Err(STRING_CONCAT_UTF16_ERR.to_string());
+        }
+        if !self.str_index_provably_in_bounds(obj, prop) {
+            return Err(
+                "fallback: a string index read `s[i]` with a runtime index is not lowered: the \
+                 index may fall outside the text, and the answer is then `undefined`, which a \
+                 string register cannot carry (typeof, `=== undefined` and `.length` are decided \
+                 from the static type) — the JX-VM answers exactly"
+                    .to_string(),
+            );
         }
         let s = self.lower_expr(obj)?;
         let iv = self.lower_expr(prop)?;
@@ -24626,9 +25038,11 @@ impl<'a> AstLowerer<'a> {
             // A string's truthiness is its emptiness, read at run time as
             // `strlen != 0`. One `jx_str_length` call answers for every string
             // this subset holds: a non-empty literal or parameter is truthy, an
-            // empty one falsy, a 1-char `s[i]` result truthy, and an
-            // out-of-range `s[i]` — the `undefined` sentinel — length 0, so
-            // falsy, exactly as node coerces `undefined`.
+            // empty one falsy, and a 1-char `s[i]` result truthy. (The helper
+            // also reads the `undefined` sentinel as length 0 — node's coercion
+            // of `undefined` — which the charat path can no longer produce,
+            // since a runtime string index is lowered only when it is provably
+            // inside the text.)
             Repr::Str => {
                 let helper = self.emit(Op::FuncAddr {
                     fid: crate::ssa::braun::FId(crate::backend::x86_64::FID_STR_LENGTH),
@@ -25072,12 +25486,13 @@ impl<'a> AstLowerer<'a> {
     /// compile time, given the operands' VRegs `l`/`r`.
     ///
     /// Equality (`===`/`==`/`!==`/`!=`) calls `jx_str_eq`, which answers `1`
-    /// for byte-equal and `0` otherwise (and treats the `undefined` sentinel a
-    /// `s[i]` may carry the way node does). Ordering (`<`/`<=`/`>`/`>=`) calls
-    /// `jx_str_cmp`, which answers `-1`/`0`/`1` by the first differing byte —
-    /// for Latin-1 that is exactly JS's code-unit order — or the distinct code
-    /// `2` when a `s[i]` operand is out of range (`undefined`), for which every
-    /// ordering comparison is `false` in node.
+    /// for byte-equal and `0` otherwise (and still treats the `undefined`
+    /// sentinel the way node does — a charat cannot carry it any more, since a
+    /// runtime string index is lowered only when provably inside the text).
+    /// Ordering (`<`/`<=`/`>`/`>=`) calls `jx_str_cmp`, which answers
+    /// `-1`/`0`/`1` by the first differing byte — for Latin-1 that is exactly
+    /// JS's code-unit order — or the distinct code `2` for that sentinel, for
+    /// which every ordering comparison is `false` in node.
     ///
     /// The helper's 0/1 (equality) or -1/0/1/2 (ordering) result is turned
     /// into the `Bool` a JS comparison yields with ordinary integer ops, so
@@ -25446,15 +25861,16 @@ impl<'a> AstLowerer<'a> {
 
     /// Whether evaluating `expr` yields a value whose register holds genuine
     /// IEEE-754 bits — i.e. the ops `emit_binop`/`emit` choose for it produce
-    /// a double. Unlike `is_f64`, this is not fooled by `a % b`: a `%` whose
-    /// divisor is not yet proven is typed `F64` while `emit_binop` lowers it
-    /// optimistically to an integer `I32Mod` (see `emit_binop`'s `Mod` arm),
-    /// and a `%` never yields a float. The int/float boundary check uses this
-    /// so an all-integer recursion is not mistaken for a mix.
+    /// a double.
+    ///
+    /// This used to special-case `%`: a `%` whose divisor was not proven was
+    /// *typed* `F64` while `emit_binop` lowered it optimistically to an
+    /// integer `I32Mod`, so `type_of` could not be trusted for it. That
+    /// mismatch is gone — the unproven divisor now really is lowered to the
+    /// guarded double (`lower_mod_guarded`), and `binary_type` types it the
+    /// same way — so the static type is again the register's representation,
+    /// and the int/float boundary check can read it directly.
     fn arg_arrives_float(&self, expr: &Expr) -> bool {
-        if matches!(expr, Expr::Binary { op: BinOp::Mod, .. }) {
-            return false;
-        }
         self.is_f64(expr)
     }
 
@@ -26007,12 +26423,18 @@ impl<'a> AstLowerer<'a> {
     t.parse::<f64>().unwrap_or(f64::NAN)
     }
 
-    fn compound_ty(target: &Type, value: &Type) -> Type {
+    fn compound_ty(op: BinOp, target: &Type, value: &Type) -> Type {
     if is_f64_type(target) || is_f64_type(value) {
-        Type::F64
-    } else {
-        Type::I32 { range: None }
+        return Type::F64;
     }
+    // `x %= y` takes the runtime-guarded lane whenever `y`'s range cannot
+    // prove it safe, and that lane answers a double (a zero divisor is NaN) —
+    // exactly as `binary_type` types a plain `x % y`. `emit_binop_vregs`
+    // makes the same split, so the two never disagree about the register.
+    if op == BinOp::Mod && !safe_mod_divisor(value) {
+        return Type::F64;
+    }
+    Type::I32 { range: None }
     }
 
     /// The type a short-circuit (`&&`/`||`) or conditional (`?:`) merge carries:
@@ -26480,49 +26902,108 @@ impl<'a> AstLowerer<'a> {
     }
 
     #[test]
-    fn test_mod_refuses_a_divisor_it_cannot_prove_safe() {
+    fn test_mod_guards_a_divisor_it_cannot_prove_safe() {
         // A zero divisor traps (`DIV_ZERO_TRAP`) where JS answers NaN, and
-        // `INT_MIN % -1` traps where JS answers -0, so a `%` whose divisor is
-        // not provably non-zero and not `-1` is refused rather than trapped:
-        // the driver routes the program to the VM, which answers correctly.
-        let e = lower_err("function f(a, b) { return a % b; } return f(7, 0);");
+        // `INT_MIN % -1` traps where JS answers -0, so a divisor the static
+        // range cannot pin down must not reach a bare `I32Mod`. It now takes
+        // the runtime-guarded lane instead of refusing the program: the
+        // divisor is bumped to `b + (b==0) + 2*(b==-1)` (never 0, never -1),
+        // and NaN / `-0` are assembled from it.
+        let lp = lower_src("function f(a, b) { return a % b; } return f(7, 3);");
+        let f = &lp.functions[1];
+        assert_eq!(f.name, "f");
         assert!(
-            e.contains("`%`"),
-            "a divisor proven zero must be refused, got: {e}"
+            has_op(f, |o| matches!(o, Op::I32Mod { .. })),
+            "the guarded lane still divides with I32Mod"
+        );
+        assert!(
+            has_op(f, |o| matches!(o, Op::I32Add { .. })),
+            "the safe-divisor bump must be emitted"
+        );
+        assert!(
+            has_op(f, |o| matches!(o, Op::F64Div { .. })),
+            "the NaN gate (0/0) must be emitted"
         );
 
-        // A float operand needs the IEEE-754 remainder, which has no op here.
-        let e = lower_err("let x = 1.5; return x % 2;");
-        assert!(
-            e.contains("`%`"),
-            "a float remainder must be refused, got: {e}"
-        );
+        // A divisor the program proves is zero takes the same lane: the bump
+        // makes it `1`, and the NaN gate overwrites the answer.
+        let lp = lower_src("let z = 0; return 7 % z;");
+        let f = main_func(&lp);
+        assert!(has_op(f, |o| matches!(o, Op::I32Mod { .. })));
+        assert!(has_op(f, |o| matches!(o, Op::F64Div { .. })));
 
-        // A *parameter* divisor is refused too, and deliberately so: a
-        // parameter is not a constant — it takes a different value at every
-        // call — so `param_types_of` drops its range rather than carrying one
-        // call site's proof into a body every other caller also reaches. With
-        // no range there is nothing to prove non-zero with, and no
-        // comparison-based narrowing exists to recover one, so the refusal
-        // stands. Retaining the range would be unsound under an indirect call
-        // or a callback the analysis cannot see.
-        let e = lower_err("function f(a, b) { return a % b; } return f(7, 3);");
+        // A float operand takes `Op::F64Mod` — the IEEE-754 truncated
+        // remainder, which the backend computes with the hardware remainder
+        // (`fprem`) and its own fix-ups. It used to be refused here; the
+        // generic path answered it. A `%` whose operands are not proven numeric
+        // (a string, an array, an object) is routed to `emit_trap_site` by the
+        // heap-operand guard before this arm, so nothing but a number reaches
+        // these two ops.
+        let lp = lower_src("let x = 1.5; return x % 2;");
+        let f = main_func(&lp);
         assert!(
-            e.contains("`%`"),
-            "a parameter divisor must be refused, got: {e}"
+            has_op(f, |o| matches!(o, Op::F64Mod { .. })),
+            "a float remainder must lower to F64Mod"
         );
 
         // A divisor proven to lie in `[1, ..]` or `[.., -2]` *is* safe, so the
-        // integer op is kept and the program lowers: a literal, or a variable
-        // the whole program initialises to one.
+        // bare integer op is kept — no NaN gate, no bump — so the kernel lane
+        // is untouched: a literal, or a variable the whole program initialises
+        // to one.
         let lp = lower_src("function f(a) { let b = 3; return a % b; } return f(7);");
         assert!(has_op(&lp.functions[1], |o| matches!(o, Op::I32Mod { .. })));
+        assert!(!has_op(&lp.functions[1], |o| matches!(o, Op::F64Div { .. })));
         let lp = lower_src("function f(a) { return a % 2; } return f(7);");
         assert!(has_op(&lp.functions[1], |o| matches!(o, Op::I32Mod { .. })));
+        assert!(!has_op(&lp.functions[1], |o| matches!(o, Op::F64Div { .. })));
         // A literal array's length is a known singleton, so `a.length % 2` is
         // proven safe the same way.
         let lp = lower_src("function f(a) { return a.length % 2; } return f([1, 2, 3]);");
         assert!(has_op(&lp.functions[1], |o| matches!(o, Op::I32Mod { .. })));
+    }
+
+    #[test]
+    fn test_mod_guarded_lane_uses_a_bumped_divisor() {
+        // Both `idiv` traps are avoided by construction: what reaches `I32Mod`
+        // is `b + (b==0) + 2*(b==-1)`, never the dividend's divisor itself, so
+        // it can be neither zero nor `-1`. Assert that shape rather than the
+        // whole arithmetic: the divisor operand must not be one of the entry
+        // block's parameter registers.
+        let lp = lower_src("function f(a, b) { return a % b; } return f(7, 3);");
+        let f = &lp.functions[1];
+        let entry_params: Vec<u32> = f
+            .blocks
+            .as_slice()
+            .iter()
+            .find(|b| b.id == f.entry)
+            .map(|b| b.params.iter().map(|(v, _)| v.0).collect())
+            .unwrap_or_default();
+        let divisor = all_ops(f)
+            .into_iter()
+            .find_map(|o| match o {
+                Op::I32Mod { right, .. } => Some(right.0),
+                _ => None,
+            })
+            .expect("the guarded lane divides with I32Mod");
+        assert!(
+            !entry_params.contains(&divisor),
+            "the divisor reaching I32Mod must be the bumped value, not the raw parameter"
+        );
+        assert_eq!(
+            count_ops(f, |o| matches!(o, Op::I32Eq { .. })),
+            3,
+            "b == 0, b == -1, and the zero-remainder test"
+        );
+    }
+
+    #[test]
+    fn test_compound_mod_takes_the_guarded_lane() {
+        // `x %= y` must answer what `x % y` answers, so it takes the same
+        // runtime guard — with the double result the assignment then binds.
+        let lp = lower_src("function f(a, b) { a %= b; return a; } return f(7, 3);");
+        let f = &lp.functions[1];
+        assert!(has_op(f, |o| matches!(o, Op::I32Mod { .. })));
+        assert!(has_op(f, |o| matches!(o, Op::F64Div { .. })));
     }
 
     #[test]
