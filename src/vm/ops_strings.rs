@@ -17,6 +17,29 @@ pub fn vm_str_len(s: &str) -> i64 {
     utf16_len(s) as i64
 }
 
+/// `+` string concatenation as a lazy rope.
+///
+/// When both operands are well-formed `Value::String`s, this returns the
+/// O(1) `SharedString::concat` result: short joins are an eager single
+/// allocation (unchanged), long joins share both operands in a rope node that
+/// flattens on first read. Otherwise it returns `None` so the caller keeps its
+/// existing eager paths — `concat_units` for ill-formed UTF-16 and
+/// `concat_text` for the numeric/boolean/BigInt/error-object operands that
+/// need `ToString`.
+///
+/// This is the drop-in for the `Value::String + Value::String` arm of the VM
+/// `Add` opcode: replacing
+/// `Value::String(concat_text(&x, &y, …).into())` with
+/// `concat_string_values(&x, &y).unwrap_or_else(|| …)` makes a chained
+/// `s = s + a + b + …` build a rope instead of re-copying `s` every step.
+/// The result is byte-identical for every code-unit sequence.
+pub fn concat_string_values(a: &Value, b: &Value) -> Option<Value> {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => Some(Value::String(x.concat(y))),
+        _ => None,
+    }
+}
+
 use crate::runtime::string::{slice_range, SliceKind};
 use std::borrow::Cow;
 
