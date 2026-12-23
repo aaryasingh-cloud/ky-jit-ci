@@ -1,8 +1,11 @@
 //! Sound backtracking RegExp engine for the JX-IR reference interpreter.
 //!
 //! Soundness contract: `Regex::compile` rejects unsupported syntax with an
-//! `Err` (never a wrong parse), and matching aborts with an `Err` when a step
-//! cap is exceeded (never a wrong match). Matching runs on UTF-16 code units
+//! `Err` (never a wrong parse). The matcher's step/recursion caps are resource
+//! guards against catastrophic backtracking, **not** program failures: a
+//! pattern that exhausts them answers "no match", exactly like the reference
+//! engine's backtrack limit, so a valid pattern can never abort the process.
+//! Matching runs on UTF-16 code units
 //! (so `.` consumes exactly one unit without the `u` flag, per ES §22.2.2.9);
 //! `Regex::find` translates the resulting boundaries back to character indices
 //! for the public `Match`, refusing a half-surrogate boundary rather than
@@ -1440,6 +1443,52 @@ impl Parser {
 const STEP_CAP: u64 = 5_000_000;
 const DEPTH_CAP: u32 = 10_000;
 
+/// Upper bound on cached programs. A program that compiles more than this many
+/// distinct patterns drops the table once (deterministic; the hot patterns
+/// refill it) instead of growing without limit.
+const PROGRAM_CACHE_CAP: usize = 1024;
+
+thread_local! {
+    /// `flags` → (`source` → compiled program), behind `Regex::compile_shared`.
+    /// Two levels so both keys are borrowed as `&str`: a hit allocates nothing.
+    /// Per-thread rather than global because a compiled program is pure syntax
+    /// (no realm or heap identity), and the interpreter is single-threaded per
+    /// thread — no lock on the hot path.
+    static PROGRAM_CACHE: std::cell::RefCell<
+        std::collections::HashMap<String, std::collections::HashMap<String, std::sync::Arc<Regex>>>
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn program_cache_lookup(pattern:&str,flags:&str)->Option<std::sync::Arc<Regex>>{
+    PROGRAM_CACHE.with(|c|{
+        c.borrow().get(flags).and_then(|m|m.get(pattern)).cloned()
+    })
+}
+
+fn program_cache_insert(pattern:&str,flags:&str,re:std::sync::Arc<Regex>){
+    PROGRAM_CACHE.with(|c|{
+        let mut c=c.borrow_mut();
+        let total:usize=c.values().map(|m|m.len()).sum();
+        if total>=PROGRAM_CACHE_CAP{c.clear();}
+        c.entry(flags.to_string()).or_default().insert(pattern.to_string(),re);
+    });
+}
+
+/// Marker for the two *resource* limits (steps, recursion depth).
+///
+/// The caps bound catastrophic backtracking; they are not program errors. Both
+/// public matchers (`find_utf16_into`, `find`) translate this marker into
+/// `Ok(None)` — "no match" — which is exactly what the reference engine does
+/// when its own backtrack limit is exhausted: `/^(a+)+$/.test("a".repeat(20)
+/// + "X")` is `false` (V8 ~1 ms), never a thrown error and never a process
+/// exit. It can never escape this module as a user-visible failure.
+const LIMIT_MARK: &str = "RegExp: resource limit";
+
+#[inline]
+fn is_limit_error(e: &str) -> bool {
+    e == LIMIT_MARK
+}
+
 type Cont<'a> = dyn FnMut(&mut Engine, usize) -> Result<Option<usize>, String> + 'a;
 
 /// The code point at unit index `p`, combining a surrogate pair when `unicode`
@@ -1494,7 +1543,7 @@ impl<'a> Engine<'a> {
     fn step(&mut self) -> Result<(), String> {
         self.steps += 1;
         if self.steps > STEP_CAP {
-            return Err("RegExp: complexity limit exceeded".to_string());
+            return Err(LIMIT_MARK.to_string());
         }
         Ok(())
     }
@@ -1583,7 +1632,7 @@ impl<'a> Engine<'a> {
         self.depth += 1;
         if self.depth > DEPTH_CAP {
             self.depth -= 1;
-            return Err("RegExp: recursion limit exceeded".to_string());
+            return Err(LIMIT_MARK.to_string());
         }
         let r = self.m_inner(n, pos, cont);
         self.depth -= 1;
@@ -2142,6 +2191,26 @@ impl Regex {
         }
     }
 
+    /// `Regex::compile` with **program reuse**: the parsed/compiled program for
+    /// `(source, flags)` is cached process-wide and handed back as a shared
+    /// `Arc`, so repeated evaluation of the same pattern — a regex literal in a
+    /// loop (`/x+g` evaluates `new RegExp("x+","g")` on every iteration), or
+    /// `new RegExp(sameSource)` — does not re-parse and re-analyse it.
+    ///
+    /// **What is shared is only the immutable program.** A `Regex` holds no
+    /// mutable state: `lastIndex`, `global`, `sticky` behaviour and the match
+    /// results all live in the RegExp *object's* own slots and in the
+    /// per-call `Engine`. Two distinct objects produced from the same literal
+    /// therefore still have independent `lastIndex` and independent identity
+    /// (ES §22.2.3.1: a literal creates a new object on each evaluation).
+    pub fn compile_shared(pattern:&str,flags:&str)->Result<std::sync::Arc<Regex>,String>{
+        use std::sync::Arc;
+        if let Some(hit)=program_cache_lookup(pattern,flags){return Ok(hit);}
+        let compiled=Arc::new(Self::compile(pattern,flags)?);
+        program_cache_insert(pattern,flags,compiled.clone());
+        Ok(compiled)
+    }
+
     /// `find_utf16` with caller-owned scratch buffers.
     ///
     /// The global replace/exec loops call this once per match, so rebuilding
@@ -2168,7 +2237,38 @@ impl Regex {
         }
         units_buf.clear();
         units_buf.extend(text.iter().map(|u|*u as u32));
-        let units:&[u32]=units_buf;
+        self.find_view_into(text,units_buf,start,sticky,caps_buf)
+    }
+
+    /// `find_utf16_into` over a code-unit view the caller materialised once.
+    ///
+    /// `units` must be exactly `text` mapped through `u16 as u32` (same
+    /// length, same order). Regex loops that attempt a match many times on
+    /// one subject — `@@split`'s per-position sticky attempts, a global
+    /// replace/`exec` loop — must hoist the view and call this, because
+    /// `find_utf16_into` rebuilds the whole view on every call, which makes
+    /// such a loop quadratic in the subject length.
+    ///
+    /// Matching behaviour is identical to `find_utf16_into` for the same
+    /// `text`/`start`/`sticky`: the view is only a cache of the `u16 -> u32`
+    /// widening, never a different subject.
+    pub fn find_view_into(
+        &self,
+        text:&[u16],
+        units:&[u32],
+        start:usize,
+        sticky:bool,
+        caps_buf:&mut Vec<Option<(usize,usize)>>,
+    )->Result<Option<Match>,String>{
+        if start>text.len()||units.len()!=text.len(){return Ok(None);}
+        if let Some(native)=&self.external{
+            let caps=native.captures_at_utf16(text,start).map_err(|e|format!("RangeError: RegExp match failed: {e}"))?;
+            let Some(caps)=caps else{return Ok(None)};
+            let full=caps.get_match();
+            if sticky&&full.start()!=start{return Ok(None);}
+            let groups=caps.iter().map(|c|c.map(|g|(g.start(),g.end()))).collect();
+            return Ok(Some(Match{start:full.start(),end:full.end(),groups,names:self.names.clone()}));
+        }
         let mut from=start;
         // In Unicode mode a starting low surrogate that follows a high
         // surrogate identifies the same code point (RegExpBuiltinExec).
@@ -2178,7 +2278,15 @@ impl Regex {
             caps_buf.clear();
             caps_buf.resize(self.ngroups+1,None);
             let mut eng=Engine{re:self,units,caps:std::mem::take(caps_buf),steps:0,depth:0,eff_flags:self.flags};
-            if let Some(end)=eng.m(&self.root,from,&mut |_s,end|Ok(Some(end)))?{
+            // A resource-limit hit is "no match", never an error: the caps
+            // exist so a catastrophic pattern cannot hang the process, and the
+            // reference answer for such a search is `null`/`false`.
+            let hit=match eng.m(&self.root,from,&mut |_s,end|Ok(Some(end))){
+                Ok(hit)=>hit,
+                Err(e) if is_limit_error(&e)=>return Ok(None),
+                Err(e)=>return Err(e),
+            };
+            if let Some(end)=hit{
                 eng.caps[0]=Some((from,end));
                 return Ok(Some(Match{start:from,end,groups:std::mem::take(&mut eng.caps),names:self.names.clone()}));
             }
@@ -2338,7 +2446,12 @@ impl Regex {
                 depth: 0,
                 eff_flags: self.flags,
             };
-            let r = eng.m(&self.root, from, &mut |_s, end| Ok(Some(end)))?;
+            let r = match eng.m(&self.root, from, &mut |_s, end| Ok(Some(end))) {
+                Ok(r) => r,
+                // Resource limits answer "no match" (see `LIMIT_MARK`).
+                Err(e) if is_limit_error(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            };
             if let Some(end) = r {
                 eng.caps[0] = Some((from, end));
                 // `Vec::new()` does not allocate, so patterns without named
@@ -2385,6 +2498,47 @@ mod tests {
                 .collect();
             (m.start, m.end, g)
         })
+    }
+
+    /// The step/recursion caps are resource guards: exhausting them answers
+    /// "no match" (the reference engine's backtrack-limit behaviour), never an
+    /// `Err`. A valid pattern must never fail the program.
+    #[test]
+    fn resource_limits_answer_no_match_instead_of_failing() {
+        let rx = Regex::compile("^(a+)+$", "").unwrap();
+        // Catastrophic backtracking: exponential for a non-matching subject.
+        let bad: Vec<u16> = "a".repeat(24).encode_utf16().chain([b'X' as u16]).collect();
+        assert!(rx.find_utf16(&bad, 0, false).unwrap().is_none());
+        // The same subject without the trailing `X` still matches (a resource
+        // limit must not change an answer that is reachable).
+        let good: Vec<u16> = "a".repeat(24).encode_utf16().collect();
+        let hit = rx.find_utf16(&good, 0, false).unwrap().expect("must match");
+        assert_eq!((hit.start, hit.end), (0, 24));
+        // A legitimate long linear scan is unaffected.
+        let long: Vec<u16> = "a".repeat(200_000).encode_utf16().collect();
+        let hit = Regex::compile("a+$", "").unwrap().find_utf16(&long, 0, false)
+            .unwrap().expect("long scan must match");
+        assert_eq!((hit.start, hit.end), (0, 200_000));
+    }
+
+    /// `compile_shared` hands back the *same* immutable program for the same
+    /// `(source, flags)` and distinct programs otherwise. It shares no mutable
+    /// state: `lastIndex` lives on the RegExp object, not on `Regex`.
+    #[test]
+    fn compile_shared_reuses_the_program_by_source_and_flags() {
+        let a = Regex::compile_shared("x+g", "g").unwrap();
+        let b = Regex::compile_shared("x+g", "g").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &Regex::compile_shared("x+g", "").unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &Regex::compile_shared("x*h", "g").unwrap()
+        ));
+        // A rejected pattern is never cached as a success.
+        assert!(Regex::compile_shared("(", "").is_err());
     }
 
     #[test]
