@@ -1076,7 +1076,7 @@ pub fn compile_function(
     // register-level divergence between the emitted body and the interpreter
     // can be read off directly (`JX_BL_DEBUG=1`).
     if func.register_count <= 64 && super::baseline_debug_enabled() {
-        eprintln!(
+        bl_trace!(
             "DBG bytecode func={} regs={} blocks={} handlers={}",
             func.name,
             func.register_count,
@@ -1085,7 +1085,7 @@ pub fn compile_function(
         );
         for (bi, b) in func.blocks.iter().enumerate() {
             for (oi, i) in b.instrs.iter().enumerate() {
-                eprintln!("DBG   [{bi}:{oi}] {i:?}");
+                bl_trace!("DBG   [{bi}:{oi}] {i:?}");
             }
         }
     }
@@ -1174,7 +1174,7 @@ pub fn compile_function(
             );
             let __dt = __t0.elapsed();
             if __dt.as_millis() >= 5 {
-                eprintln!(
+                bl_trace!(
                     "DBG slow-instr func={} pc={pc:?} {:?} {}ms",
                     func.name,
                     instr,
