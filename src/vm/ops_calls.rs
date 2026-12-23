@@ -395,8 +395,158 @@ fn numeric_leaf_of(
     })
 }
 
+/// The fused numeric-leaf binary operation, specialised to the operand set the
+/// fused path admits: `Value::Int` / `Value::Float` / `Value::Number` on both
+/// sides.
+///
+/// This is [`crate::vm::helpers::num_binop`] restricted to that set. Two
+/// differences, both pure cost and neither semantic:
+///
+/// * the `Int`×`Int` arm is reproduced VERBATIM (same `i64` widening, same
+///   `wrapping_*`, same `-0.0` rules for `*`, `/`, `%`, same narrowing), so
+///   integer overflow still widens to `Float` exactly as before;
+/// * the mixed arm skips `as_f64`'s wrapper/ToNumber ladder: for these three
+///   variants `primitive_to_number` maps `Int(i) => i as f64` and
+///   `Float(n) | Number(n) => n`, and no other rung of that ladder can apply.
+///   `None` is returned for any other variant, so a caller that ever widened
+///   its operand test falls back to the canonical `num_binop` instead of
+///   guessing — the fused path can never run on an operand it has not proved
+///   numeric.
+///
+/// `tests/leaf_inline.rs` pins every arm against `num_binop` (overflow
+/// widening, `-0`, `NaN`, division and modulo by zero).
+#[inline(always)]
+pub(crate) fn leaf_binop(op: crate::vm::helpers::NumOp, a: &Value, b: &Value) -> Option<Value> {
+    use crate::vm::helpers::NumOp;
+    if let (Value::Int(x), Value::Int(y)) = (a, b) {
+        let (x, y) = (*x as i64, *y as i64);
+        return Some(match op {
+            NumOp::Add => leaf_int_or_float(x.wrapping_add(y)),
+            NumOp::Sub => leaf_int_or_float(x.wrapping_sub(y)),
+            NumOp::Mul if (x == 0 && y < 0) || (y == 0 && x < 0) => Value::Float(-0.0),
+            NumOp::Mul => leaf_int_or_float(x.wrapping_mul(y)),
+            // JS `/` always produces a double (1/2 === 0.5, never 0).
+            NumOp::Div if y == 0 => Value::Float(x as f64 / 0.0),
+            NumOp::Div => Value::Float(x as f64 / y as f64),
+            NumOp::Mod if y == 0 => Value::Float(f64::NAN),
+            NumOp::Mod => {
+                let rem = x.wrapping_rem(y);
+                if rem == 0 && x < 0 {
+                    Value::Float(-0.0)
+                } else {
+                    leaf_int_or_float(rem)
+                }
+            }
+        });
+    }
+    let x = leaf_scalar_f64(a)?;
+    let y = leaf_scalar_f64(b)?;
+    Some(Value::Float(match op {
+        NumOp::Add => x + y,
+        NumOp::Sub => x - y,
+        NumOp::Mul => x * y,
+        NumOp::Div => x / y,
+        NumOp::Mod => x % y,
+    }))
+}
+
+/// `ToNumber` for the three numeric `Value` variants, exactly as
+/// `runtime::coercion::primitive_to_number` defines them (`Int(i) => i as f64`,
+/// `Float(n) | Number(n) => n`). `None` for everything else.
+#[inline(always)]
+fn leaf_scalar_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(i) => Some(*i as f64),
+        Value::Float(n) | Value::Number(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// [`crate::vm::helpers::int_or_float`], inlined: an exact `i32` stays
+/// `Value::Int`, anything outside the `i32` range widens to `Value::Float`.
+/// A local copy so the fused leaf does not pay a cross-codegen-unit call per
+/// arithmetic op; `tests/leaf_inline.rs` pins it against the canonical
+/// function, so the two cannot drift unnoticed.
+#[inline(always)]
+fn leaf_int_or_float(i: i64) -> Value {
+    if i >= i32::MIN as i64 && i <= i32::MAX as i64 {
+        Value::Int(i as i32)
+    } else {
+        Value::Float(i as f64)
+    }
+}
+
+/// [`crate::vm::ops_objects::clone_value`], but writing the clone DIRECTLY
+/// into the caller-supplied destination slot instead of returning it by value.
+///
+/// `clone_value` returns a `Value` (32 bytes), so every use in a register-fill
+/// loop materialised the clone in a stack temporary and then copied it into the
+/// register slot — for the non-owning variants that is two stores to the
+/// temporary followed by two loads and two stores to the frame, all of it pure
+/// register-file bookkeeping. Writing through the destination pointer emits
+/// two loads and two stores with no temporary at all.
+///
+/// The discrimination is exactly `clone_value`'s: only the variants that own a
+/// heap allocation (`String`, `Utf16String`, `BuiltinMethod` — the latter owns
+/// a boxed receiver and a `String` method name) are really cloned, so the
+/// source register keeps its payload and each owner's refcount is still
+/// incremented exactly once. Every other variant owns nothing, so a bitwise
+/// copy IS the clone and the source is left completely untouched.
+///
+/// # Safety
+/// `dst` must point at an owned, initialised-or-uninitialised `Value` slot the
+/// caller is allowed to overwrite (in the register-fill loops it is spare
+/// capacity that is published only after every slot is written, so the slot is
+/// uninitialised and must not be dropped first). The caller must not drop
+/// `src`'s payload while `dst` is live; the owners are refcounted, so this is
+/// the ordinary `Clone` contract.
+#[inline(always)]
+unsafe fn write_clone_value(dst: *mut Value, src: &Value) {
+    match src {
+        Value::String(_) | Value::Utf16String(_) | Value::BuiltinMethod { .. } => {
+            dst.write(src.clone());
+        }
+        other => std::ptr::copy_nonoverlapping(other as *const Value, dst, 1),
+    }
+}
+
+/// Diagnostic kill switch for the specialised register-call lane
+/// ([`Interpreter::prepare_register_call`]).
+///
+/// Default ON. `JX_CALLMACH2=0` routes the register lane through the generic
+/// `prepare_guest_frame`, so ONE artifact A/Bs against itself: the two arms
+/// differ only in that frame-push body, and the measured delta is exactly the
+/// cost of the generic lane's extra parameters, dead `new`/`super` branches,
+/// whole-`CallFlags` cache copy and outlined `Value::clone` of the sloppy
+/// receiver. Resolved once, never per call.
+#[inline]
+fn callmach2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("JX_CALLMACH2").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+/// How many frame pushes took the specialised register lane. Test builds only:
+/// it exists so a unit test can prove the lane is REACHABLE (a lane that never
+/// fires would make the A/B a silent no-op), and costs nothing in a release
+/// build.
+#[cfg(test)]
+pub(crate) static REGISTER_LANE_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl Interpreter {
+    /// The cached numeric-leaf shape of `fid` — the fused call path's ONLY
+    /// read of the call-flag cache. Inlined so the caller's use of just this
+    /// field lets the rest of `CallFlags` die in registers instead of being
+    /// copied out of the cache on every call.
+    #[inline]
+    pub(crate) fn leaf_of(&mut self, fid: usize) -> Option<NumericLeaf> {
+        self.call_flags_for(fid).leaf
+    }
+
     /// Cached call flags for `fid`, computed on first use.
+    #[inline]
     pub(crate) fn call_flags_for(&mut self, fid: usize) -> CallFlags {
         let mod_id = self
             .module
@@ -3020,12 +3170,249 @@ impl Interpreter {
             matches!(i, Instr::RestArgs { .. } | Instr::MakeArguments { .. }))
     }
 
+    /// The register lane's frame push. `#[inline]` because the body is only a
+    /// flag test and a call: without it every guest call pays a wrapper
+    /// prologue/epilogue for the dispatch alone.
+    #[inline]
     pub(crate) fn prepare_register_call(
         &mut self, module: &BytecodeModule, callee: Value, this_val: Value,
         fid: usize, env: Option<Value>, sources: &[crate::vm::opcodes::Reg],
         keep_arguments: Option<bool>,
     ) -> Result<(), String> {
+        // The register lane is the ONLY call shape on the native-helper path
+        // (`jx_bl_register_call`) and the VM's own `Call`/`CallThis` lane: its
+        // arguments are caller register indices, so no argument `Vec` is ever
+        // built or cloned. It has its own body because the generic
+        // `prepare_guest_frame` also serves `new`, `super()`, `call`/`apply`
+        // and builtin dispatch, and that generic signature costs the hot lane
+        // four `Option`/`Vec` parameters plus the dead `new`/`super` branches —
+        // the whole callee-independent prologue of a 712-byte `Frame` push.
+        if callmach2_enabled() {
+            return self.prepare_register_frame(module, callee, this_val, fid, env, sources, keep_arguments);
+        }
         self.prepare_guest_frame(module, callee, this_val, None, Vec::new(), None, false, fid, env, Some(sources), keep_arguments)
+    }
+
+    /// The two call flags this lane consumes, read straight out of the per-`fid`
+    /// cache. A hit is one module-identity compare and two indexed byte loads;
+    /// the generic lane copies the whole 32-byte `CallFlags` record (including
+    /// the numeric-leaf shape it never reads) out of the cache on every call.
+    #[inline]
+    fn call_bits(&mut self, fid: usize) -> (bool, bool) {
+        let mod_id = self
+            .module
+            .as_ref()
+            .map(|m| std::rc::Rc::as_ptr(m) as usize)
+            .unwrap_or(0);
+        if self.call_flags_mod == mod_id {
+            if let Some(Some(f)) = self.call_flags.get(fid) {
+                return (f.strict, f.is_gen);
+            }
+        }
+        let f = self.call_flags_for(fid);
+        (f.strict, f.is_gen)
+    }
+
+    /// Register-source frame push — the specialised body behind
+    /// [`Self::prepare_register_call`].
+    ///
+    /// Answers EXACTLY what `prepare_guest_frame(.., None, Vec::new(), None,
+    /// false, .., Some(sources), keep)` answers: same depth limit, same
+    /// `closure target` diagnostic, same strict/sloppy receiver binding, same
+    /// register-file contents (supplied arguments in the leading parameter
+    /// slots, `Undefined` in the tail), same argument-list retention rule,
+    /// same handler table, same frame fields. The differences are only work
+    /// this call shape cannot need:
+    ///
+    /// * no `args: Vec<Value>` parameter (a `new`/`call`/`apply` argument
+    ///   vector) — the arguments are read from the caller's register file;
+    /// * no `ctor_this`/`ctor_class`/`is_super_ctor_call` plumbing, so the
+    ///   derived-constructor and `new.target` branches do not exist here;
+    /// * only the two call flags this lane reads are loaded from the cache;
+    /// * the caller's register slice is resolved once and read through a raw
+    ///   pointer, so a call with `n` arguments performs `n` range checks
+    ///   against one already-loaded length instead of `n` `Vec::get`s.
+    ///
+    /// `JX_CALLMACH2=0` restores the generic body for an in-artifact A/B.
+    fn prepare_register_frame(
+        &mut self, module: &BytecodeModule, callee: Value, this_val: Value,
+        fid: usize, env: Option<Value>, sources: &[crate::vm::opcodes::Reg],
+        keep_arguments: Option<bool>,
+    ) -> Result<(), String> {
+        // Same depth limit and diagnostic as the generic lane.
+        if self.frames.len() >= 8000 {
+            return Err("RangeError: Maximum call stack size exceeded".into());
+        }
+        let callee_fn = module
+            .functions
+            .get(fid)
+            .ok_or_else(|| format!("closure target {fid} out of range"))?;
+        let (strict, is_gen) = self.call_bits(fid);
+        // Sloppy receiver binding: byte-for-byte the generic lane's three
+        // cases (strict keeps the receiver; undefined/null become the global
+        // object; a primitive is boxed), including the `None` fallback that
+        // keeps the receiver exactly as passed when no global is installed.
+        let this_val = if strict {
+            this_val
+        } else if matches!(&this_val, Value::Undefined | Value::Null) {
+            let resolved = if self.realms.len() <= 1 {
+                // `clone_value` is the canonical clone; for the global object
+                // it is a handle copy, so the outlined `Value::clone` call the
+                // `Option<Value>::clone` form performs disappears.
+                self.global_env.as_ref().map(crate::vm::ops_objects::clone_value)
+            } else {
+                self.vm_global_for_realm(self.vm_function_home_realm(fid as u32))
+            };
+            match resolved {
+                Some(global) => global,
+                None => this_val,
+            }
+        } else if matches!(
+            &this_val,
+            Value::Int(_)
+                | Value::Float(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Bool(_)
+                | Value::Symbol(_)
+        ) {
+            self.vm_wrap_primitive(this_val)?
+        } else {
+            this_val
+        };
+        let count = callee_fn.register_count as usize;
+        let nparams = count.min(callee_fn.param_count as usize);
+        // Only the arguments actually supplied fill parameter slots; the rest
+        // of the parameter range stays `Undefined`, exactly as the generic
+        // lane's `args.len().min(nparams)` does for its (empty) vector.
+        let given = sources.len().min(nparams);
+        // Argument-list retention is a pure function of the callee body: the
+        // caller supplies the cached bit, and a caller without one (a test, a
+        // future call site) gets the same body scan the generic lane runs.
+        let keep = keep_arguments.unwrap_or_else(|| Self::frame_needs_arguments(callee_fn));
+        let mut regs = self.reusable_guest_regs.pop().unwrap_or_default();
+        regs.clear();
+        regs.reserve(count);
+        let mut args = if keep {
+            self.reusable_guest_args.pop().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        {
+            let caller = self.frames.last().ok_or("missing register caller")?;
+            let caller_regs = caller.regs.as_slice();
+            let caller_len = caller_regs.len();
+            let caller_base = caller_regs.as_ptr();
+            // SAFETY: `regs.clear()` set its length to 0 and `reserve(count)`
+            // guaranteed capacity for `count` more elements, so `0..count` is
+            // owned, uninitialised capacity; `args.reserve(sources.len())`
+            // does the same for the retained argument list. Every slot written
+            // below lies inside that capacity (the register index is checked
+            // against the caller's length first), each is written exactly once,
+            // and `set_len` publishes a buffer only after all of its slots are
+            // written, so no `Value` is ever observed uninitialised, dropped
+            // twice, or leaked. `Value::clone` aborts rather than unwinding on
+            // allocation failure, so a panic cannot leave a length short of the
+            // written prefix. Nothing here runs guest code, allocates on the VM
+            // heap or moves a GC root, so `self.frames` cannot move underneath
+            // `caller`.
+            unsafe {
+                let base = regs.as_mut_ptr();
+                let args_len = args.len();
+                let args_base = if keep {
+                    args.reserve(sources.len());
+                    args.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut::<Value>()
+                };
+                for (i, &src) in sources.iter().enumerate() {
+                    // Every source is range-checked, including those beyond the
+                    // parameter range, so a malformed operand list is rejected
+                    // exactly as the generic lane's per-iteration `get` does.
+                    let idx = src as usize;
+                    if idx >= caller_len {
+                        return Err("invalid call argument register".into());
+                    }
+                    let value = &*caller_base.add(idx);
+                    if i < given {
+                        write_clone_value(base.add(i), value);
+                    }
+                    if keep {
+                        write_clone_value(args_base.add(args_len + i), value);
+                    }
+                }
+                if keep {
+                    args.set_len(args_len + sources.len());
+                }
+                // The Undefined tail is written straight into the capacity
+                // `reserve` already guaranteed (one tag store per slot: the
+                // payload of a unit variant is not part of the value).
+                let tail = base.add(given);
+                for i in 0..count - given {
+                    tail.add(i).write(Value::Undefined);
+                }
+                regs.set_len(count);
+            }
+        }
+        // Hoisted out of the frame literal so the borrow of `callee_fn` (which
+        // may alias `self.module`) is dead before the frame stack is touched.
+        let handlers = if callee_fn.handlers.is_empty() {
+            Vec::new()
+        } else {
+            callee_fn.handlers.clone()
+        };
+        // In-place frame write, exactly as the generic lane performs it.
+        //
+        // SAFETY: `reserve(1)` is the only fallible step and it aborts (never
+        // unwinds) on allocation failure; every field initialiser in the
+        // literal is infallible, so the slot is completely written before
+        // `set_len` publishes it.
+        self.frames.reserve(1);
+        let depth = self.frames.len();
+        unsafe {
+            std::ptr::write(
+                self.frames.as_mut_ptr().add(depth),
+                Frame {
+                    func: fid as u32,
+                    regs,
+                    pc: Pc::new(0, 0),
+                    handlers,
+                    pending: None,
+                    this_val,
+                    env,
+                    // This lane is never a `new`/`super()` construction: the
+                    // caller passes neither a fresh `this` nor a class object.
+                    ctor_this: None,
+                    self_closure: Some(callee),
+                    yields: Vec::new(),
+                    args,
+                    ctor_class: None,
+                    new_target_override: None,
+                    super_initialized: false,
+                    is_super_ctor_call: false,
+                    env_stack: Vec::new(),
+                    tpk_obj: None,
+                    tpk_stage: None,
+                    pending_mcall: None,
+                    pending_iter_proto: None,
+                    pending_collection: Vec::new(),
+                    pending_reflect: Vec::new(),
+                    is_iter_close: false,
+                    iter_close_throwing: false,
+                    ret_promise: None,
+                    gen_obj: None,
+                    is_gen_resume: false,
+                    // A plain sync-generator call runs no body code (spec
+                    // §25.2): the exec loop parks this frame at once and hands
+                    // the Generator object to the call site.
+                    gen_start: is_gen,
+                },
+            );
+            self.frames.set_len(depth + 1);
+        }
+        #[cfg(test)]
+        REGISTER_LANE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     fn prepare_guest_frame(
@@ -3074,31 +3461,50 @@ impl Interpreter {
             Some(f) => f,
             None => self.call_flags_for(fid),
         };
+        // Sloppy receiver binding. The branches below are the exact same
+        // three cases, in the same order, with the same results as the
+        // former `match &this_val { … this_val.clone() … }`; the ONLY
+        // difference is ownership. That form cloned the receiver and then
+        // dropped it again (one outlined `Value::clone` plus one
+        // `drop_glue::<Value>` call per sloppy call on the undefined/null
+        // path, which is every plain call in sloppy code — the hottest
+        // receiver case there is). Testing the discriminant by reference and
+        // then MOVING the value does the same work with neither clone nor
+        // drop: the value is handed to the callee frame (or to the wrapper)
+        // exactly once, so every register keeps its original payload and the
+        // GC root set is unchanged — the frame's `this_val` slot is a root
+        // either way.
         let this_val = if flags.strict {
             this_val
-        } else {
-            match &this_val {
-                Value::Int(_)
+        } else if matches!(&this_val, Value::Undefined | Value::Null) {
+            // With no foreign realm, every guest function's home
+            // realm is zero. Avoid the per-call scan through realm
+            // ownership metadata and fetch the same canonical
+            // primary global directly. Any multi-realm interpreter
+            // retains the exact original resolution algorithm.
+            let resolved = if self.realms.len() <= 1 {
+                self.global_env.clone()
+            } else {
+                self.vm_global_for_realm(self.vm_function_home_realm(fid as u32))
+            };
+            match resolved {
+                Some(global) => global,
+                // No global object installed: keep the receiver exactly as
+                // passed, which is what `unwrap_or(this_val.clone())` did.
+                None => this_val,
+            }
+        } else if matches!(
+            &this_val,
+            Value::Int(_)
                 | Value::Float(_)
                 | Value::Number(_)
                 | Value::String(_)
                 | Value::Bool(_)
-                | Value::Symbol(_) => self.vm_wrap_primitive(this_val.clone())?,
-                Value::Undefined | Value::Null => {
-                    // With no foreign realm, every guest function's home
-                    // realm is zero. Avoid the per-call scan through realm
-                    // ownership metadata and fetch the same canonical
-                    // primary global directly. Any multi-realm interpreter
-                    // retains the exact original resolution algorithm.
-                    if self.realms.len() <= 1 {
-                        self.global_env.clone().unwrap_or(this_val.clone())
-                    } else {
-                        self.vm_global_for_realm(self.vm_function_home_realm(fid as u32))
-                            .unwrap_or(this_val.clone())
-                    }
-                },
-                _ => this_val,
-            }
+                | Value::Symbol(_)
+        ) {
+            self.vm_wrap_primitive(this_val)?
+        } else {
+            this_val
         };
         let count = callee_fn.register_count as usize;
         let mut regs = self.reusable_guest_regs.pop().unwrap_or_default();
@@ -3142,14 +3548,31 @@ impl Interpreter {
             // against the caller's register file, so a malformed operand
             // list is rejected exactly as the per-iteration `get` did.
             let given = sources.len().min(nparams);
-            if keep { args.reserve(sources.len()); }
+            // Reserve the argument list ONCE and write it through the same
+            // raw-pointer form as the register file: `push` re-loaded the
+            // length, capacity and buffer pointer on every argument and
+            // materialised each clone in a stack temporary first. The writes
+            // append after whatever the pooled buffer already held (it is
+            // empty) and `set_len` publishes them only after every slot is
+            // written, so the `push` contract is preserved exactly.
+            let args_base = if keep {
+                args.reserve(sources.len());
+                args.as_mut_ptr()
+            } else {
+                std::ptr::null_mut::<Value>()
+            };
+            let mut args_len = if keep { args.len() } else { 0 };
             unsafe {
                 let base = regs.as_mut_ptr();
                 for (i, &src) in sources.iter().enumerate() {
                     let value = caller.regs.get(src as usize).ok_or("invalid call argument register")?;
-                    if i < given { base.add(i).write(crate::vm::ops_objects::clone_value(value)); }
-                    if keep { args.push(crate::vm::ops_objects::clone_value(value)); }
+                    if i < given { write_clone_value(base.add(i), value); }
+                    if keep {
+                        write_clone_value(args_base.add(args_len), value);
+                        args_len += 1;
+                    }
                 }
+                if keep { args.set_len(args_len); }
                 // The Undefined tail is written straight into the capacity
                 // `reserve` already guaranteed, so the former `push` loop's
                 // per-slot length/capacity reload and the `resize` call's
@@ -3164,9 +3587,11 @@ impl Interpreter {
             unsafe {
                 let base = regs.as_mut_ptr();
                 for (i, arg) in args.iter().take(given).enumerate() {
-                    // Inlined clone: `Value::clone` is outlined, and the call plus
-                    // its sret copy dominated the per-argument cost.
-                    base.add(i).write(crate::vm::ops_objects::clone_value(arg));
+                    // Direct clone into the register slot: `Value::clone` is
+                    // outlined, and the `clone_value` form materialised each
+                    // clone in a stack temporary that was then copied into
+                    // the slot. `write_clone_value` writes the slot once.
+                    write_clone_value(base.add(i), arg);
                 }
                 let tail = base.add(given);
                 for i in 0..count - given {
@@ -3425,5 +3850,486 @@ mod tests {
         let closure2 = vm.vm_closure_env(0, Value::Object(env_obj2)).unwrap();
         let result = vm.vm_reflect_apply(&module, closure2, Value::Undefined, Value::Null);
         assert!(result.is_ok());
+    }
+
+    /// Bit-exact, variant-exact `Value` equality for numeric results: `NaN`
+    /// must compare equal to `NaN` (same bits) and `-0.0` must NOT compare
+    /// equal to `0.0`, so a fused result that flipped a sign or a variant is
+    /// reported instead of being hidden by `PartialEq`.
+    fn bitwise_same(a: &Value, b: &Value) -> bool {        match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x == y,
+            (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+            (Value::Number(x), Value::Number(y)) => x.to_bits() == y.to_bits(),
+            _ => false,
+        }
+    }
+
+    /// Every numeric operand shape the fused leaf can see: the `i32` ends and
+    /// the values around the widening boundary, plus the `f64` specials.
+    fn numeric_operands() -> Vec<Value> {
+        let ints = [
+            i32::MIN,
+            i32::MIN + 1,
+            -1_000_000,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            7,
+            10,
+            1000,
+            715_827_883,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let floats = [
+            -0.0,
+            0.0,
+            -0.5,
+            0.5,
+            -1.5,
+            1.5,
+            2.0,
+            3.0,
+            -2.5,
+            1e308,
+            -1e308,
+            2147483647.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let mut v: Vec<Value> = ints.iter().map(|i| Value::Int(*i)).collect();
+        v.extend(floats.iter().map(|f| Value::Float(*f)));
+        v.extend(floats.iter().map(|f| Value::Number(*f)));
+        v
+    }
+
+    /// The fused leaf's arithmetic must be `helpers::num_binop` restricted to
+    /// the numeric operand set — same result, same variant, same bits — for
+    /// every operator and every operand pair. This is the independent check
+    /// that licenses the fused call to skip `num_binop` entirely: a divergence
+    /// here would mean a fused call answering differently from the canonical
+    /// call for the same input.
+    #[test]
+    fn leaf_binop_agrees_with_num_binop_on_every_numeric_operand() {
+        use crate::vm::helpers::{num_binop, NumOp};
+        let ops = [NumOp::Add, NumOp::Sub, NumOp::Mul, NumOp::Div, NumOp::Mod];
+        let operands = numeric_operands();
+        let mut checked = 0usize;
+        for op in ops {
+            for a in &operands {
+                for b in &operands {
+                    let want = num_binop(op, a.clone(), b.clone())
+                        .expect("numeric operands never raise in num_binop");
+                    let got = leaf_binop(op, a, b)
+                        .expect("leaf_binop admits Int/Float/Number");
+                    assert!(
+                        bitwise_same(&want, &got),
+                        "{op:?}({a:?}, {b:?}): num_binop = {want:?}, leaf_binop = {got:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 5 * operands.len() * operands.len());
+    }
+
+    /// …and it must refuse everything else, in either operand position, so the
+    /// fused path can only ever run on an operand it has proved numeric. A
+    /// `Some` here would mean the fused call silently converted a value the
+    /// canonical call handles with ToPrimitive / a BigInt TypeError / a
+    /// throwing conversion.
+    #[test]
+    fn leaf_binop_refuses_every_non_numeric_operand() {
+        use crate::vm::helpers::NumOp;
+        let numeric = [Value::Int(1), Value::Float(1.0), Value::Number(1.0)];
+        let others = [
+            Value::Undefined,
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Symbol(1),
+            Value::TdzSentinel,
+            Value::Closure { func: 0, env: 0 },
+        ];
+        for op in [NumOp::Add, NumOp::Sub, NumOp::Mul, NumOp::Div, NumOp::Mod] {
+            for n in &numeric {
+                for o in &others {
+                    assert!(
+                        leaf_binop(op, n, o).is_none(),
+                        "{op:?}({n:?}, {o:?}) must not fuse"
+                    );
+                    assert!(
+                        leaf_binop(op, o, n).is_none(),
+                        "{op:?}({o:?}, {n:?}) must not fuse"
+                    );
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Register-file fill / recycle contract.
+    //
+    // The call path writes each callee register slot EXACTLY once (the
+    // supplied parameters first, then the Undefined tail) and publishes the
+    // length only afterwards, so the pooled buffer can be re-used across
+    // calls without a per-slot drop-then-refill. These tests pin the two
+    // facts that make that sound: `write_clone_value` IS `clone_value`, and
+    // the published register file holds exactly the parameters followed by
+    // Undefined.
+    // ---------------------------------------------------------------------
+
+    /// Every `Value` variant the register fill can see, including the three
+    /// that own a heap allocation.
+    fn recyclable_values() -> Vec<Value> {
+        vec![
+            Value::Undefined,
+            Value::Null,
+            Value::Bool(true),
+            Value::Int(-7),
+            Value::Float(1.5),
+            Value::Number(2.5),
+            Value::String("hello".into()),
+            Value::Utf16String(vec![0xd83d, 0xde00].into()),
+            Value::Object(crate::reference::interpreter::ObjectRef(3)),
+            Value::Symbol(99),
+            Value::Closure { func: 1, env: 2 },
+            Value::BuiltinMethod {
+                receiver: Box::new(Value::Int(1)),
+                method: "ArrayProto.push".into(),
+            },
+            Value::TdzSentinel,
+        ]
+    }
+
+    /// The direct slot write must produce exactly what `clone_value` returns,
+    /// leave the source untouched, and (for the owning variants) hand the
+    /// destination its own reference — so dropping the destination cannot
+    /// disturb the source register.
+    #[test]
+    fn write_clone_value_agrees_with_clone_value_for_every_variant() {
+        for v in recyclable_values() {
+            let expected = crate::vm::ops_objects::clone_value(&v);
+            let mut slot = std::mem::MaybeUninit::<Value>::uninit();
+            unsafe { write_clone_value(slot.as_mut_ptr(), &v) };
+            let written = unsafe { slot.assume_init() };
+            assert_eq!(written, expected, "slot write must equal clone_value");
+            assert_eq!(v, expected, "the source must be left untouched");
+            // Independent ownership: dropping the written copy first must
+            // leave the source fully usable.
+            drop(written);
+            assert_eq!(v, expected);
+        }
+    }
+
+    fn closure_for(vm: &mut Interpreter, fid: usize) -> Value {
+        let obj_shape = vm.object_shape();
+        let env_obj = vm.heap.allocate(obj_shape, 0);
+        vm.vm_closure_env(fid as u32, Value::Object(env_obj)).unwrap()
+    }
+
+    /// Two guest functions: `f0` and `f1` both take two parameters and use
+    /// four registers, so a call leaves two Undefined tail slots.
+    fn make_two_fn_module() -> BytecodeModule {
+        let func = |name: &str| BytecodeFunction {
+            name: name.into(),
+            param_count: 2,
+            register_count: 4,
+            constants: vec![],
+            blocks: vec![Block {
+                instrs: vec![Instr::Ret { val: 0 }],
+            }],
+            handlers: vec![],
+            markers: vec![],
+            src_map: vec![],
+        };
+        BytecodeModule {
+            version: crate::vm::bytecode::BYTECODE_VERSION,
+            functions: vec![func("caller_fn"), func("callee_fn")],
+            entry: 0,
+        }
+    }
+
+    /// Push a caller frame (`f0`) whose register file is `[7, 8, 9, …]`.
+    fn push_caller(vm: &mut Interpreter, module: &BytecodeModule) {
+        let callee = closure_for(vm, 0);
+        vm.prepare_call(module, callee, Value::Undefined, None, vec![Value::Int(7), Value::Int(8)])
+            .unwrap();
+        let f = vm.frames.last_mut().unwrap();
+        assert_eq!(f.regs.len(), 4);
+        f.regs[2] = Value::Int(9);
+    }
+
+    /// Without argument retention the register file is `[params…, Undefined…]`
+    /// and the argument list stays empty.
+    #[test]
+    fn register_call_fills_parameters_then_undefined_tail() {
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        push_caller(&mut vm, &module);
+        let callee = closure_for(&mut vm, 1);
+        vm.prepare_register_call(&module, callee, Value::Undefined, 1, None, &[0u32, 1, 2], Some(false))
+            .unwrap();
+        let f = vm.frames.last().unwrap();
+        assert_eq!(f.func, 1);
+        assert_eq!(
+            f.regs.as_slice(),
+            &[Value::Int(7), Value::Int(8), Value::Undefined, Value::Undefined][..],
+            "only parameter slots take arguments; the tail is Undefined"
+        );
+        assert!(f.args.is_empty(), "no argument list was requested");
+    }
+
+    /// With argument retention (`arguments` / rest) the FULL argument list is
+    /// kept — including the third source that has no parameter slot.
+    #[test]
+    fn register_call_keeps_the_full_argument_list_when_requested() {
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        push_caller(&mut vm, &module);
+        let callee = closure_for(&mut vm, 1);
+        vm.prepare_register_call(&module, callee, Value::Undefined, 1, None, &[0u32, 1, 2], Some(true))
+            .unwrap();
+        let f = vm.frames.last().unwrap();
+        assert_eq!(
+            f.regs.as_slice(),
+            &[Value::Int(7), Value::Int(8), Value::Undefined, Value::Undefined][..]
+        );
+        assert_eq!(
+            f.args.as_slice(),
+            &[Value::Int(7), Value::Int(8), Value::Int(9)][..],
+            "the whole argument list must be retained, in order"
+        );
+    }
+
+    /// Recycled buffers really are re-used: pushing, returning and calling
+    /// again must not grow the register file's capacity past the function's
+    /// size, and the second call must observe exactly the same register file
+    /// (no stale value from the previous callee leaking through).
+    #[test]
+    fn recycled_register_file_is_reused_and_holds_no_stale_values() {
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        let mut first_capacity = 0usize;
+        for round in 0..3 {
+            push_caller(&mut vm, &module);
+            let callee = closure_for(&mut vm, 1);
+            vm.prepare_register_call(&module, callee, Value::Undefined, 1, None, &[0u32, 1], Some(false))
+                .unwrap();
+            {
+                let f = vm.frames.last().unwrap();
+                assert_eq!(
+                    f.regs.as_slice(),
+                    &[Value::Int(7), Value::Int(8), Value::Undefined, Value::Undefined][..],
+                    "round {round}: a recycled buffer must hold no stale value"
+                );
+                if round == 0 {
+                    first_capacity = f.regs.capacity();
+                } else {
+                    assert_eq!(
+                        f.regs.capacity(),
+                        first_capacity,
+                        "round {round}: the register buffer must be recycled, not reallocated"
+                    );
+                }
+            }
+            // Return both frames through the ordinary completion path so the
+            // register buffers go back to the pool exactly as a guest `Ret`
+            // does.
+            let mut callee_frame = vm.frames.pop().unwrap();
+            vm.recycle_guest_buffers(&mut callee_frame);
+            let mut caller_frame = vm.frames.pop().unwrap();
+            vm.recycle_guest_buffers(&mut caller_frame);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Specialised register lane vs the generic frame push.
+    //
+    // `prepare_register_call` has two bodies (`JX_CALLMACH2`): the specialised
+    // `prepare_register_frame` and the generic `prepare_guest_frame`. They are
+    // separate functions so the hot lane carries no `new`/`super`/argument-Vec
+    // plumbing, which makes it possible for them to DRIFT. This test drives
+    // both with the same caller state and operand list and requires every
+    // observable frame field to match, so a future edit to one lane cannot
+    // silently change what the other pushes.
+    // ---------------------------------------------------------------------
+
+    /// Everything about a pushed frame a caller or the GC can observe.
+    fn frame_signature(f: &Frame) -> String {
+        format!(
+            "func={} regs={:?} pc={:?} handlers={:?} pending={:?} this={:?} env={:?} \
+             ctor_this={:?} self_closure={:?} yields={:?} args={:?} ctor_class={:?} \
+             new_target={:?} super_init={} is_super={} env_stack={:?} tpk={:?}/{:?} \
+             mcall={} iter_proto={} coll={} reflect={} iter_close={}/{} promise={} gen={:?} \
+             gen_resume={} gen_start={}",
+            f.func,
+            f.regs,
+            f.pc,
+            f.handlers,
+            f.pending,
+            f.this_val,
+            f.env,
+            f.ctor_this,
+            f.self_closure,
+            f.yields,
+            f.args,
+            f.ctor_class,
+            f.new_target_override,
+            f.super_initialized,
+            f.is_super_ctor_call,
+            f.env_stack,
+            f.tpk_obj,
+            f.tpk_stage,
+            f.pending_mcall.is_some(),
+            f.pending_iter_proto.is_some(),
+            f.pending_collection.len(),
+            f.pending_reflect.len(),
+            f.is_iter_close,
+            f.iter_close_throwing,
+            f.ret_promise.is_some(),
+            f.gen_obj,
+            f.is_gen_resume,
+            f.gen_start,
+        )
+    }
+
+    /// Push the callee once through each lane and compare the frames.
+    fn compare_lanes(
+        vm: &mut Interpreter, module: &BytecodeModule, this_val: Value,
+        sources: &[crate::vm::opcodes::Reg], keep: Option<bool>,
+    ) -> (String, String) {
+        // Lane 1: the specialised body the flag selects by default.
+        push_caller(vm, module);
+        let callee = closure_for(vm, 1);
+        vm.prepare_register_frame(module, callee, this_val.clone(), 1, None, sources, keep)
+            .expect("specialised lane must push");
+        let specialised = frame_signature(vm.frames.last().unwrap());
+        let mut f = vm.frames.pop().unwrap();
+        vm.recycle_guest_buffers(&mut f);
+        // Lane 2: the generic body (`JX_CALLMACH2=0`).
+        push_caller(vm, module);
+        let callee = closure_for(vm, 1);
+        vm.prepare_guest_frame(module, callee, this_val, None, Vec::new(), None, false, 1, None, Some(sources), keep)
+            .expect("generic lane must push");
+        let generic = frame_signature(vm.frames.last().unwrap());
+        let mut f = vm.frames.pop().unwrap();
+        vm.recycle_guest_buffers(&mut f);
+        let mut caller_frame = vm.frames.pop().unwrap();
+        vm.recycle_guest_buffers(&mut caller_frame);
+        (specialised, generic)
+    }
+
+    #[test]
+    fn specialised_register_lane_pushes_the_same_frame_as_the_generic_lane() {
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        let receivers = [
+            Value::Undefined,
+            Value::Null,
+            Value::Object(crate::reference::interpreter::ObjectRef(1)),
+        ];
+        let empty: &[crate::vm::opcodes::Reg] = &[];
+        let one: &[crate::vm::opcodes::Reg] = &[0];
+        let two: &[crate::vm::opcodes::Reg] = &[0, 1];
+        let four: &[crate::vm::opcodes::Reg] = &[0, 1, 2, 3];
+        for this_val in receivers {
+            for sources in [empty, one, two, four] {
+                for keep in [None, Some(false), Some(true)] {
+                    let (specialised, generic) =
+                        compare_lanes(&mut vm, &module, this_val.clone(), sources, keep);
+                    assert_eq!(
+                        specialised, generic,
+                        "lanes diverged for this={this_val:?} sources={sources:?} keep={keep:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A primitive receiver is boxed by BOTH lanes (the wrapper is a fresh
+    /// heap object, so the handles differ by construction and the comparison
+    /// is on the boxed primitive rather than the frame signature).
+    #[test]
+    fn specialised_register_lane_boxes_a_primitive_receiver_exactly_as_the_generic_lane() {
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        let mut boxed = Vec::new();
+        for lane in 0..2 {
+            push_caller(&mut vm, &module);
+            let callee = closure_for(&mut vm, 1);
+            if lane == 0 {
+                vm.prepare_register_frame(&module, callee, Value::Int(5), 1, None, &[0], None)
+                    .unwrap();
+            } else {
+                vm.prepare_guest_frame(&module, callee, Value::Int(5), None, Vec::new(), None, false, 1, None, Some(&[0]), None)
+                    .unwrap();
+            }
+            let this_val = vm.frames.last().unwrap().this_val.clone();
+            let mut f = vm.frames.pop().unwrap();
+            vm.recycle_guest_buffers(&mut f);
+            let mut caller_frame = vm.frames.pop().unwrap();
+            vm.recycle_guest_buffers(&mut caller_frame);
+            boxed.push(this_val);
+        }
+        for v in &boxed {
+            let Value::Object(o) = v else {
+                panic!("a sloppy primitive receiver must be boxed, got {v:?}");
+            };
+            let h = crate::vm::helpers::heap_get(&vm.heap, *o).unwrap();
+            assert_eq!(h.fields.first(), Some(&Value::Int(5)), "boxed primitive must hold 5");
+        }
+    }
+
+    /// The specialised lane keeps the generic lane's diagnostics: an
+    /// out-of-range target and an invalid argument register answer with the
+    /// same messages the generic body produces.
+    #[test]
+    fn specialised_register_lane_keeps_the_generic_diagnostics() {
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        push_caller(&mut vm, &module);
+        let callee = closure_for(&mut vm, 1);
+        let e = vm
+            .prepare_register_frame(&module, callee.clone(), Value::Undefined, 99, None, &[0], None)
+            .unwrap_err();
+        assert_eq!(e, "closure target 99 out of range");
+        let e = vm
+            .prepare_register_frame(&module, callee.clone(), Value::Undefined, 1, None, &[0, 77], None)
+            .unwrap_err();
+        assert_eq!(e, "invalid call argument register");
+        // The generic lane answers identically for the same inputs.
+        let e = vm
+            .prepare_guest_frame(&module, callee, Value::Undefined, None, Vec::new(), None, false, 99, None, Some(&[0]), None)
+            .unwrap_err();
+        assert_eq!(e, "closure target 99 out of range");
+    }
+
+    /// The specialised lane must be what the DEFAULT binary runs: an A/B
+    /// against a lane that never fires measures nothing. (Under
+    /// `JX_CALLMACH2=0` — the opt-out arm — there is nothing to pin.)
+    #[test]
+    fn the_specialised_register_lane_is_the_default_and_really_fires() {
+        if !callmach2_enabled() {
+            return;
+        }
+        let before = REGISTER_LANE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut vm = make_interpreter();
+        let module = make_two_fn_module();
+        push_caller(&mut vm, &module);
+        let callee = closure_for(&mut vm, 1);
+        vm.prepare_register_call(&module, callee, Value::Undefined, 1, None, &[0, 1], Some(false))
+            .unwrap();
+        assert!(
+            REGISTER_LANE_HITS.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "prepare_register_call must take the specialised lane by default"
+        );
+        let mut f = vm.frames.pop().unwrap();
+        vm.recycle_guest_buffers(&mut f);
+        let mut caller_frame = vm.frames.pop().unwrap();
+        vm.recycle_guest_buffers(&mut caller_frame);
     }
 }
