@@ -18,9 +18,11 @@ use crate::frontend::ast::{
     FunctionBody, FunctionDecl, FunctionExpr, Literal, PatElem, PatProp, Pattern, Program,
     PropertyKind, Stmt, SwitchCase, UnOp, UpdateOp, VarKind,
 };
+use crate::runtime::value::Value as RtValue;
 use crate::vm::bytecode::{
     Block, BytecodeFunction, BytecodeModule, Constant, Handler, Marker, MarkerKind, Pc,
 };
+use crate::vm::helpers::{self as vm_helpers, BitOp, CmpOp, NumOp};
 use crate::vm::opcodes::{BlockId, ConstIdx, FuncIdx, Instr, Reg};
 use crate::vm::verify::verify_module;
 
@@ -5215,6 +5217,27 @@ struct LoopCtx {
     continue_sites: Vec<BlockId>,
 }
 
+/// The block span of one lowered loop, recorded by `lower_while` /
+/// `lower_do_while` / `lower_for` for the loop-invariant `Str`/`Const` hoist in
+/// `finish` (`hoist_loop_invariant_consts`).
+///
+/// * `start..end` are the blocks that execute on every iteration (the loop
+///   head — the condition test for `while`/`for`, the body for `do…while` —
+///   plus every body / update / copy block, up to but not including the exit).
+/// * `preheader` is the block immediately before `start`; the loop lowerer
+///   seals it with `Jmp start`, so it runs exactly ONCE before the loop and
+///   dominates every iteration.
+///
+/// Regions are pushed as each loop finishes, so an INNER loop's region is
+/// recorded before its enclosing loop's (the inner loop's body completes
+/// first). The hoist walks them in reverse (outermost first) so a constant is
+/// lifted as far out as a single `Str`/`Const` allows.
+struct LoopRegion {
+    preheader: BlockId,
+    start: BlockId,
+    end: BlockId,
+}
+
 /// One active lexical environment that is NOT the frame's pushed env: a
 /// for-of/for-in per-iteration environment or a loop-head TDZ environment.
 /// The env object lives in a register, so there is no runtime push/pop —
@@ -5322,6 +5345,10 @@ struct FnBuilder<'a> {
     /// every `switch` (a `switch` is a `break` target but never a `continue`
     /// target, so it pushes here only).
     breakables: Vec<LoopCtx>,
+    /// Every lowered loop's block span (inner before outer), for the
+    /// loop-invariant `Str`/`Const` hoist in `finish`. Empty for functions
+    /// with no loops, so the pass is a no-op there.
+    loop_regions: Vec<LoopRegion>,
     /// True for `<main>`: top-level code. In `<main>` an unknown variable is
     /// a clean lower-time Err (closed world, pinned by tests); in function
     /// bodies unknown names lower to a runtime ReferenceError instead.
@@ -5404,6 +5431,36 @@ struct FnBuilder<'a> {
     /// Cleared whenever a new basic block starts, so a reuse always
     /// dominates its definition.
     str_reg_cache: HashMap<String, Reg>,
+    /// Registers whose CURRENT value is provably not the TDZ sentinel
+    /// ("definitely initialized" facts, one per binding register).
+    ///
+    /// Soundness (a fact may only ever cause a `CheckTDZ` to be dropped):
+    ///   * A register enters the set at exactly one kind of site — the
+    ///     lowering of the INITIALIZATION of its own binding (`let`/`const`/
+    ///     `class` declaration, a `for`/`for-in`/`for-of` head binding, or a
+    ///     successful write to the binding). Every one of those sites stores a
+    ///     value produced by an expression, and an expression can never yield
+    ///     the sentinel: any read that could see it is guarded by a
+    ///     `CheckTDZ` that throws instead of producing a value.
+    ///   * `emit` removes a register from the set on EVERY definition
+    ///     (`defs()`), so a fact can never outlive the store it describes —
+    ///     `Tdz` re-seeding (per-iteration `for-of` heads, the parameter
+    ///     prologue, a self-referential initializer) drops the fact.
+    ///   * Registers are allocated monotonically (`alloc_reg`) and are never
+    ///     reused, so a stale fact cannot leak onto a different binding.
+    ///   * Every construct whose body may NOT execute — or may be entered at
+    ///     a point that skipped a declaration — saves and restores the set
+    ///     (`lower_if`, `lower_logical`, `Expr::Ternary`, `switch` cases,
+    ///     `catch`/`finally`), so a fact established inside a conditional
+    ///     region is never visible after it.
+    ///   * A read/write of a CAPTURED binding, a `with` body, a dynamic-scope
+    ///     (eval) body or any env-override binding never consults the set:
+    ///     those bindings also live in a heap environment a nested closure can
+    ///     mutate, so the register may be stale (`provably_initialized`).
+    ///
+    /// An empty set means "nothing is known", never "everything is safe" —
+    /// every unknown is fail-closed and keeps its `CheckTDZ`.
+    prov_init: HashSet<Reg>,
     /// When set (static blocks / static field initializers), `this` reads
     /// resolve to this register (the class object).
     this_override: Option<Reg>,
@@ -6505,6 +6562,297 @@ fn collect_captured_names(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Lowering-time constant folding
+// ---------------------------------------------------------------------------
+//
+// Every AST operator used to cost its own dispatched opcode: `2+3` emitted
+// `Const, Const, Add`, `-5` emitted `Const, Neg`, `"abc".length` emitted
+// `Str, GetPropConst`, `!!x` emitted `Not, Not`. When the operands are
+// compile-time values (or when an identity is provable), the whole
+// subexpression denotes ONE value, so it is emitted as that value instead.
+//
+// Soundness — a fold must leave the program's meaning untouched, so:
+//
+//   * **Same helper, same variant.** Every numeric/string fold calls the very
+//     helper the interpreter's opcode arm calls (`vm_helpers::add`,
+//     `num_binop`, `bit_binop`, `pow`, `neg`, `compare`, `to_int32`,
+//     `to_boolean`, `as_f64`) and stores the answer back in the `Constant`
+//     shape that reproduces the SAME `Value` variant (`Int` stays `Int`,
+//     `-0` stays `Float(-0.0)`). `-0`, NaN, ±Infinity, i32 overflow (→
+//     `Float`) and string/number coercion are therefore decided by the same
+//     code as before the fold: the folded constant IS the value the unfolded
+//     op computed.
+//   * **Fail closed.** A shape the folder cannot evaluate exactly (a `BigInt`
+//     operand, `in`/`instanceof`, a call, a name, an object) is not folded at
+//     all — the ordinary lowering runs and the program is byte-for-byte what
+//     it was.
+//   * **Identities need a type proof.** `x*1`, `x-0`, `+x` and `-(-x)` are
+//     only equal to `x` when `x` is already a Number, so they require
+//     `provably_number`. `x+0` is NEVER folded: `-0 + 0` is `+0`, so it is not
+//     an identity. `-(+x)`/`+(-x)` are never folded either: `ToNumber` throws
+//     on a `BigInt` where the surviving unary minus would return one.
+//   * **No user code is skipped.** Nothing here removes a call, a property
+//     read on an object, or anything whose value a running program can
+//     change. `"lit".length` is folded (a primitive carries no own
+//     properties and `String.length` is not on the prototype), while a
+//     string METHOD call is not (a program can patch `String.prototype`).
+
+thread_local! {
+    /// Whether `lower_expr` folds constant subexpressions (default: on).
+    /// [`set_const_fold_enabled`] turns it off so a differential test can
+    /// lower the same program both ways — the folded stream against the
+    /// pre-fold stream it replaces — and measure both opcode counts. Turning
+    /// the fold OFF is always sound (it only emits the unfolded opcodes), so
+    /// the switch can never change what a program computes.
+    static CONST_FOLD: std::cell::Cell<bool> = std::cell::Cell::new(true);
+}
+
+/// Enable or disable lowering-time constant folding on the CURRENT thread.
+/// Production always runs with folding on (the default); this hook exists so
+/// `tests/bytecode_constfold.rs` can prove, for the same source, that the
+/// folded and unfolded modules compute the same value and that the fold
+/// removes opcodes.
+pub fn set_const_fold_enabled(on: bool) {
+    CONST_FOLD.with(|c| c.set(on));
+}
+
+/// Whether lowering-time constant folding is enabled on this thread.
+pub fn const_fold_enabled() -> bool {
+    CONST_FOLD.with(|c| c.get())
+}
+
+/// The bytecode constant a literal denotes — exactly the `Constant` that
+/// `lower_expr`'s `Expr::Lit` arms emit for it (a string literal keeps its
+/// text verbatim: the frontend's escape sentinel only ever marks an
+/// identifier token, never a string literal).
+fn literal_constant(l: &Literal) -> Constant {
+    match l {
+        Literal::Int(i) => Constant::Int(*i),
+        Literal::Float(f) => Constant::Float(*f),
+        Literal::Str(s) | Literal::Template(s) => Constant::Str(s.clone()),
+        Literal::Utf16(u) => Constant::Utf16(u.clone()),
+        Literal::Bool(b) => Constant::Bool(*b),
+        Literal::Null => Constant::Null,
+        Literal::Undefined => Constant::Undefined,
+    }
+}
+
+/// The `Constant` denoting a runtime value a fold produced, or `None` for a
+/// value with no constant form (object, symbol, closure, …). The conversion
+/// is VARIANT-preserving (`Int` stays `Int`, `-0` stays `Float(-0.0)`,
+/// ill-formed strings stay `Utf16`), because the VM distinguishes them.
+fn value_constant(v: &RtValue) -> Option<Constant> {
+    Some(match v {
+        RtValue::Undefined => Constant::Undefined,
+        RtValue::Null => Constant::Null,
+        RtValue::Bool(b) => Constant::Bool(*b),
+        RtValue::Int(i) => Constant::Int(*i as i64),
+        RtValue::Float(f) | RtValue::Number(f) => Constant::Float(*f),
+        RtValue::String(s) => Constant::Str(s.as_str().to_string()),
+        RtValue::Utf16String(u) => Constant::Utf16(u.to_vec()),
+        _ => return None,
+    })
+}
+
+/// The compile-time value of `e` when every leaf is a literal and every
+/// operator is one the interpreter evaluates with a PURE helper (no heap
+/// access, no user code, no exception edge). `None` ⇒ not foldable, so the
+/// caller lowers `e` the ordinary way (fail closed).
+///
+/// The helpers are the interpreter's own, so the answer is the value the
+/// unfolded op would produce — including the `Int`/`Float` variant choice.
+fn const_eval_expr(e: &Expr) -> Option<Constant> {
+    let v = match e {
+        Expr::Lit(l) => return Some(literal_constant(l)),
+        // `"literal".length`. A string primitive's own `length` is its UTF-16
+        // code-unit count; the VM answers exactly `Value::Int(len_units as
+        // i32)` for it, and a primitive carries no own properties, so no user
+        // code can observe the read. (A string METHOD call is deliberately NOT
+        // folded: a program can patch `String.prototype`.)
+        Expr::Member { obj, prop, computed: false } => {
+            let Expr::Lit(l) = &**obj else { return None };
+            let Expr::Lit(Literal::Str(k)) = &**prop else { return None };
+            if strip_esc_sentinel(k) != "length" {
+                return None;
+            }
+            // Mirror the VM's `as i32` cast exactly.
+            let len = literal_len_units(l)? as i32;
+            return Some(Constant::Int(len as i64));
+        }
+        Expr::Unary { op, arg } => {
+            let a = const_eval_expr(arg)?.to_value();
+            match op {
+                UnOp::Neg => vm_helpers::neg(a).ok()?,
+                // `+x` is ToNumber; the interpreter keeps an `Int` operand an
+                // `Int` and turns every other primitive into a `Float`.
+                UnOp::Plus => match a {
+                    RtValue::Int(i) => RtValue::Int(i),
+                    other => RtValue::Float(vm_helpers::as_f64(&other).ok()?),
+                },
+                UnOp::Not => RtValue::Bool(!vm_helpers::to_boolean(&a)),
+                UnOp::BitNot => RtValue::Int(!vm_helpers::to_int32(&a).ok()?),
+                // `void <constant>` — the operand is a constant, so
+                // discarding its value has no observable effect.
+                UnOp::Void => RtValue::Undefined,
+                _ => return None,
+            }
+        }
+        Expr::Binary { op, left, right } => {
+            let a = const_eval_expr(left)?.to_value();
+            let b = const_eval_expr(right)?.to_value();
+            match op {
+                BinOp::Add => vm_helpers::add(a, b).ok()?,
+                BinOp::Sub => vm_helpers::num_binop(NumOp::Sub, a, b).ok()?,
+                BinOp::Mul => vm_helpers::num_binop(NumOp::Mul, a, b).ok()?,
+                BinOp::Div => vm_helpers::num_binop(NumOp::Div, a, b).ok()?,
+                BinOp::Mod => vm_helpers::num_binop(NumOp::Mod, a, b).ok()?,
+                BinOp::Pow => vm_helpers::pow(a, b).ok()?,
+                BinOp::BitAnd => vm_helpers::bit_binop(BitOp::And, a, b).ok()?,
+                BinOp::BitOr => vm_helpers::bit_binop(BitOp::Or, a, b).ok()?,
+                BinOp::BitXor => vm_helpers::bit_binop(BitOp::Xor, a, b).ok()?,
+                BinOp::Shl => vm_helpers::bit_binop(BitOp::Shl, a, b).ok()?,
+                BinOp::Shr => vm_helpers::bit_binop(BitOp::Shr, a, b).ok()?,
+                BinOp::UShr => vm_helpers::bit_binop(BitOp::UShr, a, b).ok()?,
+                BinOp::Eq => RtValue::Bool(vm_helpers::compare(CmpOp::Eq, &a, &b).ok()?),
+                BinOp::Ne => RtValue::Bool(vm_helpers::compare(CmpOp::Ne, &a, &b).ok()?),
+                BinOp::StrictEq => {
+                    RtValue::Bool(vm_helpers::compare(CmpOp::StrictEq, &a, &b).ok()?)
+                }
+                BinOp::StrictNe => {
+                    RtValue::Bool(vm_helpers::compare(CmpOp::StrictNe, &a, &b).ok()?)
+                }
+                BinOp::Lt => RtValue::Bool(vm_helpers::compare(CmpOp::Lt, &a, &b).ok()?),
+                BinOp::Le => RtValue::Bool(vm_helpers::compare(CmpOp::Le, &a, &b).ok()?),
+                BinOp::Gt => RtValue::Bool(vm_helpers::compare(CmpOp::Gt, &a, &b).ok()?),
+                BinOp::Ge => RtValue::Bool(vm_helpers::compare(CmpOp::Ge, &a, &b).ok()?),
+                // Short-circuit operators over constants: `a && b` is `b`
+                // when ToBoolean(a), else `a` (spec §13.13); both operands
+                // are constants, so no evaluation is skipped.
+                BinOp::And => {
+                    if vm_helpers::to_boolean(&a) {
+                        b
+                    } else {
+                        a
+                    }
+                }
+                BinOp::Or => {
+                    if vm_helpers::to_boolean(&a) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                BinOp::NullishCoalesce => {
+                    if matches!(a, RtValue::Null | RtValue::Undefined) {
+                        b
+                    } else {
+                        a
+                    }
+                }
+                // `in` / `instanceof` consult the heap (prototype chain,
+                // callable check): never folded.
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    value_constant(&v)
+}
+
+/// True when `e` provably evaluates to a Number — never a `BigInt`, string,
+/// boolean, object or `undefined`. This is the licence for the numeric
+/// identities (`x*1`, `x-0`, `+x`, `-(-x)`).
+///
+/// Every production is a Number for EVERY input: unary `+` is ToNumber, which
+/// yields a Number (a `BigInt` operand throws there, exactly as it does
+/// unfolded), and the arithmetic/bitwise operators only produce a `BigInt`
+/// when BOTH operands are `BigInt`s — which a Number operand excludes.
+fn provably_number(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Literal::Int(_) | Literal::Float(_)) => true,
+        Expr::Unary { op: UnOp::Plus, .. } => true,
+        Expr::Unary { op: UnOp::Neg | UnOp::BitNot, arg } => provably_number(arg),
+        Expr::Binary { op, left, right } => match op {
+            // A Number op Number is a Number (never a BigInt, never a string:
+            // string concat needs a string operand).
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Pow
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr => provably_number(left) && provably_number(right),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// True when `e` provably evaluates to a Boolean. `!` is ToBoolean, the
+/// comparison operators and `in`/`instanceof` answer a Boolean (spec §13.10,
+/// §13.12), and a boolean literal is one.
+fn provably_boolean(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Literal::Bool(_)) => true,
+        Expr::Unary { op: UnOp::Not, .. } => true,
+        Expr::Binary { op, .. } => matches!(
+            op,
+            BinOp::Eq
+                | BinOp::Ne
+                | BinOp::StrictEq
+                | BinOp::StrictNe
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::In
+                | BinOp::InstanceOf
+        ),
+        _ => false,
+    }
+}
+
+/// True when `e` is the numeric literal `1` (`1` or `1.0`), the `x * 1`
+/// identity's right-hand side.
+fn is_one_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Literal::Int(i)) => *i == 1,
+        Expr::Lit(Literal::Float(f)) => *f == 1.0,
+        _ => false,
+    }
+}
+
+/// True when `e` is the numeric literal `+0`, the SUBTRACTION identity
+/// (`x - 0` is `x` for every Number, `-0` included, because subtraction
+/// preserves the sign of a zero result).
+///
+/// A negative-zero literal is excluded: `x - (-0)` is `x + 0`, which turns
+/// `-0` into `+0` — not an identity. For the same reason `x + 0` is never
+/// folded at all.
+fn is_plus_zero_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Literal::Int(i)) => *i == 0,
+        Expr::Lit(Literal::Float(f)) => *f == 0.0 && !f.is_sign_negative(),
+        _ => false,
+    }
+}
+
+/// UTF-16 code-unit length of a string literal — what the VM answers for
+/// `String.length` on a string primitive.
+fn literal_len_units(l: &Literal) -> Option<usize> {
+    match l {
+        Literal::Str(s) | Literal::Template(s) => Some(s.encode_utf16().count()),
+        Literal::Utf16(u) => Some(u.len()),
+        _ => None,
+    }
+}
+
 impl<'a> FnBuilder<'a> {
     fn new(name: String, param_count: u32) -> Self {
         FnBuilder {
@@ -6534,6 +6882,7 @@ impl<'a> FnBuilder<'a> {
             comp: None,
             loops: Vec::new(),
             breakables: Vec::new(),
+            loop_regions: Vec::new(),
             is_main: false,
             global_env: None,
             with_closure: false,
@@ -6554,6 +6903,7 @@ impl<'a> FnBuilder<'a> {
             env_extra: HashSet::new(),
             env_extra_no_tdz: HashSet::new(),
             str_reg_cache: HashMap::new(),
+            prov_init: HashSet::new(),
             this_override: None,
             class_name_reg: None,
             ctor_fids: HashMap::new(),
@@ -6654,6 +7004,30 @@ impl<'a> FnBuilder<'a> {
         let r = self.alloc_reg();
         self.vars.insert(name.to_string(), r);
         r
+    }
+
+    /// Record that binding register `r` now provably holds a non-sentinel
+    /// value (its initialization just ran, or a write to it just succeeded).
+    /// See `prov_init` for why this is sound.
+    fn bind_initialized(&mut self, r: Reg) {
+        self.prov_init.insert(r);
+    }
+
+    /// True when a `CheckTDZ` on the read/write of binding `name` (register
+    /// `r`) is provably dead: the binding is lexical, its register is
+    /// definitely initialized at this program point, and no construct is
+    /// active that could make the register a stale mirror of a heap
+    /// environment (a closure can mutate those behind our back, so the guard
+    /// stays). Every condition must hold — this is the single gate through
+    /// which a guard may ever be dropped.
+    fn provably_initialized(&self, name: &str, r: Reg) -> bool {
+        self.lexical.contains(name)
+            && self.prov_init.contains(&r)
+            && !self.captured.contains(name)
+            && !self.with_closure
+            && !self.dynamic_scope
+            && self.with_depth == 0
+            && !self.env_override_declares(name)
     }
 
     fn undef_reg(&mut self) -> Reg {
@@ -6778,6 +7152,15 @@ impl<'a> FnBuilder<'a> {
             self.markers.push(Marker { pc, kind: MarkerKind::Safepoint });
         }
         self.instr_lines.push(self.src_line);
+        // TDZ provenance: any definition invalidates the "this register is
+        // provably not the sentinel" fact. The fact is re-established
+        // explicitly by the declaration / write sites (`bind_initialized`),
+        // so a `Tdz` re-seed always wins over a stale fact.
+        if !self.prov_init.is_empty() {
+            for d in i.defs() {
+                self.prov_init.remove(&d);
+            }
+        }
         // P3(d): a cached string register is only reusable while nothing has
         // written it. Drop every entry the instruction defines, so a later
         // `str_reg` can never hand back a clobbered register.
@@ -6819,6 +7202,311 @@ impl<'a> FnBuilder<'a> {
     /// control-flow head block).
     fn seal_jmp(&mut self, target: BlockId) -> BlockId {
         self.seal(Instr::Jmp { target })
+    }
+
+    /// Hoist loop-invariant `Str`/`Const` out of loops: one emission at the
+    /// preheader instead of one per iteration.
+    ///
+    /// `Str`/`Const` are pure definitions of a compile-time constant — no
+    /// operands, no effects, never throwing, and re-executing always writes the
+    /// same value (string constants compare by value; numbers / booleans /
+    /// null / undefined are identical). Re-emitting such an instruction on
+    /// every iteration is pure dispatch overhead, so it is moved to the loop's
+    /// preheader — the block the loop lowerer seals with `Jmp head`, which runs
+    /// exactly once before the loop and dominates every iteration.
+    ///
+    /// Soundness (the computed result never changes):
+    ///   * **Single definition inside the loop.** The destination register is
+    ///     written by NO other instruction in `[start, end)`, so a hoisted
+    ///     value can never be clobbered mid-loop; every read still sees the
+    ///     constant.
+    ///   * **Every read is in the defining block, after the definition.** A
+    ///     candidate is hoisted only when *all* its uses in the whole function
+    ///     lie in the SAME basic block at a later offset. The preheader
+    ///     dominates that block, and a basic block is single-entry, so no read
+    ///     can run on a path that skipped the (now hoisted) definition.
+    ///   * **Pure and non-throwing.** `Str`/`Const` have no effects and never
+    ///     throw, so moving them changes no exception edge, no TDZ check and no
+    ///     order of observable work. The `Str` allocation marker (which the
+    ///     verifier requires exactly at the op's PC) moves with the instruction;
+    ///     `Frame::gc_roots` traces every register, so the earlier allocation
+    ///     stays reachable at any safepoint.
+    ///   * **Handler boundaries untouched.** An instruction sitting on a
+    ///     handler `start` / `end` / `handler` PC is left in place, so no
+    ///     protected range grows or shrinks.
+    ///
+    /// A candidate that fails any condition stays where it is — the fallback is
+    /// always the un-hoisted (correct) code. Only instructions are relocated;
+    /// the block graph is unchanged, so every branch target stays valid.
+    fn hoist_loop_invariant_consts(&mut self) {
+        let n = self.blocks.len();
+        if n == 0 || self.loop_regions.is_empty() {
+            return;
+        }
+        let nreg = self.register_count as usize;
+        if nreg == 0 {
+            return;
+        }
+        // Compile-time guard (same shape as `eliminate_dead_copies`): skip a
+        // pathological function rather than pay a large per-loop scan.
+        let total_instrs: usize = self.blocks.iter().map(|b| b.instrs.len()).sum();
+        if total_instrs.saturating_mul(nreg) > 8_000_000 {
+            return;
+        }
+        // Per-instruction def/use sets, computed once.
+        let defs: Vec<Vec<Vec<Reg>>> = self
+            .blocks
+            .iter()
+            .map(|b| b.instrs.iter().map(|i| i.defs()).collect())
+            .collect();
+        let uses: Vec<Vec<Vec<Reg>>> = self
+            .blocks
+            .iter()
+            .map(|b| b.instrs.iter().map(|i| i.uses()).collect())
+            .collect();
+        // Global use positions per register (whole function), so a candidate is
+        // hoisted only when EVERY read is in its defining block.
+        let mut global_uses: HashMap<Reg, Vec<(usize, usize)>> = HashMap::new();
+        for b in 0..n {
+            for (off, us) in uses[b].iter().enumerate() {
+                for &u in us {
+                    global_uses.entry(u).or_default().push((b, off));
+                }
+            }
+        }
+        // Instructions inside a handler-protected range `[start, end)` are
+        // never relocated: moving one out would shrink the protected range
+        // (and could even empty it, which the verifier rejects). Constant
+        // instructions never throw, so leaving them put costs nothing.
+        let mut protected: Vec<Vec<bool>> = self
+            .blocks
+            .iter()
+            .map(|b| vec![false; b.instrs.len()])
+            .collect();
+        for h in &self.handlers {
+            let (sb, so) = (h.start.block as usize, h.start.offset as usize);
+            let (eb, eo) = (h.end.block as usize, h.end.offset as usize);
+            if sb >= n || eb >= n || sb > eb {
+                continue;
+            }
+            for b in sb..=eb {
+                let len = self.blocks[b].instrs.len();
+                let lo = (if b == sb { so } else { 0 }).min(len);
+                let hi = if b == eb { eo.min(len) } else { len };
+                for off in lo..hi {
+                    protected[b][off] = true;
+                }
+            }
+        }
+        let mut deleted: Vec<Vec<bool>> = self
+            .blocks
+            .iter()
+            .map(|b| vec![false; b.instrs.len()])
+            .collect();
+        let mut moved: Vec<Vec<bool>> = deleted.clone();
+        // Instructions to insert into each preheader, with the source line to
+        // keep the debug line table pointing at the original literal.
+        let mut insertions: Vec<Vec<(Instr, u32)>> = vec![Vec::new(); n];
+        // Flat base offset of each block in the parallel `instr_lines` table.
+        let mut line_base: Vec<usize> = Vec::with_capacity(n);
+        {
+            let mut acc = 0usize;
+            for b in 0..n {
+                line_base.push(acc);
+                acc += self.blocks[b].instrs.len();
+            }
+        }
+        let mut any = false;
+        // Outer loops are recorded last, so walk the regions in reverse to lift
+        // a constant as far out as a single move allows.
+        for region in self.loop_regions.iter().rev() {
+            let (p, s, e) = (
+                region.preheader as usize,
+                region.start as usize,
+                region.end as usize,
+            );
+            // The preheader must be the real single-entry block right before
+            // the head, sealed with `Jmp head`. Anything else: skip (sound).
+            if p >= n || p + 1 != s || s >= e || e > n {
+                continue;
+            }
+            let pre_term_ok = self.blocks[p]
+                .instrs
+                .last()
+                .map(|i| matches!(i, Instr::Jmp { target } if *target as usize == s))
+                .unwrap_or(false);
+            if !pre_term_ok {
+                continue;
+            }
+            // Count definitions of each register within `[s, e)`.
+            let mut def_count: HashMap<Reg, usize> = HashMap::new();
+            for b in s..e {
+                for ds in &defs[b] {
+                    for &d in ds {
+                        *def_count.entry(d).or_insert(0) += 1;
+                    }
+                }
+            }
+            for b in s..e {
+                let len = self.blocks[b].instrs.len();
+                for off in 0..len {
+                    if moved[b][off] || protected[b][off] {
+                        continue;
+                    }
+                    let dst = match &self.blocks[b].instrs[off] {
+                        Instr::Str { dst, .. } | Instr::Const { dst, .. } => *dst,
+                        _ => continue,
+                    };
+                    // Single definition of `dst` in the loop.
+                    if def_count.get(&dst).copied().unwrap_or(0) != 1 {
+                        continue;
+                    }
+                    // Every read anywhere is in this same block, later.
+                    let ok = match global_uses.get(&dst) {
+                        None => true,
+                        Some(poss) => poss.iter().all(|&(ub, uoff)| ub == b && uoff > off),
+                    };
+                    if !ok {
+                        continue;
+                    }
+                    // Move it: drop from the loop block, queue for the
+                    // preheader (spliced in before the preheader's terminator).
+                    let instr = self.blocks[b].instrs[off].clone();
+                    let line = self
+                        .instr_lines
+                        .get(line_base[b] + off)
+                        .copied()
+                        .unwrap_or(0);
+                    deleted[b][off] = true;
+                    moved[b][off] = true;
+                    insertions[p].push((instr, line));
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        // Insertion point per block (before the terminator, from the ORIGINAL
+        // instruction shape), reused by the offset map, rebuild and line table.
+        let mut ins_at: Vec<usize> = Vec::with_capacity(n);
+        for b in 0..n {
+            let len = self.blocks[b].instrs.len();
+            let term = self.blocks[b]
+                .instrs
+                .last()
+                .map(|i| i.opcode().is_terminator())
+                .unwrap_or(false);
+            ins_at.push(if term && len > 0 { len - 1 } else { len });
+        }
+        // Old offset (0..=len, one-past-end included) → new offset per block.
+        let mut omap: Vec<Vec<u32>> = Vec::with_capacity(n);
+        for b in 0..n {
+            let old_len = self.blocks[b].instrs.len();
+            let ins = insertions[b].len() as u32;
+            let at = ins_at[b];
+            let mut m = vec![0u32; old_len + 1];
+            let mut kept = 0u32;
+            for o in 0..old_len {
+                m[o] = kept + (if o >= at { ins } else { 0 });
+                if !deleted[b][o] {
+                    kept += 1;
+                }
+            }
+            m[old_len] = kept + ins;
+            omap.push(m);
+        }
+        // Build the new instruction vectors.
+        let mut new_blocks: Vec<Block> = Vec::with_capacity(n);
+        for b in 0..n {
+            let old_len = self.blocks[b].instrs.len();
+            let at = ins_at[b];
+            let old = std::mem::take(&mut self.blocks[b].instrs);
+            let mut keep: Vec<Instr> = Vec::with_capacity(old_len + insertions[b].len());
+            for (o, ins) in old.into_iter().enumerate() {
+                if o == at {
+                    for (mi, _) in &insertions[b] {
+                        keep.push(mi.clone());
+                    }
+                }
+                if !deleted[b][o] {
+                    keep.push(ins);
+                }
+            }
+            if at == old_len {
+                for (mi, _) in &insertions[b] {
+                    keep.push(mi.clone());
+                }
+            }
+            new_blocks.push(Block { instrs: keep });
+        }
+        // Remap markers: drop those attached to a deleted instruction (its
+        // instruction moved), remap the rest, then add the `Alloc` markers the
+        // moved `Str`s require at their new PCs.
+        let old_markers = std::mem::take(&mut self.markers);
+        let mut new_markers: Vec<Marker> = Vec::with_capacity(old_markers.len() + 4);
+        for m in old_markers {
+            let (b, o) = (m.pc.block as usize, m.pc.offset as usize);
+            if b < n && o < deleted[b].len() && deleted[b][o] {
+                continue;
+            }
+            if let Some(block) = omap.get(b) {
+                if let Some(&no) = block.get(o) {
+                    new_markers.push(Marker { pc: Pc::new(m.pc.block, no), kind: m.kind });
+                }
+            }
+        }
+        for b in 0..n {
+            let ins = insertions[b].len();
+            if ins == 0 {
+                continue;
+            }
+            let base = omap[b][ins_at[b]] as usize - ins;
+            for (j, (mi, _)) in insertions[b].iter().enumerate() {
+                if mi.opcode().may_allocate() {
+                    new_markers.push(Marker {
+                        pc: Pc::new(b as BlockId, (base + j) as u32),
+                        kind: crate::vm::bytecode::MarkerKind::Alloc,
+                    });
+                }
+            }
+        }
+        self.markers = new_markers;
+        // Remap handler PCs onto the surviving instructions.
+        for h in &mut self.handlers {
+            for pc in [&mut h.start, &mut h.end, &mut h.handler] {
+                if let Some(block) = omap.get(pc.block as usize) {
+                    if let Some(&no) = block.get(pc.offset as usize) {
+                        pc.offset = no;
+                    }
+                }
+            }
+        }
+        // Rebuild the parallel line table to match the new instruction stream.
+        let old_lines = std::mem::take(&mut self.instr_lines);
+        let mut new_lines: Vec<u32> = Vec::with_capacity(old_lines.len() + 8);
+        for b in 0..n {
+            let old_len = omap[b].len() - 1;
+            let base = line_base[b];
+            let at = ins_at[b];
+            for o in 0..old_len {
+                if o == at {
+                    for (_, line) in &insertions[b] {
+                        new_lines.push(*line);
+                    }
+                }
+                if !deleted[b][o] {
+                    new_lines.push(old_lines.get(base + o).copied().unwrap_or(0));
+                }
+            }
+            if at == old_len {
+                for (_, line) in &insertions[b] {
+                    new_lines.push(*line);
+                }
+            }
+        }
+        self.instr_lines = new_lines;
+        self.blocks = new_blocks;
     }
 
     /// Copy coalescing at lowering: fold `X dst=v` + `Mov r, v` into
@@ -7142,6 +7830,9 @@ impl<'a> FnBuilder<'a> {
 
     fn finish(mut self) -> BytecodeFunction {
         debug_assert!(self.cur.is_empty(), "unfinished block at end of function");
+        // Lift loop-invariant `Str`/`Const` out of loop bodies first, so the
+        // dead-copy pass below sees (and can coalesce) the final stream.
+        self.hoist_loop_invariant_consts();
         self.eliminate_dead_copies();
         // Order the handler table innermost-LAST: the interpreter's `unwind`
         // selects the LAST covering entry in table order, so the smallest
@@ -7420,6 +8111,8 @@ impl<'a> FnBuilder<'a> {
                 if cls != r {
                     self.emit(Instr::Mov { dst: r, src: cls });
                 }
+                // ClassDefinitionEvaluation just initialized the binding.
+                self.bind_initialized(r);
                 // A block / loop-head environment declares this name (a
                 // block-scoped `class C {}`): publish the class into it so a
                 // nested closure reading `C` through the env chain sees the
@@ -9414,6 +10107,11 @@ impl<'a> FnBuilder<'a> {
                         let v = self.lower_expr(init)?;
                         if v != r {
                             self.emit(Instr::Mov { dst: r, src: v });
+                            // The declaration just ran: from here on the
+                            // binding's register is provably initialized (see
+                            // `prov_init`). Only claimed when a store really
+                            // happened — no store means no fact.
+                            self.bind_initialized(r);
                         }
                     } else {
                         // `let l;` (no initializer) still initializes the
@@ -9421,6 +10119,7 @@ impl<'a> FnBuilder<'a> {
                         // keeps the TDZ sentinel and every later read/write
                         // wrongly throws ReferenceError.
                         self.emit(Instr::Undef { dst: r });
+                        self.bind_initialized(r);
                     }
                     self.mirror_env(name, r);
                     self.mirror_global(name, r);
@@ -9588,6 +10287,11 @@ impl<'a> FnBuilder<'a> {
         // (which may share a block with preceding statements — those offsets
         // stay outside the range).
         let try_start = Pc::new(self.blocks.len() as BlockId, self.cur.len() as u32);
+        // TDZ facts: a handler is entered from ANY instruction of the
+        // protected range (and of the catch block), so a clause must not
+        // inherit facts established inside the regions it can be entered
+        // from. Restore the entry state before lowering each clause.
+        let entry_facts = self.prov_init.clone();
         self.lower_stmt(body)?;
         // Seal the try tail with a placeholder jump; the real target (finally
         // normal block or exit) is known only after the clause blocks exist.
@@ -9602,6 +10306,7 @@ impl<'a> FnBuilder<'a> {
         let catch_info = if let Some(cc) = catch {
             let c_id = self.blocks.len() as BlockId;
             debug_assert_eq!(c_id, tail_seal + 1);
+            self.prov_init = entry_facts.clone();
             let pr = self.alloc_reg();
             let saved_var = cc.param.as_ref().and_then(|n| self.vars.get(n).copied());
             let saved_lex = cc.param.as_ref().map(|n| self.lexical.remove(n)).unwrap_or(false);
@@ -9669,11 +10374,13 @@ impl<'a> FnBuilder<'a> {
         // duplicated normal-path block FN.
         let fin_info = if let Some(fbody) = finally {
             let fe_id = self.blocks.len() as BlockId;
+            self.prov_init = entry_facts.clone();
             let t = self.alloc_reg();
             self.emit(Instr::Catch { dst: t });
             self.lower_stmt(fbody)?;
             self.seal_finally_resume(fe_id, t);
             let fn_id = self.blocks.len() as BlockId;
+            self.prov_init = entry_facts.clone();
             // Normal path (FN): a finally that completes normally does NOT
             // contribute its own completion value — the try's completion
             // survives. Save the tracked value, run the duplicated body
@@ -10048,15 +10755,21 @@ impl<'a> FnBuilder<'a> {
         // (The condition may itself seal blocks — e.g. `a || b` — so the
         // Jcc lands in the current block, not necessarily cond_b.)
         let cond_blk = self.seal(Instr::Jcc { cond: rn, target: 0 });
+        // TDZ facts: an arm may not execute, so nothing it establishes may be
+        // visible after the `if`, and the arms must each start from the state
+        // that holds on entry to the `if`.
+        let entry_facts = self.prov_init.clone();
         self.lower_if_annex_b_branch(then)?;
         // then fallthrough → exit (patched below).
         let then_jmp = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts.clone();
         let else_b = self.blocks.len() as BlockId;
         if let Some(e) = else_ {
             self.lower_if_annex_b_branch(e)?;
         }
         // else fallthrough → exit (patched below).
         let else_jmp = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts;
         let exit_b = self.blocks.len() as BlockId;
         self.patch_jmp(cond_blk, else_b);
         self.patch_jmp(then_jmp, exit_b);
@@ -10096,6 +10809,7 @@ impl<'a> FnBuilder<'a> {
         r?;
         self.seal(Instr::LoopPoll { target: cond_b });
         let exit_b = self.blocks.len() as BlockId;
+        self.loop_regions.push(LoopRegion { preheader: cond_b - 1, start: cond_b, end: exit_b });
         self.patch_jmp(cond_blk, exit_b);
         self.patch_loop(&ctx, exit_b, cond_b);
         self.patch_loop(&bctx, exit_b, cond_b);
@@ -10138,6 +10852,7 @@ impl<'a> FnBuilder<'a> {
         // Back-edge safepoint: poll → body.
         self.seal(Instr::LoopPoll { target: body_b });
         let exit_b = self.blocks.len() as BlockId;
+        self.loop_regions.push(LoopRegion { preheader: body_b - 1, start: body_b, end: exit_b });
         self.patch_jmp(cond_blk, exit_b);
         self.patch_loop(&ctx, exit_b, cond_b);
         self.patch_loop(&bctx, exit_b, cond_b);
@@ -10367,6 +11082,7 @@ impl<'a> FnBuilder<'a> {
         // twice.
         let dispose_entry = self.leave_using_scope()?;
         let exit_b = self.blocks.len() as BlockId;
+        self.loop_regions.push(LoopRegion { preheader: cond_b - 1, start: cond_b, end: exit_b });
         if let Some(cond_blk) = cond_patch {
             self.patch_jmp(cond_blk, dispose_entry.unwrap_or(exit_b));
         }
@@ -11093,6 +11809,12 @@ impl<'a> FnBuilder<'a> {
                 if val != r {
                     self.emit(Instr::Mov { dst: r, src: val });
                 }
+                if matches!(kind, VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing) {
+                    // The head binding's initialization for THIS iteration
+                    // just ran (a `Tdz` re-seed precedes it, which drops the
+                    // fact again on every iteration).
+                    self.bind_initialized(r);
+                }
                 // `for (using x of …)`: the iteration's value IS the resource.
                 // AddDisposableResource runs here (per iteration), and the
                 // per-iteration disposal scope entered by
@@ -11321,9 +12043,10 @@ impl<'a> FnBuilder<'a> {
                 }
                 let name = n.clone();
                 let r = self.bind(&name);
-                if self.lexical.contains(&name) {
+                if self.lexical.contains(&name) && !self.provably_initialized(&name, r) {
                     // Assigning to a let/const binding still in its TDZ throws
-                    // ReferenceError — guard the write too.
+                    // ReferenceError — guard the write too. Dropped only when
+                    // the binding is provably initialized here.
                     let tmp = self.alloc_reg();
                     self.emit(Instr::CheckTDZ { dst: tmp, src: r });
                 }
@@ -11340,6 +12063,7 @@ impl<'a> FnBuilder<'a> {
                 if v != r {
                     self.emit(Instr::Mov { dst: r, src: v });
                 }
+                self.bind_initialized(r);
                 self.mirror_env(&name, r);
                 // In <main>, mirror the write into the global env so function
                 // bodies (and post-loop reads through the env) see it.
@@ -12629,8 +13353,16 @@ impl<'a> FnBuilder<'a> {
         self.breakables.push(LoopCtx::default());
         let mut body_starts: Vec<BlockId> = Vec::with_capacity(cases.len());
         let mut fallthrough_sites: Vec<BlockId> = Vec::with_capacity(cases.len());
+        // TDZ facts: the clauses share ONE lexical scope, so a `let` declared
+        // in an earlier clause is visible in a later one — and a dispatch that
+        // enters at the later clause SKIPS that declaration, leaving the
+        // binding in its TDZ. Every clause body therefore starts from the
+        // state that holds where the `switch` is entered, and nothing a clause
+        // establishes is visible after the `switch`.
+        let entry_facts = self.prov_init.clone();
         for c in cases {
             body_starts.push(self.blocks.len() as BlockId);
+            self.prov_init = entry_facts.clone();
             for s in &c.body {
                 if let Stmt::Function(fd)=s{
                     self.lower_switch_fn_annex_b_copy(fd)?;
@@ -12640,6 +13372,7 @@ impl<'a> FnBuilder<'a> {
             }
             fallthrough_sites.push(self.seal(Instr::Jmp { target: 0 }));
         }
+        self.prov_init = entry_facts;
         if switch_env.is_some(){self.leave_env_override();}
         let dispose_entry = self.leave_using_scope()?;
         self.leave_lexical_scope();
@@ -13156,6 +13889,15 @@ impl<'a> FnBuilder<'a> {
                     // Every read of a let/const binding is guarded by CheckTDZ
                     // (erratum E): a read while the binding still holds the TDZ
                     // sentinel throws ReferenceError at runtime.
+                    //
+                    // The guard is dropped when this program point provably
+                    // post-dates the binding's own initialization
+                    // (`provably_initialized`): the register then cannot hold
+                    // the sentinel, so the check cannot throw and the read is
+                    // the register itself — no guard, no copy.
+                    if self.provably_initialized(name, r) {
+                        return Ok(r);
+                    }
                     let dst = self.alloc_reg();
                     self.emit(Instr::CheckTDZ { dst, src: r });
                     return Ok(dst);
@@ -13232,6 +13974,12 @@ impl<'a> FnBuilder<'a> {
         }
         if let Some(r) = self.vars.get(name).copied() {
             if self.lexical.contains(name) {
+                // Fail-closed guard; dropped only when this point provably
+                // post-dates the binding's initialization (see
+                // `provably_initialized`).
+                if self.provably_initialized(name, r) {
+                    return Ok(r);
+                }
                 let dst = self.alloc_reg();
                 self.emit(Instr::CheckTDZ { dst, src: r });
                 Ok(dst)
@@ -13401,7 +14149,119 @@ impl<'a> FnBuilder<'a> {
         Ok(dst)
     }
 
+    /// Emit a constant into a fresh register, using the opcode family that
+    /// matches it: `Str` for the two string families (which is also the
+    /// allocation marker the verifier expects at that PC) and `Const` for
+    /// every scalar — the same choice `lower_expr`'s `Expr::Lit` arms make.
+    fn emit_constant(&mut self, c: Constant) -> Reg {
+        let is_str = matches!(c, Constant::Str(_) | Constant::Utf16(_));
+        let k = self.const_idx(c);
+        let dst = self.alloc_reg();
+        if is_str {
+            self.emit(Instr::Str { dst, k });
+        } else {
+            self.emit(Instr::Const { dst, k });
+        }
+        dst
+    }
+
+    /// Fold `e` at lowering time when a rule applies EXACTLY; `None` means
+    /// "not foldable" and the caller lowers `e` the ordinary way. Every rule
+    /// is fail-closed: an unrecognised shape, an unprovable operand type or a
+    /// helper that cannot answer leaves the expression untouched, so the
+    /// fallback is always the unfolded (correct) code.
+    fn try_fold(&mut self, e: &Expr) -> Result<Option<Reg>, String> {
+        if !const_fold_enabled() {
+            return Ok(None);
+        }
+        // (1) A whole constant subexpression (`2+3`, `"a"+"b"`, `1*0.5`,
+        //     `-x` on a literal, `void 0`, `1 < 2`, `!0`, …) is ONE constant.
+        //     Plain literals keep the existing `Expr::Lit` path so the opcode
+        //     emitted for a bare literal never changes.
+        if !matches!(e, Expr::Lit(_)) {
+            if let Some(c) = const_eval_expr(e) {
+                return Ok(Some(self.emit_constant(c)));
+            }
+        }
+        match e {
+            // (2) Numeric identities. Exact only when the surviving operand is
+            //     provably a Number (`provably_number`), because `+`/`-` on a
+            //     string, `undefined` or an object would coerce instead.
+            //
+            //     Only `x * 1` and `x - 0` are folded, and both preserve the
+            //     operand's carrier (`Int` stays `Int`). `x / 1` is NOT
+            //     folded: `num_binop` answers a `Float` for every division
+            //     (even `Int / Int`), so the identity would change it. `x + 0`
+            //     is NOT folded either: `-0 + 0` is `+0`.
+            Expr::Binary { op: BinOp::Mul, left, right } => {
+                if provably_number(left) && is_one_literal(right) {
+                    return Ok(Some(self.lower_expr(left)?));
+                }
+                if provably_number(right) && is_one_literal(left) {
+                    return Ok(Some(self.lower_expr(right)?));
+                }
+                Ok(None)
+            }
+            Expr::Binary { op: BinOp::Sub, left, right } => {
+                if provably_number(left) && is_plus_zero_literal(right) {
+                    return Ok(Some(self.lower_expr(left)?));
+                }
+                Ok(None)
+            }
+            // `+x` on a value that is already a Number: ToNumber is the
+            // identity there. `++x` is `+x` for EVERY operand — ToNumber's
+            // result is a Number, so the second ToNumber changes nothing (a
+            // BigInt throws at the inner `+` in both shapes).
+            Expr::Unary { op: UnOp::Plus, arg } => {
+                if provably_number(arg) {
+                    return Ok(Some(self.lower_expr(arg)?));
+                }
+                if let Expr::Unary { op: UnOp::Plus, arg: inner } = &**arg {
+                    let src = self.lower_expr(inner)?;
+                    let dst = self.alloc_reg();
+                    self.emit(Instr::ToNumber { dst, src });
+                    return Ok(Some(dst));
+                }
+                Ok(None)
+            }
+            // `-(-x)` on a provably numeric `x` is `x`: negation is an
+            // involution on Numbers (`-(-0)` is `+0`, `-(-NaN)` is `NaN`,
+            // `-(-Infinity)` is `Infinity`). The one carrier nuance is
+            // `x = Int(0)`, where the two-op form yields `Float(+0.0)`; `+0`
+            // with either carrier is spec-indistinguishable (same value, same
+            // sign, same `1/x`, same `Object.is`, same ToString).
+            Expr::Unary { op: UnOp::Neg, arg } => {
+                if let Expr::Unary { op: UnOp::Neg, arg: inner } = &**arg {
+                    if provably_number(inner) {
+                        return Ok(Some(self.lower_expr(inner)?));
+                    }
+                }
+                Ok(None)
+            }
+            // `!!x` is `ToBoolean(x)` — one opcode instead of two, for EVERY
+            // operand (`to_boolean_heap` decides the `Not` pair and the
+            // `ToBoolean` op alike, BigInt and objects included). On a
+            // provably boolean `x` it is `x` itself.
+            Expr::Unary { op: UnOp::Not, arg } => {
+                if let Expr::Unary { op: UnOp::Not, arg: inner } = &**arg {
+                    if provably_boolean(inner) {
+                        return Ok(Some(self.lower_expr(inner)?));
+                    }
+                    let src = self.lower_expr(inner)?;
+                    let dst = self.alloc_reg();
+                    self.emit(Instr::ToBoolean { dst, src });
+                    return Ok(Some(dst));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn lower_expr(&mut self, e: &Expr) -> Result<Reg, String> {
+        if let Some(folded) = self.try_fold(e)? {
+            return Ok(folded);
+        }
         if is_new_target(e) {
             // Class field/static initializers have an undefined new.target,
             // even when the initializer is lowered into a constructor.
@@ -13534,6 +14394,10 @@ impl<'a> FnBuilder<'a> {
                 let join = self.alloc_reg();
                 // Jcc jumps when ToBoolean(cond) — the then arm (patched).
                 let jcc = self.seal(Instr::Jcc { cond: c, target: 0 });
+                // TDZ facts: an arm may not execute, so nothing it
+                // establishes may survive the merge, and each arm starts from
+                // the state that holds where the `?:` is evaluated.
+                let entry_facts = self.prov_init.clone();
                 // fallthrough → else arm (may never execute: defer unknowns)
                 self.defer_unknown += 1;
                 let ev = self.lower_expr(else_);
@@ -13541,6 +14405,7 @@ impl<'a> FnBuilder<'a> {
                 let ev = ev?;
                 self.emit(Instr::Mov { dst: join, src: ev });
                 let else_jmp = self.seal(Instr::Jmp { target: 0 });
+                self.prov_init = entry_facts.clone();
                 let then_b = self.blocks.len() as BlockId;
                 self.defer_unknown += 1;
                 let tv = self.lower_expr(then);
@@ -13548,6 +14413,7 @@ impl<'a> FnBuilder<'a> {
                 let tv = tv?;
                 self.emit(Instr::Mov { dst: join, src: tv });
                 let then_jmp = self.seal(Instr::Jmp { target: 0 });
+                self.prov_init = entry_facts;
                 let join_b = self.blocks.len() as BlockId;
                 self.patch_jmp(jcc, then_b);
                 self.patch_jmp(else_jmp, join_b);
@@ -14555,16 +15421,20 @@ impl<'a> FnBuilder<'a> {
             return Ok(());
         }
         let r = self.bind(name);
-        if self.lexical.contains(name) {
+        if self.lexical.contains(name) && !self.provably_initialized(name, r) {
             // Assigning to a let/const binding still in its TDZ throws
             // ReferenceError (ECMAScript PutValue on an uninitialized
-            // lexical binding) — guard the write too.
+            // lexical binding) — guard the write too. Dropped only when the
+            // binding is provably initialized here (`provably_initialized`):
+            // the register then cannot hold the sentinel, so the guard cannot
+            // throw.
             let tmp = self.alloc_reg();
             self.emit(Instr::CheckTDZ { dst: tmp, src: r });
         }
         if v != r {
             self.emit(Instr::Mov { dst: r, src: v });
         }
+        self.bind_initialized(r);
         // A captured local also lives in the heap env: mirror the write so
         // nested closures (reading through GetEnv) see the new value.
         self.mirror_env(name, r);
@@ -15012,6 +15882,10 @@ impl<'a> FnBuilder<'a> {
         let join = self.alloc_reg();
         // cond → use_a (patched below); fallthrough → evaluate right.
         let jcc = self.seal(Instr::Jcc { cond, target: 0 });
+        // TDZ facts: the RHS may never execute, so nothing it establishes may
+        // survive the merge — and the `use_a` block is reached from the `Jcc`
+        // with exactly the entry state.
+        let entry_facts = self.prov_init.clone();
         // Short-circuit RHS: may never execute, so unknown names inside it
         // must not fail the lowering (defer to a runtime RefError).
         self.defer_unknown += 1;
@@ -15020,10 +15894,12 @@ impl<'a> FnBuilder<'a> {
         let b = b?;
         self.emit(Instr::Mov { dst: join, src: b });
         let jmp_b = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts.clone();
         // The block current now is the use_a block.
         let use_a_b = self.blocks.len() as BlockId;
         self.emit(Instr::Mov { dst: join, src: a });
         let jmp_a = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts;
         let join_b = self.blocks.len() as BlockId;
         self.patch_jmp(jcc, use_a_b);
         self.patch_jmp(jmp_b, join_b);
@@ -15409,38 +16285,32 @@ mod tests {
     }
 
     #[test]
-    fn let_without_init_emits_tdz_sentinel_and_checktdz_guard() {
+    fn let_without_init_emits_tdz_sentinel_and_drops_the_dead_guard() {
         let lm = lower("let x; return x;");
         let instrs = all_instrs(&lm);
-        // The read of `x` is guarded by a CheckTDZ on the binding's register;
-        // that register must be defined by a Tdz sentinel (not Undef). (The
-        // global-env pre-seed also emits Tdz+SetProp for top-level lexical
-        // globals, so key off the CheckTDZ's src register.)
-        let tdz_dst = instrs
-            .iter()
-            .find_map(|i| match i {
-                Instr::CheckTDZ { src, .. } => Some(*src),
-                _ => None,
-            })
-            .expect("`let x; return x;` must guard the read with CheckTDZ");
+        // The binding's register is seeded with the TDZ sentinel at scope
+        // entry (the top-level pre-seed emits one per lexical global).
         assert!(
-            instrs.iter().any(|i| matches!(i, Instr::Tdz { dst } if *dst == tdz_dst)),
-            "the read binding's register must be defined by a TDZ sentinel, got: {instrs:?}"
+            instrs.iter().any(|i| matches!(i, Instr::Tdz { .. })),
+            "a lexical binding must start in its TDZ, got: {instrs:?}"
         );
-        // ES `LexicalBinding : BindingIdentifier` with no Initializer binds
-        // `undefined` (InitializeBoundName with rhs = undefined), so the read
-        // answers undefined — node agrees (`let x; x` → undefined). The TDZ
-        // sentinel is still what the register holds at scope entry; the
-        // declaration's own initialization clears it before the read, so the
-        // register legitimately carries BOTH a `Tdz` (scope entry) and an
-        // `Undef` (the initializer-less declaration) definition — the guard is
-        // what matters, not which definition wins.
+        // `let x;` initializes the binding to `undefined` at the declaration
+        // (ES LexicalBinding: BindingIdentifier with no Initializer), so the
+        // read that follows is provably past the TDZ and needs no guard — a
+        // guard there could never fire.
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::CheckTDZ { .. })),
+            "the read post-dates the declaration, so its guard is dead: {instrs:?}"
+        );
         assert_eq!(run(&lm).expect("`let x;` must run"), Value::Undefined);
         // A read that reaches the binding BEFORE its declaration still throws
-        // ReferenceError (node: "Cannot access 'x' before initialization").
-        // A read from a function CALLED after the declaration is ordinary —
-        // the binding is initialized by then, so it answers undefined.
+        // ReferenceError (node: "Cannot access 'x' before initialization"),
+        // and that read keeps its guard.
         let lm2 = lower("x; let x;");
+        assert!(
+            all_instrs(&lm2).iter().any(|i| matches!(i, Instr::CheckTDZ { .. })),
+            "a pre-declaration read must keep its TDZ guard"
+        );
         let err = run(&lm2).expect_err("read before the declaration must throw");
         assert!(err.contains("ReferenceError"), "got: {err}");
         let lm3 = lower("function f() { return x; } let x; return f();");
