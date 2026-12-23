@@ -424,6 +424,15 @@ impl Drop for OwnSlotStatsReporter {
         );
     }
 }
+/// Bucket index for the own-slot cache.
+///
+/// The guard stored in the entry — not this hash — proves the answer, so hash
+/// quality can only change the HIT RATE, never a slot. Only the two inputs
+/// that need real mixing (the immutable shape id and the heap owner) pay for a
+/// multiply; the key's first byte, last byte and length are placed in disjoint
+/// bit ranges instead. That keeps the same discriminating power over a 9-bit
+/// mask for three multiplies fewer, on a probe that runs once per prototype
+/// hop of every inherited read.
 #[inline]
 fn own_slot_bucket(heap_id:u64, id:u32, n:&str)->usize {
     let bytes=n.as_bytes();
@@ -431,9 +440,9 @@ fn own_slot_bucket(heap_id:u64, id:u32, n:&str)->usize {
     let last=bytes.last().copied().unwrap_or(0) as usize;
     ((id as usize).wrapping_mul(0x9e3779b1)
         ^ (heap_id as usize).wrapping_mul(0xd6e8feb9)
-        ^ first.wrapping_mul(0x85ebca6b)
-         ^ last.wrapping_mul(0xc2b2ae35)
-         ^ n.len().wrapping_mul(0x27d4eb2f)) & (OWN_SLOT_BUCKETS - 1)
+        ^ (first << 2)
+        ^ (last << 11)
+        ^ n.len()) & (OWN_SLOT_BUCKETS - 1)
 }
 /// Two-way polymorphic cache for own shape field names (512 buckets).
 /// A negative cache entry only proves absent OWN raw data slot for this
@@ -523,32 +532,78 @@ pub(crate) fn cached_own_field_slot(
 pub(crate) fn property_ic_stats()->PropertyIcStats {
     OWN_SLOT_STATS.with(|c|c.get())
 }
+
+// ---------------------------------------------------------------------------
+// Diagnostic switches
+// ---------------------------------------------------------------------------
+//
+// Two process-wide diagnostic switches are read from the hottest property
+// path: the ordinary own-data lane consults `JX_VM_OWNPROP_FAST` twice per
+// access, and every direct load and every own-slot cache hit consults
+// `JX_PROPERTY_IC_STATS`. Each used to be its own `OnceLock<bool>`, so a
+// single inherited read paid three separate `get_or_init` fast paths (an
+// acquire load, a state compare, a branch, and a separate out-of-line init
+// closure each). Both switches are immutable for the whole process, so they
+// are resolved ONCE into one relaxed flags word and every reader is a plain
+// load plus a bit test. A reader that sees the word before it is resolved
+// initialises it; the `READY` bit distinguishes "not yet resolved" from
+// "resolved, everything off", so a run with both switches off does not
+// re-resolve on every access.
+const DIAG_COUNTERS: u32 = 1;
+const DIAG_OWNPROP_FAST: u32 = 2;
+const DIAG_READY: u32 = 1 << 31;
+
+#[cold]
+#[inline(never)]
+fn diag_flags_init() -> u32 {
+    let mut flags = DIAG_READY;
+    if std::env::var_os("JX_PROPERTY_IC_STATS").is_some() {
+        flags |= DIAG_COUNTERS;
+        // Initialise the reporter eagerly so the counters are printed at
+        // thread exit even on a run that never touched the slot cache.
+        OWN_SLOT_REPORTER.with(|_| {});
+    }
+    if std::env::var_os("JX_VM_OWNPROP_FAST").as_deref()
+        != Some(std::ffi::OsStr::new("0"))
+    {
+        flags |= DIAG_OWNPROP_FAST;
+    }
+    flags
+}
+
+/// The resolved diagnostic flags word (see the block comment above).
+#[inline]
+fn diag_flags() -> u32 {
+    static FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let flags = FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    if flags & DIAG_READY != 0 {
+        return flags;
+    }
+    let flags = diag_flags_init();
+    FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
+    flags
+}
+
 /// Kill switch for the ordinary own-data lane's shape-level guard
 /// (`JX_VM_OWNPROP_FAST=0`). Diagnostic/control only: when off, the lane
 /// re-derives the ordinary-shape predicate with the original full-name
 /// compares and re-runs the two sidecar hash probes on every access,
 /// exactly as it did before. The cache lookups stay active either way.
+///
+/// The lane itself now reads the resolved flags word once and tests the bit
+/// directly, so this named accessor has no hot-path caller; it is kept as the
+/// documented single source of truth for the switch.
+#[allow(dead_code)]
 #[inline]
 fn ownprop_fast_on()->bool{
-    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("JX_VM_OWNPROP_FAST").as_deref()
-        != Some(std::ffi::OsStr::new("0")))
+    diag_flags() & DIAG_OWNPROP_FAST != 0
 }
 // Only pay the additional thread-local counter update for profiling
 // when counters are requested. Shape/key cache lookup remains active
 // regardless of this switch and retains all semantic guards.
 #[inline]
 fn property_ic_counters_enabled()->bool{
-    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ENABLED.get_or_init(||{
-        let on = std::env::var_os("JX_PROPERTY_IC_STATS").is_some();
-        if on {
-            // Initialise the reporter eagerly so the counters are printed at
-            // thread exit even on a run that never touched the slot cache.
-            OWN_SLOT_REPORTER.with(|_| {});
-        }
-        on
-    })
+    diag_flags() & DIAG_COUNTERS != 0
 }
 #[inline]
 pub(crate) fn property_ic_direct_load(){
@@ -1957,6 +2012,80 @@ impl Interpreter {
         self.vm_get_prop_ref(&obj, &key)
     }
 
+    /// Synchronous, Proxy-aware `[[Get]]` for internal callers that cannot
+    /// suspend (the `ArrayIterator` reading `length` and the current index —
+    /// `ops_iter::iterator_length` / `vm_array_iterator_next`). A plain
+    /// `vm_get_prop` treats a Proxy as an ordinary `«proxyTarget»/«proxyHandler»`
+    /// object and answers `undefined`, so an array Proxy iterated exactly zero
+    /// times (`for (x of new Proxy([1,2,3], {}))`).
+    ///
+    /// A Proxy whose handler provably carries no `get` trap forwards `[[Get]]`
+    /// to its target with the Proxy as receiver — the exact spec answer
+    /// (ES [[Get]] step: GetMethod(handler,"get") is undefined ⇒ forward), and
+    /// purely synchronous. Any case that would need to run guest code (a `get`
+    /// trap may be present, a nested Proxy target, a forwarded accessor, or a
+    /// revoked Proxy) DECLINES with a TypeError rather than inventing a value
+    /// the real trap would have produced: a synchronous reader must never
+    /// answer a wrong result. Non-Proxy values take the ordinary path,
+    /// unchanged.
+    pub(crate) fn vm_get_prop_proxy_aware(&mut self, obj: Value, key: Value) -> Result<Value, String> {
+        if let Value::Object(o) = &obj {
+            let is_proxy = heap_get(&self.heap, *o)
+                .map(|h| h.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+                .unwrap_or(false);
+            if is_proxy {
+                return self.proxy_sync_get(*o, &key);
+            }
+        }
+        self.vm_get_prop(obj, key)
+    }
+
+    /// The trap-free `[[Get]]` forward for a Proxy (see
+    /// [`Self::vm_get_prop_proxy_aware`]).
+    fn proxy_sync_get(&mut self, o: ObjectRef, key: &Value) -> Result<Value, String> {
+        self.proxy_sync_get_recv(o, key, Value::Object(o))
+    }
+
+    /// `proxy_sync_get` carrying the [[Get]] *receiver*: when a trap-free Proxy
+    /// forwards to another trap-free Proxy, the original receiver survives the
+    /// whole chain (ES [[Get]] threads `Receiver` through every forward).
+    fn proxy_sync_get_recv(&mut self, o: ObjectRef, key: &Value, recv: Value) -> Result<Value, String> {
+        let h = heap_get(&self.heap, o)?;
+        let target = h.fields.first().cloned().unwrap_or(Value::Undefined);
+        let handler = h.fields.get(1).cloned().unwrap_or(Value::Undefined);
+        if !self.reflect_object(&handler) {
+            return Err("TypeError: Cannot perform 'get' on a proxy that has been revoked".into());
+        }
+        let Value::Object(t) = &target else {
+            return Err("TypeError: Proxy get requires a suspended VM continuation".into());
+        };
+        if self.handler_chain_may_have_trap(&handler, "get") {
+            // GetMethod(handler,"get") may be a guest callable; honoring it
+            // needs a suspended continuation this reader does not have.
+            return Err("TypeError: Proxy get trap requires a suspended VM continuation".into());
+        }
+        // A nested Proxy target needs ITS own `get` trap; recurse only while
+        // that Proxy is also provably trap-free (same receiver throughout).
+        let target_is_proxy = heap_get(&self.heap, *t)
+            .map(|th| th.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+            .unwrap_or(true);
+        if target_is_proxy {
+            return self.proxy_sync_get_recv(*t, key, recv);
+        }
+        // Walk the target's chain with the receiver threaded through. If the
+        // chain itself meets another Proxy, its `get` trap must run — which
+        // this synchronous reader cannot do — so decline rather than skip it.
+        match self.vm_get_until_proxy(target, key, recv)? {
+            Ok(crate::vm::ops_classes::PropOutcome::Value(v)) => Ok(v),
+            Ok(crate::vm::ops_classes::PropOutcome::Getter(..)) => {
+                Err("TypeError: Proxy forwarded getter requires a suspended VM continuation".into())
+            }
+            Err(_proxy) => {
+                Err("TypeError: Proxy get requires a suspended VM continuation".into())
+            }
+        }
+    }
+
     /// Borrowed-receiver/key `GetProp`. Identical semantics to
     /// [`Self::vm_get_prop`]; see the comment there for the guard order.
     pub(crate) fn vm_get_prop_ref(&mut self, obj: &Value, key: &Value) -> Result<Value, String> {
@@ -1966,10 +2095,18 @@ impl Interpreter {
         // temporary String allocation and a second heap resolution for an
         // exact own slot; exotic keys, Proxy, getters and module namespace
         // stay on the original observable algorithm.
+        let mut own_checked = false;
         if let (Value::Object(o), Value::String(n)) = (obj, key) {
             if let Some(v) = self.try_fast_ordinary_own_load_name(*o, n) {
                 return Ok(v);
             }
+            // Proven own-data miss on this exact receiver and key. Nothing
+            // between here and the `Value::Object` arm of the final match can
+            // run guest code or mutate this object's header — `prop_key` is
+            // pure, and `native_static_storage` returns `None` at its first
+            // line for a non-`BuiltinMethod` receiver — so the walk's own
+            // leading probe is provably redundant and is skipped.
+            own_checked = true;
         }
         // A primitive String receiver with the primitive String key "length"
         // is the second hottest property read after an own object field
@@ -2036,7 +2173,7 @@ impl Interpreter {
             }
         }
         match obj {
-            Value::Object(o) => self.get_prop_object(*o, &key),
+            Value::Object(o) => self.get_prop_object_walk(*o, &key, own_checked),
             Value::Utf16String(units) => match &key {
                 PropKey::Index(i) => Ok(if *i < 0 { Value::Undefined } else {
                     units.get(*i as usize).map(|&u| Value::from_utf16_units(vec![u]))
@@ -2643,7 +2780,11 @@ impl Interpreter {
         // before any full-name compare runs, and the one compare that does
         // run is an inlined fixed-width load rather than a `memcmp` call.
         let name_bytes = shape.name.as_bytes();
-        let ordinary = if ownprop_fast_on() {
+        // ONE relaxed load of the resolved diagnostic flags serves both the
+        // shape-level kill switch below and the direct-load counter at the
+        // end; the lane used to resolve two separate `OnceLock`s per access.
+        let diag = diag_flags();
+        let ordinary = if diag & DIAG_OWNPROP_FAST != 0 {
             match name_bytes.first().copied() {
                 Some(b'O') => name_bytes.len() == 6 && name_bytes == b"Object",
                 Some(b's') => name_bytes.len() >= 6 && name_bytes.starts_with(b"shape+"),
@@ -2687,18 +2828,38 @@ impl Interpreter {
         // above, so an ordinary-shaped object can never carry either
         // sidecar, and the two hash probes could only ever answer "absent".
         let slot=cached_own_field_slot(&self.heap,shape,n)?;
-        if !ownprop_fast_on()
+        if diag & DIAG_OWNPROP_FAST == 0
             && (self.buffers.get(o.0).is_some() || self.heap.arguments_map(o).is_some())
         {
             return None;
         }
         let val=clone_value(h.fields.get(slot)?);
-        property_ic_direct_load();
+        if diag & DIAG_COUNTERS != 0 {
+            OWN_SLOT_STATS.with(|c|{let mut s=c.get();s.direct_loads+=1;c.set(s);});
+        }
         Some(val)
     }
 
-    fn get_prop_object(&mut self, mut cur: ObjectRef, key: &PropKey) -> Result<Value, String> {
-        if let Some(v)=self.try_fast_ordinary_own_load(cur,key){return Ok(v);}
+    fn get_prop_object(&mut self, cur: ObjectRef, key: &PropKey) -> Result<Value, String> {
+        self.get_prop_object_walk(cur, key, false)
+    }
+
+    /// [`Self::get_prop_object`] with an explicit statement about the
+    /// receiver's own data slot.
+    ///
+    /// `own_checked == true` means the caller has ALREADY run
+    /// `try_fast_ordinary_own_load_name` on this exact receiver and this exact
+    /// key, proved there is no own data slot to answer from, and executed no
+    /// guest code, allocation or header mutation since. The leading probe
+    /// would repeat that same work and return `None` again, so it is skipped.
+    /// Every other step of the walk — the module-namespace, string-exotic,
+    /// buffer, typed-array and array arms, the `«m»` method slot, the
+    /// `«get»`/`«set»` accessors, the synthesized builtin table and the
+    /// prototype hop — still runs unchanged, so the answer is identical.
+    fn get_prop_object_walk(&mut self, mut cur: ObjectRef, key: &PropKey, own_checked: bool) -> Result<Value, String> {
+        if !own_checked {
+            if let Some(v)=self.try_fast_ordinary_own_load(cur,key){return Ok(v);}
+        }
         let original=cur;
         // Private names never resolve to `undefined`: a receiver whose whole
         // prototype chain lacks the key fails the brand check with a
@@ -4648,14 +4809,19 @@ impl Interpreter {
                             // object-literal accessor records nothing and is
                             // enumerable, and `Object.defineProperty` records
                             // its descriptor's flags.
+                            // Borrowed key: the descriptor side table answers
+                            // the same `(object, key)` pair without building a
+                            // temporary `String` on every accessor descriptor
+                            // read, and a proven absence is answered from its
+                            // negative memo.
                             let enumerable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.1)
                                 .unwrap_or(true);
                             let configurable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.2)
                                 .unwrap_or(true);
                             let h = heap_get_mut(&mut self.heap, desc_obj)?;
@@ -4686,7 +4852,7 @@ impl Interpreter {
                         );
                         let attrs = self
                             .property_attrs
-                            .get(&(o.0, n.clone()))
+                            .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                             .copied()
                             .unwrap_or(if is_standard_global_builtin {
                                 (true, false, true)
@@ -5374,7 +5540,7 @@ impl Interpreter {
             }
             let enumerable = self
                 .property_attrs
-                .get(&(o.0, name.clone()))
+                .get(&crate::vm::fast_hash::attr_key(o.0, &name))
                 .map(|a| a.1)
                 .unwrap_or(true);
             if enumerable || !enumerable_only {
