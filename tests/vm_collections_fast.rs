@@ -1000,12 +1000,12 @@ fn collfast_key_algebra_unit() {
 
     // --- strings: one equality class across both representations ---
     assert_eq!(
-        same_value_zero_fast(&Value::String("a".into()), &Value::Utf16String(vec![0x61])),
+        same_value_zero_fast(&Value::String("a".into()), &Value::Utf16String(vec![0x61].into())),
         Some(true)
     );
     assert_eq!(
         key_hash(&Value::String("a".into())),
-        key_hash(&Value::Utf16String(vec![0x61]))
+        key_hash(&Value::Utf16String(vec![0x61].into()))
     );
     assert_ne!(key_hash(&Value::String("a".into())), key_hash(&Value::String("b".into())));
 
@@ -1052,7 +1052,7 @@ fn collfast_key_algebra_unit() {
 
     // --- KeyIndex membership is exact, including after growth ---
     let items: Vec<Value> = (0..200)
-        .map(|i| Value::String(format!("k{i}")))
+        .map(|i| Value::String(format!("k{i}").into()))
         .chain((0..200).map(Value::Int))
         .collect();
     let idx = KeyIndex::build(&items);
