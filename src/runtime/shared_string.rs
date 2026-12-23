@@ -79,7 +79,88 @@ mod tests {
         let b = SharedUtf16::from(vec![0xd800, 65]);
         assert_eq!(serde_json::to_string(&b).unwrap(), "[55296,65]");
     }
+
+    #[test]
+    fn rope_concat_is_exact_and_flattens_once() {
+        // A chain whose result exceeds SMALL_CONCAT_LIMIT becomes a rope.
+        let mut acc = SharedString::from("");
+        let mut oracle = String::new();
+        for i in 0..500 {
+            let part = format!("{i:x},");
+            acc = acc.concat(&SharedString::from(&part));
+            oracle.push_str(&part);
+        }
+        assert_eq!(acc.len_units(), oracle.encode_utf16().count());
+        assert_eq!(acc.as_str(), oracle.as_str());
+        assert_eq!(acc.units().collect::<Vec<_>>(), oracle.encode_utf16().collect::<Vec<_>>());
+        // Flatten is cached: repeated reads return the same buffer.
+        assert_eq!(acc.as_str().as_ptr(), acc.as_str().as_ptr());
+        // A rope compares equal to an eagerly built flat string.
+        assert_eq!(acc, SharedString::from(&oracle));
+    }
+
+    #[test]
+    fn rope_spans_latin1_and_utf16() {
+        let latin = "é".repeat(40);
+        let wide = "😀".repeat(20);
+        let rope = SharedString::from(&latin).concat(&SharedString::from(&wide));
+        assert_eq!(rope.len_units(), 80);
+        let mut oracle = latin.clone();
+        oracle.push_str(&wide);
+        assert_eq!(rope.as_str(), oracle.as_str());
+        assert_eq!(rope.unit(39), Some(0xe9));
+        assert_eq!(rope.unit(40), Some(0xd83d));
+        assert_eq!(rope.unit(41), Some(0xde00));
+        assert_eq!(rope.code_point_at(40), Some(0x1f600));
+        assert_eq!(rope, SharedString::from(&oracle));
+    }
+
+    #[test]
+    fn rope_slice_rejects_split_surrogate() {
+        let a = SharedString::from(&"A".repeat(40));
+        let b = SharedString::from("😀😀");
+        let rope = a.concat(&b);
+        assert_eq!(rope.slice_units(0..10).unwrap().as_str(), "A".repeat(10).as_str());
+        assert_eq!(&*rope.slice_units(40..41).unwrap_err(), &[0xd83d]);
+        assert_eq!(rope.slice_units(40..42).unwrap().as_str(), "😀");
+    }
+
+    #[test]
+    fn deep_chain_is_bounded_and_exact() {
+        let mut acc = SharedString::from("");
+        let mut oracle = String::new();
+        for _ in 0..3000 {
+            acc = acc.concat(&SharedString::from("z"));
+            oracle.push('z');
+        }
+        assert_eq!(acc.len_units(), 3000);
+        assert_eq!(acc.as_str(), oracle.as_str());
+        assert_eq!(acc.unit(0), Some(b'z' as u16));
+        assert_eq!(acc.unit(2999), Some(b'z' as u16));
+    }
 }
+
+/// Results at or below this code-unit length are concatenated eagerly. The
+/// rope bookkeeping (an extra `Arc` node plus two `SharedString` handles) is
+/// not worth it for short strings, and the eager copy is a single allocation —
+/// exactly the pre-rope behaviour — so short-string concatenation is
+/// byte-for-byte unchanged.
+const SMALL_CONCAT_LIMIT: usize = 32;
+
+/// Maximum depth of a lazy concat node. Past this, `concat` flattens both
+/// operands into flat leaves before joining, so a pathological left-deep
+/// append chain can never build a tree taller than this. `unit`/`as_str`
+/// recursion is therefore bounded by `MAX_ROPE_DEPTH`.
+///
+/// The value trades copy frequency against tree depth: a chained
+/// `s = s + x + x + …` (also `s.concat`) builds a left-deep tree of depth 1, 2,
+/// …, `MAX_ROPE_DEPTH` and only flattens the running prefix once every
+/// `MAX_ROPE_DEPTH` appends, so the total flatten work is `O(n² / MAX_ROPE_DEPTH)`
+/// instead of the eager `O(n²)`. At 512 (recursion-safe: `as_str`/`unit` walk at
+/// most 512 frames) a 200k append chain copies ~`n²/1024 ≈ 39M` code units
+/// (~tens of MB) versus the eager ~`n²/2 ≈ 20G` units (~80 GB) — a >1000×
+/// reduction — while `unit()` stays `O(MAX_ROPE_DEPTH)` = O(1) constant work.
+const MAX_ROPE_DEPTH: u16 = 512;
 
 #[derive(Debug)]
 enum Storage {
@@ -90,6 +171,18 @@ enum Storage {
     },
     Utf16 {
         units: Box<[u16]>,
+        utf8: OnceLock<String>,
+    },
+    /// Lazy concatenation of two well-formed strings. `len` caches the UTF-16
+    /// code-unit length (so `length` is O(1) and never forces a flatten) and
+    /// `depth` bounds the tree height. `utf8` caches the flattened UTF-8 view
+    /// on first read; because concatenating two well-formed UTF-16 sequences
+    /// is well-formed, the flattened text is exactly the eager-copy text.
+    Rope {
+        left: SharedString,
+        right: SharedString,
+        len: usize,
+        depth: u16,
         utf8: OnceLock<String>,
     },
 }
@@ -172,6 +265,14 @@ impl SharedString {
                 Self::from_units(units[start..end].iter().copied().map(u16::from).collect())
             }
             Storage::Utf16 { units, .. } => Self::from_units(units[start..end].to_vec()),
+            // A rope slice is materialized by code unit, then rebuilt through
+            // the same `from_units` path a flat slice uses — so a range that
+            // splits a surrogate pair is rejected into `SharedUtf16` exactly as
+            // an eager copy would reject it.
+            Storage::Rope { .. } => {
+                let units: Vec<u16> = self.units().collect();
+                Self::from_units(units[start..end].to_vec())
+            }
         }
     }
 
@@ -179,9 +280,34 @@ impl SharedString {
         match &*self.0 {
             Storage::Ascii(s) => output.extend_from_slice(s.as_bytes()),
             Storage::Latin1 { units, .. } => output.extend_from_slice(units),
-            Storage::Utf16 { .. } => return false,
+            // A rope (or any non-Latin1 storage) cannot be appended byte-wise;
+            // the caller falls back to the code-unit path, which is exact.
+            Storage::Utf16 { .. } | Storage::Rope { .. } => return false,
         }
         true
+    }
+
+    /// Tree height of this string: 0 for a flat leaf, one more than its taller
+    /// child for a rope.
+    #[inline]
+    fn depth(&self) -> u16 {
+        match &*self.0 {
+            Storage::Rope { depth, .. } => *depth,
+            _ => 0,
+        }
+    }
+
+    /// Materialize a flat string with exactly the same code units as `self`.
+    /// A flat string is cloned (cheap `Arc` bump); a rope is re-encoded through
+    /// the well-formed UTF-8 view, so the representation (Ascii/Latin1/Utf16)
+    /// is chosen by the same rules as any other construction.
+    fn flatten_to_flat(&self) -> Self {
+        if !matches!(&*self.0, Storage::Rope { .. }) {
+            return self.clone();
+        }
+        // `as_str` flattens the rope once (and caches it); `From<String>`
+        // re-derives the exact code units and the tightest storage class.
+        Self::from(self.as_str())
     }
 
     pub fn concat(&self, other: &Self) -> Self {
@@ -191,13 +317,51 @@ impl SharedString {
         if other.len_units() == 0 {
             return self.clone();
         }
+        let len = self.len_units() + other.len_units();
+        // Short results stay flat: one allocation, identical to the pre-rope
+        // eager path (and both operands are necessarily flat, since a rope is
+        // only ever built past `SMALL_CONCAT_LIMIT`).
+        if len <= SMALL_CONCAT_LIMIT {
+            return self.eager_concat(other);
+        }
+        let depth = self.depth().max(other.depth()).saturating_add(1);
+        if depth <= MAX_ROPE_DEPTH {
+            // O(1): share both operands, cache the total length and depth.
+            return Self(Arc::new(Storage::Rope {
+                left: self.clone(),
+                right: other.clone(),
+                len,
+                depth,
+                utf8: OnceLock::new(),
+            }));
+        }
+        // Past the depth cap, flatten both sides to flat leaves so the tree
+        // stays shallow. The copy is exact (same code units) and the resulting
+        // node is depth 1; a long append chain therefore copies the running
+        // prefix at most once every `MAX_ROPE_DEPTH` appends instead of on
+        // every append.
+        let left = self.flatten_to_flat();
+        let right = other.flatten_to_flat();
+        Self(Arc::new(Storage::Rope {
+            left,
+            right,
+            len,
+            depth: 1,
+            utf8: OnceLock::new(),
+        }))
+    }
+
+    /// The pre-rope eager concatenation. Used for short results and when
+    /// flattening a rope; always returns flat storage.
+    fn eager_concat(&self, other: &Self) -> Self {
         if let (Storage::Ascii(a), Storage::Ascii(b)) = (&*self.0, &*other.0) {
             let mut result = String::with_capacity(a.len() + b.len());
             result.push_str(a);
             result.push_str(b);
             return Self::from(result);
         }
-        if !matches!(&*self.0, Storage::Utf16 { .. }) && !matches!(&*other.0, Storage::Utf16 { .. })
+        if !matches!(&*self.0, Storage::Utf16 { .. } | Storage::Rope { .. })
+            && !matches!(&*other.0, Storage::Utf16 { .. } | Storage::Rope { .. })
         {
             let mut result = Vec::with_capacity(self.len_units() + other.len_units());
             self.append_latin1(&mut result);
@@ -269,6 +433,7 @@ impl SharedString {
             Storage::Ascii(s) => s.len(),
             Storage::Latin1 { units, .. } => units.len(),
             Storage::Utf16 { units, .. } => units.len(),
+            Storage::Rope { len, .. } => *len,
         }
     }
 
@@ -278,6 +443,20 @@ impl SharedString {
             Storage::Ascii(s) => s.as_bytes().get(index).copied().map(u16::from),
             Storage::Latin1 { units, .. } => units.get(index).copied().map(u16::from),
             Storage::Utf16 { units, .. } => units.get(index).copied(),
+            // Descend by the cached left length; the tree is at most
+            // `MAX_ROPE_DEPTH` deep, so this is bounded work per lookup.
+            Storage::Rope { left, right, len, .. } => {
+                if index >= *len {
+                    None
+                } else {
+                    let left_len = left.len_units();
+                    if index < left_len {
+                        left.unit(index)
+                    } else {
+                        right.unit(index - left_len)
+                    }
+                }
+            }
         }
     }
 
@@ -290,6 +469,34 @@ impl SharedString {
             Storage::Utf16 { units, utf8 } => {
                 utf8.get_or_init(|| String::from_utf16(units).expect("well-formed string storage"))
             }
+            // Flatten on first read and cache it: repeated reads copy nothing.
+            // The flatten walks the tree leaf-by-leaf (`append_flat`) so each
+            // leaf's text is copied into the output exactly ONCE. A naive
+            // `push_str(left.as_str()) + push_str(right.as_str())` would copy
+            // the whole left subtree at every level of a left-deep rope (the
+            // shape a chained `s = s + x` builds), i.e. O(depth * len) — the
+            // `append_flat` traversal makes it O(len). Each leaf is well-formed
+            // UTF-8, so the join is exactly the eager copy's text (UTF-8 is a
+            // bijection on well-formed UTF-16 code-unit sequences).
+            Storage::Rope { len, utf8, .. } => utf8.get_or_init(|| {
+                let mut out = String::with_capacity(*len);
+                self.append_flat(&mut out);
+                out
+            }),
+        }
+    }
+
+    /// Append this string's flattened text to `out`, visiting each leaf of a
+    /// rope exactly once. Iterative in the LEAVES (recursion depth is bounded
+    /// by `MAX_ROPE_DEPTH`), so flattening a deep rope is O(len) rather than
+    /// O(depth * len). A leaf's `as_str` is O(1) (its storage is already flat).
+    fn append_flat(&self, out: &mut String) {
+        match &*self.0 {
+            Storage::Rope { left, right, .. } => {
+                left.append_flat(out);
+                right.append_flat(out);
+            }
+            _ => out.push_str(self.as_str()),
         }
     }
 
@@ -323,6 +530,12 @@ impl PartialEq for SharedString {
     fn eq(&self, other: &Self) -> bool {
         if self.is_shared_with(other) {
             return true;
+        }
+        // A rope can equal a flat string (or another rope) with the same code
+        // units, so compare unit-wise instead of by storage class. The length
+        // check first makes the common unequal case O(1).
+        if matches!(&*self.0, Storage::Rope { .. }) || matches!(&*other.0, Storage::Rope { .. }) {
+            return self.len_units() == other.len_units() && self.units().eq(other.units());
         }
         match (&*self.0, &*other.0) {
             (Storage::Ascii(a), Storage::Ascii(b)) => a == b,
