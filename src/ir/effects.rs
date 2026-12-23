@@ -82,7 +82,7 @@ impl EffectAnalyzer {
             I32Add { .. } | I32Sub { .. } | I32Mul { .. }
             | I32And { .. } | I32Or { .. } | I32Xor { .. } | I32Div { .. } | I32Mod { .. }
             | CheckedI32Add { .. } | CheckedI32Sub { .. } | CheckedI32Mul { .. }
-            | F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. }
+            | F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } | F64Mod { .. }
             | I32ToF64 { .. } | F64ToI32 { .. } | I32Wrap { .. }
             | I32ShlImm { .. } | I32SarImm { .. } | I32ShrUImm { .. } => {}
 
