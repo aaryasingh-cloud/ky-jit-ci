@@ -383,6 +383,152 @@ fn compute_shape_class(shape: &crate::runtime::value::Shape) -> ShapeClass {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Inherited-load verdict cache
+// ---------------------------------------------------------------------------
+//
+// A repeated inherited read used to re-walk the whole prototype chain on every
+// execution: per hop it resolved the header, the shape descriptor, the
+// shape class, the own-data slot cache, the special-slot cache and the
+// synthesized-builtin table. On a 4-hop `o.x` loop that walk is ~20% of the
+// whole VM profile.
+//
+// This cache stores the *verdict* of a completed walk, never a JS value, a
+// heap handle or a native address:
+//
+//   (heap owner, receiver index, exact key bytes)
+//     -> the exact sequence of shape ids the walk passed through, plus the
+//        holder's own-data slot (or "the chain ended with no holder").
+//
+// Every entry is re-verified against the LIVE heap before it is used: the
+// receiver is resolved again, each hop's shape id must still match the
+// recorded one and each hop's OBJECT header word must still be 0, and the
+// prototype links are followed live. Only then is the holder's field read —
+// at that moment, from the live holder. There is therefore nothing to
+// invalidate:
+//
+//  * a prototype mutation (`[[SetPrototypeOf]]`, `__proto__`) changes a link
+//    that this probe follows live, so the next hop's object — and hence its
+//    shape id — must still match or the entry is discarded;
+//  * adding, deleting or redefining a property on any hop interning a new
+//    shape id for that hop, so the recorded id no longer matches;
+//  * `Object.freeze` (or any descriptor change) either keeps the shape (a
+//    data slot stays a data slot; this cache never stores attributes) or
+//    transitions it;
+//  * a Proxy anywhere in the chain carries `PROXY_INSTANCE` in its object
+//    header word, so the entry could never have been recorded and cannot be
+//    revalidated for one;
+//  * a value written through the holder after the fact is read LIVE, so a
+//    changed value is simply observed.
+//
+// Recording is fail-closed. A verdict is stored only when EVERY hop of the
+// walk was a plain ordinary object (`Object` / `shape+*`, object header word
+// 0, no shape flags, not the `Class` shape, no accessor/`«m»`-method slot, no
+// synthesized builtin — a hop whose builtin synthesis was suppressed by a
+// deletion or an upper own field is refused, because that answer is not a
+// pure shape fact). Anything exotic (array, typed array, DataView,
+// ArrayBuffer sidecar, string exotic, module namespace, arguments, class,
+// proxy, environment record) leaves the accumulator off and simply walks as
+// before. A chain deeper than `INHERIT_MAX_HOPS` is not recorded at all.
+//
+// The plain-shape requirement is also what makes the `BufferTable` sidecar
+// irrelevant here: a table entry is only ever created for an object whose
+// shape name is `ArrayBuffer`/`SharedArrayBuffer` (the sole writer is
+// `vm_alloc_buffer_max`), which is not a recorded shape family.
+
+/// Longest chain (receiver + prototype hops) a verdict may record.
+const INHERIT_MAX_HOPS: usize = 10;
+/// Direct-mapped bucket count (a power of two so the index is a mask).
+const INHERIT_CACHE_BUCKETS: usize = 128;
+/// Ways per bucket: a monomorphic site keeps its entry across a second shape.
+const INHERIT_CACHE_WAYS: usize = 2;
+const INHERIT_CACHE_ENTRIES: usize = INHERIT_CACHE_BUCKETS * INHERIT_CACHE_WAYS;
+/// Largest guest key stored inline; a longer key is simply never cached.
+const INHERIT_KEY_INLINE: usize = 24;
+/// `slot` value meaning "the walk proved this chain has no holder".
+const INHERIT_SLOT_ABSENT: u16 = u16::MAX;
+
+#[derive(Clone, Copy)]
+struct InheritEntry {
+    heap_id: u64,
+    /// Receiver `ObjectRef` index. Part of the probe key only — a recycled
+    /// index still has to pass the live shape-chain verification below, and
+    /// the verdict is a function of the (verified) shape chain, so reuse can
+    /// only ever cost a re-walk, never a wrong answer.
+    recv: usize,
+    key_len: u8,
+    hops: u8,
+    slot: u16,
+    chain: [u32; INHERIT_MAX_HOPS],
+    key: [u8; INHERIT_KEY_INLINE],
+}
+
+impl InheritEntry {
+    #[inline]
+    fn key_bytes(&self) -> &[u8] {
+        &self.key[..self.key_len as usize]
+    }
+    #[inline]
+    fn matches(&self, heap_id: u64, recv: usize, key: &[u8]) -> bool {
+        self.heap_id == heap_id
+            && self.recv == recv
+            && self.key_len as usize == key.len()
+            && crate::vm::ops_objects::inline_bytes_eq(self.key_bytes(), key)
+    }
+}
+
+thread_local! {
+    /// Verdicts of completed inherited walks. `const`-initialised `Cell`s
+    /// (no lazy-init, no borrow flag) because the probe runs once per
+    /// inherited property read.
+    static INHERIT_CACHE: [std::cell::Cell<Option<InheritEntry>>; INHERIT_CACHE_ENTRIES] =
+        const { [const { std::cell::Cell::new(None) }; INHERIT_CACHE_ENTRIES] };
+}
+
+/// `JX_INHERIT_IC=0` turns the verdict cache off (it is on by default), so a
+/// single binary measures both arms. Read once: the hot path only touches a
+/// cached `bool`.
+#[inline]
+fn inherit_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("JX_INHERIT_IC").ok().as_deref(),
+            Some("0" | "off" | "OFF" | "false" | "no")
+        )
+    })
+}
+
+#[inline]
+fn inherit_bucket(heap_id: u64, recv: usize, key: &[u8]) -> usize {
+    let mut h = (heap_id as usize).wrapping_mul(0x9e3779b1)
+        ^ recv.wrapping_mul(0x85ebca6b)
+        ^ key.len().wrapping_mul(0xc2b2ae35)
+        ^ (key.first().copied().unwrap_or(0) as usize).wrapping_mul(0x27d4eb2f)
+        ^ (key.last().copied().unwrap_or(0) as usize).wrapping_mul(0x165667b1);
+    h ^= h >> 15;
+    h & (INHERIT_CACHE_BUCKETS - 1)
+}
+
+/// Is `shape` (with object header word `hflags`) a hop this cache may record?
+/// Exactly the families the baseline lane calls plain-ordinary: no header
+/// word, no shape flags, name `Object` or `shape+*`, and no leading `«`
+/// marker field (which excludes string-exotic `«prim»` records, `«idx:»`
+/// dense objects, environment records and the `«m»`/`«get»`/`«set»` slots).
+#[inline]
+fn inherit_plain_hop(shape: &crate::runtime::value::Shape, hflags: u16) -> bool {
+    if hflags != 0 || shape.flags != 0 {
+        return false;
+    }
+    let name = shape.name.as_bytes();
+    let plain = match name.first() {
+        Some(b'O') => name == b"Object",
+        Some(b's') => name.starts_with(b"shape+"),
+        _ => false,
+    };
+    plain && !shape.field_names.first().is_some_and(|f| f.starts_with('«'))
+}
+
 #[derive(Clone)]
 struct CtorEntry {
     name: String,
@@ -573,6 +719,260 @@ pub(crate) fn is_constructor_value(heap:&crate::reference::interpreter::Heap,v:&
         target=next.clone();
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Map / Set key index — O(1) expected SameValueZero membership
+// ---------------------------------------------------------------------------
+//
+// `Map.prototype.get/set/has/delete` and `Set.prototype.add/has/delete` used
+// to answer every membership question with a linear SameValueZero scan of the
+// `«entries»` array, so building an n-entry collection was O(n^2) (`map_find`
+// measured 83% of a 20k-entry build). The index below answers the same
+// question in O(1) expected time for hashable keys.
+//
+// What makes the acceleration observationally invisible:
+//
+//   * The index stores POSITIONS into the entries array — never a `Value`,
+//     handle or address — so it needs no GC roots, holds nothing across a
+//     safepoint and stays valid across allocation and moving compaction
+//     (positions are array slots, not object identities).
+//   * The entries array remains the single source of truth for insertion
+//     order: `size`, iteration, `forEach`, `keys`/`values`/`entries` and the
+//     iterators never consult the index.
+//   * The index is consulted only when it is PROVEN complete for the entries
+//     array being searched. The collection carries a unique `«indexId»` slot
+//     and the cached index records the entries length it covers. Any append
+//     the index did not observe changes that length and invalidates it; any
+//     other collection carries a different id, and ids are never reused, so a
+//     stale entry can never answer for a different Map.
+//   * Keys that cannot be hashed exactly (`key_hash` → `None`: object
+//     identity, BigInt digits, bound builtin methods) and every WeakMap /
+//     WeakSet receiver keep the linear SameValueZero scan — fail-closed.
+//     Object keys additionally get an identity HINT bucket (see below) whose
+//     miss is never authoritative, so the scan above stays the floor for
+//     them.
+//   * Every index hit is re-confirmed with full SameValueZero against the key
+//     actually stored at that position, so a bucket collision can cost time
+//     but can never change an answer.
+
+/// Below this many entries a linear scan beats a cache probe plus hashing.
+const MAP_INDEX_MIN_ENTRIES: usize = 16;
+/// Ceiling on the total entries covered by all cached indexes (a memory
+/// bound). Reaching it clears the cache; every index then rebuilds lazily, so
+/// this can only cost time. Sized so an index costs at most a quarter of the
+/// collection it accelerates (an entry is a pair array of two fields).
+const MAP_INDEX_MAX_SLOTS: usize = 1 << 21;
+
+/// `JX_MAP_INDEX=0` turns the acceleration off. The linear SameValueZero scan
+/// is the correctness floor, so the switch can only change speed; it exists so
+/// an A/B can be run inside one binary (no cross-binary tree drift) and so a
+/// pathological workload has a fallback that needs no rebuild. Resolved once
+/// per process: the hot path pays one relaxed load.
+static MAP_INDEX_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+#[inline]
+fn map_index_enabled() -> bool {
+    use std::sync::atomic::Ordering;
+    match MAP_INDEX_ENABLED.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var_os("JX_MAP_INDEX").map_or(true, |v| v != "0");
+            MAP_INDEX_ENABLED.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object-key identity acceleration (Map/Set `get`/`has`/`set`/`delete`)
+// ---------------------------------------------------------------------------
+//
+// `key_hash` deliberately answers `None` for object keys, so an object-keyed
+// Map/Set fell back to the linear SameValueZero scan for BOTH tiers: a
+// `Map<object, V>` cache with 4 000 keys paid a full 4 000-entry scan per
+// lookup (`m.get(k)` grew linearly with the key count while the same loop with
+// string keys stayed flat).
+//
+// Two observations make that recoverable without touching the semantics:
+//
+//   * SameValueZero is *identity* for `Value::Object` handles: `same_value`
+//     compares `ObjectRef`s, so an entry whose stored key is the very same
+//     handle as the probe key matches — no heap resolution needed. Only two
+//     DISTINCT handles can still be equal (BigInt wrappers compare digits),
+//     and those keep the full heap-aware comparison.
+//   * An object's handle is a usable bucket *hint*: equal handles always hash
+//     equal. A hint can therefore accelerate the search but must never decide
+//     absence — `same_value_heap` also equates distinct BigInt wrappers, and a
+//     handle may be recycled after the object dies. So an identity bucket MISS
+//     always falls through to the SameValueZero scan, while a HIT is
+//     re-confirmed against the key actually stored at that position.
+//
+// Both arms are pure speed: the entries array stays the source of truth for
+// order and size, every hit is verified, and every identity miss is still
+// answered by the exact linear relation. `JX_MAP_IDX` selects the arm inside
+// one binary (`0` = off, `1` = identity compare in the scan, `2` = also the
+// identity hint index; default `2`).
+static MAP_IDENTITY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// `0` = do not use object-handle identity at all, `1` = identity compare in
+/// the linear scan, `2` = also bucket object keys in the key index.
+#[inline]
+fn map_identity_mode() -> u8 {
+    use std::sync::atomic::Ordering;
+    match MAP_IDENTITY_MODE.load(Ordering::Relaxed) {
+        u8::MAX => {
+            let m = match std::env::var("JX_MAP_IDX").ok().as_deref() {
+                Some("0" | "off" | "OFF" | "false" | "no") => 0,
+                Some("1") => 1,
+                _ => 2,
+            };
+            MAP_IDENTITY_MODE.store(m, Ordering::Relaxed);
+            m
+        }
+        m => m,
+    }
+}
+
+/// Bucket hint for an object key: the handle's identity. `None` for every
+/// non-object value (those are covered by `key_hash`).
+#[inline]
+fn object_key_hash(v: &Value) -> Option<u64> {
+    match v {
+        Value::Object(o) => Some(crate::vm::ops_set_algebra::coll_mix(
+            (o.0 as u64) ^ 0x9e37_79b9_7f4a_7c15,
+        )),
+        _ => None,
+    }
+}
+
+/// Open-chain bucket table of entries-array positions keyed by the mixed
+/// `key_hash`. Flat (bucket heads plus one slot array) rather than a `Vec` per
+/// bucket, so a large Map does not pay an allocation per bucket.
+#[derive(Debug, Default)]
+struct MapKeyIndex {
+    /// Bucket heads: slot index + 1; 0 means empty. Length is a power of two.
+    heads: Vec<u32>,
+    /// `(hash, entries position, next slot + 1)`.
+    slots: Vec<(u64, u32, u32)>,
+}
+
+impl MapKeyIndex {
+    fn with_capacity(n: usize) -> Self {
+        let buckets = n.saturating_mul(2).max(8).next_power_of_two();
+        Self { heads: vec![0; buckets], slots: Vec::with_capacity(n) }
+    }
+
+    /// First slot of `h`'s bucket (0 = empty).
+    #[inline]
+    fn bucket(&self, h: u64) -> u32 {
+        if self.heads.is_empty() {
+            return 0;
+        }
+        self.heads[(h as usize) & (self.heads.len() - 1)]
+    }
+
+    /// `(hash, position, next)` of a slot cursor; `None` ends the chain.
+    #[inline]
+    fn slot(&self, cursor: u32) -> Option<(u64, u32, u32)> {
+        if cursor == 0 {
+            return None;
+        }
+        self.slots.get((cursor - 1) as usize).copied()
+    }
+
+    /// Record that `pos` holds a key with hash `h`. The caller must have
+    /// established that no SameValueZero-equal key is already present, so the
+    /// bucket never needs to be searched before an insert.
+    fn insert(&mut self, h: u64, pos: u32) {
+        if self.heads.is_empty() {
+            self.heads = vec![0; 8];
+        }
+        let slot = self.slots.len() as u32;
+        let b = (h as usize) & (self.heads.len() - 1);
+        let head = self.heads[b];
+        self.slots.push((h, pos, head));
+        self.heads[b] = slot + 1;
+        // Keep the average chain short (load factor 2) without moving slots.
+        if self.slots.len() > self.heads.len().saturating_mul(2) {
+            self.regrow();
+        }
+    }
+
+    /// Widen the bucket array and relink every slot; positions are untouched.
+    fn regrow(&mut self) {
+        let want = self.slots.len().saturating_mul(2).max(8).next_power_of_two();
+        self.heads = vec![0; want];
+        let mask = want - 1;
+        for i in 0..self.slots.len() {
+            let b = (self.slots[i].0 as usize) & mask;
+            self.slots[i].2 = self.heads[b];
+            self.heads[b] = i as u32 + 1;
+        }
+    }
+}
+
+/// One cached index plus the state that proves it is still complete.
+struct MapIndexEntry {
+    /// Entries-array length this index covers. Any other length means the
+    /// entries array changed in a way the index did not observe: rebuild.
+    len: usize,
+    /// Tombstones recorded since the build. A rebuild bounds the dead-slot
+    /// growth that delete/re-add cycles would otherwise leak.
+    dead: usize,
+    idx: MapKeyIndex,
+}
+
+/// All live indexes, bounded by the number of entries they cover.
+#[derive(Default)]
+struct MapIndexCache {
+    map: crate::vm::fast_hash::FxHashMap<u64, MapIndexEntry>,
+    /// Sum of `len` over `map`. Bounding this instead of the number of
+    /// collections keeps a program with many small Maps from thrashing while
+    /// still capping the memory a long-dead Map's index can hold.
+    slots: usize,
+}
+
+impl MapIndexCache {
+    /// Install a freshly built index, first clearing the cache if this index
+    /// would take it past [`MAP_INDEX_MAX_SLOTS`]. Dropping every index is
+    /// always sound: each one is rebuilt from its entries array on demand.
+    fn install(&mut self, id: u64, len: usize, idx: MapKeyIndex) {
+        if self.slots.saturating_add(len) > MAP_INDEX_MAX_SLOTS {
+            self.map.clear();
+            self.slots = 0;
+        }
+        self.slots = self.slots.saturating_add(len);
+        self.map.insert(id, MapIndexEntry { len, dead: 0, idx });
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(entry) = self.map.remove(&id) {
+            self.slots = self.slots.saturating_sub(entry.len);
+        }
+    }
+}
+
+thread_local! {
+    /// Indexes keyed by the collection's unique `«indexId»`. Holds positions
+    /// only — no `Value`, handle or address — so a moving collection cannot
+    /// stale one and it is not a GC root.
+    static MAP_INDEXES: std::cell::RefCell<MapIndexCache> =
+        std::cell::RefCell::new(MapIndexCache::default());
+    /// Monotonic `«indexId»` source. Never reused, so an id read from a live
+    /// collection always names exactly the index built for that collection.
+    static MAP_INDEX_NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Outcome of one index probe.
+enum MapProbe {
+    /// The key is stored at this entries position.
+    Hit(usize),
+    /// The index is complete for this entries array and the key is absent.
+    Miss,
+    /// No trustworthy index: build one, or fall back to the linear scan.
+    NoIndex,
 }
 
 impl Interpreter {
@@ -2623,6 +3023,114 @@ impl Interpreter {
         }
     }
 
+    /// Answer an inherited plain-data read from a recorded walk verdict, or
+    /// `None` when there is no usable entry (see `INHERIT_CACHE`).
+    ///
+    /// Nothing here executes guest code, allocates a key or mutates the heap,
+    /// so a hit is one TLS probe plus one live pointer chase. A miss is
+    /// discarded silently and the caller walks exactly as it always did.
+    fn inherit_cache_lookup(&self, recv: ObjectRef, key: &PropKey) -> Option<Value> {
+        let PropKey::Name(name) = key else { return None };
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.len() > INHERIT_KEY_INLINE {
+            return None;
+        }
+        let heap_id = self.heap.owner_id();
+        let bucket = inherit_bucket(heap_id, recv.0, bytes);
+        let entry = INHERIT_CACHE.with(|cache| {
+            for way in 0..INHERIT_CACHE_WAYS {
+                if let Some(entry) = cache[bucket * INHERIT_CACHE_WAYS + way].get() {
+                    if entry.matches(heap_id, recv.0, bytes) {
+                        return Some(entry);
+                    }
+                }
+            }
+            None
+        });
+        let entry = entry?;
+        // Re-walk the LIVE chain: every hop must still be the recorded plain
+        // object (same immutable shape id, clean object header word), and the
+        // links are followed on the live heap. Any mismatch discards the
+        // entry, so a prototype mutation or shape transition can only ever
+        // cost a walk.
+        let hops = entry.hops as usize;
+        if hops < 2 || hops > INHERIT_MAX_HOPS {
+            return None;
+        }
+        let mut cur = recv;
+        for i in 0..hops {
+            let hop = heap_get(&self.heap, cur).ok()?;
+            if hop.shape_id != entry.chain[i] || hop.flags != 0 {
+                return None;
+            }
+            if i + 1 == hops {
+                if entry.slot == INHERIT_SLOT_ABSENT {
+                    // The recorded verdict is "the chain ends here with no
+                    // holder", which is only still true if it still ends.
+                    return proto_of(hop).is_none().then_some(Value::Undefined);
+                }
+                let slot = entry.slot as usize;
+                return hop
+                    .fields
+                    .get(slot)
+                    .map(crate::vm::ops_objects::clone_value);
+            }
+            cur = proto_of(hop)?;
+        }
+        None
+    }
+
+    /// Record the verdict of the walk that just completed for `recv`/`key`.
+    /// `chain` is the exact hop sequence that was walked (receiver first) and
+    /// `slot` is the holder's own-data slot, or `None` when the walk proved
+    /// the chain has no holder.
+    ///
+    /// Called only from the two terminal arms of the walk and only when every
+    /// hop was recorded as plain, so a recorded verdict is a pure function of
+    /// the shape chain plus the live field value.
+    fn inherit_cache_store(
+        &self,
+        recv: ObjectRef,
+        key: &PropKey,
+        chain: &[u32],
+        slot: Option<usize>,
+    ) {
+        let PropKey::Name(name) = key else { return };
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.len() > INHERIT_KEY_INLINE {
+            return;
+        }
+        if chain.len() < 2 || chain.len() > INHERIT_MAX_HOPS {
+            return;
+        }
+        if let Some(s) = slot {
+            if s >= INHERIT_SLOT_ABSENT as usize {
+                return;
+            }
+        }
+        let mut entry = InheritEntry {
+            heap_id: self.heap.owner_id(),
+            recv: recv.0,
+            key_len: bytes.len() as u8,
+            hops: chain.len() as u8,
+            slot: slot.map_or(INHERIT_SLOT_ABSENT, |s| s as u16),
+            chain: [0; INHERIT_MAX_HOPS],
+            key: [0; INHERIT_KEY_INLINE],
+        };
+        entry.chain[..chain.len()].copy_from_slice(chain);
+        entry.key[..bytes.len()].copy_from_slice(bytes);
+        let bucket = inherit_bucket(entry.heap_id, entry.recv, bytes);
+        INHERIT_CACHE.with(|cache| {
+            let base = bucket * INHERIT_CACHE_WAYS;
+            // Move-to-front inside the bucket: the most recent verdict stays
+            // in way 0 and the previous one is demoted, so a site that
+            // alternates between two receivers keeps both.
+            let previous = cache[base].get();
+            cache[base + 1].set(previous);
+            cache[base].set(Some(entry));
+        });
+    }
+
     fn get_prop_or_accessor_object(
         &mut self,
         cur: ObjectRef,
@@ -2698,6 +3206,27 @@ impl Interpreter {
         // VM installs private *methods* on the class prototype under the
         // non-enumerable `«m»` prefix.
         let private_key = matches!(key, PropKey::Name(n) if crate::vm::helpers::is_private_key(n));
+        // Inherited-verdict fast lane. A repeated inherited read that was
+        // already proved to be plain data one probe away is answered without
+        // touching the per-hop shape/own-slot/special-slot/builtin machinery;
+        // everything else (accessors, exotics, proxies, deep or mutated
+        // chains, terminal errors) misses and walks exactly as before.
+        let inherit_ic_on = inherit_cache_enabled();
+        let recv_ref = cur;
+        if inherit_ic_on && !private_key {
+            if let Some(v) = self.inherit_cache_lookup(recv_ref, key) {
+                return Ok(PropOutcome::Value(v));
+            }
+        }
+        // Recording accumulator: the exact hop sequence this walk visits,
+        // kept only while every hop is a plain ordinary object (see
+        // `INHERIT_CACHE`). `rec_chain[..rec_len]` always describes hops
+        // `0..rec_len` of the walk in progress.
+        let mut rec_chain = [0u32; INHERIT_MAX_HOPS];
+        let mut rec_len = 0usize;
+        let mut rec_on = inherit_ic_on
+            && !private_key
+            && matches!(key, PropKey::Name(_));
         loop {
             hops += 1;
             if hops > 256 {
@@ -2720,7 +3249,7 @@ impl Interpreter {
             // heap's slot table, so it stays valid even if a later hop's
             // exotic handler allocates. This removes one `heap_get` and one
             // `get_shape` per prototype hop of every inherited read.
-            let (shape_id, flags, hflags, nfields, class, next, is_class) = {
+            let (shape_id, flags, hflags, nfields, class, next, is_class, plain_hop) = {
                 let h = heap_get(&self.heap, cur)?;
                 if DISPATCH && !private_key
                     && h.flags & crate::runtime::object::PROXY_INSTANCE != 0 {
@@ -2749,6 +3278,7 @@ impl Interpreter {
                         compute_shape_class(shape),
                         next,
                         shape.name.as_bytes() == b"Class",
+                        inherit_plain_hop(shape, h.flags),
                     ),
                     None => (
                         h.shape_id,
@@ -2758,9 +3288,22 @@ impl Interpreter {
                         ShapeClass::NONE,
                         next,
                         false,
+                        false,
                     ),
                 }
             };
+            // Record this hop (or give up recording for the rest of the walk
+            // the moment a hop is not a plain ordinary object). Pushing at the
+            // hop head keeps `rec_chain[..rec_len]` equal to the hops walked
+            // when either terminal arm below stores the verdict.
+            if rec_on {
+                if !plain_hop || rec_len >= INHERIT_MAX_HOPS {
+                    rec_on = false;
+                } else {
+                    rec_chain[rec_len] = shape_id;
+                    rec_len += 1;
+                }
+            }
             if class.namespace {
                 return Ok(PropOutcome::Value(self.module_namespace_value(cur,key)?
                     .unwrap_or(Value::Undefined)));
@@ -2899,6 +3442,13 @@ impl Interpreter {
                     if shape.name == "Arguments" {
                         if let Some(v)=self.heap.mapped_argument_value(cur,n) {return Ok(PropOutcome::Value(v));}
                     }
+                    // A plain ordinary holder one or more hops down the chain:
+                    // this is exactly the verdict `INHERIT_CACHE` records.
+                    // `Arguments` above can never reach here (its shape is not
+                    // a recorded family), so the value is the own field.
+                    if rec_on {
+                        self.inherit_cache_store(recv_ref, key, &rec_chain[..rec_len], Some(idx));
+                    }
                     let v = h.fields[idx].clone();
                     return Ok(PropOutcome::Value(v));
                 }
@@ -2968,6 +3518,12 @@ impl Interpreter {
                         && !self.chain_has_deleted_prop(cur,n) {
                         return Ok(PropOutcome::Value(b));
                     }
+                    // The synthesized builtin was suppressed by an own field
+                    // further up the chain or by an explicit `delete`. That
+                    // answer is NOT a pure function of the shape chain (it
+                    // reads `deleted_builtin_props` and the live chain), so
+                    // this walk must not be recorded.
+                    rec_on = false;
                 }
             }
             // A class object's [[Prototype]] IS its superclass
@@ -3033,6 +3589,13 @@ impl Interpreter {
                                 self.vm_get_with_receiver(v,key_value(key),recv)
                             }else{self.vm_get_prop_or_accessor(v,key_value(key))};
                         }
+                    }
+                    // The chain ended with no holder. For a recorded plain
+                    // chain that fact is a pure function of the shape
+                    // sequence (the live walk above just re-proved each hop),
+                    // so it is cacheable as a terminal miss.
+                    if rec_on {
+                        self.inherit_cache_store(recv_ref, key, &rec_chain[..rec_len], None);
                     }
                     return Ok(PropOutcome::Value(Value::Undefined));
                 }
@@ -5062,20 +5625,30 @@ impl Interpreter {
     /// array of `[key, value]` pair arrays; Set stores `[v, v]`), mirroring
     /// the reference interpreter. An iterable initializer is consumed when
     /// it is an array; anything else is a clean refusal.
+    ///
+    /// `«indexId»` is the key index's identity slot (0 = no index yet); see
+    /// `MapKeyIndex`. It is a hidden `«…»` field, so it is invisible to every
+    /// property operation and never changes iteration order.
     pub(crate) fn vm_construct_map_set(&mut self, name: &str, argv: &[Value]) -> Result<Value, String> {
         let entries = self.vm_new_array(0)?;
         let shape = self.heap.create_shape(
             name.to_string(),
-            vec!["«entries»".into(),"«size»".into(),"«collectionKind»".into()],
+            vec![
+                "«entries»".into(),
+                "«size»".into(),
+                "«collectionKind»".into(),
+                "«indexId»".into(),
+            ],
             vec![],
             0,
             crate::ir::types::ElemKind::PackedObject,
         );
         let proto = self.builtin_proto_for(name);
-        let obj = self.heap.allocate(shape, 3);
+        let obj = self.heap.allocate(shape, 4);
         heap_get_mut(&mut self.heap, obj)?.fields[0] = entries.clone();
         heap_get_mut(&mut self.heap, obj)?.fields[1] = Value::Int(0);
         heap_get_mut(&mut self.heap, obj)?.fields[2] = Value::String(name.into());
+        heap_get_mut(&mut self.heap, obj)?.fields[3] = Value::Int(0);
         set_proto_link(heap_get_mut(&mut self.heap, obj)?, Some(proto));
         if let Some(init) = argv.first() {
             if !matches!(init, Value::Null | Value::Undefined) {
@@ -5249,9 +5822,11 @@ impl Interpreter {
     // ------------------------------------------------------------------
     // Map / Set (ES §24.2 / §24.3). Entries live in the `«entries»` field
     // the constructor installed: an array of `[key, value]` pair arrays
-    // (Set stores `[v, v]`), in insertion order. Lookup is a linear
-    // SameValueZero scan — the reference interpreter does the same, so
-    // both tiers agree on key identity.
+    // (Set stores `[v, v]`), in insertion order — that array alone defines
+    // iteration order and `size`. Membership is answered from the `«indexId»`
+    // key index (see `MapKeyIndex`) when it is provably complete, and by a
+    // linear SameValueZero scan otherwise, so both tiers agree on key
+    // identity and the index can only ever change speed.
     // ------------------------------------------------------------------
 
     /// SameValueZero (ES §7.2.11): like `same_value` but `+0` and `-0` are
@@ -5260,6 +5835,26 @@ impl Interpreter {
     fn same_value_zero(&self, a: &Value, b: &Value) -> bool {
         crate::runtime::coercion::numeric_same_value(a,b,true)
             .unwrap_or_else(||crate::vm::helpers::same_value_heap(&self.heap,a,b))
+    }
+
+    /// SameValueZero with the object-identity arm resolved first.
+    ///
+    /// `same_value_heap` resolves both operands through the heap before it can
+    /// compare two handlers, so a scan over object keys paid two
+    /// `bigint_digits` shape lookups per entry. Two `Value::Object`s with the
+    /// SAME handle are the same object and therefore SameValueZero — decidably
+    /// so without touching the heap. Every other pair (including two distinct
+    /// BigInt wrappers, which compare by digits) keeps the exact relation.
+    #[inline]
+    fn key_matches(&self, stored: &Value, probe: &Value) -> bool {
+        if map_identity_mode() != 0 {
+            if let (Value::Object(a), Value::Object(b)) = (stored, probe) {
+                if a.0 == b.0 {
+                    return true;
+                }
+            }
+        }
+        self.same_value_zero(stored, probe)
     }
 
     /// The live `«entries»` array of a Map/Set receiver.
@@ -5288,19 +5883,235 @@ impl Interpreter {
     }
 
     /// Index of the entry whose key is SameValueZero-equal to `k`, if any.
-    fn map_find(&self, o: ObjectRef, k: &Value) -> Result<Option<usize>, String> {
+    ///
+    /// O(1) expected for a hashable key on a Map/Set whose index is complete;
+    /// object keys get an identity-hint bucket on top of that, and the linear
+    /// SameValueZero scan stays the correctness floor for keys whose equality
+    /// needs the heap (BigInt digits, bound methods), for weak collections,
+    /// and for any state where the index cannot be proven to describe the
+    /// current entries array.
+    fn map_find(&mut self, o: ObjectRef, k: &Value, weak: bool) -> Result<Option<usize>, String> {
         let e = self.map_entries(o)?;
+        if !weak && map_index_enabled() {
+            let len = heap_get(&self.heap, e)?.fields.len();
+            if len >= MAP_INDEX_MIN_ENTRIES && len <= u32::MAX as usize {
+                // Two key classes reach the index. `coll_hash` proves
+                // SameValueZero-consistency, so its MISS is authoritative:
+                // an equal entry always hashes the same and therefore sits in
+                // this bucket. The object-handle hint does NOT have that
+                // property (distinct BigInt wrappers equate, handles can be
+                // recycled), so an identity MISS falls through to the exact
+                // scan below; only its HITs are taken (and re-confirmed).
+                let exact = crate::vm::ops_set_algebra::coll_hash(k);
+                let hint = match exact {
+                    Some(h) => Some(h),
+                    None if map_identity_mode() >= 2 => object_key_hash(k),
+                    None => None,
+                };
+                if let Some(h) = hint {
+                    match self.map_index_probe(o, e, len, h, k)? {
+                        MapProbe::Hit(i) => return Ok(Some(i)),
+                        MapProbe::Miss if exact.is_some() => return Ok(None),
+                        MapProbe::Miss => {}
+                        MapProbe::NoIndex => {
+                            self.map_index_build(o, e, len)?;
+                            match self.map_index_probe(o, e, len, h, k)? {
+                                MapProbe::Hit(i) => return Ok(Some(i)),
+                                MapProbe::Miss if exact.is_some() => return Ok(None),
+                                MapProbe::Miss | MapProbe::NoIndex => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let fields = &heap_get(&self.heap, e)?.fields;
         for (i, item) in fields.iter().enumerate() {
             if let Value::Object(p) = item {
                 if let Some(ek) = heap_get(&self.heap, *p)?.fields.first() {
-                    if self.same_value_zero(ek, k) {
+                    if self.key_matches(ek, k) {
                         return Ok(Some(i));
                     }
                 }
             }
         }
         Ok(None)
+    }
+
+    /// `«indexId»` of a collection object: `0` when it carries no index.
+    #[inline]
+    fn collection_index_id(&self, o: ObjectRef) -> u64 {
+        let Ok(h) = heap_get(&self.heap, o) else { return 0 };
+        match h.fields.get(3) {
+            Some(Value::Float(f)) if *f > 0.0 => *f as u64,
+            Some(Value::Int(i)) if *i > 0 => *i as u64,
+            _ => 0,
+        }
+    }
+
+    /// Attach `id` to `o`'s `«indexId»` slot. A collection whose shape has no
+    /// such slot (never one built by the VM) simply keeps the linear path.
+    fn collection_set_index_id(&mut self, o: ObjectRef, id: u64) {
+        if let Ok(h) = heap_get_mut(&mut self.heap, o) {
+            if let Some(slot) = h.fields.get_mut(3) {
+                *slot = Value::Float(id as f64);
+            }
+        }
+    }
+
+    /// One index probe for `k` (hash `h`) against `e`'s first `len` entries.
+    ///
+    /// `Miss` is only ever returned for an index that is proven complete for
+    /// this exact entries array (same id, same length) *and* was built or
+    /// extended over every entry in it, so an absent key is genuinely absent.
+    fn map_index_probe(
+        &self,
+        o: ObjectRef,
+        e: ObjectRef,
+        len: usize,
+        h: u64,
+        k: &Value,
+    ) -> Result<MapProbe, String> {
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return Ok(MapProbe::NoIndex);
+        }
+        MAP_INDEXES.with(|cell| {
+            let cache = cell.borrow();
+            let Some(entry) = cache.map.get(&id) else { return Ok(MapProbe::NoIndex) };
+            if entry.len != len {
+                return Ok(MapProbe::NoIndex);
+            }
+            let mut cursor = entry.idx.bucket(h);
+            while let Some((eh, pos, next)) = entry.idx.slot(cursor) {
+                cursor = next;
+                // Bucket neighbours only share the low hash bits: confirm the
+                // full hash, then the full SameValueZero relation.
+                if eh != h {
+                    continue;
+                }
+                let pair = match heap_get(&self.heap, e)?.fields.get(pos as usize) {
+                    Some(Value::Object(p)) => *p,
+                    _ => continue,
+                };
+                let Some(ek) = heap_get(&self.heap, pair)?.fields.first() else { continue };
+                if self.key_matches(ek, k) {
+                    return Ok(MapProbe::Hit(pos as usize));
+                }
+            }
+            Ok(MapProbe::Miss)
+        })
+    }
+
+    /// Build the bucket index over `e`'s current entries and attach it to `o`
+    /// under a fresh id. A pure function of the entries array, so rebuilding
+    /// is always sound; entries whose key cannot be hashed exactly are left
+    /// out and stay reachable through the linear scan.
+    fn map_index_build(&mut self, o: ObjectRef, e: ObjectRef, len: usize) -> Result<(), String> {
+        let mut idx = MapKeyIndex::with_capacity(len);
+        for pos in 0..len {
+            let pair = match heap_get(&self.heap, e)?.fields.get(pos) {
+                Some(Value::Object(p)) => *p,
+                _ => continue,
+            };
+            let Some(key) = heap_get(&self.heap, pair)?.fields.first() else { continue };
+            let hash = match crate::vm::ops_set_algebra::coll_hash(key) {
+                Some(h) => Some(h),
+                // Object keys bucket under their handle identity so a lookup
+                // can start from a bucket instead of scanning. Their misses
+                // are never authoritative (see `map_find`), so a recycled
+                // handle or a digits-equal BigInt pair can only cost time.
+                None if map_identity_mode() >= 2 => object_key_hash(key),
+                None => None,
+            };
+            if let Some(h) = hash {
+                idx.insert(h, pos as u32);
+            }
+        }
+        let id = MAP_INDEX_NEXT_ID.with(|c| {
+            let v = c.get();
+            c.set(v.wrapping_add(1).max(1));
+            v
+        });
+        MAP_INDEXES.with(|cell| {
+            cell.borrow_mut().install(id, len, idx);
+        });
+        self.collection_set_index_id(o, id);
+        Ok(())
+    }
+
+    /// Bucket hint to record for a key that is about to be appended: the exact
+    /// `coll_hash` when the key has one, else (mode ≥ 2) the object-handle
+    /// hint. Recording the hint keeps an incremental append indexed without a
+    /// rebuild; a key with neither hint simply leaves the index one entry
+    /// short, which the length check repairs on the next lookup.
+    #[inline]
+    fn map_insert_hint(&self, k: &Value) -> Option<u64> {
+        crate::vm::ops_set_algebra::coll_hash(k).or_else(|| {
+            if map_identity_mode() >= 2 {
+                object_key_hash(k)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Extend an already-trusted index after the append at `pos`. A miss (no
+    /// index, stale length, unhashable key) leaves it alone: the length check
+    /// on the next lookup rebuilds instead.
+    fn map_index_note_append(&self, o: ObjectRef, pos: usize, hash: Option<u64>) {
+        let Some(h) = hash else { return };
+        if pos > u32::MAX as usize {
+            return;
+        }
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return;
+        }
+        MAP_INDEXES.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let cache = &mut *guard;
+            let Some(entry) = cache.map.get_mut(&id) else { return };
+            if entry.len != pos {
+                return;
+            }
+            entry.idx.insert(h, pos as u32);
+            entry.len = pos + 1;
+            cache.slots = cache.slots.saturating_add(1);
+        });
+    }
+
+    /// Record a tombstone so an index that is mostly dead slots is rebuilt
+    /// rather than growing without bound across delete/re-add cycles.
+    fn map_index_note_delete(&self, o: ObjectRef) {
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return;
+        }
+        MAP_INDEXES.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let cache = &mut *guard;
+            let evict = match cache.map.get_mut(&id) {
+                Some(entry) => {
+                    entry.dead += 1;
+                    entry.dead > entry.len.max(8)
+                }
+                None => false,
+            };
+            if evict {
+                cache.remove(id);
+            }
+        });
+    }
+
+    /// Drop any index for `o`: its positions no longer describe the live entry
+    /// set (`clear`). The next lookup rebuilds under a fresh id.
+    fn map_index_drop(&self, o: ObjectRef) {
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return;
+        }
+        MAP_INDEXES.with(|cell| cell.borrow_mut().remove(id));
     }
 
     /// `Map.prototype.size` / `Set.prototype.size` (ES §24.2.3.7 /
@@ -5432,10 +6243,11 @@ impl Interpreter {
         use crate::vm::ops_async::BuiltinOutcome;
         let Value::Object(o)=receiver else{return Err("TypeError: incompatible Map receiver".into());};
         let key=crate::runtime::collections::normalize_key(key);
-        if self.collection_kind(o)==Some("WeakMap") && !self.can_be_held_weakly(&key){
+        let weak=self.collection_kind(o)==Some("WeakMap");
+        if weak && !self.can_be_held_weakly(&key){
             return Err("TypeError: Invalid value used in weak map".into());
         }
-        if let Some(i)=self.map_find(o,&key)?{
+        if let Some(i)=self.map_find(o,&key,weak)?{
             let e=self.map_entries(o)?;
             let Value::Object(pair)=heap_get(&self.heap,e)?.fields[i] else{return Err("invalid collection entry".into());};
             return Ok(BuiltinOutcome::Direct(heap_get(&self.heap,pair)?.fields[1].clone()));
@@ -5472,7 +6284,8 @@ impl Interpreter {
                     return Err("TypeError: Invalid value used in weak map".into());
                 }
                 let v = argv.get(1).cloned().unwrap_or(Value::Undefined);
-                if let Some(i) = self.map_find(o, &k)? {
+                let key_hash = self.map_insert_hint(&k);
+                if let Some(i) = self.map_find(o, &k, weak)? {
                     let e = self.map_entries(o)?;
                     let pair = match heap_get(&self.heap, e)?.fields[i].clone() {
                         Value::Object(p) => p,
@@ -5484,7 +6297,9 @@ impl Interpreter {
                 } else {
                     let pair = self.vm_construct_array(&[k, v])?;
                     let e = self.map_entries(o)?;
+                    let pos = heap_get(&self.heap, e)?.fields.len();
                     heap_get_mut(&mut self.heap,e)?.fields.push(pair);
+                    self.map_index_note_append(o, pos, key_hash);
                     self.collection_change_size(o,1)?;
                 }
                 Ok(receiver)
@@ -5492,7 +6307,7 @@ impl Interpreter {
             "getOrInsert" => {
                 let key=crate::runtime::collections::normalize_key(argv.first().cloned().unwrap_or(Value::Undefined));
                 if weak && !self.can_be_held_weakly(&key){return Err("TypeError: Invalid value used in weak map".into());}
-                if let Some(i)=self.map_find(o,&key)?{
+                if let Some(i)=self.map_find(o,&key,weak)?{
                     let e=self.map_entries(o)?;
                     let Value::Object(pair)=heap_get(&self.heap,e)?.fields[i] else{
                         return Err("TypeError: corrupt Map entry".into());
@@ -5505,7 +6320,7 @@ impl Interpreter {
             }
             "get" => {
                 let k = argv.first().cloned().unwrap_or(Value::Undefined);
-                match self.map_find(o, &k)? {
+                match self.map_find(o, &k, weak)? {
                     Some(i) => {
                         let e = self.map_entries(o)?;
                         let pair = match heap_get(&self.heap, e)?.fields[i].clone() {
@@ -5523,14 +6338,15 @@ impl Interpreter {
             }
             "has" => {
                 let k = argv.first().cloned().unwrap_or(Value::Undefined);
-                Ok(Value::Bool(self.map_find(o, &k)?.is_some()))
+                Ok(Value::Bool(self.map_find(o, &k, weak)?.is_some()))
             }
             "delete" => {
                 let k = argv.first().cloned().unwrap_or(Value::Undefined);
-                match self.map_find(o, &k)? {
+                match self.map_find(o, &k, weak)? {
                     Some(i) => {
                         let e = self.map_entries(o)?;
                         heap_get_mut(&mut self.heap,e)?.fields[i]=Value::TdzSentinel;
+                        self.map_index_note_delete(o);
                         self.collection_change_size(o,-1)?;
                         Ok(Value::Bool(true))
                     }
@@ -5544,6 +6360,7 @@ impl Interpreter {
                 let e = self.map_entries(o)?;
                 heap_get_mut(&mut self.heap,e)?.fields.fill(Value::TdzSentinel);
                 heap_get_mut(&mut self.heap,o)?.fields[1]=Value::Int(0);
+                self.map_index_drop(o);
                 Ok(Value::Undefined)
             }
             "keys" | "values" | "entries" => {
@@ -5588,24 +6405,28 @@ impl Interpreter {
                 if weak && !self.can_be_held_weakly(&v) {
                     return Err("TypeError: Invalid value used in weak set".into());
                 }
-                if self.map_find(o, &v)?.is_none() {
+                let key_hash = self.map_insert_hint(&v);
+                if self.map_find(o, &v, weak)?.is_none() {
                     let pair = self.vm_construct_array(&[v.clone(), v])?;
                     let e = self.map_entries(o)?;
+                    let pos = heap_get(&self.heap, e)?.fields.len();
                     heap_get_mut(&mut self.heap,e)?.fields.push(pair);
+                    self.map_index_note_append(o, pos, key_hash);
                     self.collection_change_size(o,1)?;
                 }
                 Ok(receiver)
             }
             "has" => {
                 let v = argv.first().cloned().unwrap_or(Value::Undefined);
-                Ok(Value::Bool(self.map_find(o, &v)?.is_some()))
+                Ok(Value::Bool(self.map_find(o, &v, weak)?.is_some()))
             }
             "delete" => {
                 let v = argv.first().cloned().unwrap_or(Value::Undefined);
-                match self.map_find(o, &v)? {
+                match self.map_find(o, &v, weak)? {
                     Some(i) => {
                         let e = self.map_entries(o)?;
                         heap_get_mut(&mut self.heap,e)?.fields[i]=Value::TdzSentinel;
+                        self.map_index_note_delete(o);
                         self.collection_change_size(o,-1)?;
                         Ok(Value::Bool(true))
                     }
@@ -5619,6 +6440,7 @@ impl Interpreter {
                 let e = self.map_entries(o)?;
                 heap_get_mut(&mut self.heap,e)?.fields.fill(Value::TdzSentinel);
                 heap_get_mut(&mut self.heap,o)?.fields[1]=Value::Int(0);
+                self.map_index_drop(o);
                 Ok(Value::Undefined)
             }
             "keys" | "values" => {
