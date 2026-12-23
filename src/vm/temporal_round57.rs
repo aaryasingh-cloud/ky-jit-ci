@@ -34,6 +34,109 @@ struct DateOptions {
     offset: Option<OffsetDisambiguation>,
 }
 
+/// Stage offset marking an option-bag snapshot plan (see [`R57_OPTION_PLANS`]).
+/// Chosen above the `from()`/`with()` stages 0..=3 so the two ranges can never
+/// be confused.
+const R57_OPTION_STAGE:u8=16;
+
+/// Observable option-bag key plans: `(argument index, keys)` in the exact
+/// `[[Get]]` order the specification requires.
+///
+/// The orders are the canonical (alphabetical) `PrepareTemporalFields` /
+/// `GetOptionsObject` order asserted by test262's `order-of-operations.js`
+/// suites — e.g. `ZonedDateTime/prototype/toString/order-of-operations.js`
+/// expects `calendarName, fractionalSecondDigits, offset, roundingMode,
+/// smallestUnit, timeZoneName`. V8 22's Stage-3-era Temporal reads several of
+/// these in a different order (it also re-reads `largestUnit` for `until`), so
+/// node is the oracle for *values* and *error classes*, not for ordering.
+///
+/// A Temporal method whose option bag is an ordinary data object keeps the
+/// frozen synchronous fast path and never consults this table. A plan is used
+/// only when the bag needs guest code — a Proxy on the receiver/prototype
+/// chain, or an accessor for one of these keys — because the synchronous
+/// `vm_get_prop` that the native adapters use answers `undefined` for both: it
+/// neither runs a `get` trap nor invokes a getter (see
+/// `Interpreter::vm_get_prop_proxy_aware`, which documents the same split).
+/// Every key is then read through `vm_get_until_proxy`, the generic `[[Get]]`
+/// the rest of the VM uses, collected into an ordinary snapshot object, and
+/// the builtin is re-dispatched with that snapshot, so all downstream
+/// validation and ToString/ToNumber coercion is exactly the frozen code.
+const R57_OPTION_PLANS:[(usize,&[&str]);16]=[
+    (0,&["calendarName"]),                                                                              // 0  PlainDate.toString
+    (0,&["calendarName"]),                                                                              // 1  PlainYearMonth.toString
+    (0,&["calendarName"]),                                                                              // 2  PlainMonthDay.toString
+    (0,&["calendarName","fractionalSecondDigits","roundingMode","smallestUnit"]),                       // 3  PlainDateTime.toString
+    (0,&["calendarName","fractionalSecondDigits","offset","roundingMode","smallestUnit","timeZoneName"]),// 4  ZonedDateTime.toString
+    (0,&["fractionalSecondDigits","roundingMode","smallestUnit"]),                                      // 5  PlainTime.toString
+    (0,&["fractionalSecondDigits","roundingMode","smallestUnit"]),                                      // 6  Duration.toString
+    (0,&["roundingIncrement","roundingMode","smallestUnit"]),                                           // 7  round (plain kinds)
+    (0,&["largestUnit","relativeTo","roundingIncrement","roundingMode","smallestUnit"]),                // 8  Duration.round
+    (0,&["relativeTo","unit"]),                                                                         // 9  Duration.total
+    (1,&["overflow"]),                                                                                  // 10 add/subtract options
+    (2,&["relativeTo"]),                                                                                // 11 Duration.compare options
+    (0,&["day"]),                                                                                       // 12 PlainYearMonth.toPlainDate
+    (0,&["year"]),                                                                                      // 13 PlainMonthDay.toPlainDate
+    (1,&["disambiguation"]),                                                                            // 14 PlainDateTime.toZonedDateTime
+    (1,&["relativeTo"]),                                                                                // 15 Duration.add/subtract options
+];
+
+/// The property-bag keys a `ToTemporal<T>` conversion of `kind` observes, in
+/// the canonical alphabetical order PrepareTemporalFields uses. Used only to
+/// decide whether a bag's `[[Get]]` needs guest code.
+fn r57_operand_keys(kind:&str)->&'static [&'static str]{
+    match kind{
+        "PlainDate"|"PlainMonthDay"=>
+            &["calendar","day","era","eraYear","month","monthCode","year"],
+        "PlainDateTime"=>
+            &["calendar","day","era","eraYear","hour","microsecond","millisecond",
+              "minute","month","monthCode","nanosecond","second","year"],
+        "PlainYearMonth"=>
+            &["calendar","era","eraYear","month","monthCode","year"],
+        "PlainTime"=>
+            &["hour","microsecond","millisecond","minute","nanosecond","second"],
+        "ZonedDateTime"=>
+            &["calendar","day","era","eraYear","hour","microsecond","millisecond",
+              "minute","month","monthCode","nanosecond","offset","second",
+              "timeZone","year"],
+        // `crate::runtime::temporal::DURATION_FIELD_ORDER` holds the same ten
+        // names in the same alphabetical order.
+        "Duration"=>
+            &["days","hours","microseconds","milliseconds","minutes","months",
+              "nanoseconds","seconds","weeks","years"],
+        _=>&[],
+    }
+}
+
+/// Which option-bag plan (index into [`R57_OPTION_PLANS`]) applies to a
+/// `Temporal.<kind>.<op>` builtin, if any.
+fn r57_option_plan(kind:&str,op:&str)->Option<usize>{
+    Some(match (kind,op){
+        ("PlainDate","toString")=>0,
+        ("PlainYearMonth","toString")=>1,
+        ("PlainMonthDay","toString")=>2,
+        ("PlainDateTime","toString")=>3,
+        ("ZonedDateTime","toString")=>4,
+        ("PlainTime","toString")=>5,
+        ("Duration","toString")=>6,
+        ("Duration","round")=>8,
+        ("Duration","total")=>9,
+        ("Duration","compare")=>11,
+        ("PlainYearMonth","toPlainDate")=>12,
+        ("PlainMonthDay","toPlainDate")=>13,
+        ("PlainDateTime","toZonedDateTime")=>14,
+        ("PlainDate"|"PlainTime"|"PlainDateTime"|"PlainYearMonth"|
+            "PlainMonthDay"|"ZonedDateTime","round")=>7,
+        // `PlainTime.prototype.add/subtract` has no options parameter: its
+        // second argument is ignored without any observable `[[Get]]`.
+        ("PlainDate"|"PlainDateTime"|"PlainYearMonth"|"ZonedDateTime",
+            "add"|"subtract")=>10,
+        // `Duration.prototype.add/subtract` reads exactly `relativeTo` from
+        // its options argument and ignores the value.
+        ("Duration","add"|"subtract")=>15,
+        _=>return None,
+    })
+}
+
 fn native_error(e: temporal_rs::TemporalError) -> String {
     // Preserve the native TypeError/RangeError distinction (missing fields
     // versus calendar arithmetic errors). Parse syntax errors are RangeError
@@ -160,11 +263,40 @@ pub(crate) struct TemporalPrepareState {
     action:Option<NativeTemporal>,
     stage:u8,
     index:usize,
+    /// Rooted argument vector of the in-flight builtin, for the option-bag
+    /// plans ([`R57_OPTION_PLANS`]). Rewritten in place and re-dispatched
+    /// once every key has been observed.
+    bag_args:Vec<Value>,
+    /// Rooted receiver of the in-flight builtin.
+    bag_receiver:Value,
+    /// Index in `bag_args` of the option bag being snapshotted.
+    bag_arg:usize,
+}
+impl Default for TemporalPrepareState {
+    fn default()->Self{Self{name:String::new(),source:Value::Undefined,
+        options:Value::Undefined,calendar:Calendar::ISO,
+        fields:PreparedFields::default(),date_options:DateOptions::default(),
+        native:None,parsed_zoned:None,action:None,stage:0,index:0,
+        bag_args:Vec::new(),bag_receiver:Value::Undefined,bag_arg:0}}
 }
 impl TemporalPrepareState {
-    pub(super) fn visit_values(&self,mut f:impl FnMut(&Value)){f(&self.source);f(&self.options);}
-    pub(super) fn visit_values_mut(&mut self,mut f:impl FnMut(&mut Value)){f(&mut self.source);f(&mut self.options);}
+    pub(super) fn visit_values(&self,mut f:impl FnMut(&Value)){
+        f(&self.source);f(&self.options);f(&self.bag_receiver);
+        for v in &self.bag_args{f(v);}
+    }
+    pub(super) fn visit_values_mut(&mut self,mut f:impl FnMut(&mut Value)){
+        f(&mut self.source);f(&mut self.options);f(&mut self.bag_receiver);
+        for v in &mut self.bag_args{f(v);}
+    }
     fn keys(&self)->&'static [&'static str] {
+        // Option-bag plans occupy their own stage range so they can never
+        // collide with the from()/with() stages 0..=3.
+        if self.stage>=R57_OPTION_STAGE {
+            return match R57_OPTION_PLANS.get((self.stage-R57_OPTION_STAGE) as usize){
+                Some(plan)=>plan.1,
+                None=>&[],
+            };
+        }
         match (self.stage,self.name.as_str()) {
             (0,_)=>&["calendar"],
             (1,"PlainDate"|"PlainMonthDay")=>&["day","era","eraYear","month","monthCode","year"],
@@ -181,6 +313,134 @@ impl TemporalPrepareState {
     }
 }
 impl Interpreter {
+    /// True when a property bag's `[[Get]]` needs guest code: a Proxy anywhere
+    /// on the receiver/prototype chain, or an accessor slot (`«get»<key>`) for
+    /// one of `keys` there. Pure header/shape reads — no allocation and no
+    /// guest code — so ordinary data bags stay on the frozen fast path.
+    fn r57_bag_needs_guest(&self,v:&Value,keys:&[&str])->bool{
+        let Value::Object(o)=v else{return false};
+        // A Temporal instance keeps native internal slots. ToTemporal<T> reads
+        // those slots, never the observable prototype getters, so it must not
+        // be treated as a bag: that keeps `until(otherPlainDate)` on the
+        // native path.
+        if self.temporal_epoch_slots.contains_key(&o.0){return false;}
+        let mut current=Some(*o);
+        for _ in 0..64{
+            let Some(r)=current else{break};
+            let Ok(h)=heap_get(&self.heap,r) else{return true};
+            if h.flags&crate::runtime::object::PROXY_INSTANCE!=0{return true;}
+            if let Some(shape)=self.heap.get_shape(h.shape_id){
+                if shape.field_names.iter().any(|f|f.strip_prefix("«get»")
+                    .is_some_and(|name|keys.iter().any(|key|*key==name))){
+                    return true;
+                }
+            }
+            current=crate::vm::helpers::proto_of(h);
+        }
+        false
+    }
+
+    /// Route a Temporal property/option bag that must run guest code through
+    /// the generic resumable `[[Get]]`. Returns `None` — with no allocation, no
+    /// clone and no continuation — for every bag the frozen synchronous fast
+    /// paths already read correctly.
+    ///
+    /// Only `vm_get_until_proxy` answers a Proxy (trap `get`) or an accessor
+    /// correctly; the synchronous `vm_get_prop` the native adapters call
+    /// reports `undefined` for both, which silently produced wrong Temporal
+    /// values (`PlainDate#add(proxyBag)` ignored `days`; a getter bag answered
+    /// `undefined`; `PlainDate#toString({get calendarName})` dropped the
+    /// `[u-ca=…]` annotation).
+    pub(super) fn r57_temporal_bag_start(&mut self,module:&BytecodeModule,method:&str,
+        receiver:&Value,args:&[Value])->Result<Option<BuiltinOutcome>,String>{
+        let Some((kind,op))=method.strip_prefix("Temporal.")
+            .and_then(|s|s.rsplit_once('.'))else{return Ok(None)};
+        if !matches!(kind,"PlainDate"|"PlainTime"|"PlainDateTime"|
+            "PlainYearMonth"|"PlainMonthDay"|"ZonedDateTime"|"Duration"){
+            return Ok(None);
+        }
+        // `from`/`with` already observe the whole bag — fields and options —
+        // through this same resumable reader in `r57_temporal_start`.
+        if matches!(op,"from"|"with"){return Ok(None);}
+        // 1. Operand property bags, in argument order. Preparing them with
+        //    `Temporal.<T>.from` is the spec's own ToTemporal<T> and is where
+        //    the observable field order lives (DURATION_FIELD_ORDER is already
+        //    the canonical alphabetical order).
+        let mut operand:[(usize,&str);2]=[(usize::MAX,""),(usize::MAX,"")];
+        let mut operands=0usize;
+        match (kind,op){
+            ("Duration","compare")=>{operand[0]=(0,"Duration");operand[1]=(1,"Duration");operands=2;}
+            (_, "add"|"subtract")=>{operand[0]=(0,"Duration");operands=1;}
+            (_, "compare")=>{operand[0]=(0,kind);operand[1]=(1,kind);operands=2;}
+            (_, "equals"|"until"|"since")=>{operand[0]=(0,kind);operands=1;}
+            _=>{}
+        }
+        for &(index,target) in &operand[..operands]{
+            let Some(argument)=args.get(index) else{continue};
+            if !self.r57_bag_needs_guest(argument,r57_operand_keys(target)){continue;}
+            // The frozen normalize continuation stores the prepared Temporal
+            // value at `index` and re-dispatches the same builtin, so the bag
+            // is observed exactly once and every later argument keeps its
+            // original order.
+            return Ok(Some(self.reflect_callback(module,
+                ReflectContinuation::TemporalNormalize{
+                    method:method.to_string(),receiver:receiver.clone(),
+                    args:args.to_vec(),index},
+                Value::BuiltinMethod{receiver:Box::new(Value::Null),
+                    method:format!("Temporal.{target}.from")},
+                Value::Undefined,vec![argument.clone()])?));
+        }
+        // 2. Option bags, in the spec's observable `[[Get]]` order.
+        let Some(plan)=r57_option_plan(kind,op)else{return Ok(None)};
+        let Some(&(argument_index,keys))=R57_OPTION_PLANS.get(plan)else{return Ok(None)};
+        let Some(argument)=args.get(argument_index) else{return Ok(None)};
+        if !self.r57_bag_needs_guest(argument,keys){return Ok(None);}
+        let snapshot=self.vm_new_object()?;
+        let mut state=TemporalPrepareState::default();
+        state.name=method.to_string();
+        state.source=argument.clone();
+        // The accumulated snapshot is rooted through `options`.
+        state.options=snapshot;
+        state.bag_args=args.to_vec();
+        state.bag_receiver=receiver.clone();
+        state.bag_arg=argument_index;
+        state.stage=R57_OPTION_STAGE+plan as u8;
+        state.index=0;
+        Ok(Some(self.r57_option_next(module,state)?))
+    }
+
+    /// Read one option key through the generic `[[Get]]`, appending
+    /// non-`undefined` results to the rooted snapshot, then re-dispatch the
+    /// builtin once every key has been observed.
+    fn r57_option_next(&mut self,module:&BytecodeModule,state:TemporalPrepareState)->Result<BuiltinOutcome,String>{
+        loop{
+            let Some(&key)=state.keys().get(state.index) else{
+                let mut args=state.bag_args;
+                if state.bag_arg>=args.len(){
+                    return Err("InternalError: missing Temporal option bag".into());
+                }
+                args[state.bag_arg]=state.options;
+                return self.call_builtin(module,&state.name,state.bag_receiver,args);
+            };
+            let source=state.source.clone();
+            let key=Value::String(key.into());
+            let outcome=match self.vm_get_until_proxy(source.clone(),&key,source.clone())?{
+                Ok(outcome)=>outcome,
+                Err(_)=>return self.reflect_suboperation(module,
+                    ReflectContinuation::TemporalPrepare{state,converted:false},
+                    "Reflect.get",vec![source,key]),
+            };
+            return match outcome{
+                crate::vm::ops_classes::PropOutcome::Value(v)=>
+                    self.r57_temporal_accept(module,state,v,false),
+                crate::vm::ops_classes::PropOutcome::Getter(f,recv)=>
+                    self.reflect_callback(module,
+                        ReflectContinuation::TemporalPrepare{state,converted:false},
+                        f,recv,vec![]),
+            };
+        }
+    }
+
     fn r57_slot_conversion(&self,name:&str,source:&Value)->Result<Option<NativeTemporal>,String>{
         let Value::Object(o)=source else{return Ok(None)};
         let Some(native)=self.temporal_epoch_slots.get(&o.0) else{return Ok(None)};
@@ -197,7 +457,7 @@ impl Interpreter {
     }
     pub(super) fn r57_temporal_start(&mut self,module:&BytecodeModule,name:&str,op:&str,receiver:Value,args:Vec<Value>)->Result<BuiltinOutcome,String>{
         let source=args.first().cloned().unwrap_or(Value::Undefined);
-        let mut state=TemporalPrepareState{name:name.into(),source,options:args.get(1).cloned().unwrap_or(Value::Undefined),calendar:Calendar::ISO,fields:PreparedFields::default(),date_options:DateOptions::default(),native:None,parsed_zoned:None,action:None,stage:0,index:0};
+        let mut state=TemporalPrepareState{name:name.into(),source,options:args.get(1).cloned().unwrap_or(Value::Undefined),calendar:Calendar::ISO,fields:PreparedFields::default(),date_options:DateOptions::default(),native:None,parsed_zoned:None,action:None,stage:0,index:0,..Default::default()};
         if op=="with" {
             let native=self.temporal_ext_value(name,receiver,false)?;
             if !self.reflect_object(&state.source){return Err("TypeError: Temporal.with requires object fields".into());}
@@ -246,6 +506,19 @@ impl Interpreter {
         }
     }
     pub(super) fn r57_temporal_accept(&mut self,module:&BytecodeModule,mut state:TemporalPrepareState,v:Value,converted:bool)->Result<BuiltinOutcome,String>{
+        // Option-bag plans: the value is already coerced by `[[Get]]` alone
+        // (ToString/ToNumber of the option stays with the frozen downstream
+        // validation), so it is stored verbatim into the snapshot.
+        if state.stage>=R57_OPTION_STAGE{
+            let Some(&key)=state.keys().get(state.index) else{
+                return Err("InternalError: Temporal option plan overrun".into());
+            };
+            if !matches!(v,Value::Undefined){
+                self.vm_set_prop(state.options.clone(),Value::String(key.into()),v)?;
+            }
+            state.index+=1;
+            return self.r57_option_next(module,state);
+        }
         let key=state.keys()[state.index];
         if state.stage==3 {
             if !matches!(v,Value::Undefined){return Err(format!("TypeError: forbidden Temporal field {key}"));}
