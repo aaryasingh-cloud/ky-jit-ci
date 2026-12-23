@@ -357,7 +357,20 @@ pub struct Heap {
     next_shape_id: u32,
     // Lazily indexed: retain the tiny linear-search fast path for small
     // heaps; larger heaps use a hash to find a candidate immutable shape.
-    shape_index: Option<HashMap<u64, u32>>,
+    //
+    // The map is digest → every shape id with that digest, not digest → one
+    // id. Keeping the whole bucket is what makes the lookup COMPLETE without
+    // a table-wide scan: an equality check over the bucket either finds the
+    // descriptor or proves no shape in the table has it. With one id per
+    // digest the map could only offer a candidate, so a descriptor whose
+    // single entry had been retired (its fields dropped, its name made
+    // unique) fell through to `shapes.iter().find(..)` — an O(#shapes) scan
+    // of every descriptor, which is quadratic once a workload retires and
+    // rebuilds the same transition repeatedly (the runtime handler's
+    // transfer slot on the global record does exactly that, once per parked
+    // operation: 47 % of the run in `create_shape_indexed`'s equality
+    // predicate on a deep-prototype-chain read loop).
+    shape_index: Option<HashMap<u64, Vec<u32>>>,
     array_logical_lengths: std::collections::HashMap<usize, usize>,
     array_named: std::collections::HashMap<usize, Vec<(String, crate::runtime::object::PropertyDesc)>>,
     indexed_accessors: std::collections::HashMap<usize, std::collections::BTreeMap<usize, IndexedAccessor>>,
@@ -385,6 +398,14 @@ pub struct Heap {
     /// Bytes of buffer capacity currently parked in `field_pool`.
     field_pool_bytes: usize,
 }
+
+/// Prefix [`Heap::retire_shape`] renames a released descriptor to.
+///
+/// A retired shape's id slot stays (ids are dense and handed out in order, and
+/// `get_shape` indexes by id) but its name is made unique so the entry can
+/// never dedup-match a real shape again, and its two descriptor vectors are
+/// dropped.
+const RETIRED_SHAPE_PREFIX: &str = "«retired-";
 
 #[derive(Debug, Clone)]
 pub struct Shape {
@@ -975,13 +996,19 @@ impl Heap {
         elem_kind: ElemKind,
     ) -> u32 {
         if self.shape_index.is_none() {
-            let mut index = HashMap::with_capacity(self.shapes.len());
+            let mut index: HashMap<u64, Vec<u32>> = HashMap::with_capacity(self.shapes.len());
             for shape in &self.shapes {
+                // A released descriptor can never dedup-match again, so it is
+                // not worth an index entry (and keeping it would only widen
+                // the bucket an unrelated lookup has to walk).
+                if shape.name.starts_with(RETIRED_SHAPE_PREFIX) {
+                    continue;
+                }
                 let digest = index.hasher().hash_one((
                     &shape.name, &shape.field_names, &shape.field_types,
                     shape.flags, shape.elem_kind,
                 ));
-                index.entry(digest).or_insert(shape.id);
+                index.entry(digest).or_default().push(shape.id);
             }
             self.shape_index = Some(index);
         }
@@ -995,26 +1022,27 @@ impl Heap {
         let digest = self.shape_index.as_ref().map(|index| {
             index.hasher().hash_one((&name, &field_names, &field_types, flags, elem_kind))
         });
+        // Complete, not candidate-based: every shape in the table that shares
+        // this digest is in the bucket, so a bucket that holds no equal
+        // descriptor PROVES the shape is absent and no table-wide scan is
+        // needed. A retired entry (its fields dropped, its name made unique)
+        // simply fails equality like any other unrelated descriptor.
         let existing = match (self.shape_index.as_ref(), digest) {
-            (Some(index), Some(digest)) => match index.get(&digest) {
-                None => None,
-                Some(&id) => match self.get_shape(id) {
-                    Some(s) if matches(s) => Some(s),
-                    // An unrelated descriptor with the same hash must not
-                    // alias this shape; search for full equality instead.
-                    _ => self.shapes.iter().find(|s| matches(s)),
-                },
-            },
-            _ => self.shapes.iter().find(|s| matches(s)),
+            (Some(index), Some(digest)) => index.get(&digest).and_then(|ids| {
+                ids.iter().find_map(|&id| {
+                    self.get_shape(id).filter(|s| matches(s)).map(|s| s.id)
+                })
+            }),
+            _ => self.shapes.iter().find(|s| matches(s)).map(|s| s.id),
         };
-        if let Some(existing) = existing {
-            return existing.id;
+        if let Some(id) = existing {
+            return id;
         }
         let id = self.next_shape_id;
         self.next_shape_id = id.checked_add(1).expect("semantic shape IDs exhausted");
         self.shapes.push(Shape { id, name, field_names, field_types, flags, elem_kind });
         if let (Some(index), Some(digest)) = (&mut self.shape_index, digest) {
-            index.entry(digest).or_insert(id);
+            index.entry(digest).or_default().push(id);
         }
         id
     }
@@ -1119,19 +1147,56 @@ impl Heap {
     /// handed out in order, and `get_shape` indexes by id), but the name is
     /// made unique so the entry can never dedup-match a real shape again,
     /// and the two vectors are dropped.
+    ///
+    /// The released descriptor also leaves `shape_index`. A bucket entry
+    /// that still pointed at it would keep a lookup for the *same* descriptor
+    /// from finding anything, which is correct but useless — and once a
+    /// workload retires and rebuilds the same transition repeatedly (an add
+    /// followed by a delete does exactly that; the runtime handler's transfer
+    /// slot on the global record does it once per parked operation) every
+    /// rebuild is a fresh descriptor, so the table grows and the stale entry
+    /// outlives its shape. Dropping it keeps the bucket holding only shapes
+    /// that can still match.
     pub fn retire_shape(&mut self, id: u32) {
-        if id == 0 {
-            return;
-        }
-        let Some(s) = self.shapes.get_mut((id - 1) as usize) else {
+        let Some(idx) = self.shape_slot(id) else {
             return;
         };
-        if s.id != id {
-            return;
+        // Drop the digest bucket entry before the descriptor changes: the
+        // digest is computed from the descriptor as it is indexed.
+        let digest = self.shape_index.as_ref().map(|index| {
+            let s = &self.shapes[idx];
+            index.hasher().hash_one((
+                &s.name, &s.field_names, &s.field_types, s.flags, s.elem_kind,
+            ))
+        });
+        if let (Some(index), Some(digest)) = (&mut self.shape_index, digest) {
+            if let Some(ids) = index.get_mut(&digest) {
+                ids.retain(|&entry| entry != id);
+                if ids.is_empty() {
+                    index.remove(&digest);
+                }
+            }
         }
+        let s = &mut self.shapes[idx];
         s.field_names = Vec::new();
         s.field_types = Vec::new();
-        s.name = format!("«retired-{id}»");
+        s.name = format!("{RETIRED_SHAPE_PREFIX}{id}");
+    }
+
+    /// The physical slot of a live shape id, if any.
+    ///
+    /// Ids are handed out densely from 1 and every shape is pushed in id
+    /// order, so this is the same direct index `get_shape` uses (with the
+    /// same linear fallback for an out-of-order table).
+    fn shape_slot(&self, id: u32) -> Option<usize> {
+        if id == 0 {
+            return None;
+        }
+        let idx = (id - 1) as usize;
+        match self.shapes.get(idx) {
+            Some(s) if s.id == id => Some(idx),
+            _ => self.shapes.iter().position(|s| s.id == id),
+        }
     }
 
     pub(crate) fn try_reserve_objects(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
@@ -2134,8 +2199,10 @@ mod canonical_collection_tests {
                    vec![Type::JxValue], 0u16, ElemKind::PackedObject);
         let digest = heap.shape_index.as_ref().unwrap().hasher().hash_one(&key);
         // Force the exact hash of the requested descriptor to point at a
-        // different shape. Equality still has to win over hash equality.
-        heap.shape_index.as_mut().unwrap().insert(digest, 1);
+        // different shape. Equality still has to win over hash equality (the
+        // bucket holds a descriptor that is not equal, so the create must
+        // not alias it — and must still find nothing equal in the table).
+        heap.shape_index.as_mut().unwrap().insert(digest, vec![1]);
         let id = heap.create_shape(
             "Node".into(), vec!["special".into()], vec![Type::JxValue],
             0, ElemKind::PackedObject,
@@ -3011,5 +3078,487 @@ VmRSS:\t     72152 kB
             "reported {reported_pss} outside Pss_Anon bracket [{lo}, {hi}]"
         );
         assert!(rss > 0 && rss + 65536 >= rss_before.min(rss_after), "rss {rss}");
+    }
+}
+
+// ===========================================================================
+// Per-object descriptor side table (`property_attrs`) and its negative memo
+// ===========================================================================
+//
+// `property_attrs` records `(writable, enumerable, configurable)` for own
+// named properties that deviate from the default `(true, true, true)` — class
+// methods, `defineProperty`, built-in `name`/`length`, frozen objects and so
+// on. Almost every ordinary own property of almost every object has NO entry,
+// so the overwhelmingly common answer to the probe is `None`, and that probe
+// sits on the property write/descriptor path.
+//
+// [`AttrTable`] is that same hashbrown map, unchanged in semantics, plus an
+// exact *negative* memo: a direct-mapped thread-local cache that answers
+// "the real table has no entry for this `(object, key)`" without hashing the
+// key against the map. The memo is filled only by an actual `None` answer
+// from the real table, so it can never invent an attribute; a positive case
+// always re-reads the table.
+//
+// ## Invalidation (why a stale negative entry is impossible)
+//
+// * Every mutation of the map — `insert`, `remove`, `entry`, `retain`,
+//   `reserve`, `get_mut`, `clear`, … — needs `&mut`, and `DerefMut`
+//   increments the table's own epoch *before* handing out the borrow.
+// * A memo entry is consulted only when the table id and the epoch stored in
+//   it equal the table's current id and epoch, and the epoch only increases.
+// * Therefore: an entry written at epoch `E` is unreachable after ANY later
+//   mutation of that table. A negative claim can only become false by an
+//   insertion, and an insertion is a mutation.
+// * Table ids are unique and never reused, so an entry can never describe a
+//   different table. A relocation keeps the id on purpose (it is the *same*
+//   table under renamed keys); a `mem::take` elsewhere would leave a fresh
+//   table with a fresh id, which simply misses everywhere.
+// * Object indices are reused only after the old object dies; any attribute
+//   recorded for the object that takes the slot is again an insertion.
+// * A moving collection re-keys the table and the memo **together** through
+//   the compaction remap ([`AttrTable::rekey`]): a claim "no attribute for
+//   `(A, k)`" becomes "no attribute for `(remap[A], k)`" — the same object
+//   under its new index — and anything that cannot be carried is dropped.
+//   A sweep-only collection removes entries ([`AttrTable::retain_live`]),
+//   which can only make negative claims more true, so it does not have to
+//   invalidate them. See `rekey`'s contract for the argument.
+// * `get` reads the id and epoch once and uses those same values for the
+//   check and for the fill, so an entry can never be stored under an epoch
+//   that has already moved on.
+
+/// Backing map of the descriptor side table. `vm::fast_hash::PropertyAttrs`
+/// names [`AttrTable`], which wraps this map and adds the negative memo.
+pub type AttrMap =
+    hashbrown::HashMap<(usize, String), (bool, bool, bool), crate::vm::fast_hash::FxBuildHasher>;
+
+/// Identity source for [`AttrTable`]. A table id is assigned once, at
+/// construction, and is never reused, so a memo entry written for one table
+/// can never be read against another (a `mem::take` during relocation leaves a
+/// fresh table with a fresh id, which simply misses everywhere).
+static NEXT_ATTR_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Number of direct-mapped negative-memo slots.
+const ATTR_MEMO_ENTRIES: usize = 1024;
+/// Longest key stored inline in a memo entry; longer keys are never memoised
+/// (the real table is consulted instead — fail-closed).
+const ATTR_MEMO_KEY_INLINE: usize = 23;
+
+/// Diagnostic kill switch (`JX_ATTR_MEMO=0`), read once. When it is off the
+/// table answers exactly like the plain map it wraps, which makes an A/B of
+/// the memo possible inside a single binary — the only way to attribute a
+/// delta on a tree that other work is moving at the same time. The switch
+/// never changes an answer: the memo only ever replaces a hashbrown probe
+/// with the same `None`.
+static ATTR_MEMO_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+#[inline]
+fn attr_memo_enabled() -> bool {
+    match ATTR_MEMO_ENABLED.load(Ordering::Relaxed) {
+        u8::MAX => {
+            let on = std::env::var_os("JX_ATTR_MEMO").map_or(true, |v| v != "0");
+            ATTR_MEMO_ENABLED.store(on as u8, Ordering::Relaxed);
+            on
+        }
+        state => state != 0,
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Probes this thread has answered from the memo. Debug builds only: the
+    /// counter is compiled out of release builds, so the hot path pays
+    /// nothing for it. It exists because the memo is *semantically invisible*
+    /// — by construction it can only ever reproduce the map's `None` — so a
+    /// test cannot otherwise tell "the memo answered" from "the map was
+    /// probed and found nothing".
+    static ATTR_MEMO_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of probes this thread has answered from the negative memo.
+///
+/// Debug builds only (returns `0` in release, where the counter does not
+/// exist). Used by `tests/attrs_rekey.rs` to pin that a memo entry survives a
+/// compaction instead of being flushed by it.
+#[inline]
+pub fn attr_memo_hit_count() -> u64 {
+    #[cfg(debug_assertions)]
+    {
+        ATTR_MEMO_HITS.with(|c| c.get())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        0u64
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AttrMemoEntry {
+    /// Identity of the table that answered `None`.
+    table_id: u64,
+    /// That table's epoch at the moment it answered `None`.
+    epoch: u64,
+    object: usize,
+    key_len: u8,
+    key: [u8; ATTR_MEMO_KEY_INLINE],
+}
+
+thread_local! {
+    /// Proven-absence memo: `Some(entry)` means "at `entry.epoch` the real
+    /// table had no attribute entry for `(entry.object, entry.key)`".
+    ///
+    /// A `const`-initialised array of `Cell`s, so a probe is one TLS address
+    /// computation and one load — no lazy-init check, no borrow flag, no
+    /// heap indirection. Entries hold no `Value`, handle or address, so a
+    /// moving collection cannot leave one describing a dead payload.
+    static ATTR_MEMO: [std::cell::Cell<Option<AttrMemoEntry>>; ATTR_MEMO_ENTRIES] =
+        const { [const { std::cell::Cell::new(None) }; ATTR_MEMO_ENTRIES] };
+}
+
+/// A key that can be probed against an [`AttrTable`]. Implemented for the
+/// owned `(object, key)` tuple and for the borrowed
+/// `vm::fast_hash::PropertyAttrQuery`, so the memo sees exactly the
+/// `(object, key)` pair the real table is probed with.
+pub trait AttrMemoKey {
+    fn memo_object_and_name(&self) -> (usize, &str);
+}
+
+impl AttrMemoKey for (usize, String) {
+    #[inline]
+    fn memo_object_and_name(&self) -> (usize, &str) {
+        (self.0, self.1.as_str())
+    }
+}
+
+impl AttrMemoKey for crate::vm::fast_hash::PropertyAttrQuery<'_> {
+    #[inline]
+    fn memo_object_and_name(&self) -> (usize, &str) {
+        (self.object, self.name)
+    }
+}
+
+#[inline]
+fn attr_memo_bucket(object: usize, key: &[u8]) -> usize {
+    let first = key.first().copied().unwrap_or(0) as u64;
+    let last = key.last().copied().unwrap_or(0) as u64;
+    let h = (object as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ first.wrapping_mul(0x85eb_ca6b)
+        ^ last.wrapping_mul(0xc2b2_ae35)
+        ^ (key.len() as u64).wrapping_mul(0x27d4_eb2f);
+    ((h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize) & (ATTR_MEMO_ENTRIES - 1)
+}
+
+/// Is `(object, key)` proven to have no attribute entry in this table at
+/// `epoch`?
+#[inline]
+fn attr_memo_absent(table_id: u64, epoch: u64, object: usize, key: &[u8]) -> bool {
+    let idx = attr_memo_bucket(object, key);
+    ATTR_MEMO.with(|memo| match memo[idx].get() {
+        Some(e) => {
+            let hit = e.table_id == table_id
+                && e.epoch == epoch
+                && e.object == object
+                && e.key_len as usize == key.len()
+                && &e.key[..key.len()] == key;
+            #[cfg(debug_assertions)]
+            if hit {
+                ATTR_MEMO_HITS.with(|c| c.set(c.get().wrapping_add(1)));
+            }
+            hit
+        }
+        None => false,
+    })
+}
+
+/// Record that this table answered `None` for `(object, key)` at `epoch`.
+#[inline]
+fn attr_memo_note(table_id: u64, epoch: u64, object: usize, key: &[u8]) {
+    let idx = attr_memo_bucket(object, key);
+    let mut entry = AttrMemoEntry {
+        table_id,
+        epoch,
+        object,
+        key_len: key.len() as u8,
+        key: [0; ATTR_MEMO_KEY_INLINE],
+    };
+    entry.key[..key.len()].copy_from_slice(key);
+    ATTR_MEMO.with(|memo| memo[idx].set(Some(entry)));
+}
+
+/// Per-object property-attribute table with an exact negative memo.
+///
+/// Semantics are identical to the plain `hashbrown` map it wraps: same keys,
+/// same values, same answers. It adds two things:
+///
+/// * an empty table answers every probe with `None` from a single length
+///   read, and
+/// * a proven-absence memo (see the module comment above) answers the
+///   common "no attribute recorded" case without touching the map.
+///
+/// Two methods bypass `DerefMut` on purpose, because they are the collection
+/// hooks and must not pay the full invalidation cost: [`AttrTable::rekey`]
+/// (a moving collection carries the map *and* the memo through the compaction
+/// remap under one epoch step) and [`AttrTable::retain_live`] (a sweep-only
+/// collection only removes, which cannot falsify a negative claim, so it
+/// keeps the epoch).
+pub struct AttrTable {
+    inner: AttrMap,
+    /// Unique, never-reused identity of this table instance.
+    id: u64,
+    /// Bumped by every mutable access (`DerefMut`).
+    epoch: u64,
+}
+
+impl Default for AttrTable {
+    #[inline]
+    fn default() -> Self {
+        AttrTable {
+            inner: AttrMap::default(),
+            id: NEXT_ATTR_TABLE_ID.fetch_add(1, Ordering::Relaxed),
+            epoch: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for AttrTable {
+    type Target = AttrMap;
+    #[inline]
+    fn deref(&self) -> &AttrMap {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for AttrTable {
+    /// Every mutation needs this, so bumping the epoch here is what makes the
+    /// negative memo exactly invalidated. The bump happens *before* the
+    /// mutable borrow escapes, so no mutation can be observed by an entry
+    /// written at the previous epoch. It is a plain increment of a field
+    /// beside the map — no atomic, and it only invalidates *this* table's
+    /// entries.
+    #[inline]
+    fn deref_mut(&mut self) -> &mut AttrMap {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // 2^64 mutations on one table: retire the id so that no memo
+            // entry written before the wrap can match again.
+            self.id = NEXT_ATTR_TABLE_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        &mut self.inner
+    }
+}
+
+impl IntoIterator for AttrTable {
+    type Item = ((usize, String), (bool, bool, bool));
+    type IntoIter = hashbrown::hash_map::IntoIter<(usize, String), (bool, bool, bool)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.into_iter()
+    }
+}
+
+impl AttrTable {
+    /// Exactly `hashbrown::HashMap::get`, except that a proven absence
+    /// recorded at the current epoch answers `None` without probing the map,
+    /// and a `None` answer records that absence for the next probe.
+    ///
+    /// Only negative answers are memoised: a key that does have attributes
+    /// always reads the real table, so every positive case keeps the exact
+    /// semantics of the map.
+    #[inline]
+    pub fn get<Q>(&self, q: &Q) -> Option<&(bool, bool, bool)>
+    where
+        Q: ?Sized + std::hash::Hash + hashbrown::Equivalent<(usize, String)> + AttrMemoKey,
+    {
+        // An empty table answers every key with `None`; one length read.
+        if self.inner.is_empty() {
+            return None;
+        }
+        if !attr_memo_enabled() {
+            return self.inner.get(q);
+        }
+        let (table_id, epoch) = (self.id, self.epoch);
+        let (object, name) = q.memo_object_and_name();
+        let key = name.as_bytes();
+        let memoised = key.len() <= ATTR_MEMO_KEY_INLINE;
+        if memoised && attr_memo_absent(table_id, epoch, object, key) {
+            return None;
+        }
+        let answer = self.inner.get(q);
+        if answer.is_none() && memoised {
+            attr_memo_note(table_id, epoch, object, key);
+        }
+        answer
+    }
+
+    /// This table's mutation epoch. Exposed so the invalidation contract can be
+    /// pinned directly by tests; the value only ever increases.
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// This table's unique identity (never reused across instances).
+    #[inline]
+    pub fn table_id(&self) -> u64 {
+        self.id
+    }
+
+    /// Carry this table and its negative memo across a moving collection.
+    ///
+    /// `remap[i]` is the new index of the object that lived at old index `i`,
+    /// or `usize::MAX` when that object did not survive — the same table
+    /// `vm::helpers::install_compacted` re-keys the other index-keyed side
+    /// tables with (`Heap::compact_live`'s forwarding map, injective on the
+    /// objects that survive).
+    ///
+    /// ## Why it exists
+    ///
+    /// A compaction used to re-key this map through `mem::take`, which
+    /// replaces the table (fresh `id`) and bumps the epoch, so every memoised
+    /// absence was thrown away and the memo had to be rebuilt from scratch.
+    /// An allocation-heavy loop compacts often, so the memo only paid off
+    /// *between* two compactions. Carrying the entries through the same remap
+    /// is what lets the win survive a collection instead of ending at one.
+    ///
+    /// ## Soundness
+    ///
+    /// A memo entry is the claim "at epoch `E` this table had no attribute
+    /// entry for `(A, k)`". Every surviving map entry is rewritten with the
+    /// same injective `remap`, so
+    ///
+    /// ```text
+    /// (A, k) ∉ C   ⟺   (remap[A], k) ∉ C'
+    /// ```
+    ///
+    /// — the claim is carried over verbatim, still describing the *same*
+    /// object, now under its new index. Nothing is invented: `rekey` only
+    /// renames keys, it never adds, drops or re-values a live attribute.
+    ///
+    /// Everything that cannot be carried is **dropped**, and a dropped entry
+    /// only ever costs a real probe (fail-closed):
+    ///
+    /// * the object did not survive (`remap[A] == usize::MAX`) — note this
+    ///   also covers "index `A` is later reused by the compacted arena for a
+    ///   *different* object": the claim is keyed on the old index, which the
+    ///   remap marks dead, so it never reaches the reused slot,
+    /// * `A` is outside the remap,
+    /// * the entry was already stale (recorded at an epoch other than `E`),
+    /// * the entry's key is not the inline form (cannot be reconstructed
+    ///   exactly, so it is not guessed at).
+    ///
+    /// Entries belonging to a *different* table (another interpreter's heap on
+    /// this thread) are left untouched in place: this remap says nothing about
+    /// that index space.
+    ///
+    /// The epoch advances exactly once for the whole operation and the carried
+    /// entries are rewritten to the new epoch, so after the call every entry
+    /// that describes the re-indexed table carries the current epoch, every
+    /// entry recorded before the call either carries the current epoch with a
+    /// remapped object or is gone, and the next `DerefMut` bump invalidates
+    /// them exactly as it always did. The table `id` is kept (except on a
+    /// 2^64 epoch wrap), which is what distinguishes "same table, renamed
+    /// keys" from "a different table".
+    pub fn rekey(&mut self, remap: &[usize]) {
+        let old_id = self.id;
+        let old_epoch = self.epoch;
+
+        // ---- 1. Re-index the real map (same rule as `install_compacted`) ----
+        let mut kept = 0usize;
+        if !self.inner.is_empty() {
+            let old = std::mem::take(&mut self.inner);
+            self.inner.reserve(old.len());
+            for ((idx, key), v) in old {
+                if let Some(t) = remap.get(idx).copied() {
+                    if t != usize::MAX {
+                        self.inner.insert((t, key), v);
+                        kept += 1;
+                    }
+                }
+            }
+        }
+
+        // ---- 2. One epoch step for the whole operation ----
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // 2^64 mutations/rekeys on one table: retire the id, exactly as
+            // `DerefMut` does, so nothing recorded before the wrap can match.
+            self.id = NEXT_ATTR_TABLE_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        let (new_id, new_epoch) = (self.id, self.epoch);
+
+        // ---- 3. Carry the negative memo across the same remap ----
+        //
+        // Fail-closed guard: `kept` counts the entries the re-index above
+        // wrote, so `self.inner.len() != kept` means the remap collapsed two
+        // live entries onto one key. `compact_live`'s map is injective, so
+        // that can only be a caller error — and in that state the table no
+        // longer says what it said before, so no negative claim may be
+        // carried across it. Dropping them all only costs real probes.
+        let consistent = self.inner.len() == kept;
+        if !attr_memo_enabled() || !consistent {
+            return;
+        }
+        // The destination bucket is a function of the *new* object index, so
+        // the entries cannot be moved in place. `Vec::new` does not allocate,
+        // so a table with no memo entries costs only the scan below.
+        let mut carried: Vec<AttrMemoEntry> = Vec::new();
+        ATTR_MEMO.with(|memo| {
+            for cell in memo.iter() {
+                let Some(e) = cell.get() else { continue };
+                if e.table_id != old_id {
+                    // Another table's claim, about a different index space.
+                    continue;
+                }
+                let target = if e.epoch == old_epoch
+                    && (e.key_len as usize) <= ATTR_MEMO_KEY_INLINE
+                {
+                    remap.get(e.object).copied().filter(|t| *t != usize::MAX)
+                } else {
+                    None
+                };
+                // Fail-closed: a claim that cannot be carried is dropped, so
+                // the next probe re-reads the real map.
+                cell.set(None);
+                if let Some(t) = target {
+                    let mut moved = e;
+                    moved.table_id = new_id;
+                    moved.epoch = new_epoch;
+                    moved.object = t;
+                    carried.push(moved);
+                }
+            }
+        });
+        if carried.is_empty() {
+            return;
+        }
+        ATTR_MEMO.with(|memo| {
+            for e in carried {
+                let idx = attr_memo_bucket(e.object, &e.key[..e.key_len as usize]);
+                memo[idx].set(Some(e));
+            }
+        });
+    }
+
+    /// Drop the entries of objects that died, **without** advancing the epoch.
+    ///
+    /// This is the sweep-only collection hook (`vm::helpers::
+    /// prune_dead_side_tables`), which frees dead slots but moves nothing.
+    /// Only removals happen here, and a negative claim can only be falsified
+    /// by an *insertion*, so every memoised absence that was true before the
+    /// call is still true after it — the epoch does not have to move.
+    /// Advancing it (which is what `DerefMut` does) would flush the whole memo
+    /// on every sweep-only collection, which is most collections, and that is
+    /// exactly the loss this method avoids.
+    ///
+    /// Memo claims about the dropped objects are left alone. They stay true
+    /// (a sweep never reuses an arena index), and if a later compaction does
+    /// reuse the index, [`AttrTable::rekey`] sees the old index marked dead in
+    /// the forwarding map and drops the claim rather than carrying it to the
+    /// object that lands there.
+    pub fn retain_live<F>(&mut self, mut alive: F)
+    where
+        F: FnMut(usize) -> bool,
+    {
+        self.inner.retain(|(idx, _), _| alive(*idx));
     }
 }
