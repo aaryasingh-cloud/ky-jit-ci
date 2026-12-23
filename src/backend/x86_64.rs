@@ -2784,6 +2784,13 @@ impl CompiledCode {
     /// `fn() -> i64`. The `CompiledCode` must still be alive (it owns the
     /// executable mapping, which is never unmapped).
     pub unsafe fn call_i64(&self) -> i64 {
+        // A fresh top-level entry: clear any trap a previous run left recorded
+        // so this call starts from a known-clean `JX_TRAP` (the callee's
+        // post-call trap check reads it, and a stale id would make a clean
+        // call falsely propagate). The driver's own entry resets for the same
+        // reason; this makes the invariant hold for every caller of this
+        // helper too.
+        reset_trap();
         let f: extern "sysv64" fn() -> i64 = std::mem::transmute(self.entry_ptr());
         f()
     }
@@ -2794,6 +2801,9 @@ impl CompiledCode {
     /// SAFETY: only valid for code compiled by `X86Codegen` whose signature is
     /// `fn(i64) -> i64`.
     pub unsafe fn call_i64_arg(&self, arg: i64) -> i64 {
+        // Fresh top-level entry: see `call_i64`. The trap check after every
+        // compiled call reads `JX_TRAP`, so it must be clean at entry.
+        reset_trap();
         let f: extern "sysv64" fn(i64) -> i64 = std::mem::transmute(self.entry_ptr());
         f(arg)
     }
@@ -3695,6 +3705,127 @@ pub fn movq_mem_from_xmm(&mut self, base: X86Reg, offset: i32, xmm: XmmReg) {
     self.emit_u8(0x0F);
     self.emit_u8(0xD6);
     self.modrm_mem(base, offset, xmm.enc());
+}
+
+// ---------------------------------------------------------------------------
+// x87 remainder — the exact float modulo
+// ---------------------------------------------------------------------------
+//
+// SSE has no remainder instruction, and `a - trunc(a/b)*b` is *not* the
+// remainder: `trunc(a/b)` is a rounded quotient, so the product does not cancel
+// and the answer is wrong for roughly half of all fractional divisors (measured
+// against node). x87 does have it: `fprem` computes the truncated remainder
+// `ST(0) - trunc(ST(0)/ST(1))*ST(1)` exactly, which is precisely C `fmod` and
+// precisely ECMAScript `%`.
+//
+// This is the sequence glibc's own i386 `fmod` uses. `fprem` may leave a
+// *partial* remainder — it produces at most 64 quotient bits per execution and
+// signals the incompleteness by setting C2 in the status word — so it is
+// repeated until C2 clears. `fnstsw ax` reads the status word into `AX`, whose
+// bit 2 is C2 (`test ah, 4`).
+//
+// Every operand pair is answered by the hardware with the value the language
+// requires, so no case is special-cased: a zero divisor or an infinite dividend
+// raises the (masked) invalid-operation exception and answers QNaN, an infinite
+// divisor answers the dividend because `|a| < |b|` completes at once, a NaN
+// operand propagates, and `|a| < |b|` answers `a` with its sign. `AX` is the
+// backend's scratch register (`rax` is reserved out of the allocation pool), so
+// reading the status word through it cannot disturb a live value.
+//
+// The x87 exceptions this can raise (`#IA` above) are masked in the default
+// x87 control word every Linux process starts with, and nothing in this process
+// unmasks them: the generated code, `runtime.c` and the host helpers are all
+// SSE. That is the same assumption glibc's i386 `fmod` makes.
+
+/// `fld qword [base + off]` (DD /0) — push a double onto the x87 stack.
+pub fn fld_m64(&mut self, base: X86Reg, offset: i32) {
+    if base.reg_enc() >= 8 {
+        self.rex(false, false, false, true);
+    }
+    self.emit_u8(0xDD);
+    self.modrm_mem(base, offset, 0);
+}
+
+/// `fstp qword [base + off]` (DD /3) — store ST(0) and pop the x87 stack.
+pub fn fstp_m64(&mut self, base: X86Reg, offset: i32) {
+    if base.reg_enc() >= 8 {
+        self.rex(false, false, false, true);
+    }
+    self.emit_u8(0xDD);
+    self.modrm_mem(base, offset, 3);
+}
+
+/// `fprem` (D9 F8) — partial remainder, `ST(0) = ST(0) - trunc(ST(0)/ST(1)) *
+/// ST(1)`, with C2 set when only part of the quotient was consumed.
+pub fn fprem(&mut self) {
+    self.emit_u8(0xD9);
+    self.emit_u8(0xF8);
+}
+
+/// `fstsw ax` (9B DF E0) — the x87 status word into `AX`, *with* the `fwait`
+/// that orders it after the preceding `fprem`.
+///
+/// `fwait` raises an exception only for an **unmasked** pending x87 exception;
+/// the default control word masks them all, so the wait is pure ordering here
+/// (and it is what glibc's i386 `fmod` emits). C2 is bit 10 of the status word,
+/// i.e. bit 2 of `AH`.
+pub fn fstsw_ax(&mut self) {
+    self.emit_u8(0x9B);
+    self.emit_u8(0xDF);
+    self.emit_u8(0xE0);
+}
+
+/// `test ah, imm8` (F6 /0 C4) — a flag test on the status word's C2 bit. No REX
+/// prefix: `ah` is only addressable without one.
+pub fn test_ah_imm(&mut self, imm: u8) {
+    self.emit_u8(0xF6);
+    self.emit_u8(0xC4);
+    self.emit_u8(imm);
+}
+
+/// `fstp st(0)` (DD D8) — discard the x87 top, popping the stack.
+pub fn fstp_st0(&mut self) {
+    self.emit_u8(0xDD);
+    self.emit_u8(0xD8);
+}
+
+/// A conditional jump *backwards* to an already-emitted code offset, with the
+/// displacement resolved here rather than through a relocation.
+pub fn jcc_back(&mut self, cc: CondCode, target: usize) {
+    self.emit_u8(0x0F);
+    self.emit_u8(0x80 | cc as u8);
+    let after = self.buffer.len() + 4;
+    let disp = target as i64 - after as i64;
+    self.emit_u32(disp as u32);
+}
+
+/// `out = fmod(a, b)` — the exact IEEE-754 truncated remainder, on the x87
+/// stack. `a`, `b` and `out` may alias in any combination: both operands are
+/// committed to memory before `out` is written.
+///
+/// The scratch area is 16 bytes below `rsp`, allocated and released around the
+/// sequence. Nothing in it calls, allocates or traps, so it needs no frame slot
+/// and no stack-map entry, and `rsp` is back where the frame left it before any
+/// instruction that could observe it.
+pub fn f64_mod_xmm(&mut self, a: XmmReg, b: XmmReg, out: XmmReg) {
+    self.sub_rsp(16);
+    self.movq_mem_from_xmm(X86Reg::Rsp, 0, b);
+    self.movq_mem_from_xmm(X86Reg::Rsp, 8, a);
+    // `fld` pushes, and `fprem` divides ST(1) into ST(0), so the divisor is
+    // loaded first and the dividend ends up on top.
+    self.fld_m64(X86Reg::Rsp, 0);
+    self.fld_m64(X86Reg::Rsp, 8);
+    let top = self.buffer.len();
+    self.fprem();
+    self.fstsw_ax();
+    self.test_ah_imm(0x04);
+    self.jcc_back(CondCode::NE, top);
+    // ST(0) is the remainder and ST(1) the divisor: store and pop both, so the
+    // x87 stack is left exactly as it was found.
+    self.fstp_m64(X86Reg::Rsp, 8);
+    self.fstp_st0();
+    self.movq_xmm_from_mem(out, X86Reg::Rsp, 8);
+    self.add_rsp(16);
 }
 
 // ---------------------------------------------------------------------------
@@ -5079,8 +5210,11 @@ fn visit_op_operands(op: &Op, f: &mut dyn FnMut(VReg)) {
         | I32Div { left, right } | I32Mod { left, right }
         | CheckedI32Add { left, right, .. } | CheckedI32Sub { left, right, .. }
         | CheckedI32Mul { left, right, .. }
-        | F64Add { left, right } | F64Sub { left, right } | F64Mul { left, right }
+        | F64Add { left, right }
+        | F64Sub { left, right }
+        | F64Mul { left, right }
         | F64Div { left, right }
+        | F64Mod { left, right }
         | I32Eq { left, right } | I32Ne { left, right } | I32Lt { left, right }
         | I32Le { left, right } | I32Gt { left, right } | I32Ge { left, right }
         | F64Eq { left, right } | F64Lt { left, right } | F64Le { left, right } => {
@@ -5242,7 +5376,7 @@ pub fn op_result_type(op: &Op) -> Option<Type> {
         I32And { .. } | I32Or { .. } | I32Xor { .. }
         | I32Div { .. } | I32Mod { .. } => Type::I32 { range: None },
         CheckedI32Add { .. } | CheckedI32Sub { .. } | CheckedI32Mul { .. } => Type::I32 { range: None },
-        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } => Type::F64,
+        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } | F64Mod { .. } => Type::F64,
         I32ToF64 { .. } => Type::F64,
         F64ToI32 { .. } | I32Wrap { .. }
         | I32ShlImm { .. } | I32SarImm { .. } | I32ShrUImm { .. } => Type::I32 { range: None },
@@ -6649,6 +6783,7 @@ fn map_op_vregs_mut(op: &mut Op, f: &mut dyn FnMut(VReg) -> VReg) {
         | F64Sub { left, right }
         | F64Mul { left, right }
         | F64Div { left, right }
+        | F64Mod { left, right }
         | I32Eq { left, right }
         | I32Ne { left, right }
         | I32Lt { left, right }
@@ -8608,6 +8743,21 @@ impl<'a> VecCtx<'a> {
 /// refused here outright — it keeps the threaded-scalar depth-2 path, which
 /// is the same guarantee as before rather than a guess at a gather.
 fn vector_shape_for(func: &Function, plan: &crate::spp_bridge::ParallelPlan) -> Option<VectorShape> {
+    // Fail closed on a body op the vector unit does not model. `F64Mod` is the
+    // x87 `fprem` sequence: it is neither a vectorizable scalar nor a variant
+    // the bridge's operand renumbering (`spp_bridge::shift_op_vregs`) names, so
+    // a cloned body would keep stale operand numbers and read another value's
+    // register. The scalar loop is always a correct answer, so refuse the whole
+    // plan rather than reason about one op at a time.
+    let scan = plan.flat.as_ref().map(|f| f.func).unwrap_or(func);
+    let has_f64_mod = scan
+        .blocks
+        .as_slice()
+        .iter()
+        .any(|b| b.ops.as_slice().iter().any(|o| matches!(o, Op::F64Mod { .. })));
+    if has_f64_mod {
+        return None;
+    }
     // The body's view of the plan: the flat body for a flattened nest, the
     // function the plan names for everything else.
     let flat = plan.flat.as_ref();
@@ -12658,6 +12808,11 @@ impl<'a> X86Codegen<'a> {
                 self.g(block_idx, *right),
                 F64Op::Div,
             ),
+            F64Mod { left, right } => self.emit_f64_mod(
+                dst_g,
+                self.g(block_idx, *left),
+                self.g(block_idx, *right),
+            ),
             I32ToF64 { value } => {
                 let src = self.operand1(self.g(block_idx, *value));
                 let dx = self.dst_xmm(dst_g);
@@ -13680,6 +13835,30 @@ impl<'a> X86Codegen<'a> {
         self.store_xmm(dst_g, target);
     }
 
+    /// `dst = left % right` on doubles — the exact IEEE-754 truncated
+    /// remainder.
+    ///
+    /// x87 cannot read an xmm register, so both operands are *materialized*
+    /// into the two scratch xmm registers before anything else happens
+    /// (`XMM0`/`XMM1` are kept out of the allocation pool, so neither is a
+    /// live value's home). `load_xmm` is what resolves an operand's home, and
+    /// it handles every one of them: an xmm register, a general-purpose
+    /// register, an `rbp`-relative **spill slot** (a value the allocator could
+    /// not keep in a register), or an immediate for a rematerialized constant.
+    /// That is the whole reason a spilled operand is safe here — the encoder's
+    /// sequence then reads nothing but its own scratch area. The remaining
+    /// burden is on the emitter: `dst_xmm` may be the home of a dying operand
+    /// (the allocator lets an operand that dies here share the result's
+    /// register), so the destination is written last, after both operands have
+    /// been copied out.
+    fn emit_f64_mod(&mut self, dst_g: GVReg, l: GVReg, r: GVReg) {
+        self.load_xmm(l, XMM0);
+        self.load_xmm(r, XMM1);
+        let target = self.dst_xmm(dst_g);
+        self.encoder.f64_mod_xmm(XMM0, XMM1, target);
+        self.store_xmm(dst_g, target);
+    }
+
     /// `dst = left <cmp> right` for integers.
     fn emit_cmp(&mut self, dst_g: GVReg, l: GVReg, r: GVReg, cc: CondCode) {
         self.emit_cmp_flags(l, r);
@@ -13914,6 +14093,60 @@ impl<'a> X86Codegen<'a> {
         if let Some(d) = dst_g {
             self.store_from(d, X86Reg::Rax);
         }
+        self.emit_trap_propagation_check();
+    }
+
+    /// After a compiled call returns, abandon this frame with the `undefined`
+    /// sentinel when a trap was recorded during the call.
+    ///
+    /// A trap stub records its id in `JX_TRAP` and returns the `undefined`
+    /// sentinel (`1`) to its caller (`emit_trap_stubs`). When the trapping
+    /// frame is a *callee*, the caller would otherwise keep running with that
+    /// sentinel in the result register — `grow(3000).length`, for instance,
+    /// then dereferences address `1` and SIGSEGVs before the driver can
+    /// observe the trap. Re-checking the recorded trap here turns "a callee
+    /// declined" into "this frame declines too", so the trap climbs the native
+    /// stack to the driver, which replays the program on the JX-VM (a
+    /// generic-fallback trap that emitted nothing) or reports it. Never a
+    /// signal, and never a second execution with effects: the check only fires
+    /// when a trap is already recorded, so the run is already lost.
+    ///
+    /// The scratch register is `R11`, which the allocator keeps out of its pool
+    /// (`X86Reg::allocatable`) and which a call has already clobbered, so it
+    /// never holds a live value here. The fast path is `rax == 1`: every abort
+    /// trap stub returns exactly the `undefined` sentinel (`1`), so a call that
+    /// did not trap skips the load entirely. A result of `1` then consults
+    /// `JX_TRAP` — a legitimate `undefined`/`1` return with no trap recorded
+    /// continues, while a recorded trap propagates. `JX_TRAP` is a `u32`; the
+    /// load is sign-extended and compared 32-bit-wide against the
+    /// sign-extended `NO_TRAP`, so a recorded id of any width reads as
+    /// "not `NO_TRAP`".
+    fn emit_trap_propagation_check(&mut self) {
+        // A standalone `-o` image serializes this code into a separate binary
+        // whose `jx_trap_report` reports and exits at the first trap, so the
+        // post-call check would never run there — and the in-process `JX_TRAP`
+        // static it names cannot be relocated into that image (it is not in
+        // `backend::elf`'s rewrite table). Emitting it would bake a stale host
+        // address into the artifact. Skip it for the standalone path; the
+        // artifact keeps its existing report-and-exit behaviour, and the
+        // in-memory run (which this check exists for) is unaffected.
+        if standalone_elf_mode() {
+            return;
+        }
+        let cont = self.fresh_label();
+        // A trapping callee returns the undefined sentinel; anything else means
+        // no abort trap fired during the call.
+        self.encoder.cmp_ri(X86Reg::Rax, 1);
+        self.encoder.jcc(CondCode::NE, cont);
+        self.encoder.mov_ri(X86Reg::R11, &JX_TRAP as *const _ as i64);
+        self.encoder.movsxd_rm32(X86Reg::R11, X86Reg::R11, 0);
+        self.encoder.cmp_ri32(X86Reg::R11, NO_TRAP as i64);
+        self.encoder.jcc(CondCode::E, cont);
+        // A trap is recorded: return the `undefined` sentinel from this frame,
+        // exactly as a trap stub does, so it propagates to the driver.
+        self.encoder.mov_ri(X86Reg::Rax, 1);
+        self.encoder.exit_function(self.frame_size, &self.callee_saved_used);
+        self.place_label(cont);
     }
 
     /// A call to a runtime helper. `dst_g` is the (optional) result; for ops
@@ -14524,6 +14757,374 @@ use crate::{Region, ArenaVec};
         });
         let bits = unsafe { code.call_i64() } as u64;
         assert_eq!(f64::from_bits(bits), 1.5);
+    }
+
+    // ------------------------------------------------------------------
+    // Double remainder (`F64Mod`) — the exact IEEE-754 truncated remainder.
+    //
+    // Every expectation below is C `fmod`'s, which is ECMAScript `%` and is
+    // what node answers; the ones that are not obvious are spelled out.
+    // ------------------------------------------------------------------
+
+    /// Compile `f(a, b) = a % b` over two double parameters.
+    ///
+    /// The legacy backend passes every parameter in a general-purpose register
+    /// (a double's bits included) and returns a double's bits in `rax`, so the
+    /// compiled body is called through an integer signature and the operands
+    /// cross as their bit patterns.
+    fn compile_f64_mod() -> CompiledCode {
+        compile_with(
+            vec![
+                ("a".to_string(), Type::F64),
+                ("b".to_string(), Type::F64),
+            ],
+            |b| {
+                let m = b.emit(Op::F64Mod { left: VReg(0), right: VReg(1) });
+                b.return_(m);
+            },
+        )
+    }
+
+    fn call_f64_mod(code: &CompiledCode, a: f64, b: f64) -> f64 {
+        let f: extern "sysv64" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(code.entry_ptr()) };
+        f64::from_bits(f(a.to_bits() as i64, b.to_bits() as i64) as u64)
+    }
+
+    /// The exact bytes of the remainder sequence, checked instruction by
+    /// instruction against GNU `as` (`objdump -d -M intel`) for the same
+    /// source. The two deliberate differences from the assembler's output are
+    /// an always-emitted `REX 0x40` on the `movq` forms (the encoder's existing
+    /// behaviour, a no-op prefix) and a `rel32` instead of a `rel8` backward
+    /// jump.
+    #[test]
+    fn f64_mod_encoding_matches_the_assembler() {
+        let mut e = X86Encoder::new();
+        e.f64_mod_xmm(XMM0, XMM1, XMM0);
+        assert_eq!(
+            e.into_bytes(),
+            vec![
+                0x48, 0x83, 0xec, 0x10, // sub rsp, 16
+                0x66, 0x40, 0x0f, 0xd6, 0x4c, 0x24, 0x00, // movq [rsp], xmm1
+                0x66, 0x40, 0x0f, 0xd6, 0x44, 0x24, 0x08, // movq [rsp+8], xmm0
+                0xdd, 0x44, 0x24, 0x00, // fld qword [rsp]
+                0xdd, 0x44, 0x24, 0x08, // fld qword [rsp+8]
+                0xd9, 0xf8, // fprem
+                0x9b, 0xdf, 0xe0, // fstsw ax
+                0xf6, 0xc4, 0x04, // test ah, 4
+                0x0f, 0x85, 0xf2, 0xff, 0xff, 0xff, // jne fprem
+                0xdd, 0x5c, 0x24, 0x08, // fstp qword [rsp+8]
+                0xdd, 0xd8, // fstp st(0)
+                0xf3, 0x40, 0x0f, 0x7e, 0x44, 0x24, 0x08, // movq xmm0, [rsp+8]
+                0x48, 0x83, 0xc4, 0x10, // add rsp, 16
+            ]
+        );
+    }
+
+    #[test]
+    fn test_execute_f64_mod_is_the_truncated_remainder() {
+        let code = compile_f64_mod();
+        // The reported gap, verbatim: a double remainder used to decline the
+        // whole program to the VM because no op could express it.
+        assert_eq!(call_f64_mod(&code, 7.5, 2.0), 1.5);
+        assert_eq!(call_f64_mod(&code, -7.5, 2.0), -1.5);
+        assert_eq!(call_f64_mod(&code, 17.0, 5.0), 2.0);
+        assert_eq!(call_f64_mod(&code, -17.0, 5.0), -2.0);
+        // A negative divisor keeps the dividend's sign, never the divisor's.
+        assert_eq!(call_f64_mod(&code, 5.0, -3.0), 2.0);
+        assert_eq!(call_f64_mod(&code, -5.0, -3.0), -2.0);
+        assert_eq!(call_f64_mod(&code, 3.5, -2.0), 1.5);
+        assert_eq!(call_f64_mod(&code, -3.5, 2.0), -1.5);
+    }
+
+    #[test]
+    fn test_execute_f64_mod_fractional_divisors_are_exact() {
+        let code = compile_f64_mod();
+        // The textbook `a - trunc(a/b)*b` expansion disagrees with every one of
+        // these: the rounded quotient leaves a residue.
+        assert_eq!(call_f64_mod(&code, 0.5, 0.1), 0.09999999999999998);
+        assert_eq!(call_f64_mod(&code, 123.456, 7.89), 5.106000000000008);
+        assert_eq!(call_f64_mod(&code, 1e21, 1e-21), 9.968709530800707e-22);
+        assert_eq!(call_f64_mod(&code, 1e-308, 1e-310), 3e-323);
+        // An infinite quotient still completes: `fprem` is repeated until its
+        // partial-remainder flag clears.
+        assert_eq!(call_f64_mod(&code, 1e300, 1e-300), 4.891554850853602e-301);
+        assert_eq!(call_f64_mod(&code, 1e300, 3.0), 0.0);
+        assert_eq!(call_f64_mod(&code, 1e308, 3.0), 2.0);
+        assert_eq!(call_f64_mod(&code, 1.7976931348623157e308, 2.0), 0.0);
+        assert_eq!(call_f64_mod(&code, 2.2250738585072014e-308, 3.0), 2.2250738585072014e-308);
+        // |dividend| < |divisor| answers the dividend, sign included.
+        assert_eq!(call_f64_mod(&code, 0.5, 7.0), 0.5);
+        assert_eq!(call_f64_mod(&code, -0.5, 7.0), -0.5);
+        assert_eq!(call_f64_mod(&code, 1e-300, 7.0), 1e-300);
+    }
+
+    #[test]
+    fn test_execute_f64_mod_keeps_the_dividend_sign_on_zero() {
+        let code = compile_f64_mod();
+        // `4 % 2` is `+0` and `-4 % 2` is `-0`: the zero keeps the dividend's
+        // sign, which `1/x` distinguishes (-inf against +inf).
+        let pz = call_f64_mod(&code, 4.0, 2.0);
+        let nz = call_f64_mod(&code, -4.0, 2.0);
+        assert_eq!(pz.to_bits(), 0.0f64.to_bits());
+        assert_eq!(nz.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(1.0 / pz, f64::INFINITY);
+        assert_eq!(1.0 / nz, f64::NEG_INFINITY);
+        // `-0` as the *dividend* stays negative too (`-0 % 5` is `-0`).
+        let nz0 = call_f64_mod(&code, -0.0, 5.0);
+        assert_eq!(nz0.to_bits(), (-0.0f64).to_bits());
+        // And `0 % 5` is `+0`.
+        assert_eq!(call_f64_mod(&code, 0.0, 5.0).to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn test_execute_f64_mod_nan_cases() {
+        let code = compile_f64_mod();
+        // A zero divisor and an infinite dividend are NaN, on both signs.
+        assert!(call_f64_mod(&code, 5.0, 0.0).is_nan());
+        assert!(call_f64_mod(&code, 5.0, -0.0).is_nan());
+        assert!(call_f64_mod(&code, -5.0, 0.0).is_nan());
+        assert!(call_f64_mod(&code, 0.0, 0.0).is_nan());
+        assert!(call_f64_mod(&code, f64::INFINITY, 2.0).is_nan());
+        assert!(call_f64_mod(&code, f64::NEG_INFINITY, 3.0).is_nan());
+        assert!(call_f64_mod(&code, f64::NAN, 2.0).is_nan());
+        assert!(call_f64_mod(&code, 2.0, f64::NAN).is_nan());
+        // An infinite *divisor* is not NaN: `5 % Infinity` is `5`.
+        assert_eq!(call_f64_mod(&code, 5.0, f64::INFINITY), 5.0);
+        assert_eq!(call_f64_mod(&code, -5.0, f64::INFINITY), -5.0);
+        assert_eq!(call_f64_mod(&code, 3.0, f64::NEG_INFINITY), 3.0);
+    }
+
+    /// The whole battery against the host's own `fmod` — a different
+    /// implementation (glibc, through LLVM) of the same specification — over a
+    /// deterministic spread of finite values, both zeros, both infinities and
+    /// NaN.
+    #[test]
+    fn test_execute_f64_mod_agrees_with_the_host_fmod() {
+        let code = compile_f64_mod();
+        let operands = [
+            0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 7.0, -7.0, 0.5, -0.5, 0.1, -0.1,
+            1.5, -1.5, 1e-300, -1e-300, 1e300, -1e300, 1e308, -1e308, 1e21, -1e21,
+            123.456, -123.456, 7.89, 2.5, 4.0, -4.0, 9007199254740993.0, 1e-310,
+            f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ];
+        let mut checked = 0usize;
+        for &a in &operands {
+            for &b in &operands {
+                let want = a % b;
+                let got = call_f64_mod(&code, a, b);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "{a} % {b}: expected NaN, got {got}");
+                } else {
+                    // Bit equality, so `-0` and `+0` are not conflated.
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{a} % {b}: expected {want}, got {got}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, operands.len() * operands.len());
+    }
+
+    /// Compile `(a, b, z) -> (a - z) % (b - z)` with **forty** doubles live
+    /// across the remainder, and prove that both operands of the remainder were
+    /// actually *spilled*.
+    ///
+    /// The spill is the whole point of the shape. `emit_f64_mod` stages its
+    /// operands in `XMM0`/`XMM1` (x87 cannot read an xmm register) and the
+    /// staging read has to come from the operand's home — an xmm register, a
+    /// general-purpose register, or an `rbp`-relative spill slot. A function
+    /// whose operands are homed only ever exercises the first arm, so a
+    /// register-only test cannot tell a spill-slot read from a wrong one.
+    ///
+    /// The pressure has to be built out of *live* values, not constants: a
+    /// `ConstFloat` is rematerialized from its immediate, and an earlier
+    /// version of this test used sixteen of them and stayed inside the pool
+    /// (fourteen xmm plus twelve general-purpose homes serve twenty-six
+    /// doubles), so nothing was ever spilled and the test asserted nothing.
+    /// Here every filler is `z + i`, which the allocator cannot rebuild, and
+    /// all forty are live across the `%` because the sum below reads them
+    /// *after* it.
+    ///
+    /// Two details make the answer the remainder itself:
+    ///
+    /// * `x - z` with `z = +0.0` is the exact identity (subtracting zero never
+    ///   rounds, and `-0 - +0` stays `-0`), so an operand reaches the sequence
+    ///   unchanged — unlike `x + 0.5`, which would flatten every value below
+    ///   the constant;
+    /// * the fillers are cancelled by `S - S`, which is exactly `+0` for the
+    ///   finite sum they produce, and `m - +0` is `m` bit for bit (signed zero
+    ///   included), so the tail of the function cannot mask a wrong remainder.
+    fn compile_spilled_f64_mod(build_region: &mut Region, cg_region: &mut Region) -> (CompiledCode, usize) {
+        let mut b = BraunBuilder::new(build_region);
+        b.start_function(
+            FId(0x4d0d),
+            "spilled_mod".to_string(),
+            vec![
+                ("a".to_string(), Type::F64),
+                ("b".to_string(), Type::F64),
+                ("z".to_string(), Type::F64),
+            ],
+        );
+        let (pa, pb, pz) = (VReg(0), VReg(1), VReg(2));
+        // Forty live doubles, none of them a constant the allocator could
+        // rebuild, so the pool is genuinely short.
+        let mut fillers: Vec<VReg> = Vec::with_capacity(40);
+        for i in 1..=40u32 {
+            let k = b.emit(Op::ConstFloat {
+                value: f64::from(i),
+                ty: Type::F64,
+            });
+            fillers.push(b.emit(Op::F64Add { left: pz, right: k }));
+        }
+        // The operands are defined *last*, on purpose: `color_pool` falls back
+        // to the linear scan whenever something has to spill, and that scan
+        // walks the intervals in start order, so the values defined last are
+        // the ones left without a register. The test below asserts that this
+        // put exactly these two in memory.
+        let dividend = b.emit(Op::F64Sub { left: pa, right: pz });
+        let divisor = b.emit(Op::F64Sub { left: pb, right: pz });
+        let m = b.emit(Op::F64Mod {
+            left: dividend,
+            right: divisor,
+        });
+        let mut s = fillers[0];
+        for v in &fillers[1..] {
+            s = b.emit(Op::F64Add { left: s, right: *v });
+        }
+        let zero = b.emit(Op::F64Sub { left: s, right: s });
+        let out = b.emit(Op::F64Sub { left: m, right: zero });
+        b.return_(out);
+        let func = b.finish_function();
+
+        // White-box: the two operands must reach `emit_f64_mod` from slots. If
+        // a future allocator change homes them instead, this test stops
+        // covering the memory path, and failing here says so rather than
+        // passing silently.
+        let an = analyze(&func, &[], None);
+        let bi = *an
+            .block_index
+            .get(&func.entry)
+            .expect("the entry block has an index");
+        for (v, which) in [(dividend, "dividend"), (divisor, "divisor")] {
+            let idx = *an
+                .interval_of
+                .get(&gvreg_of(bi, v))
+                .expect("the remainder's operand has a live interval");
+            let iv = &an.intervals[idx];
+            assert!(
+                iv.reg.is_none() && iv.xmm.is_none(),
+                "{which} kept a register home, so the spilled operand path is untested"
+            );
+            assert!(
+                iv.slot.is_some(),
+                "{which} has neither a register nor a spill slot"
+            );
+        }
+        assert!(an.num_slots > 0, "expected the allocator to spill");
+        let slots = an.num_slots;
+
+        let code = X86Codegen::new(cg_region, &func).compile();
+        (code, slots)
+    }
+
+    /// Call the three-parameter spill fixture with `z = +0.0`, i.e. with the
+    /// operands passed through unchanged.
+    fn call_spilled_f64_mod(code: &CompiledCode, a: f64, b: f64) -> f64 {
+        let f: extern "sysv64" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(code.entry_ptr()) };
+        let bits = unsafe { f(a.to_bits() as i64, b.to_bits() as i64, 0.0f64.to_bits() as i64) };
+        f64::from_bits(bits as u64)
+    }
+
+    /// The remainder of two values the allocator has to *spill*: the operands
+    /// reach the emitter from `rbp`-relative slots rather than registers, which
+    /// is the path a register-only test never takes.
+    #[test]
+    fn test_execute_f64_mod_with_spilled_operands() {
+        let mut build_region = Region::new();
+        let mut cg_region = Region::new();
+        let (code, slots) = compile_spilled_f64_mod(&mut build_region, &mut cg_region);
+        assert!(slots > 0, "expected the allocator to spill");
+        // The same answers the register-homed cases give, reached from memory.
+        let checks: [(f64, f64, f64); 12] = [
+            (7.5, 2.0, 1.5),
+            (-7.5, 2.0, -1.5),
+            (17.0, 5.0, 2.0),
+            (-17.0, 5.0, -2.0),
+            (5.0, -3.0, 2.0),
+            (0.5, 0.1, 0.09999999999999998),
+            (123.456, 7.89, 5.106000000000008),
+            // A quotient too large for one `fprem`: the loop must still run
+            // with the operands coming out of memory.
+            (1e300, 3.0, 0.0),
+            (1e300, 1e-300, 4.891554850853602e-301),
+            (1e308, 3.0, 2.0),
+            (1e-308, 1e-310, 3e-323),
+            (1e-300, 7.0, 1e-300),
+        ];
+        for (a, b, want) in checks {
+            let got = call_spilled_f64_mod(&code, a, b);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{a} % {b} from a spill slot: expected {want}, got {got}"
+            );
+        }
+        // A zero divisor read out of a slot is still NaN, and an infinite
+        // divisor still answers the dividend.
+        assert!(call_spilled_f64_mod(&code, 5.0, 0.0).is_nan());
+        assert!(call_spilled_f64_mod(&code, 5.0, -0.0).is_nan());
+        assert!(call_spilled_f64_mod(&code, f64::INFINITY, 2.0).is_nan());
+        assert_eq!(call_spilled_f64_mod(&code, 5.0, f64::INFINITY), 5.0);
+        assert_eq!(call_spilled_f64_mod(&code, 3.0, f64::NEG_INFINITY), 3.0);
+        // The zero remainder keeps the dividend's sign out of memory too.
+        assert_eq!(
+            call_spilled_f64_mod(&code, -4.0, 2.0).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            call_spilled_f64_mod(&code, -0.0, 5.0).to_bits(),
+            (-0.0f64).to_bits()
+        );
+    }
+
+    /// The whole battery against the host's own `fmod`, with **both operands
+    /// spilled**: the same cross product as the register-homed test above, so a
+    /// value the memory path loses cannot hide behind a different operand.
+    #[test]
+    fn test_execute_f64_mod_agrees_with_the_host_fmod_when_spilled() {
+        let mut build_region = Region::new();
+        let mut cg_region = Region::new();
+        let (code, slots) = compile_spilled_f64_mod(&mut build_region, &mut cg_region);
+        assert!(slots > 0, "expected the allocator to spill");
+        let operands = [
+            0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 7.0, -7.0, 0.5, -0.5, 0.1, -0.1,
+            1.5, -1.5, 1e-300, -1e-300, 1e300, -1e300, 1e308, -1e308, 1e21, -1e21,
+            123.456, -123.456, 7.89, 2.5, 4.0, -4.0, 9007199254740993.0, 1e-310,
+            f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e-308,
+        ];
+        let mut checked = 0usize;
+        for &a in &operands {
+            for &b in &operands {
+                let want = a % b;
+                let got = call_spilled_f64_mod(&code, a, b);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "spilled {a} % {b}: expected NaN, got {got}");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "spilled {a} % {b}: expected {want}, got {got}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, operands.len() * operands.len());
     }
 
     #[test]
@@ -17402,14 +18003,13 @@ fn kernel_interference_graphs_are_chordal() {
 #[cfg(test)]
 mod simd {
     use super::*;
-    use crate::frontend;
     use crate::lower::AstLowerer;
     use crate::region::Region;
 
     /// The recognized shape of the one certified-Doall loop in `src`, or a
     /// panic naming what the bridge saw.
     fn one_shape(src: &str) -> VectorShape {
-        let program = frontend::parse(src).expect("parse");
+        let program = crate::e2e::parse_program(src).expect("parse");
         let mut region = Region::new();
         let lowered = AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -17444,7 +18044,7 @@ mod simd {
     }
 
     fn vectorizes(src: &str) -> bool {
-        let program = frontend::parse(src).expect("parse");
+        let program = crate::e2e::parse_program(src).expect("parse");
         let mut region = Region::new();
         let lowered = AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -18845,7 +19445,7 @@ mod simd {
         let mut seen: Vec<i64> = Vec::new();
         for lanes in [4i64, 8] {
             std::env::set_var("JX_VEC_LANES", lanes.to_string());
-            let program = frontend::parse(src).expect("parse");
+            let program = crate::e2e::parse_program(src).expect("parse");
             let mut region = Region::new();
             let lowered = AstLowerer::new(&mut region)
                 .lower_program(&program)
