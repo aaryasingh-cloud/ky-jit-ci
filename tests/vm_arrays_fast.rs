@@ -15,7 +15,7 @@ fn run(src: &str) -> Value {
 
 fn s(src: &str) -> String {
     match run(src) {
-        Value::String(s) => s,
+        Value::String(s) => s.to_string(),
         other => format!("{other:?}"),
     }
 }
