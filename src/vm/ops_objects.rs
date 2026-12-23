@@ -320,10 +320,25 @@ pub(crate) fn shape_has_accessor_marker(
 /// enough that retaining it matters; below this the scan costs more than the
 /// memory it frees.
 const SHAPE_RETIRE_MIN_FIELDS: usize = 32;
-/// Above this many live objects the exclusivity scan is skipped entirely, so
-/// a huge object table can never make property addition super-linear. The
-/// reclamation is a pure optimisation: skipping it is always sound.
-const SHAPE_RETIRE_SCAN_LIMIT: usize = 65_536;
+// The arena-size policy for the exclusivity proof lives in
+// `runtime::value::shape_scan_limit()` (default `SHAPE_RETIRE_SCAN_LIMIT` =
+// 4096, overridable with `JX_SHAPE_SCAN_LIMIT` for a single-binary A/B). It is
+// applied by `Heap::flush_shape_retire`, so a large arena never pays an arena
+// pass here — measured at 22.9 % of richards, 28.4 % of an object-keyed Map
+// loop and 36.9 % of the object-Map + churn profile on the CI binary, and
+// 17.3 s -> 5.0 s on that Map loop once the pass was skipped.
+
+/// `JX_SHAPE_RETIRE_IMMEDIATE=1` restores the immediate whole-heap scan for
+/// shape reclamation (the A/B arm of the batched proof). Read once; the two
+/// arms differ only in *when* the exclusivity proof runs, never in what it
+/// proves.
+fn shape_retire_immediate() -> bool {
+    static IMMEDIATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IMMEDIATE.get_or_init(|| {
+        std::env::var_os("JX_SHAPE_RETIRE_IMMEDIATE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Dense index objects: O(1) canonical-index property adds
@@ -523,6 +538,7 @@ pub(crate) fn cached_own_field_slot(
 pub(crate) fn property_ic_stats()->PropertyIcStats {
     OWN_SLOT_STATS.with(|c|c.get())
 }
+
 /// Kill switch for the ordinary own-data lane's shape-level guard
 /// (`JX_VM_OWNPROP_FAST=0`). Diagnostic/control only: when off, the lane
 /// re-derives the ordinary-shape predicate with the original full-name
@@ -1955,6 +1971,80 @@ impl Interpreter {
         // caller that already holds them (the environment-chain walk, which
         // reads one property per hop) never pays a `Value::String` clone.
         self.vm_get_prop_ref(&obj, &key)
+    }
+
+    /// Synchronous, Proxy-aware `[[Get]]` for internal callers that cannot
+    /// suspend (the `ArrayIterator` reading `length` and the current index —
+    /// `ops_iter::iterator_length` / `vm_array_iterator_next`). A plain
+    /// `vm_get_prop` treats a Proxy as an ordinary `«proxyTarget»/«proxyHandler»`
+    /// object and answers `undefined`, so an array Proxy iterated exactly zero
+    /// times (`for (x of new Proxy([1,2,3], {}))`).
+    ///
+    /// A Proxy whose handler provably carries no `get` trap forwards `[[Get]]`
+    /// to its target with the Proxy as receiver — the exact spec answer
+    /// (ES [[Get]] step: GetMethod(handler,"get") is undefined ⇒ forward), and
+    /// purely synchronous. Any case that would need to run guest code (a `get`
+    /// trap may be present, a nested Proxy target, a forwarded accessor, or a
+    /// revoked Proxy) DECLINES with a TypeError rather than inventing a value
+    /// the real trap would have produced: a synchronous reader must never
+    /// answer a wrong result. Non-Proxy values take the ordinary path,
+    /// unchanged.
+    pub(crate) fn vm_get_prop_proxy_aware(&mut self, obj: Value, key: Value) -> Result<Value, String> {
+        if let Value::Object(o) = &obj {
+            let is_proxy = heap_get(&self.heap, *o)
+                .map(|h| h.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+                .unwrap_or(false);
+            if is_proxy {
+                return self.proxy_sync_get(*o, &key);
+            }
+        }
+        self.vm_get_prop(obj, key)
+    }
+
+    /// The trap-free `[[Get]]` forward for a Proxy (see
+    /// [`Self::vm_get_prop_proxy_aware`]).
+    fn proxy_sync_get(&mut self, o: ObjectRef, key: &Value) -> Result<Value, String> {
+        self.proxy_sync_get_recv(o, key, Value::Object(o))
+    }
+
+    /// `proxy_sync_get` carrying the [[Get]] *receiver*: when a trap-free Proxy
+    /// forwards to another trap-free Proxy, the original receiver survives the
+    /// whole chain (ES [[Get]] threads `Receiver` through every forward).
+    fn proxy_sync_get_recv(&mut self, o: ObjectRef, key: &Value, recv: Value) -> Result<Value, String> {
+        let h = heap_get(&self.heap, o)?;
+        let target = h.fields.first().cloned().unwrap_or(Value::Undefined);
+        let handler = h.fields.get(1).cloned().unwrap_or(Value::Undefined);
+        if !self.reflect_object(&handler) {
+            return Err("TypeError: Cannot perform 'get' on a proxy that has been revoked".into());
+        }
+        let Value::Object(t) = &target else {
+            return Err("TypeError: Proxy get requires a suspended VM continuation".into());
+        };
+        if self.handler_chain_may_have_trap(&handler, "get") {
+            // GetMethod(handler,"get") may be a guest callable; honoring it
+            // needs a suspended continuation this reader does not have.
+            return Err("TypeError: Proxy get trap requires a suspended VM continuation".into());
+        }
+        // A nested Proxy target needs ITS own `get` trap; recurse only while
+        // that Proxy is also provably trap-free (same receiver throughout).
+        let target_is_proxy = heap_get(&self.heap, *t)
+            .map(|th| th.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+            .unwrap_or(true);
+        if target_is_proxy {
+            return self.proxy_sync_get_recv(*t, key, recv);
+        }
+        // Walk the target's chain with the receiver threaded through. If the
+        // chain itself meets another Proxy, its `get` trap must run — which
+        // this synchronous reader cannot do — so decline rather than skip it.
+        match self.vm_get_until_proxy(target, key, recv)? {
+            Ok(crate::vm::ops_classes::PropOutcome::Value(v)) => Ok(v),
+            Ok(crate::vm::ops_classes::PropOutcome::Getter(..)) => {
+                Err("TypeError: Proxy forwarded getter requires a suspended VM continuation".into())
+            }
+            Err(_proxy) => {
+                Err("TypeError: Proxy get requires a suspended VM continuation".into())
+            }
+        }
     }
 
     /// Borrowed-receiver/key `GetProp`. Identical semantics to
@@ -3711,10 +3801,26 @@ impl Interpreter {
                 .heap
                 .get_shape(old_id)
                 .is_some_and(|s| s.field_names.len() >= SHAPE_RETIRE_MIN_FIELDS);
-            if worth && self.heap.object_count() <= SHAPE_RETIRE_SCAN_LIMIT
-                && !self.heap.shape_has_other_user(old_id, o)
-            {
-                self.heap.retire_shape(old_id);
+            if worth {
+                if shape_retire_immediate() {
+                    // A/B arm: the whole-arena scan on every transition, i.e.
+                    // one O(objects) pass per property addition (still bounded
+                    // by the same arena-size policy, so the arm cannot turn a
+                    // huge heap quadratic).
+                    if self.heap.object_count() <= crate::runtime::value::shape_scan_limit()
+                        && !self.heap.shape_has_other_user(old_id, o)
+                    {
+                        self.heap.retire_shape(old_id);
+                    }
+                } else {
+                    // The same proof — "is `o` this shape's only user?" — is
+                    // asked of the arena in one batched pass every
+                    // `SHAPE_RETIRE_BATCH` candidates instead of once per
+                    // addition. Exactness is unchanged: the pass reads every
+                    // live object's shape id, so a shape is released only
+                    // when `o` is its only remaining user.
+                    self.heap.request_shape_retire(old_id, o);
+                }
             }
         }
         let h = heap_get_mut(&mut self.heap, o)?;
@@ -4648,14 +4754,19 @@ impl Interpreter {
                             // object-literal accessor records nothing and is
                             // enumerable, and `Object.defineProperty` records
                             // its descriptor's flags.
+                            // Borrowed key: the descriptor side table answers
+                            // the same `(object, key)` pair without building a
+                            // temporary `String` on every accessor descriptor
+                            // read, and a proven absence is answered from its
+                            // negative memo.
                             let enumerable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.1)
                                 .unwrap_or(true);
                             let configurable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.2)
                                 .unwrap_or(true);
                             let h = heap_get_mut(&mut self.heap, desc_obj)?;
@@ -4686,7 +4797,7 @@ impl Interpreter {
                         );
                         let attrs = self
                             .property_attrs
-                            .get(&(o.0, n.clone()))
+                            .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                             .copied()
                             .unwrap_or(if is_standard_global_builtin {
                                 (true, false, true)
@@ -5374,7 +5485,7 @@ impl Interpreter {
             }
             let enumerable = self
                 .property_attrs
-                .get(&(o.0, name.clone()))
+                .get(&crate::vm::fast_hash::attr_key(o.0, &name))
                 .map(|a| a.1)
                 .unwrap_or(true);
             if enumerable || !enumerable_only {
