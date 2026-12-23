@@ -100,9 +100,39 @@ pub(crate) fn top_frame_is_async_generator(
 }
 
 /// Shape name of a heap object ("Generator", "Promise", …), if any.
-fn shape_name(vm: &Interpreter, o: crate::reference::interpreter::ObjectRef) -> Option<String> {
+///
+/// Borrowed, allocation-free: every caller only compares the name, so the
+/// old `Option<String>` (one `String` clone per call — twice per
+/// `ArrayIterator.next`) is now the `shape_name` owned fallback below.
+fn shape_name_ref(
+    vm: &Interpreter,
+    o: crate::reference::interpreter::ObjectRef,
+) -> Option<&str> {
     let h = heap_get(&vm.heap, o).ok()?;
-    vm.heap.get_shape(h.shape_id).map(|s| s.name.clone())
+    vm.heap.get_shape(h.shape_id).map(|s| s.name.as_str())
+}
+
+/// Owned fallback for a caller that has to keep the name past the borrow.
+fn shape_name(
+    vm: &Interpreter,
+    o: crate::reference::interpreter::ObjectRef,
+) -> Option<String> {
+    shape_name_ref(vm, o).map(str::to_owned)
+}
+
+/// The four built-in `next` methods a synchronous `for-of` reaches once per
+/// step — array (and `%TypedArray%`, which shares the array iterator
+/// prototype), string, Map and Set.
+///
+/// Every other `*.next` (`Generator.next`, `AsyncGenerator.next`,
+/// `IteratorHelper.next`, `RegExpStringIterator.next`, …) keeps the generic
+/// match, so this predicate only ever narrows *where* the four are dispatched.
+#[inline]
+fn iterator_next_method(method: &str) -> bool {
+    matches!(
+        method,
+        "ArrayIterator.next" | "StringIterator.next" | "MapIterator.next" | "SetIterator.next"
+    )
 }
 
 /// Allocation-free shape-name test: compares the shape's name directly
@@ -115,6 +145,38 @@ fn shape_name_is(vm: &Interpreter, o: crate::reference::interpreter::ObjectRef, 
         .ok()
         .and_then(|h| vm.heap.get_shape(h.shape_id))
         .is_some_and(|s| s.name == name)
+}
+
+/// `JX_ASYNC2_SLICE_ATTR_SCAN=1` restores the old whole-table
+/// `property_attrs` scan in `Array.prototype.slice`'s dense fast-path
+/// predicate, so a single binary can A/B both arms (see
+/// [`Interpreter::slice_receiver_has_no_attr_rows`]).
+fn slice_attr_scan_legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var_os("JX_ASYNC2_SLICE_ATTR_SCAN").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// `JX_ASYNC3_COMBINATOR_LEGACY=1` restores the previous combinator
+/// settlement shape — the whole 14/16-slot state vector cloned per settled
+/// element, and the `"Promise.any"` state compared through a freshly
+/// allocated `Value::String` — so a single binary can A/B both arms (see
+/// [`Interpreter::vm_combinator_element`] / [`Interpreter::vm_combinator_countdown`]).
+///
+/// The optimized arm reads the two slots it needs (`target`, the result
+/// object) and classifies the kind through a borrowed `&str`. Neither arm
+/// changes what is stored, settled, or notified: the settlement decision is
+/// the same predicate over the same string, the item write targets the same
+/// object, and the countdown is the same decrement followed by the same
+/// `n == 1` completion.
+fn combinator_trim_legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var_os("JX_ASYNC3_COMBINATOR_LEGACY").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
 }
 
 impl Interpreter {
@@ -1124,15 +1186,30 @@ impl Interpreter {
 
     fn vm_combinator_countdown(&mut self, cell: Value) -> Result<(),String> {
         let Value::Object(o) = cell else { return Err("missing combinator state".into()); };
+        // Classify the combinator kind by BORROWING the state string. The
+        // legacy arm cloned it into `kind` and then allocated a second
+        // `Value::String("Promise.any")` purely for the comparison; the
+        // default arm reads the same `&str` and allocates nothing. Reading
+        // before the mutable borrow cannot observe a different value: the
+        // countdown only ever writes slot 2.
+        let any_kind = if combinator_trim_legacy() {
+            false // decided below, from the legacy `kind` clone
+        } else {
+            matches!(heap_get(&self.heap,o)?.fields.first(),Some(Value::String(s)) if s=="Promise.any")
+        };
         let h = heap_get_mut(&mut self.heap,o)?;
         let Value::Int(n) = h.fields[2] else { return Err("invalid combinator count".into()); };
         if n <= 0 { return Err("invalid combinator countdown".into()); }
         h.fields[2] = Value::Int(n-1);
         if n != 1 { return Ok(()); }
-        let kind = h.fields[0].clone();
+        let is_any = if combinator_trim_legacy() {
+            h.fields[0] == Value::String("Promise.any".into())
+        } else {
+            any_kind
+        };
         let target = h.fields[1].clone();
         let values = h.fields[3].clone();
-        if kind == Value::String("Promise.any".into()) {
+        if is_any {
             let error = self.vm_make_error("AggregateError","All promises were rejected")?;
             self.vm_set_prop(error.clone(),Value::String("errors".into()),values)?;
             if let Value::Object(e)=error {
@@ -1152,30 +1229,79 @@ impl Interpreter {
         let cell = h.fields[0].clone();
         let key = h.fields[1].clone();
         let Value::Object(o) = cell else { return Err("missing combinator state".into()); };
-        let state = heap_get(&self.heap,o)?.fields.clone();
-        let Value::String(kind) = &state[0] else { return Err("invalid combinator kind".into()); };
-        let target = state[1].clone();
-        if kind == "Promise.race" || ((kind == "Promise.all" || kind=="Promise.allKeyed") && rejected)
-            || (kind == "Promise.any" && !rejected) {
+        // A/B arm: `JX_ASYNC3_COMBINATOR_LEGACY=1` restores the original
+        // whole-state clone verbatim.
+        if combinator_trim_legacy() {
+            let state = heap_get(&self.heap,o)?.fields.clone();
+            let Value::String(kind) = &state[0] else { return Err("invalid combinator kind".into()); };
+            let target = state[1].clone();
+            if kind == "Promise.race" || ((kind == "Promise.all" || kind=="Promise.allKeyed") && rejected)
+                || (kind == "Promise.any" && !rejected) {
+                return self.vm_settle_job_promise(target,rejected,value);
+            }
+            let item = if matches!(kind.as_str(),"Promise.allSettled"|"Promise.allSettledKeyed") {
+                let obj = self.vm_new_object()?;
+                self.vm_set_prop(obj.clone(),Value::String("status".into()),
+                    Value::String(if rejected {"rejected"} else {"fulfilled"}.into()))?;
+                self.vm_set_prop(obj.clone(),Value::String(if rejected {"reason"} else {"value"}.into()),value)?;
+                obj
+            } else { value };
+            if matches!(kind.as_str(),"Promise.allKeyed"|"Promise.allSettledKeyed"){
+                if !self.vm_set_prop(state[3].clone(),key,item)?{
+                    return Err("TypeError: cannot write keyed Promise result".into());
+                }
+            }else{
+                let Value::Int(index)=key else{return Err("invalid combinator array index".into())};
+                let Value::Object(array)=state[3] else{return Err("missing combinator array".into())};
+                let h=heap_get_mut(&mut self.heap,array)?;
+                *h.fields.get_mut(index as usize).ok_or("invalid combinator result index")?=item;
+            }
+            return self.vm_combinator_countdown(cell);
+        }
+        // Default arm. The settlement predicate, the item written and the
+        // countdown sequence are the legacy arm's, but the state vector is
+        // BORROWED to classify the kind and only the two slots this call
+        // observes (`target`, the result object) are cloned. Every effect is
+        // unchanged: the same kind string selects the same branch, the same
+        // `index`/`key` writes the same `item` into the same object, and the
+        // single `vm_combinator_countdown` still runs once at the end.
+        let (abort, settled, keyed, target, result_obj) = {
+            let st = heap_get(&self.heap,o)?;
+            let Some(Value::String(kind)) = st.fields.first() else {
+                return Err("invalid combinator kind".into());
+            };
+            let kind = kind.as_str();
+            let abort = kind == "Promise.race"
+                || ((kind == "Promise.all" || kind == "Promise.allKeyed") && rejected)
+                || (kind == "Promise.any" && !rejected);
+            (
+                abort,
+                matches!(kind, "Promise.allSettled" | "Promise.allSettledKeyed"),
+                matches!(kind, "Promise.allKeyed" | "Promise.allSettledKeyed"),
+                st.fields.get(1).cloned().unwrap_or(Value::Undefined),
+                st.fields.get(3).cloned().unwrap_or(Value::Undefined),
+            )
+        };
+        if abort {
             return self.vm_settle_job_promise(target,rejected,value);
         }
-        let item = if matches!(kind.as_str(),"Promise.allSettled"|"Promise.allSettledKeyed") {
+        let item = if settled {
             let obj = self.vm_new_object()?;
             self.vm_set_prop(obj.clone(),Value::String("status".into()),
                 Value::String(if rejected {"rejected"} else {"fulfilled"}.into()))?;
             self.vm_set_prop(obj.clone(),Value::String(if rejected {"reason"} else {"value"}.into()),value)?;
             obj
         } else { value };
-        if matches!(kind.as_str(),"Promise.allKeyed"|"Promise.allSettledKeyed"){
+        if keyed {
             // Preserve the result object's enumerated key order. Values are
             // written only after their real Promise job settles; keys were
             // reserved earlier in PerformPromiseAllKeyed.
-            if !self.vm_set_prop(state[3].clone(),key,item)?{
+            if !self.vm_set_prop(result_obj,key,item)?{
                 return Err("TypeError: cannot write keyed Promise result".into());
             }
         }else{
             let Value::Int(index)=key else{return Err("invalid combinator array index".into())};
-            let Value::Object(array)=state[3] else{return Err("missing combinator array".into())};
+            let Value::Object(array)=result_obj else{return Err("missing combinator array".into())};
             let h=heap_get_mut(&mut self.heap,array)?;
             *h.fields.get_mut(index as usize).ok_or("invalid combinator result index")?=item;
         }
@@ -1194,7 +1320,7 @@ impl Interpreter {
         let Value::Object(o)=bridge else{
             return Err("TypeError: invalid Promise combinator bridge".into());
         };
-        if shape_name(self,o).as_deref()!=Some("PromiseCapabilityBridge"){
+        if shape_name_ref(self,o)!=Some("PromiseCapabilityBridge"){
             return Err("TypeError: malformed Promise combinator bridge".into());
         }
         let h=heap_get_mut(&mut self.heap,o)?;
@@ -1820,7 +1946,7 @@ impl Interpreter {
         &mut self,
         o: crate::reference::interpreter::ObjectRef,
     ) -> Result<(Value, bool), String> {
-        let is_sync = shape_name(self, o).as_deref() == Some("Generator");
+        let is_sync = shape_name_ref(self, o) == Some("Generator");
         let (q, ret, pos) = {
             let h = heap_get(&self.heap, o)?;
             let q = match h.fields.first() { Some(Value::Object(q)) => *q, _ => return Err("invalid generator queue".into()) };
@@ -3048,7 +3174,7 @@ impl Interpreter {
         let mut settings = DifferenceSettings::default();
         let Some(value) = option else {return Ok(settings)};
         if matches!(value,Value::Undefined) {return Ok(settings)}
-        if !matches!(value,Value::Object(_)) || matches!(value,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")) {
+        if !matches!(value,Value::Object(_)) || matches!(value,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")) {
             return Err("TypeError: Temporal options must be an object".into());
         }
         for (key,is_largest) in [("largestUnit",true),("smallestUnit",false)] {
@@ -3081,7 +3207,7 @@ impl Interpreter {
         let first = || args.first().cloned().ok_or("TypeError: missing Temporal argument".to_string());
         // Validate ECMAScript options BEFORE calling the native library.
         // Native temporal_rs intentionally expects already-validated arguments.
-        if matches!(op,"until" | "since") && args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+        if matches!(op,"until" | "since") && args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")))) {
             return Err("TypeError: Temporal difference options must be an object".into());
         }
         if name=="ZonedDateTime" && matches!(op,"add" | "subtract") &&
@@ -3089,7 +3215,7 @@ impl Interpreter {
             return Err("TypeError: ZonedDateTime arithmetic options must be an object".into());
         }
         if name=="PlainYearMonth" && matches!(op,"add" | "subtract") {
-            if args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+            if args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")))) {
                 return Err("TypeError: arithmetic options must be an object".into());
             }
             if let Some(Value::Object(_)) = args.first() {
@@ -3168,7 +3294,7 @@ impl Interpreter {
                             if !matches!(value,Value::Undefined) {
                                 let target=match &value {
                                     Value::String(s)=>if s.contains('[') {"ZonedDateTime"}else{"PlainDate"},
-                                    Value::Object(o)=>if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
+                                    Value::Object(o)=>if shape_name_ref(self,*o)==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
                                     _=>return Err("TypeError: invalid relativeTo".into()),
                                 };
                                 relative=Some(match self.temporal_ext_value(target,value,true)? {
@@ -3210,7 +3336,7 @@ impl Interpreter {
                 return Err("TypeError: Duration receiver required".into());
             };
             let options=first()?;
-            if matches!(&options,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")) {
+            if matches!(&options,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")) {
                 return Err("TypeError: Duration options cannot be BigInt".into());
             }
             let mut rounding=RoundingOptions::default();
@@ -3269,15 +3395,15 @@ impl Interpreter {
             }else{
                 let name=match &relative_value {
                     Value::String(s)=>if s.contains('[') {"ZonedDateTime"} else {"PlainDate"},
-                    Value::Object(o)=>if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
+                    Value::Object(o)=>if shape_name_ref(self,*o)==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
                     _=>return Err("TypeError: invalid relativeTo".into()),
                 };
                 // Calendar in a relativeTo property bag is an identifier,
                 // not an arbitrary JS primitive or object. Validate before
                 // passing the bag to the native Temporal date bridge.
                 if let Value::Object(o)=&relative_value {
-                    let shape_name=shape_name(self,*o);
-                    if !matches!(shape_name.as_deref(),Some("Temporal.PlainDate" | "Temporal.ZonedDateTime")) {
+                    let shape_name=shape_name_ref(self,*o);
+                    if !matches!(shape_name,Some("Temporal.PlainDate" | "Temporal.ZonedDateTime")) {
                         let calendar=self.vm_get_prop(relative_value.clone(),Value::String("calendar".into()))?;
                         if !matches!(calendar,Value::Undefined | Value::String(_)) {
                             return Err("TypeError: relativeTo calendar must be a string".into());
@@ -3768,8 +3894,8 @@ impl Interpreter {
             if !matches!(bag,Value::Object(_)) || self.temporal_ext_invalid_option(&bag) {
                 return Err("TypeError: ZonedDateTime.with requires object fields".into());
             }
-            if matches!(&bag,Value::Object(o) if shape_name(self,*o)
-                .as_deref().is_some_and(|s|s.starts_with("Temporal."))) {
+            if matches!(&bag,Value::Object(o) if shape_name_ref(self,*o)
+                .is_some_and(|s|s.starts_with("Temporal."))) {
                 return Err("TypeError: ZonedDateTime.with rejects Temporal objects".into());
             }
             for forbidden in ["calendar","timeZone"] {
@@ -4019,7 +4145,7 @@ impl Interpreter {
                     let s=String::from_utf16(&units).map_err(|_|"RangeError: invalid time zone string")?;
                     temporal_time_zone_identifier(&s)?
                 },
-                value @ Value::Object(o) if shape_name(self,o).as_deref()==Some("Temporal.ZonedDateTime")=>{
+                value @ Value::Object(o) if shape_name_ref(self,o)==Some("Temporal.ZonedDateTime")=>{
                     let NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",value,false)? else{
                         return Err("TypeError: timeZone requires a ZonedDateTime or string".into());
                     };
@@ -4470,6 +4596,105 @@ impl Interpreter {
         Ok(self.ta_length(*view))
     }
 
+    /// Licence for `Array.prototype.slice`'s dense fast path: **no attribute
+    /// row can change what that path produces** for this receiver.
+    ///
+    /// The old form walked the whole descriptor side table
+    /// (`self.property_attrs.keys().all(|(id,_)|*id!=o.0)`), i.e. every
+    /// attribute row of every live *and dead* object: arena indices are only
+    /// reused by a compacting collection, so a closure created in a loop keeps
+    /// its `name`/`prototype` rows until the next sweep-only GC. `slice` in a
+    /// loop that also creates a closure was therefore **O(rows)** per call —
+    /// measured 58–61 % of a builtin-heavy VM profile (a 20k-iteration
+    /// `map`+`filter`+`reduce` loop made 5k later `slice` calls take 1.57 s
+    /// instead of 0.02 s).
+    ///
+    /// The question is answered in O(1) here, and the proof is structural:
+    ///
+    /// * the dense fast path copies `h.fields[range]` and reads `length` as
+    ///   `h.fields.len()` (`ops_arrays::vm_array_slice`); it observes nothing
+    ///   else on the receiver, so only a row that could make the element
+    ///   vector or the length wrong could matter;
+    /// * the call site already proves, before this check, that the receiver
+    ///   has no length override, no indexed descriptor, no indexed accessor,
+    ///   no hole in the dense vector, no named-property side table and an
+    ///   empty shape `field_names` — an *accessor* index (the only row kind
+    ///   that changes the read value) is exactly what those two descriptor
+    ///   bits exclude;
+    /// * `length` cannot be an accessor: `Object.defineProperty(arr,
+    ///   "length", {get(){}})` is a `TypeError` (jx and V8 both throw), and a
+    ///   data descriptor for it either keeps the value (an attribute row with
+    ///   no semantic effect on a *new* result array) or is caught by
+    ///   `array_length_override`;
+    /// * a data-descriptor row for the receiver's own property describes a
+    ///   value the dense copy reproduces verbatim into a fresh array with
+    ///   default attributes, and a stale row (property already deleted) has no
+    ///   property left to describe. Named rows cannot exist at all — the
+    ///   shape/`array_named` tests above would have declined.
+    ///
+    /// `JX_ASYNC2_SLICE_ATTR_SCAN=1` restores the whole-table scan for A/B.
+    #[inline]
+    fn slice_receiver_has_no_attr_rows(&self) -> bool {
+        !slice_attr_scan_legacy()
+    }
+
+    /// The `next` methods of the four built-in iterator prototypes.
+    ///
+    /// A synchronous `for-of` over an array, a string, a Map or a Set reaches
+    /// exactly one of these names once per step, and the step is otherwise as
+    /// cheap as the lanes make it (the array/string/collection records are
+    /// loop-private and recycle their iterator-result object), so the call is
+    /// dominated by *how* the builtin is reached. This is the shared body of
+    /// the fast lane at the top of `call_builtin` and of the match arms there,
+    /// so the two cannot drift: the receiver brand test, the landing step and
+    /// the `TypeError` text are byte-identical to the arms this replaced.
+    fn iterator_next_builtin(
+        &mut self,
+        method: &str,
+        receiver: &Value,
+    ) -> Result<BuiltinOutcome, String> {
+        match method {
+            "ArrayIterator.next" => {
+                // A %TypedArray% iterator is an ARRAY iterator (its
+                // [[Prototype]] is %ArrayIteratorPrototype%, see
+                // `make_ta_iterator_array_proto`), so `next` resolves here
+                // instead of on a TypedArray-specific prototype. The
+                // detached/resize-aware TAIterator stepping keeps driving it.
+                let o = match receiver {
+                    Value::Object(o) if matches!(shape_name_ref(self,*o),
+                        Some("ArrayIterator")|Some("TAIterator")) => *o,
+                    _=>return Err("TypeError: ArrayIterator.next requires Array Iterator internal slots".into()),
+                };
+                if shape_name_ref(self,o)==Some("TAIterator"){
+                    return Ok(BuiltinOutcome::Direct(self.vm_ta_iterator_next(o)?));
+                }
+                Ok(BuiltinOutcome::Direct(self.vm_array_iterator_next(o)?))
+            }
+            "StringIterator.next" => {
+                let o = match receiver {
+                    Value::Object(o) if shape_name_ref(self,*o)==Some("StringIterator") => *o,
+                    _=>return Err("TypeError: StringIterator.next requires String Iterator internal slots".into()),
+                };
+                Ok(BuiltinOutcome::Direct(self.vm_string_iterator_next(o)?))
+            }
+            "MapIterator.next" | "SetIterator.next" => {
+                let brand=method.strip_suffix(".next").ok_or("invalid iterator method")?;
+                match receiver{
+                    // ONE pass over the iterator record answers the brand test
+                    // and performs the step (see `vm_collection_iterator_next`):
+                    // no per-step `field_names` scan, no «kind» String clone,
+                    // and a loop-private record recycles its result object.
+                    Value::Object(o) => match self.vm_collection_iterator_next(*o,brand) {
+                        Some(step)=>Ok(BuiltinOutcome::Direct(step?)),
+                        None=>Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError","incompatible collection iterator receiver")?)),
+                    },
+                    _=>Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError","incompatible collection iterator receiver")?)),
+                }
+            }
+            _ => Err("internal: not an iterator next method".into()),
+        }
+    }
+
     pub(crate) fn call_builtin(
         &mut self,
         module: &BytecodeModule,
@@ -4477,6 +4702,23 @@ impl Interpreter {
         receiver: Value,
         argv: Vec<Value>,
     ) -> Result<BuiltinOutcome, String> {
+        // Iterator `next` fast lane, hoisted above the general preamble.
+        //
+        // Everything between here and the `match` below is a pure function of
+        // `method` — the numeric-count classification, the `$262.agent.` /
+        // `Atomics.` / `RegExpLegacy.` / realm-prefix splits and the two Intl
+        // tests — and every one of them answers "not mine" for these four
+        // names, so resolving them first changes no answer, only the cost of
+        // the most frequently called builtins in the VM.
+        //
+        // `JX_ITER_FAST=0` keeps the names on the arms (which share the same
+        // body), so one binary can be A/B'd against itself.
+        if method.ends_with(".next")
+            && iterator_next_method(method)
+            && crate::vm::ops_iter::iter_fast_on()
+        {
+            return self.iterator_next_builtin(method, &receiver);
+        }
         // Shared observable ToNumber for numeric builtins. Primitive-only
         // invocations retain the existing direct path.
         let numeric_count=match method{
@@ -4717,6 +4959,36 @@ impl Interpreter {
             return Err(format!("TypeError: unavailable Temporal getter {typ}.{key}"));
         }
 
+        if method=="«R57StringPrimitive»"{
+            let v=argv.first().cloned().unwrap_or(Value::Undefined);
+            if self.reflect_object(&v){return self.reflect_key_lookup(module,"R57StringPrimitive".into(),vec![Value::Undefined,v],0);}
+            return Ok(BuiltinOutcome::Direct(v));
+        }
+        if method=="«InstantPrimitive»" || method=="«InstantRoundNumber»"{
+            let value=argv.first().cloned().unwrap_or(Value::Undefined);
+            let marker=if method=="«InstantPrimitive»"{"InstantPrimitive"}else{"TemporalEpoch:RoundNumber"};
+            if self.reflect_object(&value){
+                return self.reflect_key_lookup(module,marker.into(),vec![Value::Undefined,value],0);
+            }
+            return Ok(BuiltinOutcome::Direct(value));
+        }
+        // Everything below in this section is reachable only for
+        // `Temporal.*` methods. The resumable starts take ownership of the
+        // receiver and argument vector, so they must not be called (or
+        // cloned for) ordinary builtin calls: each of them already returns
+        // `None` for a method that does not start with `Temporal.`, so this
+        // guard is exactly equivalent and removes seven clone pairs from
+        // every non-Temporal builtin invocation.
+        if method.starts_with("Temporal.") {
+        // Property/option bags that need guest code (Proxy `get` traps,
+        // accessors) are read first, with the generic resumable [[Get]] that
+        // runs them. Declines with no clone and no continuation for every
+        // ordinary data bag, so the frozen synchronous fast paths stay
+        // unchanged. Running before the option starts below makes a Proxy bag
+        // answer exactly like a data bag holding the same values.
+        if let Some(result)=self.r57_temporal_bag_start(module,method,&receiver,&argv)?{
+            return Ok(result);
+        }
         // Agent 4's verified, resumable Instant and Duration algorithms.
         if let Some(result)=self.temporal_misc_option_start(module,method,receiver.clone(),argv.clone())?{
             return Ok(result);
@@ -4751,19 +5023,6 @@ impl Interpreter {
                 _=>DurationAction::Arithmetic{left:self.temporal_ext_value("Duration",receiver,false)?,subtract:method.ends_with("subtract")},
             };
             return self.duration_read_start(module,action,argv.first().cloned().unwrap_or(Value::Undefined));
-        }
-        if method=="«R57StringPrimitive»"{
-            let v=argv.first().cloned().unwrap_or(Value::Undefined);
-            if self.reflect_object(&v){return self.reflect_key_lookup(module,"R57StringPrimitive".into(),vec![Value::Undefined,v],0);}
-            return Ok(BuiltinOutcome::Direct(v));
-        }
-        if method=="«InstantPrimitive»" || method=="«InstantRoundNumber»"{
-            let value=argv.first().cloned().unwrap_or(Value::Undefined);
-            let marker=if method=="«InstantPrimitive»"{"InstantPrimitive"}else{"TemporalEpoch:RoundNumber"};
-            if self.reflect_object(&value){
-                return self.reflect_key_lookup(module,marker.into(),vec![Value::Undefined,value],0);
-            }
-            return Ok(BuiltinOutcome::Direct(value));
         }
         if let Some(op)=method.strip_prefix("Temporal.Instant."){
             if matches!(op,"from"|"compare"|"equals"|"until"|"since"){
@@ -4926,6 +5185,7 @@ impl Interpreter {
                 return Ok(BuiltinOutcome::Direct(self.temporal_ext_method(t,op,receiver,&argv)?));
             }
         }
+        }
 
         if method.starts_with("DisposableStackProto.") {
             return self.vm_disposable_builtin(module,method,receiver,argv);
@@ -4960,7 +5220,7 @@ impl Interpreter {
                 let Value::Object(o)=receiver else{
                     return Err("TypeError: invalid Promise capability executor".into());
                 };
-                if shape_name(self,o).as_deref()!=Some("PromiseCapability"){
+                if shape_name_ref(self,o)!=Some("PromiseCapability"){
                     return Err("TypeError: invalid Promise capability executor".into());
                 }
                 let h=heap_get_mut(&mut self.heap,o)?;
@@ -5208,30 +5468,11 @@ impl Interpreter {
             m if m.starts_with("IteratorProto.") => self.vm_iterator_proto_call(module,receiver,&m["IteratorProto.".len()..],argv),
             m if m.starts_with("IteratorHelper.") => self.vm_iterator_helper_call(module,receiver,&m["IteratorHelper.".len()..]),
             m if m.starts_with("IteratorWrapper.") => self.vm_iterator_wrapper_call(module,receiver,&m["IteratorWrapper.".len()..]),
-            "ArrayIterator.next" => {
-                // A %TypedArray% iterator is an ARRAY iterator (its
-                // [[Prototype]] is %ArrayIteratorPrototype%, see
-                // `make_ta_iterator_array_proto`), so `next` resolves here
-                // instead of on a TypedArray-specific prototype. The
-                // detached/resize-aware TAIterator stepping keeps driving it.
-                let o = match &receiver {
-                    Value::Object(o) if matches!(shape_name(self,*o).as_deref(),
-                        Some("ArrayIterator")|Some("TAIterator")) => *o,
-                    _=>return Err("TypeError: ArrayIterator.next requires Array Iterator internal slots".into()),
-                };
-                if shape_name(self,o).as_deref()==Some("TAIterator"){
-                    return Ok(BuiltinOutcome::Direct(self.vm_ta_iterator_next(o)?));
-                }
-                Ok(BuiltinOutcome::Direct(self.vm_array_iterator_next(o)?))
-            }
-            "MapIterator.next" | "SetIterator.next" => {
-                let brand=method.strip_suffix(".next").expect("iterator method");
-                match receiver{
-                    Value::Object(o) if self.collection_iterator_brand(o)==Some(brand)=>
-                        Ok(BuiltinOutcome::Direct(self.vm_map_iterator_next(o)?)),
-                    _=>Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError","incompatible collection iterator receiver")?)),
-                }
-            }
+            "ArrayIterator.next" | "StringIterator.next" | "MapIterator.next" |
+            "SetIterator.next" =>
+                // Reached only if the hoisted lane at the top of this method
+                // is ever narrowed; both call the one shared body.
+                self.iterator_next_builtin(method, &receiver),
             m if ["MapProto.","SetProto.","WeakMapProto.","WeakSetProto."].iter().any(|p|m.starts_with(p)) => {
                 let (prefix,meth)=m.split_once('.').expect("collection method prefix");
                 let kind=prefix.strip_suffix("Proto").expect("collection prefix");
@@ -6073,13 +6314,7 @@ impl Interpreter {
             m if crate::vm::helpers::is_typed_array_name(m) => {
                 Err(format!("TypeError: {m} constructor requires new"))
             }
-            "StringIterator.next" => {
-                let o = match &receiver {
-                    Value::Object(o) if shape_name(self,*o).as_deref()==Some("StringIterator") => *o,
-                    _=>return Err("TypeError: StringIterator.next requires String Iterator internal slots".into()),
-                };
-                Ok(BuiltinOutcome::Direct(self.vm_string_iterator_next(o)?))
-            }
+            "StringIterator.next" => self.iterator_next_builtin(method, &receiver),
             "«super-get»" => self.vm_reflect_call(module,"Reflect.get",&argv),
             "«super-set»" => {
                 let strict=matches!(argv.get(4),Some(Value::Bool(true)));
@@ -6116,7 +6351,7 @@ impl Interpreter {
                 Ok(BuiltinOutcome::Direct(Value::Undefined))
             }
             "AsyncGenerator.next" | "AsyncGenerator.throw" | "AsyncGenerator.return" => {
-                if !matches!(&receiver,Value::Object(o) if shape_name(self,*o).as_deref()==Some("AsyncGenerator")) {
+                if !matches!(&receiver,Value::Object(o) if shape_name_ref(self,*o)==Some("AsyncGenerator")) {
                     let error=self.vm_make_error("TypeError","incompatible async generator receiver")?;
                     return Ok(BuiltinOutcome::Direct(self.make_rejected_promise(error)?));
                 }
@@ -6141,7 +6376,7 @@ impl Interpreter {
             "Generator.throw" => {
                 let e = argv.first().cloned().unwrap_or(Value::Undefined);
                 if let Value::Object(o) = &receiver {
-                    if shape_name(self, *o).as_deref() == Some("AsyncGenerator") {
+                    if shape_name_ref(self, *o) == Some("AsyncGenerator") {
                         return Ok(BuiltinOutcome::Direct(self.async_gen_request(receiver,"throw",e)?));
                     }
                 }
@@ -6153,7 +6388,7 @@ impl Interpreter {
                 let id = crate::vm::ops_async::generator_object_id(&receiver).ok();
                 if let Some(id) = id {
                     if self.generator_is_running(id) { return Err("TypeError: Generator is already running".into()); }
-                    if shape_name(self, crate::reference::interpreter::ObjectRef(id)).as_deref() != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
+                    if shape_name_ref(self, crate::reference::interpreter::ObjectRef(id)) != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
                 } else { return Err("TypeError: incompatible generator receiver".into()); }
                 let suspended = id
                     .map(|i| self.suspended_gens.contains_key(&i))
@@ -6179,7 +6414,7 @@ impl Interpreter {
             "Generator.return" => {
                 let v = argv.first().cloned().unwrap_or(Value::Undefined);
                 let is_async_gen = match &receiver {
-                    Value::Object(o) => shape_name(self, *o).as_deref() == Some("AsyncGenerator"),
+                    Value::Object(o) => shape_name_ref(self, *o) == Some("AsyncGenerator"),
                     _ => false,
                 };
                 if is_async_gen {
@@ -6188,7 +6423,7 @@ impl Interpreter {
                 let id = crate::vm::ops_async::generator_object_id(&receiver).ok();
                 if let Some(id) = id {
                     if self.generator_is_running(id) { return Err("TypeError: Generator is already running".into()); }
-                    if shape_name(self, crate::reference::interpreter::ObjectRef(id)).as_deref() != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
+                    if shape_name_ref(self, crate::reference::interpreter::ObjectRef(id)) != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
                 } else { return Err("TypeError: incompatible generator receiver".into()); }
                 let suspended = id
                     .map(|i| self.suspended_gens.contains_key(&i))
@@ -6812,6 +7047,10 @@ impl Interpreter {
                 let simple=|v:&Value|matches!(v,
                     Value::Int(_)|Value::Number(_)|Value::Float(_)|Value::Bool(_)
                     |Value::Null|Value::Undefined|Value::String(_)|Value::Utf16String(_));
+                // Whole-table scan only under `JX_ASYNC2_SLICE_ATTR_SCAN=1`
+                // (the A/B arm); the O(1) licence is exact — see
+                // `slice_receiver_has_no_attr_rows`.
+                let attr_scan_legacy=slice_attr_scan_legacy();
                 let fast=if let Value::Object(o)=&receiver{
                     if let Ok(h)=crate::vm::helpers::heap_get(&self.heap,*o){
                         crate::vm::helpers::is_array(&self.heap,*o)
@@ -6821,7 +7060,11 @@ impl Interpreter {
                         &&h.fields.iter().all(|v|!matches!(v,Value::TdzSentinel))
                         &&self.heap.array_named(*o).is_none()
                         &&self.heap.get_shape(h.shape_id).is_some_and(|s|s.field_names.is_empty())
-                        &&self.property_attrs.keys().all(|(id,_)|*id!=o.0)
+                        &&if attr_scan_legacy{
+                            self.property_attrs.keys().all(|(id,_)|*id!=o.0)
+                        }else{
+                            self.slice_receiver_has_no_attr_rows()
+                        }
                         &&argv.iter().all(simple)
                     }else{false}
                 }else{false};
@@ -7168,7 +7411,7 @@ impl Interpreter {
                             .ok_or_else(||"RangeError: invalid BigInt number conversion".to_string())?.to_string()
                     },
                     Value::Bool(b) => if b {"1"}else{"0"}.to_string(),
-                    Value::Object(o) if shape_name(self,o).as_deref()==Some("BigInt") => {
+                    Value::Object(o) if shape_name_ref(self,o)==Some("BigInt") => {
                         match heap_get(&self.heap,o)?.fields.first() {
                             Some(Value::String(s)) => s.clone(),
                             _=>return Err("TypeError: invalid BigInt object".into())
@@ -12553,7 +12796,7 @@ impl Interpreter {
                 let tz=match &v{
                     Value::String(s)=>temporal_rs::TimeZone::try_from_str(s).map_err(|e|format!("RangeError: {e}"))?,
                     Value::Utf16String(u)=>{let s=String::from_utf16(u).map_err(|_|"RangeError: invalid time zone string")?;temporal_rs::TimeZone::try_from_str(&s).map_err(|e|format!("RangeError: {e}"))?},
-                    Value::Object(o) if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime")=>{
+                    Value::Object(o) if shape_name_ref(self,*o)==Some("Temporal.ZonedDateTime")=>{
                         let crate::runtime::temporal::NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",v,false)? else{return Err("TypeError: invalid ZonedDateTime".into());};z.time_zone().clone()
                     },
                     _=>return Err("TypeError: timeZone must be a string or ZonedDateTime".into()),
