@@ -760,7 +760,8 @@ fn op_range(
         Op::I32SarImm { value, shift } => shift_range(1, *shift, g(*value)),
         Op::I32ShrUImm { .. } => Iv::Rng(Rng::TOP),
         Op::I32ToF64 { .. } => Iv::Float,
-        Op::F64Add { .. } | Op::F64Sub { .. } | Op::F64Mul { .. } | Op::F64Div { .. } => Iv::Float,
+        Op::F64Add { .. } | Op::F64Sub { .. } | Op::F64Mul { .. } | Op::F64Div { .. }
+        | Op::F64Mod { .. } => Iv::Float,
         Op::I32Eq { .. } | Op::I32Ne { .. } | Op::I32Lt { .. } | Op::I32Le { .. } | Op::I32Gt { .. }
         | Op::I32Ge { .. } | Op::F64Eq { .. } | Op::F64Lt { .. } | Op::F64Le { .. } => {
             Iv::Rng(Rng { lo: 0, hi: 1 })
@@ -957,31 +958,105 @@ fn cmp_operands(op: &Op) -> Option<(VReg, VReg, Cmp)> {
 /// Look through `x != 0` to the comparison that produced `x`, so a branch
 /// condition refines its operands. Keyed by (block, VReg) because VReg spaces
 /// are block-local.
-fn ne_left_map(f: &Function) -> HashMap<(u32, u32), VReg> {
-    let mut m = HashMap::new();
-    for b in f.blocks.as_slice() {
+///
+/// The table is **dense**: one `u32` per (block id, VReg) cell, `0` for "no
+/// alias" and `v + 1` for "aliases `v`". It used to be a
+/// `HashMap<(u32, u32), VReg>`, and the lookups are on the solver's per-visit
+/// path — `solve` resolves the branch condition's alias once per block visit,
+/// and `phi_cond_infeasible` once per predecessor of a guarded arm — so the
+/// SipHash round trip cost **23 %** of the run on a program whose analysis
+/// creeps (`b = b - 1` under `b != 0`: 1e6 visits, every one of them hashing a
+/// `(BId, VReg)` pair) and 3 % on `fannkuch`. An indexed load answers the same
+/// question with no hashing and no allocator traffic, and the entries are
+/// filled in the same order the map inserted them, so a later `I32Ne` over the
+/// same result still wins.
+struct NeLeft {
+    base: Vec<u32>,
+    len: Vec<u32>,
+    cells: Vec<u32>,
+}
+
+impl NeLeft {
+    /// The `x` in `x != 0` when `v` names that comparison's result.
+    fn get(&self, block: u32, v: u32) -> Option<VReg> {
+        let b = block as usize;
+        if v >= *self.len.get(b)? {
+            return None;
+        }
+        let i = *self.base.get(b)? as usize + v as usize;
+        match self.cells.get(i) {
+            Some(&c) if c != 0 => Some(VReg(c - 1)),
+            _ => None,
+        }
+    }
+}
+
+fn ne_left_map(f: &Function) -> NeLeft {
+    let blocks = f.blocks.as_slice();
+    // Block ids index the table directly, so the tables have to cover the
+    // largest id rather than the block count; ids are dense in every function
+    // this bridge builds, and the bound keeps a sparse one from overrunning.
+    let max_id = blocks.iter().map(|b| b.id.0 as usize).max().unwrap_or(0);
+    // One region per block, exactly as long as the block's own name space, so
+    // the table is the same size as the map it replaces — not `blocks × widest
+    // block`, which a single large block would blow up.
+    let mut base = vec![0u32; max_id + 1];
+    let mut len = vec![0u32; max_id + 1];
+    let mut total: usize = 0;
+    for b in blocks {
+        let n = b.params.len() + b.ops.as_slice().len();
+        // A block whose names do not fit a `u32` offset cannot exist (the op
+        // count is bounded by the file), but a silent truncation would drop an
+        // alias and change the analysis, so the region is simply left empty
+        // and the lookup answers `None` — the answer a block with no `I32Ne`
+        // gives, which the caller already handles conservatively.
+        if let (Ok(off), Ok(l)) = (u32::try_from(total), u32::try_from(n)) {
+            base[b.id.0 as usize] = off;
+            len[b.id.0 as usize] = l;
+        }
+        total = total.saturating_add(n);
+    }
+    let mut cells = vec![0u32; total];
+    for b in blocks {
         for (i, op) in b.ops.as_slice().iter().enumerate() {
             if let Op::I32Ne { left, right } = op {
-                let res = VReg((b.params.len() + i) as u32);
-                if matches!(op_at(b, *right), Some(Op::ConstInt { value: 0, .. })) {
-                    m.insert((b.id.0, res.0), *left);
+                let res = b.params.len() + i;
+                let target = if matches!(op_at(b, *right), Some(Op::ConstInt { value: 0, .. })) {
+                    Some(*left)
                 } else if matches!(op_at(b, *left), Some(Op::ConstInt { value: 0, .. })) {
-                    m.insert((b.id.0, res.0), *right);
+                    Some(*right)
+                } else {
+                    None
+                };
+                if let Some(t) = target {
+                    let bid = b.id.0 as usize;
+                    // Only a block whose region was registered (see above) may
+                    // be written; an unregistered one has `len == 0`, so this
+                    // skips it instead of writing into another block's region.
+                    if res < *len.get(bid).unwrap_or(&0) as usize {
+                        let idx = base[bid] as usize + res;
+                        if let Some(cell) = cells.get_mut(idx) {
+                            // `0` is the empty cell, so a VReg of `u32::MAX`
+                            // (which no block can hold) would alias it; leave
+                            // it empty.
+                            *cell = t.0.checked_add(1).unwrap_or(0);
+                        }
+                    }
                 }
             }
         }
     }
-    m
+    NeLeft { base, len, cells }
 }
 
 /// The comparison a branch condition tests, if any.
-fn branch_cmp(b: &Block, cond: VReg, ne_left: &HashMap<(u32, u32), VReg>) -> Option<(VReg, VReg, Cmp)> {
+fn branch_cmp(b: &Block, cond: VReg, ne_left: &NeLeft) -> Option<(VReg, VReg, Cmp)> {
     if let Some(op) = op_at(b, cond) {
         if let Some(c) = cmp_operands(op) {
             return Some(c);
         }
     }
-    let inner = *ne_left.get(&(b.id.0, cond.0))?;
+    let inner = ne_left.get(b.id.0, cond.0)?;
     cmp_operands(op_at(b, inner)?)
 }
 
@@ -992,6 +1067,10 @@ fn branch_cmp(b: &Block, cond: VReg, ne_left: &HashMap<(u32, u32), VReg>) -> Opt
 /// a million visits per function — so a fresh `Vec` per call was a measurable
 /// share of the compile cost. `out` is cleared and refilled; `extend` keeps its
 /// capacity, so after the first edge of a function no allocation happens.
+///
+/// Inlined: it is a handful of loads and stores, and the call itself was 8.6 %
+/// of the run on a creeping program (1e6 calls) — more than the work it does.
+#[inline]
 fn edge_arg_ranges_into(e: &EdgeInfo, st: &[Iv], out: &mut Vec<Iv>) {
     out.clear();
     out.reserve(e.args.len());
@@ -1047,7 +1126,7 @@ fn phi_cond_infeasible(
     bi: usize,
     arm_true: bool,
     blocks: &[Block],
-    ne_left: &HashMap<(u32, u32), VReg>,
+    ne_left: &NeLeft,
 ) -> bool {
     // An op result in `bi` is already resolved by `branch_cmp` and carried in
     // the outgoing edge's `refine`; only a parameter needs this lookup.
@@ -1060,7 +1139,7 @@ fn phi_cond_infeasible(
     let src = &blocks[e.src];
     // The comparison `v` tests, looking through one `x != 0` alias so a
     // condition the lowerer built as `!(x < y)` resolves to `x < y`.
-    let inner = ne_left.get(&(src.id.0, v.0)).copied().unwrap_or(v);
+    let inner = ne_left.get(src.id.0, v.0).unwrap_or(v);
     let Some((a, b, cmp)) = op_at(src, inner).and_then(cmp_operands) else {
         return false;
     };
@@ -1254,12 +1333,17 @@ const IV_BUDGET: usize = 1_000_000;
 /// loop whose bound the analysis cannot pin instead creeps toward `i32::MAX`,
 /// which no budget can reach.
 ///
-/// `2 048` sits far above the widest range the *admitting* pinned kernels carry
+/// `2 048` sat far above the widest range the *admitting* pinned kernels carry
 /// — `spectral` tops out at 100, `fib` at 30 — and far below the tens of
 /// millions an unpinned creep reaches within the budget. A converging pass whose
 /// constant bound is below it holds a range inside that bound and is never
 /// diagnosed, however many visits it needs, so it keeps the exact fixpoint it
 /// always had; that is what preserves every admission the corpus makes.
+///
+/// The same width applies to the *low* end (`lo < -512`): a loop that counts
+/// down under a guard that pins nothing creeps toward `i32::MIN` by exactly the
+/// mirror argument, and [`exact_creep`] documents why diagnosing it cannot
+/// change a result the upper-bound rule alone published.
 ///
 /// The trade is deliberate and measured: a converging pass whose bound is above
 /// the threshold (nbody's 5 000-bound loops) is handed to widening+narrowing
@@ -1268,9 +1352,30 @@ const IV_BUDGET: usize = 1_000_000;
 /// discharged — never accept one it would not — and on the whole corpus
 /// (`tests/corpus/*.js` + `bench/jx/*.js`, 252 programs) it changes **no**
 /// admission: 31 before, 31 after, identical per-program backend. The threshold
-/// was swept (4 096 / 2 048 / 1 024) and every value preserved all 31; 2 048 is
-/// the conservative end of that range.
-const EXACT_CREEP_HI: i64 = 2_048;
+/// was swept at 4 096 / 2 048 / 1 024 when the rule was introduced and every
+/// value preserved all 31; the value below extends that sweep one step further
+/// down, and the gate for it is the same 252-program admission diff (identical
+/// backend *and* identical decline reason *and* identical output *and* identical
+/// exit code, per program), not this reasoning.
+///
+/// # Why the value matters, and why it is the whole cost
+///
+/// The threshold is not a safety knob — it is *how long a doomed pass is allowed
+/// to run before it is diagnosed*. `max_hi` has to actually reach the threshold,
+/// one unit per round, so a creeping pass costs `threshold` rounds × the loop's
+/// blocks however small the threshold is. On `fannkuch` every one of its 26
+/// `solve_passes` takes the widening path (**26 / 26 exact passes fail**,
+/// counted with gdb breakpoints), so the whole solver cost is that walk: at
+/// 2 048 it was 33.8 % + 8.9 % of the run in `solve`/`edge_arg_ranges_into`.
+/// 512 lets the same diagnosis fire four times sooner and cuts the walk by 4×.
+///
+/// The floor on the value is the widest bound an *admitting* pass legitimately
+/// carries: `spectral`'s inner loops settle on 100 and `fib`'s on 30, so 512
+/// still leaves them their exact fixpoint (spectral's exact pass settles in
+/// ~6 000 visits and is never diagnosed). It also lowers the lower clamp of
+/// [`spec_creep_hi`], the grow-arm speculation's threshold, which is why the
+/// admission diff — not this reasoning — is the gate for the value.
+const EXACT_CREEP_HI: i64 = 512;
 
 /// The block-proportional visit budget of the exact pass, consulted only once a
 /// carried range has passed [`EXACT_CREEP_HI`].
@@ -1300,8 +1405,43 @@ const EXACT_CREEP_PER_BLOCK: usize = 4;
 /// code burned the whole budget on — and because the exact pass's result is
 /// discarded whenever it fails, giving up earlier publishes the same widened/
 /// narrowed states the old code reached on failure.
-fn exact_creep(visits: usize, n: usize, max_hi: i64, hi: i64) -> bool {
-    visits > EXACT_CREEP_BASE + EXACT_CREEP_PER_BLOCK * n && max_hi > hi
+///
+/// # The creep has two directions, and so does the diagnosis
+///
+/// The bound that moves is not always an upper one. A loop that counts *down*
+/// with no guard pinning its floor — `b = b - 1` under `b != 0`, say — carries
+/// a range whose `lo` walks toward `i32::MIN` one unit per round while its `hi`
+/// stays a small constant. Watching only `max_hi` cannot see that creep at all,
+/// so the exact pass ran to the whole [`IV_BUDGET`] before giving up: a
+/// five-token program took **3.86 s** to compile, and `fannkuch`'s flip loop
+/// (`b = b - 1` under `a < b`) spent the same budget in every pass of every
+/// round of both outer fixpoints, which is the 33.8 % of the run `perf`
+/// attributed to this function.
+///
+/// The low bound is therefore diagnosed by exactly the mirror of the high one:
+/// `min_lo < -hi`. It is the same rule, the same threshold, the same
+/// block-proportional budget, and the same argument for why it cannot change a
+/// result the old code published:
+///
+/// * A pass that drains within the budget has never had `visits` above it, so
+///   neither bound is ever consulted and the states are bit-identical.
+/// * A pass whose carried range passes `-hi` *and* has spent the budget is
+///   already one the old code could not finish: `min_lo` only ever decreases
+///   (it is a running minimum over a from-below iteration), so every later
+///   visit re-fires the condition and the old pass ran to [`IV_BUDGET`] and
+///   returned `Err`. Bailing now returns the same `Err`, and `solve_passes`
+///   then publishes the widening/narrowing result it always published on
+///   failure.
+///
+/// The one case the two rules trade away is a *converging* pass whose bound is
+/// past the threshold and which needs more than the block-proportional budget
+/// to settle: it is handed to widening+narrowing instead of its exact
+/// fixpoint. That is the trade [`EXACT_CREEP_HI`] already documents for the
+/// upper bound (nbody's 5 000-bound loops), and widening's result is a sound
+/// superset, so it can only ever refuse a proof — never admit one it should
+/// not, and never change a value the kernels compute.
+fn exact_creep(visits: usize, n: usize, max_hi: i64, min_lo: i64, hi: i64) -> bool {
+    visits > EXACT_CREEP_BASE + EXACT_CREEP_PER_BLOCK * n && (max_hi > hi || min_lo < -hi)
 }
 
 /// The creep threshold for the grow-arm speculation: the carried-range width
@@ -2906,13 +3046,15 @@ fn solve(
         }
         on_cycle[h] = seen[h];
     }
-    // The widest upper bound any carried range has held so far. A bounded loop
-    // never carries a range wider than its own constant bound; a loop the
-    // analysis cannot pin creeps toward `i32::MAX`, which is what [`exact_creep`]
-    // diagnoses. Only the exact pass reads it — the widening and narrowing
+    // The widest upper bound any carried range has held so far, and the lowest
+    // lower bound. A bounded loop never carries a range wider than its own
+    // constant bound, in either direction; a loop the analysis cannot pin
+    // creeps toward `i32::MAX` (or `i32::MIN`), which is what [`exact_creep`]
+    // diagnoses. Only the exact pass reads these — the widening and narrowing
     // passes deliberately jump to wide thresholds, so a wide range is their
     // normal state, not a symptom.
     let mut max_hi: i64 = 0;
+    let mut min_lo: i64 = 0;
     // The exact pass is the only one that can creep: it is the from-below pass
     // with no widening to jump a growing bound to a threshold. The narrowing
     // pass also runs `widen = false`, but it starts from the widened fixpoint
@@ -2937,10 +3079,10 @@ fn solve(
         // discarded whenever it fails, and `solve_passes` falls through to the
         // widening and narrowing passes — the same states the old code reached
         // after burning the whole budget. So once the pass is provably creeping
-        // (a carried range wider than any constant bound, still growing after a
-        // block-proportional number of visits), give up now instead of after
-        // `IV_BUDGET` wasted visits.
-        if diagnose_creep && exact_creep(visits, n, max_hi, creep_hi) {
+        // (a carried range wider than any constant bound — in either direction,
+        // see `exact_creep` — still growing after a block-proportional number
+        // of visits), give up now instead of after `IV_BUDGET` wasted visits.
+        if diagnose_creep && exact_creep(visits, n, max_hi, min_lo, creep_hi) {
             return Err("Metal scalar bridge: interval analysis did not converge".into());
         }
         let b = &blocks[bi];
@@ -2963,7 +3105,7 @@ fn solve(
                 // The condition is very often `x != 0` around the φ the lowerer
                 // built, so look through that alias before deciding whether the
                 // tested value is a parameter.
-                let inner = ne_left.get(&(blocks[bi].id.0, cond.0)).copied().unwrap_or(*cond);
+                let inner = ne_left.get(blocks[bi].id.0, cond.0).unwrap_or(*cond);
                 if (inner.0 as usize) < blocks[bi].params.len() {
                     Some((inner, then.0 as usize))
                 } else {
@@ -3109,14 +3251,18 @@ fn solve(
                         }
                     }
                 }
-                // Track the widest carried bound the exact pass has produced.
-                // Only the exact pass reads it (see `exact_creep`); the widening
-                // pass deliberately produces wide thresholds, so it is skipped.
+                // Track the widest carried bound the exact pass has produced,
+                // in both directions. Only the exact pass reads these (see
+                // `exact_creep`); the widening pass deliberately produces wide
+                // thresholds, so it is skipped.
                 if diagnose_creep {
                     for v in &acc_buf {
                         if let Iv::Rng(r) = v {
                             if r.hi > max_hi {
                                 max_hi = r.hi;
+                            }
+                            if r.lo < min_lo {
+                                min_lo = r.lo;
                             }
                         }
                     }
@@ -6614,6 +6760,7 @@ fn op_operands(op: &Op) -> Vec<VReg> {
         | Op::F64Sub { left, right }
         | Op::F64Mul { left, right }
         | Op::F64Div { left, right }
+        | Op::F64Mod { left, right }
         | Op::I32Eq { left, right }
         | Op::I32Ne { left, right }
         | Op::I32Lt { left, right }
