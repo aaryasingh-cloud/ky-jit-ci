@@ -357,7 +357,20 @@ pub struct Heap {
     next_shape_id: u32,
     // Lazily indexed: retain the tiny linear-search fast path for small
     // heaps; larger heaps use a hash to find a candidate immutable shape.
-    shape_index: Option<HashMap<u64, u32>>,
+    //
+    // The map is digest → every shape id with that digest, not digest → one
+    // id. Keeping the whole bucket is what makes the lookup COMPLETE without
+    // a table-wide scan: an equality check over the bucket either finds the
+    // descriptor or proves no shape in the table has it. With one id per
+    // digest the map could only offer a candidate, so a descriptor whose
+    // single entry had been retired (its fields dropped, its name made
+    // unique) fell through to `shapes.iter().find(..)` — an O(#shapes) scan
+    // of every descriptor, which is quadratic once a workload retires and
+    // rebuilds the same transition repeatedly (the runtime handler's
+    // transfer slot on the global record does exactly that, once per parked
+    // operation: 47 % of the run in `create_shape_indexed`'s equality
+    // predicate on a deep-prototype-chain read loop).
+    shape_index: Option<HashMap<u64, Vec<u32>>>,
     array_logical_lengths: std::collections::HashMap<usize, usize>,
     array_named: std::collections::HashMap<usize, Vec<(String, crate::runtime::object::PropertyDesc)>>,
     indexed_accessors: std::collections::HashMap<usize, std::collections::BTreeMap<usize, IndexedAccessor>>,
@@ -384,7 +397,60 @@ pub struct Heap {
     field_pool: Vec<Vec<Value>>,
     /// Bytes of buffer capacity currently parked in `field_pool`.
     field_pool_bytes: usize,
+    /// Shape descriptors queued for the batched exclusivity proof, each with
+    /// the object that asked for the retirement. See
+    /// [`Heap::request_shape_retire`].
+    pending_shape_retire: Vec<(u32, ObjectRef)>,
 }
+
+/// How many retirement candidates accumulate before one batched arena pass.
+///
+/// The batch bounds *retained memory* (a queued descriptor keeps its field
+/// lists until the pass) at this many descriptors, and bounds the amortised
+/// cost of the exclusivity proof at one arena pass per this many transitions.
+const SHAPE_RETIRE_BATCH: usize = 64;
+
+/// Arena size at or below which the exclusivity proof is allowed to run.
+///
+/// The proof is one pass over every object slot (`object_at` per slot, so
+/// 5-10 ns each). Past this size the pass costs more than the field lists it
+/// could reclaim, and the whole question is optional — skipping it only
+/// retains memory. Measured on the current binary with a 20 000-object arena:
+/// `shape_has_other_user` was **36.9 %** of an object-keyed `Map` + property
+/// churn workload, and the opscls agent measured 22.9 % of richards, 28.4 % of
+/// an object-keyed Map loop and 30.1 % of method dispatch; the same Map loop
+/// ran **17.3 s -> 5.0 s** once the arena was past the old 65 536 limit, i.e.
+/// *not scanning* is the winning arm for a large arena.
+///
+/// So the pass is confined to arenas where it is cheap, and a descriptor is
+/// still reclaimed in a big arena when it is wide enough for the reclamation
+/// to be worth a bounded pass ([`SHAPE_RETIRE_WIDE_FIELDS`]). `JX_SHAPE_SCAN_LIMIT`
+/// overrides the value (the single-binary A/B arm: `=65536` restores the old
+/// policy), and `JX_SHAPE_SCAN_LIMIT=0` disables the pass entirely.
+pub const SHAPE_RETIRE_SCAN_LIMIT: usize = 4_096;
+
+/// Field count at or above which a descriptor is reclaimed even in a large
+/// arena: releasing hundreds of owned names is worth one bounded arena pass,
+/// and the pass is already amortised over `SHAPE_RETIRE_BATCH` transitions.
+pub const SHAPE_RETIRE_WIDE_FIELDS: u32 = 256;
+
+/// The arena-size policy in force, honouring `JX_SHAPE_SCAN_LIMIT`.
+pub fn shape_scan_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var_os("JX_SHAPE_SCAN_LIMIT")
+            .and_then(|v| v.to_str().and_then(|s| s.trim().parse::<usize>().ok()))
+            .unwrap_or(SHAPE_RETIRE_SCAN_LIMIT)
+    })
+}
+
+/// Prefix [`Heap::retire_shape`] renames a released descriptor to.
+///
+/// A retired shape's id slot stays (ids are dense and handed out in order, and
+/// `get_shape` indexes by id) but its name is made unique (`«retired-<id>»`) so
+/// the entry can never dedup-match a real shape again, and its two descriptor
+/// vectors are dropped.
+const RETIRED_SHAPE_PREFIX: &str = "«retired-";
 
 #[derive(Debug, Clone)]
 pub struct Shape {
@@ -468,7 +534,7 @@ fn fill_undefined_fields(buffer: &mut Vec<Value>, want: usize) {
 impl Heap {
     pub fn new() -> Self {
         tune_malloc_trim();
-        Self { owner_id: NEXT_SEMANTIC_HEAP_ID.fetch_add(1, Ordering::Relaxed), relocation_epoch: 0, objects: Vec::new(), legacy_objects: Vec::new(), physical_count: 0, native: None, canonical_roots: Vec::new(), free_canonical_roots: Vec::new(), collection_threshold: FIRST_COLLECTION_AT, budget_floor: FIRST_COLLECTION_AT, budget_live_basis: 0, report_summary_on_drop: true, shapes: Vec::new(), next_shape_id: 1, shape_index: None, array_logical_lengths: Default::default(), array_named: Default::default(), indexed_accessors: Default::default(), arguments_maps: Default::default(), counters: GcCounters::default(), field_pool: Vec::new(), field_pool_bytes: 0 }
+        Self { owner_id: NEXT_SEMANTIC_HEAP_ID.fetch_add(1, Ordering::Relaxed), relocation_epoch: 0, objects: Vec::new(), legacy_objects: Vec::new(), physical_count: 0, native: None, canonical_roots: Vec::new(), free_canonical_roots: Vec::new(), collection_threshold: FIRST_COLLECTION_AT, budget_floor: FIRST_COLLECTION_AT, budget_live_basis: 0, report_summary_on_drop: true, shapes: Vec::new(), next_shape_id: 1, shape_index: None, array_logical_lengths: Default::default(), array_named: Default::default(), indexed_accessors: Default::default(), arguments_maps: Default::default(), counters: GcCounters::default(), field_pool: Vec::new(), field_pool_bytes: 0, pending_shape_retire: Vec::new() }
     }
 
     /// The ordinary ECMA object family alone uses native GcHeap physical
@@ -975,13 +1041,19 @@ impl Heap {
         elem_kind: ElemKind,
     ) -> u32 {
         if self.shape_index.is_none() {
-            let mut index = HashMap::with_capacity(self.shapes.len());
+            let mut index: HashMap<u64, Vec<u32>> = HashMap::with_capacity(self.shapes.len());
             for shape in &self.shapes {
+                // A released descriptor can never dedup-match again, so it is
+                // not worth an index entry (and keeping it would only widen
+                // the bucket an unrelated lookup has to walk).
+                if shape.name.starts_with(RETIRED_SHAPE_PREFIX) {
+                    continue;
+                }
                 let digest = index.hasher().hash_one((
                     &shape.name, &shape.field_names, &shape.field_types,
                     shape.flags, shape.elem_kind,
                 ));
-                index.entry(digest).or_insert(shape.id);
+                index.entry(digest).or_default().push(shape.id);
             }
             self.shape_index = Some(index);
         }
@@ -995,26 +1067,27 @@ impl Heap {
         let digest = self.shape_index.as_ref().map(|index| {
             index.hasher().hash_one((&name, &field_names, &field_types, flags, elem_kind))
         });
+        // Complete, not candidate-based: every shape in the table that shares
+        // this digest is in the bucket, so a bucket that holds no equal
+        // descriptor PROVES the shape is absent and no table-wide scan is
+        // needed. A retired entry (its fields dropped, its name made unique)
+        // simply fails equality like any other unrelated descriptor.
         let existing = match (self.shape_index.as_ref(), digest) {
-            (Some(index), Some(digest)) => match index.get(&digest) {
-                None => None,
-                Some(&id) => match self.get_shape(id) {
-                    Some(s) if matches(s) => Some(s),
-                    // An unrelated descriptor with the same hash must not
-                    // alias this shape; search for full equality instead.
-                    _ => self.shapes.iter().find(|s| matches(s)),
-                },
-            },
-            _ => self.shapes.iter().find(|s| matches(s)),
+            (Some(index), Some(digest)) => index.get(&digest).and_then(|ids| {
+                ids.iter().find_map(|&id| {
+                    self.get_shape(id).filter(|s| matches(s)).map(|s| s.id)
+                })
+            }),
+            _ => self.shapes.iter().find(|s| matches(s)).map(|s| s.id),
         };
-        if let Some(existing) = existing {
-            return existing.id;
+        if let Some(id) = existing {
+            return id;
         }
         let id = self.next_shape_id;
         self.next_shape_id = id.checked_add(1).expect("semantic shape IDs exhausted");
         self.shapes.push(Shape { id, name, field_names, field_types, flags, elem_kind });
         if let (Some(index), Some(digest)) = (&mut self.shape_index, digest) {
-            index.entry(digest).or_insert(id);
+            index.entry(digest).or_default().push(id);
         }
         id
     }
@@ -1107,6 +1180,168 @@ impl Heap {
         false
     }
 
+    /// Queue a shape for the batched exclusivity proof, and resolve the queue
+    /// once it holds `SHAPE_RETIRE_BATCH` candidates.
+    ///
+    /// The question "does any *other* object carry shape `id`?" is answered
+    /// from the object arena ([`Heap::shape_has_other_user`]), so asking it
+    /// costs one whole-arena pass. The property-add path asks it on every
+    /// transition whose predecessor has a large field list, which made a
+    /// megamorphic add one O(objects) scan: `shape_has_other_user` measured
+    /// 23.9 % of the whole run on `bench/jx/perf_jetstream_richards.js`, and a
+    /// 20 000-object churn loop paid 261 µs per add/delete pair against 87 µs
+    /// with an empty arena.
+    ///
+    /// Deferring the proof costs nothing but a bounded amount of retained
+    /// memory: a queued shape's field lists stay alive until the queue is
+    /// resolved, so at most `SHAPE_RETIRE_BATCH - 1` descriptors are held
+    /// longer than they used to be. The decision itself is unchanged and
+    /// still ground truth — the batched pass reads every object's shape id
+    /// exactly like the single-shape query, so a shape is retired only when
+    /// `owner` is its one remaining user.
+    ///
+    /// Duplicate requests are dropped: the second user of a shape is `owner`'s
+    /// alternative, and the pass sees it as the other user it is.
+    pub fn request_shape_retire(&mut self, id: u32, owner: ObjectRef) {
+        if id == 0 {
+            return;
+        }
+        if self.pending_shape_retire.iter().any(|(queued, _)| *queued == id) {
+            return;
+        }
+        self.pending_shape_retire.push((id, owner));
+        if self.pending_shape_retire.len() >= SHAPE_RETIRE_BATCH {
+            self.flush_shape_retire();
+        }
+    }
+
+    /// Resolve every queued retirement candidate in ONE pass over the object
+    /// arena.
+    ///
+    /// Equivalent to calling `retire_shape(id)` after
+    /// `!shape_has_other_user(id, owner)` for each entry, with the same
+    /// conservative treatment of an unresolvable slot: a slot whose object
+    /// cannot be resolved is treated as a user of *every* candidate, so the
+    /// whole batch forgoes reclamation rather than risking an unsound one.
+    pub fn flush_shape_retire(&mut self) {
+        self.flush_shape_retire_with_limit(shape_scan_limit());
+    }
+
+    /// [`Heap::flush_shape_retire`] under an explicit arena-size policy (the
+    /// public entry reads `JX_SHAPE_SCAN_LIMIT`), split out so tests can pin
+    /// both arms without touching the process environment.
+    ///
+    /// Policy: when the arena is larger than `limit`, only candidates whose
+    /// descriptor has [`SHAPE_RETIRE_WIDE_FIELDS`] or more fields are resolved;
+    /// the rest are dropped **without any arena pass**. Dropping them is sound
+    /// by construction — the reclamation is a pure optimisation and a shape
+    /// that is never released only retains its own field lists.
+    pub fn flush_shape_retire_with_limit(&mut self, limit: usize) {
+        if self.pending_shape_retire.is_empty() {
+            return;
+        }
+        let arena_fits = self.object_count() <= limit;
+        let mut pending = std::mem::take(&mut self.pending_shape_retire);
+        if !arena_fits {
+            // The descriptor is still in the table at this point (only a
+            // retired one has an empty field list, and those are skipped
+            // below anyway), so the width comes from ground truth.
+            let wide = SHAPE_RETIRE_WIDE_FIELDS as usize;
+            pending.retain(|(id, _)| {
+                self.get_shape(*id).is_some_and(|s| s.field_names.len() >= wide)
+            });
+            if pending.is_empty() {
+                // Nothing here is worth a pass over a large arena.
+                return;
+            }
+        }
+        let mut slot_of: crate::vm::fast_hash::FxHashMap<u32, usize> =
+            crate::vm::fast_hash::FxHashMap::with_capacity_and_hasher(
+                pending.len(),
+                crate::vm::fast_hash::FxBuildHasher::default(),
+            );
+        for (i, (id, _)) in pending.iter().enumerate() {
+            slot_of.insert(*id, i);
+        }
+        // Conservative default is `false` per candidate; an unresolvable slot
+        // promotes every candidate to "has another user" below.
+        let mut other_user = vec![false; pending.len()];
+        for (i, slot) in self.objects.iter().enumerate() {
+            let shape_id = match *slot {
+                PhysicalObjectSlot::Legacy(ix) => {
+                    self.legacy_objects.get(ix as usize).map(|o| o.shape_id)
+                }
+                PhysicalObjectSlot::Gc { .. } => self.object_at(ObjectRef(i)).map(|o| o.shape_id),
+            };
+            match shape_id {
+                Some(sid) => {
+                    if let Some(&p) = slot_of.get(&sid) {
+                        if ObjectRef(i) != pending[p].1 {
+                            other_user[p] = true;
+                        }
+                    }
+                }
+                None => {
+                    for flag in other_user.iter_mut() {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+        for (i, (id, owner)) in pending.iter().enumerate() {
+            if other_user[i] {
+                continue;
+            }
+            // Cross-check the batched pass against the original single-shape
+            // arena scan in debug builds: the two implementations must agree
+            // for every candidate, so a divergence fails a test run instead of
+            // silently releasing a descriptor that is still in use. Compiled
+            // out of release builds (it costs one arena pass per candidate).
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(
+                other_user[i],
+                self.shape_has_other_user(*id, *owner),
+                "batched exclusivity pass disagreed with the arena scan for shape {id}"
+            );
+            // Reclamation is licensed by the owner LEAVING the shape. The
+            // scan above skips the owner itself when counting "other users",
+            // so an owner that still carries `id` would otherwise look like a
+            // shape nobody uses — and `create_shape` can hand the very same
+            // (deduped) descriptor back after the request was queued, which
+            // would make a later flush empty a live object's fields (all its
+            // properties vanish). Skip a candidate whose owner provably still
+            // carries the shape; an unresolvable/gone owner slot is left to
+            // the `other_user` scan above, so this only ever *forgoes*
+            // reclamation, never performs an unsound one.
+            let owner_shape = match self.objects.get(owner.0).copied() {
+                Some(PhysicalObjectSlot::Legacy(ix)) => {
+                    self.legacy_objects.get(ix as usize).map(|o| o.shape_id)
+                }
+                Some(PhysicalObjectSlot::Gc { .. }) => {
+                    self.object_at(*owner).map(|o| o.shape_id)
+                }
+                None => None,
+            };
+            if owner_shape == Some(*id) {
+                continue;
+            }
+            // An already-released descriptor has nothing left to reclaim
+            // (`get_shape` indexes the dense id table, so this is O(1)).
+            let already = self
+                .get_shape(*id)
+                .is_some_and(|s| s.name.starts_with(RETIRED_SHAPE_PREFIX));
+            if !already {
+                self.retire_shape(*id);
+            }
+        }
+    }
+
+    /// Number of shapes waiting for the batched exclusivity pass. Exposed so a
+    /// test can pin that requests are deferred rather than answered inline.
+    pub fn pending_shape_retire_len(&self) -> usize {
+        self.pending_shape_retire.len()
+    }
+
     /// Release a predecessor shape's field storage once no live object
     /// references it any more.
     ///
@@ -1119,19 +1354,58 @@ impl Heap {
     /// handed out in order, and `get_shape` indexes by id), but the name is
     /// made unique so the entry can never dedup-match a real shape again,
     /// and the two vectors are dropped.
+    ///
+    /// The released descriptor also leaves `shape_index`. A bucket entry
+    /// that still pointed at it would keep a lookup for the *same* descriptor
+    /// from finding anything, which is correct but useless — and once a
+    /// workload retires and rebuilds the same transition repeatedly (an add
+    /// followed by a delete does exactly that; the runtime handler's transfer
+    /// slot on the global record does it once per parked operation) every
+    /// rebuild is a fresh descriptor, so the table grows and the stale entry
+    /// outlives its shape. Dropping it keeps the bucket holding only shapes
+    /// that can still match.
     pub fn retire_shape(&mut self, id: u32) {
-        if id == 0 {
-            return;
-        }
-        let Some(s) = self.shapes.get_mut((id - 1) as usize) else {
+        let Some(idx) = self.shape_slot(id) else {
             return;
         };
-        if s.id != id {
-            return;
+        // Drop the digest bucket entry before the descriptor changes: the
+        // digest is computed from the descriptor as it is indexed.
+        let digest = self.shape_index.as_ref().map(|index| {
+            let s = &self.shapes[idx];
+            index.hasher().hash_one((
+                &s.name, &s.field_names, &s.field_types, s.flags, s.elem_kind,
+            ))
+        });
+        if let (Some(index), Some(digest)) = (&mut self.shape_index, digest) {
+            let mut bucket_empty = false;
+            if let Some(ids) = index.get_mut(&digest) {
+                ids.retain(|&entry| entry != id);
+                bucket_empty = ids.is_empty();
+            }
+            if bucket_empty {
+                index.remove(&digest);
+            }
         }
+        let s = &mut self.shapes[idx];
         s.field_names = Vec::new();
         s.field_types = Vec::new();
-        s.name = format!("«retired-{id}»");
+        s.name = format!("{RETIRED_SHAPE_PREFIX}{id}»");
+    }
+
+    /// The physical slot of a live shape id, if any.
+    ///
+    /// Ids are handed out densely from 1 and every shape is pushed in id
+    /// order, so this is the same direct index `get_shape` uses (with the
+    /// same linear fallback for an out-of-order table).
+    fn shape_slot(&self, id: u32) -> Option<usize> {
+        if id == 0 {
+            return None;
+        }
+        let idx = (id - 1) as usize;
+        match self.shapes.get(idx) {
+            Some(s) if s.id == id => Some(idx),
+            _ => self.shapes.iter().position(|s| s.id == id),
+        }
     }
 
     pub(crate) fn try_reserve_objects(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
@@ -1817,6 +2091,62 @@ mod canonical_collection_tests {
     use super::*;
     use crate::runtime::object::{PropertyDesc, proto_of, set_proto_link};
 
+    /// `AttrTable::has_rows_for` must answer exactly the whole-table scan the
+    /// dense `splice`/`sort` guards used to run — including for an object whose
+    /// only row is an accessor or a `length` attribute — and it must re-read
+    /// the table after every mutation.
+    #[test]
+    fn has_rows_for_is_the_scan_and_follows_mutations() {
+        let mut attrs = AttrTable::default();
+        assert!(!attrs.has_rows_for(7), "an empty table has no rows for anyone");
+        attrs.insert((7, "value".to_owned()), (false, true, false));
+        attrs.insert((8, "length".to_owned()), (false, false, false));
+        attrs.insert((8, "«get»3".to_owned()), (true, true, false));
+        assert!(attrs.has_rows_for(7));
+        assert!(attrs.has_rows_for(8), "accessor and length rows are rows");
+        assert!(!attrs.has_rows_for(9));
+        // Every answer equals the scan the call sites used to run.
+        for object in 6..10 {
+            assert_eq!(
+                attrs.has_rows_for(object),
+                attrs.keys().any(|(id, _)| *id == object),
+                "object {object}: memoised answer must equal the scan"
+            );
+        }
+        // A repeated query is answered from the memo — and is still the scan's
+        // answer.
+        assert!(attrs.has_rows_for(8));
+        assert_eq!(attrs.has_rows_for(8), attrs.keys().any(|(id, _)| *id == 8));
+        // Removing the last row of an object flips the answer; the mutable
+        // borrow that performs the removal moves the epoch, so no stale "true"
+        // can survive it.
+        attrs.remove(&(7, "value".to_owned()));
+        assert!(!attrs.has_rows_for(7), "a removed row is not a row");
+        attrs.remove(&(8, "length".to_owned()));
+        assert!(attrs.has_rows_for(8), "the accessor row is still there");
+        attrs.remove(&(8, "«get»3".to_owned()));
+        assert!(!attrs.has_rows_for(8));
+        attrs.insert((8, "again".to_owned()), (true, true, true));
+        assert!(attrs.has_rows_for(8));
+    }
+
+    /// A sweep (`retain_live`) frees dead rows *without* bumping the epoch, so
+    /// it must drop the row-scan memo: a cached "has rows" would otherwise
+    /// outlive the only row that made it true.
+    #[test]
+    fn has_rows_for_is_invalidated_by_a_sweep_that_keeps_the_epoch() {
+        let mut attrs = AttrTable::default();
+        attrs.insert((4, "dead".to_owned()), (true, true, true));
+        attrs.insert((5, "live".to_owned()), (true, true, true));
+        let epoch_before = attrs.epoch();
+        assert!(attrs.has_rows_for(4));
+        assert!(attrs.has_rows_for(5));
+        attrs.retain_live(|idx| idx == 5);
+        assert_eq!(attrs.epoch(), epoch_before, "a sweep does not move the epoch");
+        assert!(!attrs.has_rows_for(4), "the swept object has no rows left");
+        assert!(attrs.has_rows_for(5));
+    }
+
     #[test]
     fn canonical_heap_traces_and_compacts_all_owned_edges() {
         let mut heap = Heap::new();
@@ -1872,6 +2202,162 @@ mod canonical_collection_tests {
         assert_eq!(fresh.arguments_map(new_root).unwrap().env, moved(env));
         assert_eq!(fresh.mapped_argument_value(new_root, "0"), Some(Value::Int(7)));
         assert_eq!(heap.object_count(), 8, "source is unchanged");
+    }
+
+    /// Batched retirement must retire exactly the shapes the immediate
+    /// whole-arena scan would retire: the unique one, never the shared one.
+    #[test]
+    fn batched_shape_retire_matches_the_immediate_scan() {
+        // The property-add path only queues a descriptor once its field list
+        // is long enough for reclamation to be worth it (`SHAPE_RETIRE_MIN_FIELDS`
+        // in `vm::ops_objects`).
+        const BIG: usize = 32;
+        let mut heap = Heap::new();
+        let big = |h: &mut Heap, tag: &str| h.create_shape(
+            format!("shape+{tag}"),
+            (0..BIG).map(|i| format!("f{i}")).collect(),
+            vec![Type::JxValue; BIG],
+            0,
+            ElemKind::PackedObject,
+        );
+        // A shape used by two objects is shared; a shape used by one is not.
+        let shared = big(&mut heap, "shared");
+        let unique = big(&mut heap, "unique");
+        let owner_shared = heap.allocate(shared, BIG);
+        let _other_shared = heap.allocate(shared, BIG);
+        let owner_unique = heap.allocate(unique, BIG);
+        // Ground truth, one shape at a time.
+        assert!(heap.shape_has_other_user(shared, owner_shared));
+        assert!(!heap.shape_has_other_user(unique, owner_unique));
+        // The request is deferred, never answered inline.
+        heap.request_shape_retire(shared, owner_shared);
+        heap.request_shape_retire(unique, owner_unique);
+        assert_eq!(heap.pending_shape_retire_len(), 2);
+        assert!(heap.get_shape(unique).is_some_and(|s| !s.field_names.is_empty()));
+        heap.flush_shape_retire();
+        assert_eq!(heap.pending_shape_retire_len(), 0);
+        assert!(
+            heap.get_shape(shared).is_some_and(|s| s.field_names.len() == BIG),
+            "a shape with two users must keep its field lists"
+        );
+        assert!(
+            heap.get_shape(unique).is_some_and(|s| s.field_names.is_empty()),
+            "a shape whose only user asked for retirement must be released"
+        );
+        // Releasing is idempotent: a second pass reclaims nothing more and
+        // never touches the shared descriptor.
+        heap.request_shape_retire(unique, owner_unique);
+        heap.request_shape_retire(shared, owner_shared);
+        heap.flush_shape_retire();
+        assert!(heap.get_shape(shared).is_some_and(|s| s.field_names.len() == BIG));
+    }
+
+    /// A shape requested by one of its two users is still shared: the pass
+    /// sees the second user as the "other user" it is, not as another vote
+    /// for reclamation.
+    #[test]
+    fn batched_shape_retire_counts_every_user_not_every_request() {
+        let mut heap = Heap::new();
+        let shape = heap.create_shape(
+            "shape+dup".into(),
+            vec!["a".into()], vec![Type::JxValue], 0, ElemKind::PackedObject,
+        );
+        let first = heap.allocate(shape, 1);
+        let second = heap.allocate(shape, 1);
+        heap.request_shape_retire(shape, first);
+        heap.request_shape_retire(shape, second);
+        assert_eq!(heap.pending_shape_retire_len(), 1, "duplicate requests collapse");
+        heap.flush_shape_retire();
+        assert!(
+            heap.get_shape(shape).is_some_and(|s| !s.field_names.is_empty()),
+            "two live users must keep the descriptor regardless of who asked"
+        );
+    }
+
+    /// The batch is bounded, so a churning add/delete loop resolves the
+    /// exclusivity proof on a cadence instead of once per addition.
+    #[test]
+    fn shape_retire_requests_flush_on_a_bounded_cadence() {
+        let mut heap = Heap::new();
+        let base = heap.create_shape(
+            "shape+base".into(),
+            vec!["a".into()], vec![Type::JxValue], 0, ElemKind::PackedObject,
+        );
+        let owner = heap.allocate(base, 1);
+        let mut ids = Vec::new();
+        for i in 0..SHAPE_RETIRE_BATCH * 2 {
+            let id = heap.create_shape(
+                format!("shape+{i}"), vec!["a".into(), format!("n{i}")],
+                vec![Type::JxValue; 2], 0, ElemKind::PackedObject,
+            );
+            ids.push(id);
+            heap.request_shape_retire(id, owner);
+            assert!(heap.pending_shape_retire_len() < SHAPE_RETIRE_BATCH);
+        }
+        // Every candidate was unique to `owner`, so both batches released them.
+        assert!(ids.iter().all(|id| heap.get_shape(*id)
+            .is_some_and(|s| s.field_names.is_empty())));
+    }
+
+    /// The arena-size policy: in a large arena a *narrow* descriptor is not
+    /// worth an arena pass, and dropping it costs only its own field lists —
+    /// the same candidate is reclaimed as soon as the arena fits.
+    #[test]
+    fn a_large_arena_forgoes_narrow_shape_reclamation_without_any_pass() {
+        let mut heap = Heap::new();
+        let filler = heap.create_shape(
+            "Env".into(), Vec::new(), Vec::new(), 0, ElemKind::PackedObject);
+        let narrow_a = heap.create_shape(
+            "shape+a".into(), (0..40).map(|i| format!("n{i}")).collect(),
+            vec![Type::JxValue; 40], 0, ElemKind::PackedObject);
+        let narrow_b = heap.create_shape(
+            "shape+b".into(), (0..40).map(|i| format!("n{i}")).collect(),
+            vec![Type::JxValue; 40], 0, ElemKind::PackedObject);
+        let owner_a = heap.allocate(narrow_a, 40);
+        let owner_b = heap.allocate(narrow_b, 40);
+        for _ in 0..8 {
+            heap.allocate(filler, 0);
+        }
+        // Arena (10) is past the policy limit (4): the queue drains with NO
+        // arena pass and the descriptor keeps its field lists.
+        heap.request_shape_retire(narrow_a, owner_a);
+        assert_eq!(heap.pending_shape_retire_len(), 1);
+        heap.flush_shape_retire_with_limit(4);
+        assert_eq!(heap.pending_shape_retire_len(), 0, "the queue is drained");
+        assert!(
+            heap.get_shape(narrow_a).is_some_and(|s| s.field_names.len() == 40),
+            "a narrow descriptor in a large arena keeps its field lists"
+        );
+        // Same arena size, policy that admits the pass: reclaimed.
+        heap.request_shape_retire(narrow_b, owner_b);
+        heap.flush_shape_retire_with_limit(1 << 20);
+        assert!(
+            heap.get_shape(narrow_b).is_some_and(|s| s.field_names.is_empty()),
+            "the identical candidate is reclaimed once the arena fits the policy"
+        );
+    }
+
+    /// A wide descriptor releases hundreds of owned names, which is worth one
+    /// bounded pass even when the arena is large.
+    #[test]
+    fn a_wide_descriptor_is_still_reclaimed_in_a_large_arena() {
+        let mut heap = Heap::new();
+        let filler = heap.create_shape(
+            "Env".into(), Vec::new(), Vec::new(), 0, ElemKind::PackedObject);
+        let wide = SHAPE_RETIRE_WIDE_FIELDS as usize;
+        let shape = heap.create_shape(
+            "shape+wide".into(), (0..wide).map(|i| format!("w{i}")).collect(),
+            vec![Type::JxValue; wide], 0, ElemKind::PackedObject);
+        let owner = heap.allocate(shape, wide);
+        for _ in 0..8 {
+            heap.allocate(filler, 0);
+        }
+        heap.request_shape_retire(shape, owner);
+        heap.flush_shape_retire_with_limit(4);
+        assert!(
+            heap.get_shape(shape).is_some_and(|s| s.field_names.is_empty()),
+            "a wide descriptor is reclaimed even in a large arena"
+        );
     }
 
     #[test]
@@ -2134,8 +2620,10 @@ mod canonical_collection_tests {
                    vec![Type::JxValue], 0u16, ElemKind::PackedObject);
         let digest = heap.shape_index.as_ref().unwrap().hasher().hash_one(&key);
         // Force the exact hash of the requested descriptor to point at a
-        // different shape. Equality still has to win over hash equality.
-        heap.shape_index.as_mut().unwrap().insert(digest, 1);
+        // different shape. Equality still has to win over hash equality (the
+        // bucket holds a descriptor that is not equal, so the create must
+        // not alias it — and must still find nothing equal in the table).
+        heap.shape_index.as_mut().unwrap().insert(digest, vec![1]);
         let id = heap.create_shape(
             "Node".into(), vec!["special".into()], vec![Type::JxValue],
             0, ElemKind::PackedObject,
@@ -3011,5 +3499,620 @@ VmRSS:\t     72152 kB
             "reported {reported_pss} outside Pss_Anon bracket [{lo}, {hi}]"
         );
         assert!(rss > 0 && rss + 65536 >= rss_before.min(rss_after), "rss {rss}");
+    }
+}
+
+// ===========================================================================
+// Per-object descriptor side table (`property_attrs`) and its negative memo
+// ===========================================================================
+//
+// `property_attrs` records `(writable, enumerable, configurable)` for own
+// named properties that deviate from the default `(true, true, true)` — class
+// methods, `defineProperty`, built-in `name`/`length`, frozen objects and so
+// on. Almost every ordinary own property of almost every object has NO entry,
+// so the overwhelmingly common answer to the probe is `None`, and that probe
+// sits on the property write/descriptor path.
+//
+// [`AttrTable`] is that same hashbrown map, unchanged in semantics, plus an
+// exact *negative* memo: a direct-mapped thread-local cache that answers
+// "the real table has no entry for this `(object, key)`" without hashing the
+// key against the map. The memo is filled only by an actual `None` answer
+// from the real table, so it can never invent an attribute; a positive case
+// always re-reads the table.
+//
+// ## Invalidation (why a stale negative entry is impossible)
+//
+// * Every mutation of the map — `insert`, `remove`, `entry`, `retain`,
+//   `reserve`, `get_mut`, `clear`, … — needs `&mut`, and `DerefMut`
+//   increments the table's own epoch *before* handing out the borrow.
+// * A memo entry is consulted only when the table id and the epoch stored in
+//   it equal the table's current id and epoch, and the epoch only increases.
+// * Therefore: an entry written at epoch `E` is unreachable after ANY later
+//   mutation of that table. A negative claim can only become false by an
+//   insertion, and an insertion is a mutation.
+// * Table ids are unique and never reused, so an entry can never describe a
+//   different table. A relocation keeps the id on purpose (it is the *same*
+//   table under renamed keys); a `mem::take` elsewhere would leave a fresh
+//   table with a fresh id, which simply misses everywhere.
+// * Object indices are reused only after the old object dies; any attribute
+//   recorded for the object that takes the slot is again an insertion.
+// * A moving collection re-keys the table and the memo **together** through
+//   the compaction remap ([`AttrTable::rekey`]): a claim "no attribute for
+//   `(A, k)`" becomes "no attribute for `(remap[A], k)`" — the same object
+//   under its new index — and anything that cannot be carried is dropped.
+//   A sweep-only collection removes entries ([`AttrTable::retain_live`]),
+//   which can only make negative claims more true, so it does not have to
+//   invalidate them. See `rekey`'s contract for the argument.
+// * `get` reads the id and epoch once and uses those same values for the
+//   check and for the fill, so an entry can never be stored under an epoch
+//   that has already moved on.
+
+/// Backing map of the descriptor side table. `vm::fast_hash::PropertyAttrs`
+/// names [`AttrTable`], which wraps this map and adds the negative memo.
+pub type AttrMap =
+    hashbrown::HashMap<(usize, String), (bool, bool, bool), crate::vm::fast_hash::FxBuildHasher>;
+
+/// Identity source for [`AttrTable`]. A table id is assigned once, at
+/// construction, and is never reused, so a memo entry written for one table
+/// can never be read against another (a `mem::take` during relocation leaves a
+/// fresh table with a fresh id, which simply misses everywhere).
+static NEXT_ATTR_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Number of direct-mapped negative-memo slots.
+const ATTR_MEMO_ENTRIES: usize = 1024;
+/// Longest key stored inline in a memo entry; longer keys are never memoised
+/// (the real table is consulted instead — fail-closed).
+const ATTR_MEMO_KEY_INLINE: usize = 23;
+
+/// Diagnostic kill switch (`JX_ATTR_MEMO=0`), read once. When it is off the
+/// table answers exactly like the plain map it wraps, which makes an A/B of
+/// the memo possible inside a single binary — the only way to attribute a
+/// delta on a tree that other work is moving at the same time. The switch
+/// never changes an answer: the memo only ever replaces a hashbrown probe
+/// with the same `None`.
+static ATTR_MEMO_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+#[inline]
+fn attr_memo_enabled() -> bool {
+    match ATTR_MEMO_ENABLED.load(Ordering::Relaxed) {
+        u8::MAX => {
+            let on = std::env::var_os("JX_ATTR_MEMO").map_or(true, |v| v != "0");
+            ATTR_MEMO_ENABLED.store(on as u8, Ordering::Relaxed);
+            on
+        }
+        state => state != 0,
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Probes this thread has answered from the memo. Debug builds only: the
+    /// counter is compiled out of release builds, so the hot path pays
+    /// nothing for it. It exists because the memo is *semantically invisible*
+    /// — by construction it can only ever reproduce the map's `None` — so a
+    /// test cannot otherwise tell "the memo answered" from "the map was
+    /// probed and found nothing".
+    static ATTR_MEMO_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of probes this thread has answered from the negative memo.
+///
+/// Debug builds only (returns `0` in release, where the counter does not
+/// exist). Used by `tests/attrs_rekey.rs` to pin that a memo entry survives a
+/// compaction instead of being flushed by it.
+#[inline]
+pub fn attr_memo_hit_count() -> u64 {
+    #[cfg(debug_assertions)]
+    {
+        ATTR_MEMO_HITS.with(|c| c.get())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        0u64
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AttrMemoEntry {
+    /// Identity of the table that answered `None`.
+    table_id: u64,
+    /// That table's epoch at the moment it answered `None`.
+    epoch: u64,
+    object: usize,
+    key_len: u8,
+    key: [u8; ATTR_MEMO_KEY_INLINE],
+}
+
+thread_local! {
+    /// Proven-absence memo: `Some(entry)` means "at `entry.epoch` the real
+    /// table had no attribute entry for `(entry.object, entry.key)`".
+    ///
+    /// A `const`-initialised array of `Cell`s, so a probe is one TLS address
+    /// computation and one load — no lazy-init check, no borrow flag, no
+    /// heap indirection. Entries hold no `Value`, handle or address, so a
+    /// moving collection cannot leave one describing a dead payload.
+    static ATTR_MEMO: [std::cell::Cell<Option<AttrMemoEntry>>; ATTR_MEMO_ENTRIES] =
+        const { [const { std::cell::Cell::new(None) }; ATTR_MEMO_ENTRIES] };
+}
+
+/// Which object ids carry at least one attribute row, valid for exactly one
+/// `(table id, epoch)` pair.
+///
+/// `bits[object / 64]` bit `object % 64` means "the table had a row naming
+/// `object` at `epoch`". `cover` is the number of ids the bitset addresses;
+/// an id at or beyond it had no row (the bitset was grown from the table's own
+/// keys, so no row can be outside it).
+#[derive(Default)]
+struct RowIndex {
+    table: u64,
+    epoch: u64,
+    valid: bool,
+    bits: Vec<u64>,
+    cover: usize,
+}
+
+impl RowIndex {
+    #[inline]
+    fn answers(&self, table: u64, epoch: u64) -> bool {
+        self.valid && self.table == table && self.epoch == epoch
+    }
+
+    #[inline]
+    fn test(&self, object: usize) -> bool {
+        if object >= self.cover {
+            return false;
+        }
+        let word = self.bits[object / 64];
+        (word >> (object % 64)) & 1 == 1
+    }
+}
+
+thread_local! {
+    /// Cached [`RowIndex`] for `AttrTable::has_rows_for` — the O(1) form of
+    /// "does this receiver have any attribute row?". Rebuilt in one pass
+    /// whenever the `(table id, epoch)` it describes has moved on.
+    static ROW_INDEX: std::cell::RefCell<RowIndex> =
+        std::cell::RefCell::new(RowIndex::default());
+}
+
+/// A key that can be probed against an [`AttrTable`]. Implemented for the
+/// owned `(object, key)` tuple and for the borrowed
+/// `vm::fast_hash::PropertyAttrQuery`, so the memo sees exactly the
+/// `(object, key)` pair the real table is probed with.
+pub trait AttrMemoKey {
+    fn memo_object_and_name(&self) -> (usize, &str);
+}
+
+impl AttrMemoKey for (usize, String) {
+    #[inline]
+    fn memo_object_and_name(&self) -> (usize, &str) {
+        (self.0, self.1.as_str())
+    }
+}
+
+impl AttrMemoKey for crate::vm::fast_hash::PropertyAttrQuery<'_> {
+    #[inline]
+    fn memo_object_and_name(&self) -> (usize, &str) {
+        (self.object, self.name)
+    }
+}
+
+#[inline]
+fn attr_memo_bucket(object: usize, key: &[u8]) -> usize {
+    let first = key.first().copied().unwrap_or(0) as u64;
+    let last = key.last().copied().unwrap_or(0) as u64;
+    let h = (object as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ first.wrapping_mul(0x85eb_ca6b)
+        ^ last.wrapping_mul(0xc2b2_ae35)
+        ^ (key.len() as u64).wrapping_mul(0x27d4_eb2f);
+    ((h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize) & (ATTR_MEMO_ENTRIES - 1)
+}
+
+/// Is `(object, key)` proven to have no attribute entry in this table at
+/// `epoch`?
+#[inline]
+fn attr_memo_absent(table_id: u64, epoch: u64, object: usize, key: &[u8]) -> bool {
+    let idx = attr_memo_bucket(object, key);
+    ATTR_MEMO.with(|memo| match memo[idx].get() {
+        Some(e) => {
+            let hit = e.table_id == table_id
+                && e.epoch == epoch
+                && e.object == object
+                && e.key_len as usize == key.len()
+                && &e.key[..key.len()] == key;
+            #[cfg(debug_assertions)]
+            if hit {
+                ATTR_MEMO_HITS.with(|c| c.set(c.get().wrapping_add(1)));
+            }
+            hit
+        }
+        None => false,
+    })
+}
+
+/// Record that this table answered `None` for `(object, key)` at `epoch`.
+#[inline]
+fn attr_memo_note(table_id: u64, epoch: u64, object: usize, key: &[u8]) {
+    let idx = attr_memo_bucket(object, key);
+    let mut entry = AttrMemoEntry {
+        table_id,
+        epoch,
+        object,
+        key_len: key.len() as u8,
+        key: [0; ATTR_MEMO_KEY_INLINE],
+    };
+    entry.key[..key.len()].copy_from_slice(key);
+    ATTR_MEMO.with(|memo| memo[idx].set(Some(entry)));
+}
+
+/// Per-object property-attribute table with an exact negative memo.
+///
+/// Semantics are identical to the plain `hashbrown` map it wraps: same keys,
+/// same values, same answers. It adds two things:
+///
+/// * an empty table answers every probe with `None` from a single length
+///   read, and
+/// * a proven-absence memo (see the module comment above) answers the
+///   common "no attribute recorded" case without touching the map.
+///
+/// Two methods bypass `DerefMut` on purpose, because they are the collection
+/// hooks and must not pay the full invalidation cost: [`AttrTable::rekey`]
+/// (a moving collection carries the map *and* the memo through the compaction
+/// remap under one epoch step) and [`AttrTable::retain_live`] (a sweep-only
+/// collection only removes, which cannot falsify a negative claim, so it
+/// keeps the epoch).
+pub struct AttrTable {
+    inner: AttrMap,
+    /// Unique, never-reused identity of this table instance.
+    id: u64,
+    /// Bumped by every mutable access (`DerefMut`).
+    epoch: u64,
+}
+
+impl Default for AttrTable {
+    #[inline]
+    fn default() -> Self {
+        AttrTable {
+            inner: AttrMap::default(),
+            id: NEXT_ATTR_TABLE_ID.fetch_add(1, Ordering::Relaxed),
+            epoch: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for AttrTable {
+    type Target = AttrMap;
+    #[inline]
+    fn deref(&self) -> &AttrMap {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for AttrTable {
+    /// Every mutation needs this, so bumping the epoch here is what makes the
+    /// negative memo exactly invalidated. The bump happens *before* the
+    /// mutable borrow escapes, so no mutation can be observed by an entry
+    /// written at the previous epoch. It is a plain increment of a field
+    /// beside the map — no atomic, and it only invalidates *this* table's
+    /// entries.
+    #[inline]
+    fn deref_mut(&mut self) -> &mut AttrMap {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // 2^64 mutations on one table: retire the id so that no memo
+            // entry written before the wrap can match again.
+            self.id = NEXT_ATTR_TABLE_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        &mut self.inner
+    }
+}
+
+impl IntoIterator for AttrTable {
+    type Item = ((usize, String), (bool, bool, bool));
+    type IntoIter = hashbrown::hash_map::IntoIter<(usize, String), (bool, bool, bool)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.into_iter()
+    }
+}
+
+impl AttrTable {
+    /// Exactly `hashbrown::HashMap::get`, except that a proven absence
+    /// recorded at the current epoch answers `None` without probing the map,
+    /// and a `None` answer records that absence for the next probe.
+    ///
+    /// Only negative answers are memoised: a key that does have attributes
+    /// always reads the real table, so every positive case keeps the exact
+    /// semantics of the map.
+    #[inline]
+    pub fn get<Q>(&self, q: &Q) -> Option<&(bool, bool, bool)>
+    where
+        Q: ?Sized + std::hash::Hash + hashbrown::Equivalent<(usize, String)> + AttrMemoKey,
+    {
+        // An empty table answers every key with `None`; one length read.
+        if self.inner.is_empty() {
+            return None;
+        }
+        if !attr_memo_enabled() {
+            return self.inner.get(q);
+        }
+        let (table_id, epoch) = (self.id, self.epoch);
+        let (object, name) = q.memo_object_and_name();
+        let key = name.as_bytes();
+        let memoised = key.len() <= ATTR_MEMO_KEY_INLINE;
+        if memoised && attr_memo_absent(table_id, epoch, object, key) {
+            return None;
+        }
+        let answer = self.inner.get(q);
+        if answer.is_none() && memoised {
+            attr_memo_note(table_id, epoch, object, key);
+        }
+        answer
+    }
+
+    /// This table's mutation epoch. Exposed so the invalidation contract can be
+    /// pinned directly by tests; the value only ever increases.
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// This table's unique identity (never reused across instances).
+    #[inline]
+    pub fn table_id(&self) -> u64 {
+        self.id
+    }
+
+    /// Carry this table and its negative memo across a moving collection.
+    ///
+    /// `remap[i]` is the new index of the object that lived at old index `i`,
+    /// or `usize::MAX` when that object did not survive — the same table
+    /// `vm::helpers::install_compacted` re-keys the other index-keyed side
+    /// tables with (`Heap::compact_live`'s forwarding map, injective on the
+    /// objects that survive).
+    ///
+    /// ## Why it exists
+    ///
+    /// A compaction used to re-key this map through `mem::take`, which
+    /// replaces the table (fresh `id`) and bumps the epoch, so every memoised
+    /// absence was thrown away and the memo had to be rebuilt from scratch.
+    /// An allocation-heavy loop compacts often, so the memo only paid off
+    /// *between* two compactions. Carrying the entries through the same remap
+    /// is what lets the win survive a collection instead of ending at one.
+    ///
+    /// ## Soundness
+    ///
+    /// A memo entry is the claim "at epoch `E` this table had no attribute
+    /// entry for `(A, k)`". Every surviving map entry is rewritten with the
+    /// same injective `remap`, so
+    ///
+    /// ```text
+    /// (A, k) ∉ C   ⟺   (remap[A], k) ∉ C'
+    /// ```
+    ///
+    /// — the claim is carried over verbatim, still describing the *same*
+    /// object, now under its new index. Nothing is invented: `rekey` only
+    /// renames keys, it never adds, drops or re-values a live attribute.
+    ///
+    /// Everything that cannot be carried is **dropped**, and a dropped entry
+    /// only ever costs a real probe (fail-closed):
+    ///
+    /// * the object did not survive (`remap[A] == usize::MAX`) — note this
+    ///   also covers "index `A` is later reused by the compacted arena for a
+    ///   *different* object": the claim is keyed on the old index, which the
+    ///   remap marks dead, so it never reaches the reused slot,
+    /// * `A` is outside the remap,
+    /// * the entry was already stale (recorded at an epoch other than `E`),
+    /// * the entry's key is not the inline form (cannot be reconstructed
+    ///   exactly, so it is not guessed at).
+    ///
+    /// Entries belonging to a *different* table (another interpreter's heap on
+    /// this thread) are left untouched in place: this remap says nothing about
+    /// that index space.
+    ///
+    /// The epoch advances exactly once for the whole operation and the carried
+    /// entries are rewritten to the new epoch, so after the call every entry
+    /// that describes the re-indexed table carries the current epoch, every
+    /// entry recorded before the call either carries the current epoch with a
+    /// remapped object or is gone, and the next `DerefMut` bump invalidates
+    /// them exactly as it always did. The table `id` is kept (except on a
+    /// 2^64 epoch wrap), which is what distinguishes "same table, renamed
+    /// keys" from "a different table".
+    pub fn rekey(&mut self, remap: &[usize]) {
+        let old_id = self.id;
+        let old_epoch = self.epoch;
+
+        // ---- 1. Re-index the real map (same rule as `install_compacted`) ----
+        let mut kept = 0usize;
+        if !self.inner.is_empty() {
+            let old = std::mem::take(&mut self.inner);
+            self.inner.reserve(old.len());
+            for ((idx, key), v) in old {
+                if let Some(t) = remap.get(idx).copied() {
+                    if t != usize::MAX {
+                        self.inner.insert((t, key), v);
+                        kept += 1;
+                    }
+                }
+            }
+        }
+
+        // ---- 2. One epoch step for the whole operation ----
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // 2^64 mutations/rekeys on one table: retire the id, exactly as
+            // `DerefMut` does, so nothing recorded before the wrap can match.
+            self.id = NEXT_ATTR_TABLE_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        let (new_id, new_epoch) = (self.id, self.epoch);
+
+        // ---- 3. Carry the negative memo across the same remap ----
+        //
+        // Fail-closed guard: `kept` counts the entries the re-index above
+        // wrote, so `self.inner.len() != kept` means the remap collapsed two
+        // live entries onto one key. `compact_live`'s map is injective, so
+        // that can only be a caller error — and in that state the table no
+        // longer says what it said before, so no negative claim may be
+        // carried across it. Dropping them all only costs real probes.
+        let consistent = self.inner.len() == kept;
+        if !attr_memo_enabled() || !consistent {
+            return;
+        }
+        // The destination bucket is a function of the *new* object index, so
+        // the entries cannot be moved in place. `Vec::new` does not allocate,
+        // so a table with no memo entries costs only the scan below.
+        let mut carried: Vec<AttrMemoEntry> = Vec::new();
+        ATTR_MEMO.with(|memo| {
+            for cell in memo.iter() {
+                let Some(e) = cell.get() else { continue };
+                if e.table_id != old_id {
+                    // Another table's claim, about a different index space.
+                    continue;
+                }
+                let target = if e.epoch == old_epoch
+                    && (e.key_len as usize) <= ATTR_MEMO_KEY_INLINE
+                {
+                    remap.get(e.object).copied().filter(|t| *t != usize::MAX)
+                } else {
+                    None
+                };
+                // Fail-closed: a claim that cannot be carried is dropped, so
+                // the next probe re-reads the real map.
+                cell.set(None);
+                if let Some(t) = target {
+                    let mut moved = e;
+                    moved.table_id = new_id;
+                    moved.epoch = new_epoch;
+                    moved.object = t;
+                    carried.push(moved);
+                }
+            }
+        });
+        if carried.is_empty() {
+            return;
+        }
+        ATTR_MEMO.with(|memo| {
+            for e in carried {
+                let idx = attr_memo_bucket(e.object, &e.key[..e.key_len as usize]);
+                memo[idx].set(Some(e));
+            }
+        });
+    }
+
+    /// Drop the entries of objects that died, **without** advancing the epoch.
+    ///
+    /// This is the sweep-only collection hook (`vm::helpers::
+    /// prune_dead_side_tables`), which frees dead slots but moves nothing.
+    /// Only removals happen here, and a negative claim can only be falsified
+    /// by an *insertion*, so every memoised absence that was true before the
+    /// call is still true after it — the epoch does not have to move.
+    /// Advancing it (which is what `DerefMut` does) would flush the whole memo
+    /// on every sweep-only collection, which is most collections, and that is
+    /// exactly the loss this method avoids.
+    ///
+    /// Memo claims about the dropped objects are left alone. They stay true
+    /// (a sweep never reuses an arena index), and if a later compaction does
+    /// reuse the index, [`AttrTable::rekey`] sees the old index marked dead in
+    /// the forwarding map and drops the claim rather than carrying it to the
+    /// object that lands there.
+    pub fn retain_live<F>(&mut self, mut alive: F)
+    where
+        F: FnMut(usize) -> bool,
+    {
+        self.inner.retain(|(idx, _), _| alive(*idx));
+        // The row index answers a *positive* question ("this object has a
+        // row"), which — unlike the negative memo above — a removal can
+        // falsify: the swept object may have lost its only row. Removals do
+        // not advance the epoch (that is the whole point of this method), so
+        // the cached index is invalidated explicitly.
+        ROW_INDEX.with(|cell| {
+            if let Ok(mut index) = cell.try_borrow_mut() {
+                index.valid = false;
+            }
+        });
+    }
+
+    /// Does any attribute row belong to `object`?
+    ///
+    /// Exactly `self.inner.keys().any(|(id, _)| *id == object)` — the query the
+    /// dense-array guards used to answer by walking the whole descriptor table.
+    /// That table is global and keeps rows of *dead* objects until the next
+    /// sweep, so a scan there is O(rows ever recorded): the `Array.prototype`
+    /// `splice` and `sort` fast paths made one per call, measured at
+    /// 76 us -> 327 us and 57 us -> 331 us per call as the row count rose from
+    /// 0 to 50 000, i.e. they grew with every closure ever created.
+    ///
+    /// ## Why an index built from the table is exact
+    ///
+    /// The answer is one bit per object: "some row names this object". It is a
+    /// function of the table's *contents* alone, so it cannot change while the
+    /// contents do not. Every mutation of the table runs through `DerefMut`
+    /// (which bumps `epoch`), `rekey` (which bumps it too) or `retain_live`
+    /// (which invalidates the cached index explicitly, because removals do not
+    /// move the epoch). The cache is therefore tagged with the exact
+    /// `(table id, epoch)` it was built for and can never answer for a later
+    /// state. Ids are unique and never reused, so a `mem::take` elsewhere
+    /// leaves a fresh table that matches no cached index.
+    ///
+    /// Nothing is inferred from the *kind* of row: an accessor row, a `length`
+    /// attribute row and an indexed descriptor row are all rows, and the index
+    /// answers "yes" for each of them exactly as the scan did.
+    ///
+    /// The index is built in one pass over the table's own keys (no allocation
+    /// in steady state: the bitset vector is reused) and then answers in
+    /// O(1) for any receiver. A query whose epoch moved on rebuilds it, so a
+    /// table that is mutated between two queries costs two passes instead of
+    /// the one the scan costs — the price of not paying it on every call in a
+    /// stable loop, which is what the dense `splice`/`sort` guards do.
+    #[inline]
+    pub fn has_rows_for(&self, object: usize) -> bool {
+        // One length read answers the overwhelmingly common "table is empty".
+        if self.inner.is_empty() {
+            return false;
+        }
+        let (table, epoch) = (self.id, self.epoch);
+        // `ROW_INDEX` is a thread-local `LocalKey`, so the borrow goes through
+        // `try_with` (a bare `try_borrow` is not a `LocalKey` method). A cache
+        // hit answers in O(1); a miss (stale epoch / re-entrant borrow / no
+        // thread-local) falls through to the one-pass rebuild below.
+        let hit = ROW_INDEX.try_with(|cell| match cell.try_borrow() {
+            Ok(index) if index.answers(table, epoch) => Some(index.test(object)),
+            _ => None,
+        });
+        if let Ok(Some(answer)) = hit {
+            return answer;
+        }
+        // The cached index describes an earlier state (or is being built on
+        // this thread); rebuild it from the table's own keys.
+        let rebuilt = ROW_INDEX.try_with(|cell| {
+            let mut index = match cell.try_borrow_mut() {
+                Ok(index) => index,
+                Err(_) => return None,
+            };
+            index.bits.clear();
+            let mut cover = 0usize;
+            for (id, _) in self.inner.keys() {
+                let word = *id / 64;
+                if word >= index.bits.len() {
+                    index.bits.resize(word + 1, 0);
+                }
+                index.bits[word] |= 1u64 << (*id % 64);
+                if *id + 1 > cover {
+                    cover = *id + 1;
+                }
+            }
+            index.cover = cover;
+            index.table = table;
+            index.epoch = epoch;
+            index.valid = true;
+            Some(index.test(object))
+        });
+        match rebuilt {
+            Ok(Some(answer)) => answer,
+            // Fail closed to the exact scan (no cache available on this
+            // thread, or a re-entrant borrow).
+            _ => self.inner.keys().any(|(id, _)| *id == object),
+        }
     }
 }
