@@ -5,12 +5,42 @@
 
 use crate::backend::x86_64::X86Codegen;
 use crate::frontend;
+use crate::frontend::ast::{Program, Stmt};
 use crate::lower::{AstLowerer, LoweredProgram};
 use crate::region::Region;
 
+/// Parse an end-to-end snippet, tolerating a top-level `return`.
+///
+/// The parser is deliberately strict: a `return` outside every function body is
+/// an early SyntaxError in a Script (node v22 rejects it too) and
+/// `frontend::parse` enforces that. The snippets here are written the way the
+/// whole harness is written — as a function body whose trailing `return` hands
+/// back `<main>`'s result. So a snippet carrying one is parsed inside a
+/// throwaway function wrapper and the wrapper's body is spliced back to program
+/// level: the identical statement list, whose explicit top-level `Stmt::Return`
+/// `AstLowerer::lower_program` preserves as `<main>`'s return. Snippets that
+/// already parse are returned verbatim, so a program without a top-level
+/// `return` keeps byte-identical behaviour. This mirrors
+/// `crate::vm::source::parse_src`.
+pub(crate) fn parse_program(src: &str) -> Result<Program, String> {
+    match frontend::parse(src) {
+        Ok(p) => Ok(p),
+        Err(e) if e.contains("Illegal return statement") => {
+            let wrapped = format!("function __e2e_wrapper__() {{ {} }}", src);
+            let mut wp = frontend::parse(&wrapped)?;
+            let Some(Stmt::Function(f)) = wp.body.pop() else {
+                return Err("e2e: wrapper function vanished".into());
+            };
+            wp.body = f.body;
+            Ok(wp)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Compile and run a program, returning `<main>`'s integer result.
 pub fn run(src: &str) -> Result<i64, String> {
-    let prog = frontend::parse(src)?;
+    let prog = parse_program(src)?;
     // The region must outlive every `Function` the lowering produces: the IR
     // holds raw pointers into it (see AGENTS.md §4, rule 11).
     let mut region = Region::new();
