@@ -29,7 +29,7 @@
 
 use std::rc::Rc;
 
-use super::bytecode::{BytecodeModule, Pc};
+use super::bytecode::{BytecodeFunction, BytecodeModule, Pc};
 use super::interpreter::Frame;
 use super::opcodes::Instr;
 use super::verify::{verify_module, VerifyError};
@@ -72,6 +72,12 @@ pub struct EvalCache {
     /// way, so a source compiled as a program and as an eval body never
     /// collide.
     dynamic_entries: Vec<CacheEntry>,
+    /// `fid -> [[SourceText]]` for `Function.prototype.toString`
+    /// (`vm::fn_source`). Lives here rather than in a new `Interpreter`
+    /// field so the bytecode arena's lifetime is unchanged; entries are
+    /// validated against the function they were registered for, so a stale
+    /// table can only fall back, never answer with another function's text.
+    fn_sources: crate::vm::fn_source::FnSourceTable,
 }
 
 impl EvalCache {
@@ -81,6 +87,7 @@ impl EvalCache {
             entries: Vec::new(),
             access_counter: 0,
             dynamic_entries: Vec::new(),
+            fn_sources: crate::vm::fn_source::FnSourceTable::new(),
         }
     }
 
@@ -94,6 +101,36 @@ impl EvalCache {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Install `Function.prototype.toString` source text for the function
+    /// arena that is about to become current: `texts[i]` describes
+    /// `funcs[i]`. Entries are validated against `funcs`, so a later arena
+    /// swap can only fall back, never answer with stale text.
+    pub fn set_fn_sources(&mut self, texts: &[Option<Rc<str>>], funcs: &[BytecodeFunction]) {
+        self.fn_sources.set(texts, funcs);
+    }
+
+    /// Register source text for functions APPENDED at `offset` by a runtime
+    /// compile. Merges only append, so earlier `fid`s keep their meaning.
+    pub fn extend_fn_sources(
+        &mut self,
+        offset: usize,
+        texts: &[Option<Rc<str>>],
+        funcs: &[BytecodeFunction],
+    ) {
+        self.fn_sources.extend(offset, texts, funcs);
+    }
+
+    /// The retained source text for `fid`, but only when the entry still
+    /// describes `func`.
+    pub fn fn_source(&self, fid: u32, func: &BytecodeFunction) -> Option<Rc<str>> {
+        self.fn_sources.get(fid, func)
+    }
+
+    /// Number of retained source texts (diagnostics/tests).
+    pub fn fn_source_count(&self) -> usize {
+        self.fn_sources.len()
     }
 
     /// Cache lookup by exact source text; a hit refreshes the entry's LRU
