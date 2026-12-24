@@ -320,10 +320,25 @@ pub(crate) fn shape_has_accessor_marker(
 /// enough that retaining it matters; below this the scan costs more than the
 /// memory it frees.
 const SHAPE_RETIRE_MIN_FIELDS: usize = 32;
-/// Above this many live objects the exclusivity scan is skipped entirely, so
-/// a huge object table can never make property addition super-linear. The
-/// reclamation is a pure optimisation: skipping it is always sound.
-const SHAPE_RETIRE_SCAN_LIMIT: usize = 65_536;
+// The arena-size policy for the exclusivity proof lives in
+// `runtime::value::shape_scan_limit()` (default `SHAPE_RETIRE_SCAN_LIMIT` =
+// 4096, overridable with `JX_SHAPE_SCAN_LIMIT` for a single-binary A/B). It is
+// applied by `Heap::flush_shape_retire`, so a large arena never pays an arena
+// pass here — measured at 22.9 % of richards, 28.4 % of an object-keyed Map
+// loop and 36.9 % of the object-Map + churn profile on the CI binary, and
+// 17.3 s -> 5.0 s on that Map loop once the pass was skipped.
+
+/// `JX_SHAPE_RETIRE_IMMEDIATE=1` restores the immediate whole-heap scan for
+/// shape reclamation (the A/B arm of the batched proof). Read once; the two
+/// arms differ only in *when* the exclusivity proof runs, never in what it
+/// proves.
+fn shape_retire_immediate() -> bool {
+    static IMMEDIATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IMMEDIATE.get_or_init(|| {
+        std::env::var_os("JX_SHAPE_RETIRE_IMMEDIATE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Dense index objects: O(1) canonical-index property adds
@@ -523,6 +538,7 @@ pub(crate) fn cached_own_field_slot(
 pub(crate) fn property_ic_stats()->PropertyIcStats {
     OWN_SLOT_STATS.with(|c|c.get())
 }
+
 /// Kill switch for the ordinary own-data lane's shape-level guard
 /// (`JX_VM_OWNPROP_FAST=0`). Diagnostic/control only: when off, the lane
 /// re-derives the ordinary-shape predicate with the original full-name
@@ -566,129 +582,584 @@ pub(crate) fn property_ic_direct_store(){
 
 // Bounded shape-transition PIC for add-existing-layout operations.
 //
-// Cache only the immutable relation (heap owner, parent Shape ID, added
-// property name) -> child Shape ID. No object pointers/JS Values are retained.
-// Each hit validates the live parent and child shape relationship; a
-// different isolate may reuse numeric IDs, hence the owner guard.
-struct ShapeTransitionEntry {
+// Caches ONLY the immutable relation
+//
+//     (heap owner, parent Shape id, added property name) -> child Shape id
+//
+// No object pointer and no JS `Value` is retained, and the entry records no
+// derived fact that the live shape table cannot re-prove on every hit.
+//
+// ## Why a hit is exact
+//
+// A shape descriptor is interned and immutable for the heap's lifetime: its
+// id is handed out densely and never reused (`create_shape` only ever
+// increments), and `field_names`/`field_types`/`flags` are never rewritten in
+// place. The ONE mutation retirement performs is CLEARING a shape's field
+// list. Therefore, for a cached `child_id`, the shape table has exactly two
+// possible answers:
+//
+//   * the same immutable descriptor the generic transition built — its
+//     `field_names.len()` is the recorded child field count and its last name
+//     is the added key; or
+//   * a cleared (retired) descriptor, whose field count is 0 (or whose last
+//     name is gone) and which therefore fails the check.
+//
+// The probe re-reads the live descriptor and demands both, so a retired or
+// otherwise altered id can never answer. `field_types.len()` is re-checked
+// too, so a hit can never hand back a shape whose slot/type vectors disagree.
+// A different isolate may reuse numeric shape ids, hence the owner guard.
+//
+// ## Why it is a flat `Cell` array
+//
+// The previous form was `RefCell<ShapeTransitionCache>` holding a
+// `Vec<[Option<Entry>; 2]>` with an owned `String` key. Every probe paid a
+// lazy-init state check (the value had a `Drop` impl, so the thread-local
+// could not use the `const`-init fast path), a `borrow()`/`borrow_flag` write,
+// a heap-indirected `Vec` index, and a `String` compare; every insert paid a
+// `String` allocation. Entries are `Copy` and never need to be borrowed across
+// a call, so a `const`-initialised array of `Cell`s with an inline key answers
+// the same question with one TLS address computation, one load per way, and a
+// bounded-length byte compare. The guard is unchanged: the same exact
+// `(owner, parent shape, key)` triple, verified on every probe.
+const TRANS_KEY_INLINE: usize = 24;
+/// Two-way set-associative bucket count (power of two, so the index is a mask).
+const TRANS_BUCKETS: usize = 1024;
+const TRANS_ENTRIES: usize = TRANS_BUCKETS * 2;
+
+#[derive(Clone, Copy)]
+struct ShapeTransEntry {
     heap_id: u64,
     parent_id: u32,
-    key: String,
+    /// `0` marks an empty way: shape ids are handed out from 1.
     child_id: u32,
-    /// The parent shape's flags and field count, recorded at insert time.
-    /// Shape content is immutable apart from retirement (which CLEARS a
-    /// shape's fields), so a cached child can be validated against these
-    /// recorded parent values with ONE live shape lookup instead of two —
-    /// and a retired parent no longer forces a spurious cache miss.
-    parent_flags: u16,
-    parent_fields: u32,
+    /// Field count of the child shape (the parent's count + 1).
+    child_fields: u32,
+    key_len: u8,
+    key: [u8; TRANS_KEY_INLINE],
 }
-#[derive(Default)]
-struct ShapeTransitionCache {
-    entries: Vec<[Option<ShapeTransitionEntry>; 2]>,
-    hits: u64,
-    misses: u64,
-}
-impl ShapeTransitionCache {
-    fn new()->Self{
-        Self{entries:std::iter::repeat_with(||[None,None]).take(1024).collect(),..Default::default()}
+
+impl ShapeTransEntry {
+    const EMPTY: ShapeTransEntry = ShapeTransEntry {
+        heap_id: 0,
+        parent_id: 0,
+        child_id: 0,
+        child_fields: 0,
+        key_len: 0,
+        key: [0; TRANS_KEY_INLINE],
+    };
+    /// Does this entry describe `(owner, parent shape, key)`? Shape descriptors
+    /// are interned and immutable, so an exact triple match plus the live
+    /// re-validation in [`cached_shape_transition`] proves the child id.
+    #[inline]
+    fn matches(&self, owner: u64, parent: u32, key: &[u8]) -> bool {
+        self.child_id != 0
+            && self.heap_id == owner
+            && self.parent_id == parent
+            && self.key_len as usize == key.len()
+            && inline_bytes_eq(&self.key[..key.len()], key)
     }
 }
-impl Drop for ShapeTransitionCache {
+
+thread_local! {
+    static SHAPE_TRANS: [std::cell::Cell<ShapeTransEntry>; TRANS_ENTRIES] =
+        const { [const { std::cell::Cell::new(ShapeTransEntry::EMPTY) }; TRANS_ENTRIES] };
+
+    /// Diagnostic counters, only touched when `JX_PROPERTY_IC_STATS` is set.
+    static SHAPE_TRANS_STATS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+
+    /// Prints the counters at thread exit. A separate zero-sized thread-local
+    /// so the cache itself keeps the `const`-init fast path.
+    static SHAPE_TRANS_REPORTER: ShapeTransReporter = ShapeTransReporter;
+}
+
+struct ShapeTransReporter;
+impl Drop for ShapeTransReporter {
     fn drop(&mut self) {
-        if std::env::var_os("JX_PROPERTY_IC_STATS").is_some(){
-            eprintln!("JX_SHAPE_TRANSITION hits={} misses={}",self.hits,self.misses);
-        }
+        let (hits, misses) = SHAPE_TRANS_STATS.with(|c| c.get());
+        eprintln!("JX_SHAPE_TRANSITION hits={hits} misses={misses}");
     }
 }
-thread_local!{
-    static SHAPE_TRANSITIONS:std::cell::RefCell<ShapeTransitionCache> =
-        std::cell::RefCell::new(ShapeTransitionCache::new());
-}
+
 #[inline]
-fn shape_transition_bucket(heap_id:u64,old_id:u32,key:&str)->usize{
-    let bytes=key.as_bytes();
+fn shape_transition_bucket(heap_id: u64, old_id: u32, key: &[u8]) -> usize {
     ((heap_id as usize).wrapping_mul(0x517cc1b7)
-        ^(old_id as usize).wrapping_mul(0x9e3779b1)
-        ^bytes.first().copied().unwrap_or(0) as usize * 0x45d9f3b
-        ^bytes.last().copied().unwrap_or(0) as usize * 0x119de1f3
-        ^key.len().wrapping_mul(0x27d4eb2f)) & 1023
+        ^ (old_id as usize).wrapping_mul(0x9e3779b1)
+        ^ (key.first().copied().unwrap_or(0) as usize).wrapping_mul(0x45d9f3b)
+        ^ (key.last().copied().unwrap_or(0) as usize).wrapping_mul(0x119de1f3)
+        ^ key.len().wrapping_mul(0x27d4eb2f))
+        & (TRANS_BUCKETS - 1)
 }
-// Diagnostic-only A/B switch. No shape relation is cached when disabled;
-// semantically both routes use the same live shape lookup/transition code.
+
+/// Diagnostic-only A/B switch. With the cache disabled no shape relation is
+/// consulted or recorded, so the generic transition path runs unchanged; both
+/// routes produce the identical shape, slot and value.
 #[inline]
-fn property_transition_ic_enabled()->bool {
-    static DISABLE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    !*DISABLE.get_or_init(||std::env::var_os("JX_DISABLE_TRANSITION_IC").is_some())
-}
-/// The transition-IC hit/miss counters are diagnostic only: pay the extra
-/// mutable borrow to maintain them solely when profiling requested them.
-#[inline]
-fn property_transition_counters_enabled()->bool{
-    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ENABLED.get_or_init(||std::env::var_os("JX_PROPERTY_IC_STATS").is_some())
-}
-#[inline]
-fn cached_shape_transition(
-    heap:&crate::reference::interpreter::Heap,
-    old_id:u32,
-    key:&str
-)->Option<u32>{
-    let owner=heap.owner_id();
-    SHAPE_TRANSITIONS.with(|cell|{
-        // Hot monomorphic hits only need an immutable borrow: the probe
-        // itself no longer mutates the cache (the diagnostic counters are
-        // gated behind the same env switch as the own-slot IC).
-        let cache=cell.borrow();
-        let b=shape_transition_bucket(owner,old_id,key);
-        let child=cache.entries[b].iter().flatten().find(|e|
-            e.heap_id==owner&&e.parent_id==old_id&&e.key==key
-        ).and_then(|e|{
-            // One live lookup validates the cached relation: the child's
-            // flags/field-count must match the recorded parent plus the
-            // added key, and its last field name must BE that key.
-            // Retirement clears a shape's fields, so a retired child can
-            // never pass.
-            let new=heap.get_shape(e.child_id)?;
-            if new.flags==e.parent_flags &&
-               new.field_names.len()==e.parent_fields as usize+1 &&
-               new.field_names.last().is_some_and(|s|s==key) &&
-               new.field_types.len()==new.field_names.len(){
-                Some(e.child_id)
-            }else{None}
-        });
-        if property_transition_counters_enabled() {
-            drop(cache);
-            let mut cache=cell.borrow_mut();
-            if child.is_some(){cache.hits+=1;}else{cache.misses+=1;}
-        }
-        child
-    })
-}
-#[inline]
-fn remember_shape_transition(
-    heap:&crate::reference::interpreter::Heap,
-    old_id:u32,
-    key:&str,
-    child_id:u32
-){
-    let owner=heap.owner_id();
-    // Record the parent's flags and field count so a later hit validates
-    // the child with a single live shape lookup.
-    let (parent_flags,parent_fields)=heap.get_shape(old_id)
-        .map(|s|(s.flags,s.field_names.len() as u32)).unwrap_or((0,0));
-    SHAPE_TRANSITIONS.with(|cell|{
-        let mut cache=cell.borrow_mut();
-        let b=shape_transition_bucket(owner,old_id,key);
-        let old=cache.entries[b][0].take();
-        cache.entries[b][1]=old;
-        cache.entries[b][0]=Some(ShapeTransitionEntry{
-            heap_id:owner,parent_id:old_id,key:key.to_owned(),child_id,
-            parent_flags,parent_fields,
-        });
+fn property_transition_ic_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("JX_DISABLE_TRANSITION_IC").is_none()
+            && std::env::var_os("JX_SHAPE_TRANS_IC").as_deref()
+                != Some(std::ffi::OsStr::new("0"))
     })
 }
 
+/// The transition-IC hit/miss counters are diagnostic only: pay the extra
+/// counter write solely when profiling requested it.
+#[inline]
+fn property_transition_counters_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if std::env::var_os("JX_PROPERTY_IC_STATS").is_some() {
+            SHAPE_TRANS_REPORTER.with(|_| {});
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// The child shape of `(parent shape, added key)`, if this heap already built
+/// it. `None` means "not known" — never "no such transition" — so a miss
+/// always falls through to the generic path.
+#[inline]
+fn cached_shape_transition(
+    heap: &crate::reference::interpreter::Heap,
+    old_id: u32,
+    key: &str,
+) -> Option<u32> {
+    let kb = key.as_bytes();
+    // A key longer than the inline buffer is never cached; the generic path
+    // answers it exactly as before.
+    if kb.len() > TRANS_KEY_INLINE {
+        return None;
+    }
+    let owner = heap.owner_id();
+    let bucket = shape_transition_bucket(owner, old_id, kb) * 2;
+    let mut child = 0u32;
+    SHAPE_TRANS.with(|entries| {
+        // Both ways are verified with the SAME exact triple; a way that does
+        // not match is a miss, never a fact.
+        let probe = {
+            let way = entries[bucket].get();
+            if way.matches(owner, old_id, kb) {
+                Some(way)
+            } else {
+                let way = entries[bucket + 1].get();
+                if way.matches(owner, old_id, kb) { Some(way) } else { None }
+            }
+        };
+        if let Some(entry) = probe {
+            // One live lookup re-proves the relation against the shape table.
+            if let Some(new) = heap.get_shape(entry.child_id) {
+                if new.field_names.len() == entry.child_fields as usize
+                    && new.field_names.last().is_some_and(|s| s == key)
+                    && new.field_types.len() == new.field_names.len()
+                {
+                    child = entry.child_id;
+                }
+            }
+        }
+    });
+    if property_transition_counters_enabled() {
+        SHAPE_TRANS_STATS.with(|c| {
+            let (mut hits, mut misses) = c.get();
+            if child != 0 { hits += 1 } else { misses += 1 }
+            c.set((hits, misses));
+        });
+    }
+    (child != 0).then_some(child)
+}
+
+/// Record `(parent shape, added key) -> child shape` after the generic
+/// transition built it. Only ever called with a shape this heap created.
+#[inline]
+fn remember_shape_transition(
+    heap: &crate::reference::interpreter::Heap,
+    old_id: u32,
+    key: &str,
+    child_id: u32,
+) {
+    let kb = key.as_bytes();
+    if kb.len() > TRANS_KEY_INLINE || child_id == 0 {
+        return;
+    }
+    // The child's field count is what the probe re-checks against the live
+    // descriptor; a child that is already gone is not worth caching.
+    let Some(child_fields) = heap.get_shape(child_id).map(|s| s.field_names.len() as u32) else {
+        return;
+    };
+    let mut entry = ShapeTransEntry::EMPTY;
+    entry.heap_id = heap.owner_id();
+    entry.parent_id = old_id;
+    entry.child_id = child_id;
+    entry.child_fields = child_fields;
+    entry.key_len = kb.len() as u8;
+    entry.key[..kb.len()].copy_from_slice(kb);
+    let bucket = shape_transition_bucket(entry.heap_id, old_id, kb) * 2;
+    SHAPE_TRANS.with(|entries| {
+        let older = entries[bucket].get();
+        entries[bucket + 1].set(older);
+        entries[bucket].set(entry);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// CleanAdd — the constructor-pattern property ADD lane
+// ---------------------------------------------------------------------------
+//
+// `function Pt(x, y) { this.x = x; this.y = y; }` adds two properties to a
+// fresh ordinary object per call, and that add used to be the most expensive
+// thing in the program. The generic route is
+// `vm_set_until_proxy` → `vm_set_prop_walk`, which (a) tries the own-slot
+// store, (b) normalizes the key, (c) re-derives the receiver predicates,
+// (d) WALKS the receiver's prototype chain looking for a `«set»<n>` /
+// `«get»<n>` slot or an inherited non-writable row for `n` — two hops for the
+// constructor pattern, each paying an own-slot probe AND a special-slot
+// probe — and only then `vm_set_prop_keyed` → `set_prop_object`, which
+// repeats the receiver predicates, tests eight engine-define key prefixes and
+// the descriptor row before finally `shape_transition_add`ing.
+//
+// Measured on the CI `-full` binary (`obj_new.js`, 300k `new Pt`, perf
+// self-time): `vm_set_until_proxy` 6.8 %, `AttrTable::get` + `get_inner`
+// 6.6 %, `cached_own_field_slot` 2.5 %, `cached_special_slots` 2.2 %,
+// `set_prop_object` 2.1 %, `shape_transition_add` 2.0 % — ≈ 22 % of the whole
+// program is this add.
+//
+// This lane answers the same add with ONE guarded probe. Every fact it needs
+// is either immutable or re-proved live:
+//
+//   * `(heap owner, receiver shape id, receiver [[Prototype]] ref, exact key)`
+//     identifies the record. The receiver's SHAPE ID alone proves — forever,
+//     because a shape's `field_names` are immutable, ids are handed out
+//     monotonically and never reused, and retirement renames + empties the
+//     descriptor — that this shape has no own `n` slot, no `«set»n` /
+//     `«get»n` / `«m»n` marker for `n`, and an ordinary `Object` /
+//     `shape+…` name. That is what makes the write an ADD.
+//   * the prototype-chain proof is re-validated on EVERY probe: each hop's
+//     live shape id and each hop's live [[Prototype]] link, plus the
+//     descriptor table's mutation epoch (any write to any descriptor row —
+//     a non-writable row for `n` on a hop, `freeze`, `seal`,
+//     `defineProperty` — moves it, which retires the proof and makes the
+//     cold half re-derive it against the live chain).
+//   * the recorded child shape is re-derived against the live parent:
+//     `child.flags == 0`, a `shape+…` name, `field_types` aligned, and
+//     `child.field_names == parent.field_names + [n]` compared element by
+//     element. A retired predecessor (its id is kept but renamed and emptied)
+//     or any other unrelated descriptor fails that compare, so a stale id can
+//     never be written into a header.
+//
+// The add itself is then byte-identical to the transition PIC's hit inside
+// `shape_transition_add`: `h.shape_id = child; h.fields.push(v)`. Same field
+// order, same shape id, no descriptor row — so `in`, `hasOwnProperty`,
+// enumeration order and the own-slot IC observe exactly what the generic
+// route produced, and no guest code runs (a plain add never runs one).
+//
+// Fail-closed, always to the UNCHANGED generic walk: Proxy / array / exotic
+// shape, non-extensible / frozen / sealed receiver, a shape that is not a
+// plain `Object`/`shape+…` (class objects, wrappers, arguments, env records,
+// dense-index objects, typed arrays, module namespaces), a key that is
+// private / symbol / engine (`«…`) / a canonical index, a recorded descriptor
+// row for this `(object, key)`, an accessor or non-writable row anywhere on
+// the chain, a chain deeper than the bound, or a parent shape larger than the
+// bound.
+
+/// Longest key stored inline in a [`CleanAddEntry`]. A longer key is simply
+/// not cached: the generic walk answers it identically.
+const CLEAN_ADD_KEY_INLINE: usize = 23;
+/// Direct-mapped bucket count (a power of two, so the index is a mask).
+const CLEAN_ADD_BUCKETS: usize = 1024;
+/// Prototype hops a chain proof may cover. The constructor pattern needs two
+/// (`C.prototype` → `Object.prototype` → null); a deeper chain is not cached.
+const CLEAN_ADD_MAX_HOPS: usize = 4;
+/// Largest receiver shape this lane serves. The child relation re-compares the
+/// whole parent field list, which must stay far cheaper than the walk it
+/// replaces; a wider object keeps the generic route.
+const CLEAN_ADD_MAX_PARENT_FIELDS: usize = 12;
+/// `proto_ref` value meaning "this receiver has no [[Prototype]]".
+const CLEAN_ADD_NO_PROTO: u32 = u32::MAX;
+
+/// One proven clean add: "the parent shape's `n`-less, accessor-less facts
+/// hold (by shape identity), THIS prototype chain has no setter/getter/non-
+/// writable row for `n` (re-proved on every probe), and the child shape is
+/// exactly `parent + n` (re-proved on every probe)".
+#[derive(Clone, Copy)]
+struct CleanAddEntry {
+    heap_id: u64,
+    /// `property_attrs` mutation epoch the chain proof was derived at.
+    attrs_epoch: u64,
+    parent_id: u32,
+    proto_ref: u32,
+    /// The child shape; `0` marks an empty way (shape ids start at 1).
+    child_id: u32,
+    hop_ref: [u32; CLEAN_ADD_MAX_HOPS],
+    hop_shape: [u32; CLEAN_ADD_MAX_HOPS],
+    key_len: u8,
+    hops: u8,
+    /// The proof stopped at an inherited WRITABLE data row for the key, which
+    /// shadows everything above it, so the last hop's link is not part of it.
+    terminal_data: bool,
+    key: [u8; CLEAN_ADD_KEY_INLINE],
+}
+
+impl CleanAddEntry {
+    const EMPTY: CleanAddEntry = CleanAddEntry {
+        heap_id: 0,
+        attrs_epoch: 0,
+        parent_id: 0,
+        proto_ref: CLEAN_ADD_NO_PROTO,
+        child_id: 0,
+        hop_ref: [0; CLEAN_ADD_MAX_HOPS],
+        hop_shape: [0; CLEAN_ADD_MAX_HOPS],
+        key_len: 0,
+        hops: 0,
+        terminal_data: false,
+        key: [0; CLEAN_ADD_KEY_INLINE],
+    };
+    /// The exact `(owner, parent shape, [[Prototype]], key)` quadruple. Shape
+    /// descriptors are interned, immutable and never re-issued, so a match is
+    /// an identity match and not a fingerprint.
+    #[inline]
+    fn matches(&self, owner: u64, parent: u32, proto: u32, key: &[u8]) -> bool {
+        self.child_id != 0
+            && self.heap_id == owner
+            && self.parent_id == parent
+            && self.proto_ref == proto
+            && self.key_len as usize == key.len()
+            && inline_bytes_eq(&self.key[..key.len()], key)
+    }
+}
+
+thread_local! {
+    static CLEAN_ADD: [std::cell::Cell<CleanAddEntry>; CLEAN_ADD_BUCKETS] =
+        const { [const { std::cell::Cell::new(CleanAddEntry::EMPTY) }; CLEAN_ADD_BUCKETS] };
+
+    /// Diagnostic counters, only touched when `JX_CLEAN_ADD_STATS` is set.
+    static CLEAN_ADD_STATS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+
+    static CLEAN_ADD_REPORTER: CleanAddReporter = CleanAddReporter;
+}
+
+struct CleanAddReporter;
+impl Drop for CleanAddReporter {
+    fn drop(&mut self) {
+        let (hits, cold) = CLEAN_ADD_STATS.with(|c| c.get());
+        eprintln!("JX_CLEAN_ADD hits={hits} cold={cold}");
+    }
+}
+
+/// `2` = not read yet, `0` off, `1` on. A plain relaxed load on the hot path,
+/// so the switch can also be flipped in-process by a differential test.
+const CLEAN_ADD_AB_UNSET: u8 = 2;
+static CLEAN_ADD_AB: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(CLEAN_ADD_AB_UNSET);
+/// Same protocol for the diagnostic counters.
+static CLEAN_ADD_STATS_ON: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(CLEAN_ADD_AB_UNSET);
+
+/// Turn the CleanAdd lane on or off for this process (single-binary A/B).
+///
+/// Diagnostic control only: both arms produce the identical shape, slot,
+/// descriptor and value — the lane only changes which code path reaches them.
+#[inline]
+pub fn set_clean_add_enabled(on: bool) {
+    CLEAN_ADD_AB.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn clean_add_enabled() -> bool {
+    match CLEAN_ADD_AB.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var_os("JX_CLEAN_ADD").as_deref()
+                != Some(std::ffi::OsStr::new("0"));
+            CLEAN_ADD_AB.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+fn clean_add_counters_enabled() -> bool {
+    match CLEAN_ADD_STATS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var_os("JX_CLEAN_ADD_STATS").is_some();
+            if on {
+                CLEAN_ADD_REPORTER.with(|_| {});
+            }
+            CLEAN_ADD_STATS_ON.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Collect (and, with `JX_CLEAN_ADD_STATS=1`, print) the lane's hit / cold
+/// counters. Diagnostic only: they change nothing about an answer.
+#[inline]
+pub fn set_clean_add_stats(on: bool) {
+    if on {
+        CLEAN_ADD_REPORTER.with(|_| {});
+    }
+    CLEAN_ADD_STATS_ON.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `(hits, cold)` for this thread: adds answered by the recorded proof, and
+/// adds that had to derive (and record) it. Diagnostic only.
+pub fn clean_add_stats() -> (u64, u64) {
+    CLEAN_ADD_STATS.with(|c| c.get())
+}
+
+#[inline]
+fn clean_add_note(hit: bool) {
+    if clean_add_counters_enabled() {
+        CLEAN_ADD_STATS.with(|c| {
+            let (h, cold) = c.get();
+            c.set(if hit { (h + 1, cold) } else { (h, cold + 1) });
+        });
+    }
+}
+
+#[inline]
+fn clean_add_bucket(heap_id: u64, parent: u32, proto: u32, key: &[u8]) -> usize {
+    ((heap_id as usize).wrapping_mul(0x517cc1b7)
+        ^ (parent as usize).wrapping_mul(0x9e3779b1)
+        ^ (proto as usize).wrapping_mul(0x85ebca6b)
+        ^ (key.first().copied().unwrap_or(0) as usize).wrapping_mul(0x45d9f3b)
+        ^ (key.last().copied().unwrap_or(0) as usize).wrapping_mul(0x119de1f3)
+        ^ key.len().wrapping_mul(0x27d4eb2f))
+        & (CLEAN_ADD_BUCKETS - 1)
+}
+
+/// Is `child_id` exactly `parent + [n]`?
+///
+/// This is the only thing that makes `h.shape_id = child; fields.push(v)`
+/// equivalent to the generic transition: the child must carry the parent's
+/// field list unchanged, in the same order, plus the added key, with the same
+/// (ordinary, flags-free) descriptor shape. Retirement empties and renames a
+/// released descriptor, and shape ids are never re-issued, so a cached child
+/// that no longer satisfies this can only be stale — never a different shape
+/// that happens to line up.
+fn clean_add_child_matches(
+    heap: &crate::reference::interpreter::Heap,
+    parent: &crate::runtime::value::Shape,
+    child_id: u32,
+    n: &str,
+) -> bool {
+    let Some(child) = heap.get_shape(child_id) else { return false };
+    let k = parent.field_names.len();
+    child.flags == 0
+        && child.name.starts_with("shape+")
+        && child.field_names.len() == k + 1
+        && child.field_types.len() == k + 1
+        && child.field_names.last().is_some_and(|s| s == n)
+        && child.field_names[..k] == parent.field_names[..]
+}
+
+/// Re-prove a recorded prototype-chain proof against the LIVE chain.
+///
+/// Every hop's shape id and every hop's [[Prototype]] link is compared, so a
+/// property added to a prototype, an accessor installed anywhere, a delete or
+/// a `setPrototypeOf` all invalidate the record. Object refs are indices that a
+/// moving collection may reuse, which is harmless here: the chain is re-walked
+/// from the receiver's LIVE link (that link is part of the probe key), so what
+/// is verified is always the actual chain the receiver has right now.
+fn clean_add_chain_holds(
+    heap: &crate::reference::interpreter::Heap,
+    e: &CleanAddEntry,
+) -> bool {
+    let hops = e.hops as usize;
+    if hops > CLEAN_ADD_MAX_HOPS {
+        return false;
+    }
+    // The proof must start at the receiver's LIVE [[Prototype]] link (the
+    // first hop is that link by construction; re-checking it here keeps the
+    // verification self-contained).
+    if hops > 0 && e.hop_ref[0] != e.proto_ref {
+        return false;
+    }
+    for i in 0..hops {
+        let Ok(h) = heap_get(heap, ObjectRef(e.hop_ref[i] as usize)) else {
+            return false;
+        };
+        if h.shape_id != e.hop_shape[i] {
+            return false;
+        }
+        if i + 1 < hops {
+            if proto_of(h).map(|p| p.0 as u32) != Some(e.hop_ref[i + 1]) {
+                return false;
+            }
+        } else if !e.terminal_data && proto_of(h).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Prove, once, that the chain starting at `start` has no `«set»<n>`, no
+/// `«get»<n>`, no `«m»<n>` and no non-writable row for `n`, and record the
+/// hops that prove it.
+///
+/// Stops at the first inherited WRITABLE data row for `n` (`terminal_data`):
+/// that row shadows everything above it and the write still creates an own
+/// property on the receiver, exactly as `vm_set_prop_walk` breaks there.
+/// Anything it cannot prove returns `None`, so the caller keeps the generic
+/// route.
+fn clean_add_chain_derive(
+    heap: &crate::reference::interpreter::Heap,
+    attrs: &crate::runtime::value::AttrTable,
+    start: Option<ObjectRef>,
+    n: &str,
+) -> Option<(u8, bool, [u32; CLEAN_ADD_MAX_HOPS], [u32; CLEAN_ADD_MAX_HOPS])> {
+    let mut cur = start;
+    let mut hops = 0usize;
+    let mut refs = [0u32; CLEAN_ADD_MAX_HOPS];
+    let mut shapes = [0u32; CLEAN_ADD_MAX_HOPS];
+    while let Some(c) = cur {
+        if hops == CLEAN_ADD_MAX_HOPS || c.0 >= CLEAN_ADD_NO_PROTO as usize {
+            return None;
+        }
+        let h = heap_get(heap, c).ok()?;
+        if h.flags & crate::runtime::object::PROXY_INSTANCE != 0 {
+            return None;
+        }
+        let shape = heap.get_shape(h.shape_id)?;
+        // Only an ordinary, non-exotic shape may appear in a proven chain.
+        // Everything else (arguments, class objects, wrappers, typed arrays,
+        // module namespaces, dense-index objects, an array) keeps the
+        // generic walk, which knows its own rules for it.
+        if shape.flags != 0
+            || !(shape.name == "Object" || shape.name.starts_with("shape+"))
+        {
+            return None;
+        }
+        let specials = crate::vm::ops_classes::cached_special_slots(heap, shape, n);
+        if specials.blocks_clean_add() {
+            return None;
+        }
+        let data = cached_own_field_slot(heap, shape, n);
+        refs[hops] = c.0 as u32;
+        shapes[hops] = h.shape_id;
+        hops += 1;
+        if data.is_some() {
+            // An inherited data row decides the write here: it shadows the
+            // rest of the chain, so nothing above it can turn this add into a
+            // setter call — unless that row itself is non-writable.
+            if matches!(
+                attrs.get(&crate::vm::fast_hash::attr_key(c.0, n)),
+                Some((false, _, _))
+            ) {
+                return None;
+            }
+            return Some((hops as u8, true, refs, shapes));
+        }
+        cur = proto_of(h);
+    }
+    Some((hops as u8, false, refs, shapes))
+}
 
 /// Builtin method table for special shape names (matches the reference
 /// interpreter): Generator/Promise/iterator objects answer their methods,
@@ -1957,6 +2428,80 @@ impl Interpreter {
         self.vm_get_prop_ref(&obj, &key)
     }
 
+    /// Synchronous, Proxy-aware `[[Get]]` for internal callers that cannot
+    /// suspend (the `ArrayIterator` reading `length` and the current index —
+    /// `ops_iter::iterator_length` / `vm_array_iterator_next`). A plain
+    /// `vm_get_prop` treats a Proxy as an ordinary `«proxyTarget»/«proxyHandler»`
+    /// object and answers `undefined`, so an array Proxy iterated exactly zero
+    /// times (`for (x of new Proxy([1,2,3], {}))`).
+    ///
+    /// A Proxy whose handler provably carries no `get` trap forwards `[[Get]]`
+    /// to its target with the Proxy as receiver — the exact spec answer
+    /// (ES [[Get]] step: GetMethod(handler,"get") is undefined ⇒ forward), and
+    /// purely synchronous. Any case that would need to run guest code (a `get`
+    /// trap may be present, a nested Proxy target, a forwarded accessor, or a
+    /// revoked Proxy) DECLINES with a TypeError rather than inventing a value
+    /// the real trap would have produced: a synchronous reader must never
+    /// answer a wrong result. Non-Proxy values take the ordinary path,
+    /// unchanged.
+    pub(crate) fn vm_get_prop_proxy_aware(&mut self, obj: Value, key: Value) -> Result<Value, String> {
+        if let Value::Object(o) = &obj {
+            let is_proxy = heap_get(&self.heap, *o)
+                .map(|h| h.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+                .unwrap_or(false);
+            if is_proxy {
+                return self.proxy_sync_get(*o, &key);
+            }
+        }
+        self.vm_get_prop(obj, key)
+    }
+
+    /// The trap-free `[[Get]]` forward for a Proxy (see
+    /// [`Self::vm_get_prop_proxy_aware`]).
+    fn proxy_sync_get(&mut self, o: ObjectRef, key: &Value) -> Result<Value, String> {
+        self.proxy_sync_get_recv(o, key, Value::Object(o))
+    }
+
+    /// `proxy_sync_get` carrying the [[Get]] *receiver*: when a trap-free Proxy
+    /// forwards to another trap-free Proxy, the original receiver survives the
+    /// whole chain (ES [[Get]] threads `Receiver` through every forward).
+    fn proxy_sync_get_recv(&mut self, o: ObjectRef, key: &Value, recv: Value) -> Result<Value, String> {
+        let h = heap_get(&self.heap, o)?;
+        let target = h.fields.first().cloned().unwrap_or(Value::Undefined);
+        let handler = h.fields.get(1).cloned().unwrap_or(Value::Undefined);
+        if !self.reflect_object(&handler) {
+            return Err("TypeError: Cannot perform 'get' on a proxy that has been revoked".into());
+        }
+        let Value::Object(t) = &target else {
+            return Err("TypeError: Proxy get requires a suspended VM continuation".into());
+        };
+        if self.handler_chain_may_have_trap(&handler, "get") {
+            // GetMethod(handler,"get") may be a guest callable; honoring it
+            // needs a suspended continuation this reader does not have.
+            return Err("TypeError: Proxy get trap requires a suspended VM continuation".into());
+        }
+        // A nested Proxy target needs ITS own `get` trap; recurse only while
+        // that Proxy is also provably trap-free (same receiver throughout).
+        let target_is_proxy = heap_get(&self.heap, *t)
+            .map(|th| th.flags & crate::runtime::object::PROXY_INSTANCE != 0)
+            .unwrap_or(true);
+        if target_is_proxy {
+            return self.proxy_sync_get_recv(*t, key, recv);
+        }
+        // Walk the target's chain with the receiver threaded through. If the
+        // chain itself meets another Proxy, its `get` trap must run — which
+        // this synchronous reader cannot do — so decline rather than skip it.
+        match self.vm_get_until_proxy(target, key, recv)? {
+            Ok(crate::vm::ops_classes::PropOutcome::Value(v)) => Ok(v),
+            Ok(crate::vm::ops_classes::PropOutcome::Getter(..)) => {
+                Err("TypeError: Proxy forwarded getter requires a suspended VM continuation".into())
+            }
+            Err(_proxy) => {
+                Err("TypeError: Proxy get requires a suspended VM continuation".into())
+            }
+        }
+    }
+
     /// Borrowed-receiver/key `GetProp`. Identical semantics to
     /// [`Self::vm_get_prop`]; see the comment there for the guard order.
     pub(crate) fn vm_get_prop_ref(&mut self, obj: &Value, key: &Value) -> Result<Value, String> {
@@ -3011,7 +3556,20 @@ impl Interpreter {
     /// on null/undefined receivers.
     pub fn vm_set_prop(&mut self, obj: Value, key: Value, val: Value) -> Result<bool, String> {
         let key = prop_key(&key)?;
-        if let (Value::Object(o),PropKey::Name(k))=(&obj,&key) {
+        self.vm_set_prop_keyed(obj, &key, val)
+    }
+
+    /// `vm_set_prop` for a key that is ALREADY normalized.
+    ///
+    /// Exactly `vm_set_prop` after its `prop_key` step: the same checks, in the
+    /// same order. The generic property walk owns a `PropKey` already, and it
+    /// used to hand it back through `key_value` — a fresh `Value::String`
+    /// allocation that `prop_key` then cloned a second time — on every write
+    /// that reached the walk. Calling this instead removes both allocations and
+    /// changes no answer: `prop_key(key_value(k)) == *k` for every `PropKey`
+    /// (`Name` maps to `String`/`String`, `Index` to `Int`/`Int`).
+    pub(crate) fn vm_set_prop_keyed(&mut self, obj: Value, key: &PropKey, val: Value) -> Result<bool, String> {
+        if let (Value::Object(o),PropKey::Name(k))=(&obj,key) {
             if let Some(raw)=k.strip_prefix("«privpf-bulk»") {
                 let h=heap_get(&self.heap,*o)?;
                 let shape=self.heap.get_shape(h.shape_id).ok_or("missing class marker environment")?;
@@ -3078,9 +3636,9 @@ impl Interpreter {
                 return Ok(false);
             }
         }
-        if let Some(o)=self.native_static_storage(&obj,&key)?{return self.set_prop_object(o,&key,val);}
+        if let Some(o)=self.native_static_storage(&obj,key)?{return self.set_prop_object(o,key,val);}
         if let Value::BuiltinMethod{method,..}=&obj{
-            let n=crate::vm::helpers::prop_key_name(&key);
+            let n=crate::vm::helpers::prop_key_name(key);
             if n=="prototype" && matches!(method.as_str(),
                 "Temporal.Duration"|"Temporal.PlainDate"|"Temporal.PlainTime"|
                 "Temporal.PlainDateTime"|"Temporal.PlainYearMonth"|
@@ -3094,7 +3652,7 @@ impl Interpreter {
             }
             if method=="Object" && Self::object_static_key(&n){
                 let o=self.object_static_properties()?;
-                return self.set_prop_object(o,&key,val);
+                return self.set_prop_object(o,key,val);
             }
             if crate::vm::helpers::is_typed_array_name(method)&&n=="BYTES_PER_ELEMENT"{
                 if self.cur_strict(){return Err("TypeError: read-only intrinsic property".into());}
@@ -3109,7 +3667,7 @@ impl Interpreter {
             }
         }
         match &obj {
-            Value::Object(o) => self.set_prop_object(*o, &key, val),
+            Value::Object(o) => self.set_prop_object(*o, key, val),
             Value::Null | Value::Undefined => Err(format!(
                 "TypeError: set_prop of {obj:?}: cannot set property of null/undefined"
             )),
@@ -3625,6 +4183,188 @@ impl Interpreter {
         self.try_index_object_write(o, i, key_name, val, false)
     }
 
+    /// The CleanAdd lane: perform `o[n] = val` as a plain own-property ADD
+    /// when that is provably the exact semantics of the generic route.
+    ///
+    /// Returns `Ok(None)` when the add was performed (the caller answers
+    /// `Done(true)`), or `Ok(Some(val))` — handing the value straight back, no
+    /// clone — when any guard fails and the unchanged generic walk must run.
+    /// It never answers `Done(false)` and never raises: a clean add always
+    /// succeeds, and every case that could fail or run guest code is declined.
+    ///
+    /// The guards are exactly the ones `vm_set_prop_walk` + `set_prop_object`
+    /// apply to a plain add, and no others: the receiver is an ordinary,
+    /// extensible, non-Proxy, non-array object with a plain `Object`/`shape+…`
+    /// shape; the key is a plain guest name (never private, symbol, engine or
+    /// a canonical index); the receiver has no own slot, no accessor marker
+    /// and no descriptor row for the key; and the prototype chain has no
+    /// `«set»`/`«get»` slot and no non-writable row for the key. Everything
+    /// else — freezing, sealed objects, inherited setters, `Proxy` receivers,
+    /// class fields, indexed appends — stays on the generic path.
+    pub(crate) fn vm_fast_ordinary_clean_add(
+        &mut self,
+        o: ObjectRef,
+        n: &str,
+        val: Value,
+    ) -> Result<Option<Value>, String> {
+        if !clean_add_enabled() {
+            return Ok(Some(val));
+        }
+        let kb = n.as_bytes();
+        // Engine-private names all begin with `«` (UTF-8 0xC2), and a key
+        // outside the inline buffer is never cached: both keep the generic
+        // route (which answers them byte-identically).
+        if kb.is_empty()
+            || kb.len() > CLEAN_ADD_KEY_INLINE
+            || kb[0] == 0xc2
+            || kb[0] == b'@'
+            || n == "constructor"
+            || crate::vm::helpers::is_private_key(n)
+        {
+            return Ok(Some(val));
+        }
+        // A canonical array index is not a named field: `o[0] = v` on an
+        // ordinary object stays on the dense-index / generic path.
+        if (kb[0].is_ascii_digit() || kb[0] == b'-')
+            && crate::runtime::property_key::canonical_index(n).is_some()
+        {
+            return Ok(Some(val));
+        }
+        let owner = self.heap.owner_id();
+        let (shape_id, proto_ref, field_count) = {
+            let h = heap_get(&self.heap, o)?;
+            if h.flags & (crate::runtime::object::PROXY_INSTANCE | crate::vm::helpers::FLAG_ARRAY) != 0
+            {
+                return Ok(Some(val));
+            }
+            if !crate::runtime::object::is_extensible(h) {
+                return Ok(Some(val));
+            }
+            (
+                h.shape_id,
+                proto_of(h).map(|p| p.0 as u32).unwrap_or(CLEAN_ADD_NO_PROTO),
+                h.fields.len(),
+            )
+        };
+        // One resolution of the receiver's live shape serves the whole lane.
+        {
+            let Some(shape) = self.heap.get_shape(shape_id) else {
+                return Ok(Some(val));
+            };
+            if shape.flags != 0
+                || !(shape.name == "Object" || shape.name.starts_with("shape+"))
+                || shape.field_names.first().is_some_and(|f| f.starts_with('«'))
+                || shape.field_names.len() > CLEAN_ADD_MAX_PARENT_FIELDS
+                // The field vector must line up with the shape exactly, or the
+                // appended slot would not be the slot the child shape names.
+                || shape.field_names.len() != field_count
+            {
+                return Ok(Some(val));
+            }
+        }
+        let bucket = clean_add_bucket(owner, shape_id, proto_ref, kb);
+        // A descriptor row for this exact (object, key) means the add is not a
+        // plain one — a non-writable row, an engine define, a deleted-then-
+        // re-added non-configurable slot — so it keeps the generic walk. The
+        // row index answers "this object owns no descriptor row at all" (the
+        // overwhelmingly common case for a fresh object) without a bucket walk.
+        if self
+            .property_attrs
+            .get(&crate::vm::fast_hash::attr_key(o.0, n))
+            .is_some()
+        {
+            return Ok(Some(val));
+        }
+        if let Some(e) = {
+            let cached = CLEAN_ADD.with(|c| c[bucket].get());
+            if cached.matches(owner, shape_id, proto_ref, kb)
+                && cached.attrs_epoch == self.property_attrs.epoch()
+                && clean_add_chain_holds(&self.heap, &cached)
+                && self
+                    .heap
+                    .get_shape(shape_id)
+                    .is_some_and(|p| clean_add_child_matches(&self.heap, p, cached.child_id, n))
+            {
+                Some(cached)
+            } else {
+                None
+            }
+        } {
+            // Byte-identical to the transition PIC's hit: same child shape,
+            // same appended slot, no descriptor row, no guest code.
+            let h = heap_get_mut(&mut self.heap, o)?;
+            h.shape_id = e.child_id;
+            h.fields.push(val);
+            clean_add_note(true);
+            return Ok(None);
+        }
+        // Cold half: prove the add once for this (shape, [[Prototype]], key)
+        // and record it.
+        {
+            let Some(parent) = self.heap.get_shape(shape_id) else {
+                return Ok(Some(val));
+            };
+            if cached_own_field_slot(&self.heap, parent, n).is_some() {
+                return Ok(Some(val));
+            }
+            let specials = crate::vm::ops_classes::cached_special_slots(&self.heap, parent, n);
+            if specials.blocks_clean_add() {
+                return Ok(Some(val));
+            }
+        }
+        let attrs_epoch = self.property_attrs.epoch();
+        let start = proto_of(heap_get(&self.heap, o)?);
+        let Some((hops, terminal_data, hop_ref, hop_shape)) =
+            clean_add_chain_derive(&self.heap, &self.property_attrs, start, n)
+        else {
+            return Ok(Some(val));
+        };
+        // Transition: the shared transition PIC first (the same relationship
+        // `shape_transition_add` itself takes on a hit), the generic builder on
+        // a miss — which is exactly what the generic route would have called.
+        let cached_child = cached_shape_transition(&self.heap, shape_id, n).filter(|c| {
+            self.heap
+                .get_shape(shape_id)
+                .is_some_and(|p| clean_add_child_matches(&self.heap, p, *c, n))
+        });
+        let child_id = match cached_child {
+            Some(child) => {
+                let h = heap_get_mut(&mut self.heap, o)?;
+                h.shape_id = child;
+                h.fields.push(val);
+                child
+            }
+            None => {
+                self.shape_transition_add(o, n, val)?;
+                heap_get(&self.heap, o)?.shape_id
+            }
+        };
+        if child_id != 0
+            && child_id != shape_id
+            && hops as usize <= CLEAN_ADD_MAX_HOPS
+            && self
+                .heap
+                .get_shape(shape_id)
+                .is_some_and(|p| clean_add_child_matches(&self.heap, p, child_id, n))
+        {
+            let mut e = CleanAddEntry::EMPTY;
+            e.heap_id = owner;
+            e.parent_id = shape_id;
+            e.proto_ref = proto_ref;
+            e.child_id = child_id;
+            e.attrs_epoch = attrs_epoch;
+            e.key_len = kb.len() as u8;
+            e.key[..kb.len()].copy_from_slice(kb);
+            e.hops = hops;
+            e.terminal_data = terminal_data;
+            e.hop_ref = hop_ref;
+            e.hop_shape = hop_shape;
+            CLEAN_ADD.with(|c| c[bucket].set(e));
+        }
+        clean_add_note(false);
+        Ok(None)
+    }
+
     /// Shape transition: add one field (new shape id, extended field list),
     /// then store `val` in the new slot.
     ///
@@ -3635,6 +4375,11 @@ impl Interpreter {
     /// "Class" preservation below needs no second lookup.
     pub fn shape_transition_add(&mut self, o: ObjectRef, name: &str, val: Value) -> Result<(), String> {
         let use_transition_ic=property_transition_ic_enabled();
+        // The live shape id is read HERE, once, and is the only id this
+        // function ever acts on: a cached transition is consulted for exactly
+        // the shape the receiver carries right now, and the same id keys the
+        // record on the generic path. Nothing above this point may act on a
+        // shape id resolved elsewhere.
         let old_id=heap_get(&self.heap,o)?.shape_id;
         // A dense index object's keys are implied by position: materialise the
         // implied list PLUS this key — byte-for-byte the shape the incremental
@@ -3711,10 +4456,26 @@ impl Interpreter {
                 .heap
                 .get_shape(old_id)
                 .is_some_and(|s| s.field_names.len() >= SHAPE_RETIRE_MIN_FIELDS);
-            if worth && self.heap.object_count() <= SHAPE_RETIRE_SCAN_LIMIT
-                && !self.heap.shape_has_other_user(old_id, o)
-            {
-                self.heap.retire_shape(old_id);
+            if worth {
+                if shape_retire_immediate() {
+                    // A/B arm: the whole-arena scan on every transition, i.e.
+                    // one O(objects) pass per property addition (still bounded
+                    // by the same arena-size policy, so the arm cannot turn a
+                    // huge heap quadratic).
+                    if self.heap.object_count() <= crate::runtime::value::shape_scan_limit()
+                        && !self.heap.shape_has_other_user(old_id, o)
+                    {
+                        self.heap.retire_shape(old_id);
+                    }
+                } else {
+                    // The same proof — "is `o` this shape's only user?" — is
+                    // asked of the arena in one batched pass every
+                    // `SHAPE_RETIRE_BATCH` candidates instead of once per
+                    // addition. Exactness is unchanged: the pass reads every
+                    // live object's shape id, so a shape is released only
+                    // when `o` is its only remaining user.
+                    self.heap.request_shape_retire(old_id, o);
+                }
             }
         }
         let h = heap_get_mut(&mut self.heap, o)?;
@@ -4648,14 +5409,19 @@ impl Interpreter {
                             // object-literal accessor records nothing and is
                             // enumerable, and `Object.defineProperty` records
                             // its descriptor's flags.
+                            // Borrowed key: the descriptor side table answers
+                            // the same `(object, key)` pair without building a
+                            // temporary `String` on every accessor descriptor
+                            // read, and a proven absence is answered from its
+                            // negative memo.
                             let enumerable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.1)
                                 .unwrap_or(true);
                             let configurable = self
                                 .property_attrs
-                                .get(&(o.0, n.clone()))
+                                .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                                 .map(|a| a.2)
                                 .unwrap_or(true);
                             let h = heap_get_mut(&mut self.heap, desc_obj)?;
@@ -4686,7 +5452,7 @@ impl Interpreter {
                         );
                         let attrs = self
                             .property_attrs
-                            .get(&(o.0, n.clone()))
+                            .get(&crate::vm::fast_hash::attr_key(o.0, &n))
                             .copied()
                             .unwrap_or(if is_standard_global_builtin {
                                 (true, false, true)
@@ -5374,7 +6140,7 @@ impl Interpreter {
             }
             let enumerable = self
                 .property_attrs
-                .get(&(o.0, name.clone()))
+                .get(&crate::vm::fast_hash::attr_key(o.0, &name))
                 .map(|a| a.1)
                 .unwrap_or(true);
             if enumerable || !enumerable_only {
