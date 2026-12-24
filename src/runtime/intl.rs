@@ -4,6 +4,7 @@
 //! this file handles pure locale normalization, likely subtags, and tag parsing.
 //! Do not accept host-locale defaults or silently accept malformed BCP47 tags.
 use icu_locale::{Locale,LocaleCanonicalizer,LocaleExpander};
+use std::cell::RefCell;
 use std::str::FromStr;
 // ICU4X provider payloads are not Sync in this release. Keep the heavy
 // CLDR tables once per JS worker thread rather than locking/global leaking.
@@ -226,6 +227,78 @@ mod tests {
     #[test] fn unicode_calendar(){
         assert_eq!(extension("en-US-u-ca-gregory-nu-latn","ca").unwrap().as_deref(),Some("gregory"));
         assert_eq!(with_unicode_options("en-US-u-nu-latn",&[("ca".into(),"gregory".into())]).unwrap(),"en-US-u-ca-gregory-nu-latn");
+    }
+    /// Every ordering a caller can observe must be identical with and without
+    /// the collator cache, for every option tuple the interpreter can build.
+    #[test] fn collate_cache_is_transparent(){
+        let pairs=[("a","b"),("b","a"),("a","a"),("",""),("","a"),("a",""),
+            ("A","a"),("a","A"),("ä","a"),("a","ä"),("é","e"),("e","é"),
+            ("file10","file9"),("file9","file10"),("co-op","coop"),("z","Z"),("ß","ss")];
+        for locale in ["en-US","de-DE","fr","ja"]{
+            for sensitivity in ["base","accent","case","variant"]{
+                for ignore_punctuation in [false,true]{
+                    for numeric in [false,true]{
+                        for case_first in ["false","upper","lower"]{
+                            for (left,right) in pairs{
+                                let cached=collate(locale,left,right,sensitivity,
+                                    ignore_punctuation,numeric,case_first).unwrap();
+                                let fresh=collate_uncached(locale,left,right,sensitivity,
+                                    ignore_punctuation,numeric,case_first).unwrap();
+                                assert_eq!(cached,fresh,
+                                    "cache changed the ordering for {locale}/{sensitivity}/{ignore_punctuation}/{numeric}/{case_first} {left:?} {right:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// A second call with the same key must reuse the entry; any change to any
+    /// component of the tuple must be a distinct entry (a wrong key would mean
+    /// a wrong collator, i.e. a wrong ordering).
+    #[test] fn collate_cache_key_is_the_whole_option_tuple(){
+        clear_collator_cache();
+        let base=("en-US","a","b","variant",false,false,"false");
+        let probe=|t:(&str,&str,&str,&str,bool,bool,&str)|{
+            collate(t.0,t.1,t.2,t.3,t.4,t.5,t.6).unwrap();
+        };
+        probe(base);
+        assert_eq!(collator_cache_len(),1);
+        probe(base);
+        assert_eq!(collator_cache_len(),1,"a repeated key must reuse its collator");
+        for changed in [
+            ("de-DE","a","b","variant",false,false,"false"),
+            ("en-US","a","b","accent",false,false,"false"),
+            ("en-US","a","b","variant",true,false,"false"),
+            ("en-US","a","b","variant",false,true,"false"),
+            ("en-US","a","b","variant",false,false,"upper"),
+        ]{
+            probe(changed);
+        }
+        assert_eq!(collator_cache_len(),6,
+            "every component of the option tuple must be part of the key");
+        clear_collator_cache();
+    }
+    #[test] fn collate_cache_is_bounded(){
+        clear_collator_cache();
+        for i in 0..40{
+            let locale=match i%4{0=>"en-US",1=>"de-DE",2=>"fr",_=>"ja"};
+            let sensitivity=match i%4{0=>"variant",1=>"base",2=>"accent",_=>"case"};
+            collate(locale,"a","b",sensitivity,i%2==1,i%3==0,if i%2==0{"false"}else{"upper"}).unwrap();
+            assert!(collator_cache_len()<=COLLATOR_CACHE_CAP,
+                "collator cache must stay bounded");
+        }
+        clear_collator_cache();
+    }
+    /// `collation_defaults` is a pure function of the locale's CLDR data; the
+    /// cache must return exactly what the uncached resolution produced.
+    #[test] fn collation_defaults_cache_is_transparent(){
+        for tag in ["en-US","de-DE","fr","ja","sv","en-US-u-co-emoji","zh-Hant"]{
+            let cached=collation_defaults(tag).unwrap();
+            let fresh=collation_defaults_uncached(tag).unwrap();
+            assert_eq!(cached,fresh,"collation defaults changed for {tag}");
+        }
+        assert!(collation_defaults_cache_len()<=COLLATION_DEFAULTS_CACHE_CAP);
     }
 }
 
@@ -567,21 +640,35 @@ pub fn select_plural(
     Ok(plural_category_name(rules.category_for(operands)).into())
 }
 
-pub fn collation_defaults(tag:&str)->Result<(&'static str,bool),String>{
-    use icu_collator::{Collator,options::{CollatorOptions,AlternateHandling},preferences::CollationCaseFirst};
-    let loc=parse(tag)?;
-    let c=Collator::try_new((&loc).into(),CollatorOptions::default())
-        .map_err(|e|format!("RangeError: collation locale data: {e}"))?;
-    let r=c.resolved_options();
-    let case=match r.case_first{CollationCaseFirst::Upper=>"upper",CollationCaseFirst::Lower=>"lower",_=>"false"};
-    Ok((case,r.alternate_handling==AlternateHandling::Shifted))
+/// Identity of a constructed ICU4X collator.
+///
+/// A `Collator` is a pure function of exactly these five inputs: ICU4X
+/// resolves the locale, its tailorings and the strength/case/punctuation
+/// behaviour from them, and `compare` keeps no other state. Keying the cache
+/// on the whole tuple means two different option sets can never observe each
+/// other's collator, so caching cannot change an ordering — only its cost.
+#[derive(Clone,PartialEq,Eq)]
+struct CollatorKey{
+    locale:String,
+    sensitivity:String,
+    ignore_punctuation:bool,
+    numeric:bool,
+    case_first:String,
 }
-// ICU4X collation implements UCA and tailored language order; resolving the
-// ECMA-402 options happens in the interpreter, never in the hot comparison loop.
-pub fn collate(
-    locale:&str,left:&str,right:&str,sensitivity:&str,
-    ignore_punctuation:bool,numeric:bool,case_first:&str,
-)->Result<std::cmp::Ordering,String>{
+/// Deliberately small: `String.prototype.localeCompare` needs one key (two at
+/// most) per program. FIFO eviction keeps the retained tailoring data bounded
+/// no matter which option tuples guest code invents.
+const COLLATOR_CACHE_CAP:usize=16;
+const COLLATION_DEFAULTS_CACHE_CAP:usize=16;
+thread_local!{
+    static COLLATOR_CACHE:RefCell<Vec<(CollatorKey,icu_collator::CollatorBorrowed<'static>)>>=RefCell::new(Vec::new());
+    static COLLATION_DEFAULTS_CACHE:RefCell<Vec<(String,(&'static str,bool))>>=RefCell::new(Vec::new());
+}
+/// Build the collator the ECMA-402 option resolution selected. This is the
+/// only place that pays ICU4X's canonicalization and tailoring cost.
+fn build_collator(
+    locale:&str,sensitivity:&str,ignore_punctuation:bool,numeric:bool,case_first:&str,
+)->Result<icu_collator::CollatorBorrowed<'static>,String>{
     use icu_collator::{Collator,options::{
         CollatorOptions,Strength,CaseLevel,AlternateHandling,MaxVariable,
     },preferences::{CollationCaseFirst,CollationNumericOrdering}};
@@ -604,10 +691,82 @@ pub fn collate(
     if sensitivity=="case" {options.case_level=Some(CaseLevel::On);}
     options.alternate_handling=Some(if ignore_punctuation{AlternateHandling::Shifted}else{AlternateHandling::NonIgnorable});
     if ignore_punctuation{options.max_variable=Some(MaxVariable::Punctuation);}
-    let collator=Collator::try_new(preferences,options)
-        .map_err(|e|format!("RangeError: unsupported ICU collation locale: {e}"))?;
-    Ok(collator.compare(left,right))
+    Collator::try_new(preferences,options)
+        .map_err(|e|format!("RangeError: unsupported ICU collation locale: {e}"))
 }
+/// Compare through the per-thread collator cache. `compare` runs while the
+/// cache is borrowed; it never re-enters this module.
+fn compare_cached(
+    locale:&str,left:&str,right:&str,sensitivity:&str,
+    ignore_punctuation:bool,numeric:bool,case_first:&str,
+)->Result<std::cmp::Ordering,String>{
+    let key=CollatorKey{
+        locale:locale.to_string(),sensitivity:sensitivity.to_string(),
+        ignore_punctuation,numeric,case_first:case_first.to_string(),
+    };
+    COLLATOR_CACHE.with(|cache|{
+        let mut cache=cache.borrow_mut();
+        // Bind first: the `iter()` temporary must not outlive the match, or
+        // the insert below would need a second mutable borrow.
+        let existing=cache.iter().position(|(k,_)|k==&key);
+        let index=match existing{
+            Some(i)=>i,
+            None=>{
+                let collator=build_collator(locale,sensitivity,ignore_punctuation,numeric,case_first)?;
+                if cache.len()>=COLLATOR_CACHE_CAP{cache.remove(0);}
+                cache.push((key,collator));
+                cache.len()-1
+            }
+        };
+        Ok(cache[index].1.compare(left,right))
+    })
+}
+pub fn collation_defaults(tag:&str)->Result<(&'static str,bool),String>{
+    COLLATION_DEFAULTS_CACHE.with(|cache|{
+        let mut cache=cache.borrow_mut();
+        let found=cache.iter().find(|(k,_)|k==tag).map(|(_,v)|*v);
+        if let Some(value)=found{return Ok(value);}
+        let value=collation_defaults_uncached(tag)?;
+        if cache.len()>=COLLATION_DEFAULTS_CACHE_CAP{cache.remove(0);}
+        cache.push((tag.to_string(),value));
+        Ok(value)
+    })
+}
+fn collation_defaults_uncached(tag:&str)->Result<(&'static str,bool),String>{
+    use icu_collator::{Collator,options::{CollatorOptions,AlternateHandling},preferences::CollationCaseFirst};
+    let loc=parse(tag)?;
+    let c=Collator::try_new((&loc).into(),CollatorOptions::default())
+        .map_err(|e|format!("RangeError: collation locale data: {e}"))?;
+    let r=c.resolved_options();
+    let case=match r.case_first{CollationCaseFirst::Upper=>"upper",CollationCaseFirst::Lower=>"lower",_=>"false"};
+    Ok((case,r.alternate_handling==AlternateHandling::Shifted))
+}
+// ICU4X collation implements UCA and tailored language order; resolving the
+// ECMA-402 options happens in the interpreter, never in the hot comparison loop.
+// The resolved options are cached per thread because `Collator::try_new`
+// canonicalizes the locale and rebuilds tailorings on every call, which
+// dominated the comparison itself for repeated single-locale comparisons.
+pub fn collate(
+    locale:&str,left:&str,right:&str,sensitivity:&str,
+    ignore_punctuation:bool,numeric:bool,case_first:&str,
+)->Result<std::cmp::Ordering,String>{
+    compare_cached(locale,left,right,sensitivity,ignore_punctuation,numeric,case_first)
+}
+/// Reference implementation used by the tests to prove the cache is
+/// transparent: identical construction, no cache.
+#[cfg(test)]
+fn collate_uncached(
+    locale:&str,left:&str,right:&str,sensitivity:&str,
+    ignore_punctuation:bool,numeric:bool,case_first:&str,
+)->Result<std::cmp::Ordering,String>{
+    Ok(build_collator(locale,sensitivity,ignore_punctuation,numeric,case_first)?.compare(left,right))
+}
+#[cfg(test)]
+fn collator_cache_len()->usize{COLLATOR_CACHE.with(|c|c.borrow().len())}
+#[cfg(test)]
+fn clear_collator_cache(){COLLATOR_CACHE.with(|c|c.borrow_mut().clear());}
+#[cfg(test)]
+fn collation_defaults_cache_len()->usize{COLLATION_DEFAULTS_CACHE.with(|c|c.borrow().len())}
 
 // ICU4X list patterns supply language-sensitive conjunction morphology.
 pub fn list_format(locale:&str,kind:&str,style:&str,items:&[String])->Result<String,String>{
