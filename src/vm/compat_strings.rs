@@ -103,6 +103,176 @@ fn vm_string_size_check(len: usize) -> Result<(), String> {
     }
 }
 
+/// The collation `String.prototype.localeCompare` uses for
+/// `s.localeCompare(other)` — no locale, no options.
+///
+/// The reference path builds `Intl.Collator()` with no arguments, which
+/// resolves to `en-US`, `sensitivity: "variant"`, `numeric: false` and the
+/// CLDR defaults for case-first and ignore-punctuation, then compares through
+/// `runtime::intl::collate` (backed by a cached ICU4X collator). That tuple is
+/// a pure function of one compile-time constant, so
+/// `runtime::intl::collate_default` resolves it **once per thread** and keeps
+/// the collator in a single slot: a default compare does no locale
+/// canonicalization, no tag `parse` and no key allocation. The comparison
+/// itself is unchanged, so the ordering is byte-identical to the object path.
+pub fn vm_locale_compare_default_str(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    crate::runtime::intl::collate_default(left, right).ok()
+}
+
+/// [`vm_locale_compare_default_str`] over guest values.
+///
+/// `None` means "not provably the default string path": the caller must take
+/// the full `Intl.Collator` path, which also covers ill-formed input. This is
+/// exact rather than conservative — `Value::String` is only ever well-formed
+/// UTF-16 (`SharedString::from_units` fails over to `Value::Utf16String` for
+/// an unpaired surrogate, and keeps every well-formed string, including
+/// non-Latin-1, in `String`), and an unpaired surrogate has no ICU4X
+/// representation, so it must never be replaced by U+FFFD. Falling back can
+/// never produce a wrong ordering.
+pub fn vm_locale_compare_default(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+    match (left, right) {
+        (Value::String(a), Value::String(b)) => {
+            vm_locale_compare_default_str(a.as_str(), b.as_str())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The result the current `Intl.Collator` object path produces: construct
+    /// with no arguments, then compare through `boundCompare`.
+    fn object_path_order(
+        vm: &mut Interpreter,
+        collator: &Value,
+        left: &str,
+        right: &str,
+    ) -> std::cmp::Ordering {
+        let out = vm
+            .intl_collator_method(
+                "Intl.Collator.boundCompare",
+                collator.clone(),
+                &[Value::String(left.into()), Value::String(right.into())],
+            )
+            .unwrap();
+        match out {
+            Value::Number(n) if n < 0.0 => std::cmp::Ordering::Less,
+            Value::Number(n) if n > 0.0 => std::cmp::Ordering::Greater,
+            Value::Number(_) => std::cmp::Ordering::Equal,
+            other => panic!("unexpected boundCompare result {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_locale_compare_matches_the_collator_object_path() {
+        let mut vm = Interpreter::new();
+        let collator = vm.intl_collator_construct(&[]).unwrap();
+        let pairs = [
+            ("a", "b"), ("b", "a"), ("a", "a"), ("", ""), ("", "a"), ("a", ""),
+            ("A", "a"), ("a", "A"), ("Z", "z"), ("z", "Z"),
+            ("ä", "a"), ("a", "ä"), ("é", "e"), ("e", "é"), ("ß", "ss"), ("ss", "ß"),
+            ("file10", "file9"), ("file9", "file10"), ("co-op", "coop"),
+            ("coop", "co-op"), ("résumé", "resume"), ("naïve", "naive"),
+            ("Straße", "Strasse"), ("a b", "ab"), ("日本", "にほん"), ("😀", "😁"),
+            ("abc", "abd"), ("abd", "abc"),
+        ];
+        for (left, right) in pairs {
+            let expected = object_path_order(&mut vm, &collator, left, right);
+            assert_eq!(
+                vm_locale_compare_default_str(left, right),
+                Some(expected),
+                "default localeCompare ordering changed for {left:?} vs {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_locale_compare_is_not_code_unit_order() {
+        // Guard against silently replacing the locale-sensitive compare with
+        // `str::cmp`: UCA orders these differently from UTF-16 code units.
+        let pairs = [("ä", "z"), ("é", "f"), ("a", "B")];
+        let mut saw_locale_difference = false;
+        for (left, right) in pairs {
+            if vm_locale_compare_default_str(left, right)
+                != Some(left.cmp(right))
+            {
+                saw_locale_difference = true;
+            }
+        }
+        assert!(saw_locale_difference, "helper looks like a code-unit compare");
+    }
+
+    #[test]
+    fn default_locale_compare_fails_closed() {
+        // Ill-formed UTF-16 must not be compared (no U+FFFD substitution).
+        let lone = Value::from_utf16_units(vec![0xD800]);
+        assert!(matches!(&lone, Value::Utf16String(_)));
+        let text = Value::String("a".into());
+        assert_eq!(vm_locale_compare_default(&lone, &text), None);
+        assert_eq!(vm_locale_compare_default(&text, &lone), None);
+        // Non-strings and other primitives are not the default string path.
+        assert_eq!(vm_locale_compare_default(&Value::Int(1), &text), None);
+        assert_eq!(vm_locale_compare_default(&Value::Undefined, &Value::Null), None);
+        assert_eq!(vm_locale_compare_default(&Value::Symbol(1), &text), None);
+        // Well-formed values still compare.
+        assert_eq!(
+            vm_locale_compare_default(&text, &Value::String("b".into())),
+            Some(std::cmp::Ordering::Less)
+        );
+    }
+
+    /// The single-slot default collator must be the collator the general
+    /// `COLLATOR_CACHE` builds for the same option tuple (a different collator
+    /// is a different ordering), and it must not touch that general cache.
+    #[test]
+    fn default_locale_compare_is_the_general_cache_tuple() {
+        let (locale, case_first, ignore_punctuation) =
+            crate::runtime::intl::default_collation_tuple()
+                .expect("the default collation tuple must resolve");
+        crate::runtime::intl::collate(
+            &locale, "x", "y", "variant", ignore_punctuation, false, case_first,
+        )
+        .unwrap();
+        let before = crate::runtime::intl::collator_cache_len();
+        for (left, right) in [
+            ("a", "b"), ("b", "a"), ("A", "a"), ("ä", "a"), ("ß", "ss"),
+            ("file10", "file9"), ("co-op", "coop"), ("", "a"),
+        ] {
+            let fast = vm_locale_compare_default_str(left, right).unwrap();
+            let general = crate::runtime::intl::collate(
+                &locale, left, right, "variant", ignore_punctuation, false, case_first,
+            )
+            .unwrap();
+            assert_eq!(fast, general, "default compare != general cache for {left:?} vs {right:?}");
+        }
+        assert_eq!(
+            crate::runtime::intl::collator_cache_len(),
+            before,
+            "the default path must not insert into the general collator cache"
+        );
+    }
+
+    #[test]
+    fn default_locale_compare_is_stable_across_repeated_calls() {
+        // The cache must return the same ordering on every call, in both
+        // directions, and be exactly antisymmetric.
+        let mut vm = Interpreter::new();
+        let collator = vm.intl_collator_construct(&[]).unwrap();
+        for _ in 0..4 {
+            for (left, right) in [("a", "ä"), ("ä", "a"), ("a", "a"), ("B", "a")] {
+                let first = vm_locale_compare_default_str(left, right).unwrap();
+                let again = vm_locale_compare_default_str(left, right).unwrap();
+                assert_eq!(first, again, "cache changed the ordering for {left:?} vs {right:?}");
+                assert_eq!(first, object_path_order(&mut vm, &collator, left, right));
+                let reverse = vm_locale_compare_default_str(right, left).unwrap();
+                assert_eq!(reverse, first.reverse(), "ordering not antisymmetric");
+            }
+        }
+    }
+}
+
 impl Interpreter {
     fn compat_string_units(&self, value: &Value) -> Result<Vec<u16>, String> {
         if let Some(digits) = crate::vm::helpers::bigint_digits(&self.heap, value) {
@@ -163,36 +333,34 @@ impl Interpreter {
         if method=="String.concat" {
             if let Value::String(base)=&receiver {
                 if argv.iter().all(|arg|matches!(arg,Value::String(_))) {
-                    if argv.is_empty(){return Ok(Value::String(base.clone().into()));}
-                    // UTF-16 code-unit length never exceeds UTF-8 byte length,
-                    // so a byte sum within the limit already proves the unit
-                    // sum is within it too. Only a byte sum past the limit
-                    // needs the exact per-part UTF-16 scan, keeping the common
-                    // concat free of the extra is_ascii/char walk per argument.
-                    let mut bytes=base.len();
+                    if argv.is_empty(){return Ok(Value::String(base.clone()));}
+                    // Exact UTF-16 code-unit length check, O(1) per operand:
+                    // `len_units` is the cached unit count for a rope and the
+                    // storage length for a flat string, so the bound is exact
+                    // and nothing is flattened. (The previous form compared
+                    // UTF-8 byte lengths as a lower-bound proxy, which would
+                    // have forced a flatten of a rope receiver on every call.)
+                    let mut units=base.len_units();
                     for arg in argv {
                         let Value::String(part)=arg else{unreachable!()};
-                        bytes=bytes.checked_add(part.len())
+                        units=units.checked_add(part.len_units())
                             .ok_or("RangeError: string too long")?;
-                    }
-                    if bytes>MAX_VM_STRING_UNITS {
-                        let mut units=vm_str_len(base) as usize;
-                        for arg in argv {
-                            let Value::String(part)=arg else{unreachable!()};
-                            units=units.checked_add(vm_str_len(part) as usize)
-                                .ok_or("RangeError: string too long")?;
-                            if units>MAX_VM_STRING_UNITS {
-                                return Err("RangeError: string too long".into());
-                            }
+                        if units>MAX_VM_STRING_UNITS {
+                            return Err("RangeError: string too long".into());
                         }
                     }
-                    let mut output=String::with_capacity(bytes);
-                    output.push_str(base);
+                    // Build the result lazily: `SharedString::concat` returns a
+                    // rope node (O(1), sharing the operands) past the small-string
+                    // threshold and an eager copy below it, so building a long
+                    // chain no longer re-copies the running prefix on every call.
+                    // The rope is byte-identical to the eager copy for every
+                    // code-unit sequence (it flattens to the same text).
+                    let mut acc = base.clone();
                     for arg in argv {
                         let Value::String(part)=arg else{unreachable!()};
-                        output.push_str(part);
+                        acc = acc.concat(part);
                     }
-                    return Ok(Value::String(output.into()));
+                    return Ok(Value::String(acc));
                 }
             }
         }
