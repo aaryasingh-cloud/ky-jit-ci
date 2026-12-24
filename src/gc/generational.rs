@@ -805,11 +805,16 @@ pub struct GcHeap {
     // Module reference for shape info during marking
     pub module: Option<*const Module>,
     /// `shape_id → shape`, built once from the module so a trace does not
-    /// linear-scan the shape table per object.
-    pub shape_index: HashMap<u16, &'static Shape>,
+    /// linear-scan the shape table per object. Shape ids are dense small
+    /// integers, so this is a direct-indexed table rather than a hash map:
+    /// an index past the end means "not in the module", which is exactly what
+    /// a missing map entry meant. No hashing on the trace path.
+    pub shape_index: Vec<Option<&'static Shape>>,
     /// Precise pointer-slot descriptors for native runtime shapes not in an
     /// IR Module. Registered before allocation and immutable afterwards.
-    native_shape_masks: HashMap<u16, Vec<bool>>,
+    /// Indexed directly by id, like `native_shape_payloads`: an id the table
+    /// has not grown to cover is "not registered".
+    native_shape_masks: Vec<Option<Vec<bool>>>,
     /// Slot count per native shape id, indexed directly by the id. This is
     /// the allocation fast path's copy of `native_shape_masks`' lengths: the
     /// nursery bump path asks for a shape's payload on EVERY allocation, and
@@ -1120,8 +1125,8 @@ impl GcHeap {
             handle_heap_id,
             recent_allocation: std::ptr::null_mut(),
             module: None,
-            shape_index: HashMap::new(),
-            native_shape_masks: HashMap::new(),
+            shape_index: Vec::new(),
+            native_shape_masks: Vec::new(),
             native_shape_payloads: Vec::new(),
             peaks: GcPeaks::default(),
         }
@@ -1205,7 +1210,7 @@ impl GcHeap {
                     seen_ids.insert(id),
                     "compiled module contains a reserved or duplicate GC shape ID"
                 );
-                if let Some(mask) = self.native_shape_masks.get(&id) {
+                if let Some(mask) = self.native_mask(id) {
                     assert_eq!(mask.len(), shape.field_types.len(),
                         "compiled/native GC shape field count mismatch");
                     assert!(shape.field_types.iter().enumerate().all(|(i, ty)|
@@ -1222,15 +1227,29 @@ impl GcHeap {
         self.shape_index.clear();
         if !module.is_null() {
             for shape in &unsafe { &*module }.shapes {
-                self.shape_index.insert(shape.id.0, shape);
+                // Dense id → direct slot; grow on demand like the payload table.
+                let slot = shape.id.0 as usize;
+                if self.shape_index.len() <= slot {
+                    self.shape_index.resize(slot + 1, None);
+                }
+                self.shape_index[slot] = Some(shape);
             }
         }
         self.release_park();
     }
 
+    /// Pointer-slot mask for shape `id`, or `None` when unregistered.
+    /// Dense-id fast path: one bounds-checked load, no hashing.
+    #[inline]
+    fn native_mask(&self, id: u16) -> Option<&[bool]> {
+        self.native_shape_masks
+            .get(id as usize)
+            .and_then(|mask| mask.as_deref())
+    }
+
     /// Inspect the immutable native pointer mask used by the collector.
     pub fn native_shape_mask(&self, id: u16) -> Option<&[bool]> {
-        self.native_shape_masks.get(&id).map(Vec::as_slice)
+        self.native_mask(id)
     }
 
     /// Register pointer slots for a shape created by the canonical runtime
@@ -1240,8 +1259,8 @@ impl GcHeap {
     pub fn register_native_shape(&mut self, id: u16, mask: &[bool]) {
         assert!(id != 0 && id < INTERNAL_WEAKMAP_SHAPE_ID,
             "native GC shape ID reserved for internal layouts");
-        if let Some(existing) = self.native_shape_masks.get(&id) {
-            assert_eq!(existing.as_slice(), mask, "native GC shape mask changed");
+        if let Some(existing) = self.native_mask(id) {
+            assert_eq!(existing, mask, "native GC shape mask changed");
             return;
         }
         if let Some(compiled) = self.shape(id) {
@@ -1254,10 +1273,13 @@ impl GcHeap {
         // Mutator is the only writer; park the concurrent marker before
         // inserting into the map it consults during traversal.
         self.park_marker();
-        self.native_shape_masks.insert(id, mask.to_vec());
+        let slot = id as usize;
+        if self.native_shape_masks.len() <= slot {
+            self.native_shape_masks.resize(slot + 1, None);
+        }
+        self.native_shape_masks[slot] = Some(mask.to_vec());
         // Publish the dense slot-count copy at the same time as the mask it
         // mirrors, so no allocation can observe one without the other.
-        let slot = id as usize;
         if self.native_shape_payloads.len() <= slot {
             self.native_shape_payloads.resize(slot + 1, 0);
         }
@@ -1516,7 +1538,7 @@ impl GcHeap {
                     .copied()
                     .filter(|&n| n != 0)
                     .map(|n| n as usize)
-                    .or_else(|| self.native_shape_masks.get(&shape_id).map(Vec::len))
+                    .or_else(|| self.native_mask(shape_id).map(|mask| mask.len()))
             })?;
         Some(count.checked_mul(FIELD_SLOT_SIZE)
             .expect("native GC shape payload overflow"))
@@ -1533,7 +1555,9 @@ impl GcHeap {
         if shape_id == 0 {
             return None;
         }
-        self.shape_index.get(&shape_id).copied()
+        // Dense-id fast path: one bounds-checked load, no hashing. An id the
+        // table has not grown to cover answers like a missing map entry.
+        self.shape_index.get(shape_id as usize).copied().flatten()
     }
 
     /// The number of 8-byte slots that follow an instance's header.
@@ -1547,7 +1571,7 @@ impl GcHeap {
             let shape_id = (*obj).shape_id;
             let logical = if !is_array_shape_id(ShapeId(shape_id)) {
                 self.shape(shape_id).map(|s| s.field_types.len())
-                    .or_else(|| self.native_shape_masks.get(&shape_id).map(Vec::len))
+                    .or_else(|| self.native_mask(shape_id).map(|mask| mask.len()))
                     .unwrap_or((*obj).aux as usize)
             } else {
                 (*obj).aux as usize
@@ -1584,7 +1608,7 @@ impl GcHeap {
                 };
             }
             let count = self.shape(shape_id).map(|s| s.field_types.len())
-                .or_else(|| self.native_shape_masks.get(&shape_id).map(Vec::len))
+                .or_else(|| self.native_mask(shape_id).map(|mask| mask.len()))
                 // Unknown shapes retain the older conservative fallback.
                 .unwrap_or((*obj).aux as usize);
             SlotLayout::Fields { count }
@@ -1631,7 +1655,7 @@ impl GcHeap {
         if let Some(shape) = self.shape(shape_id) {
             return is_reference(&shape.field_types[index]);
         }
-        self.native_shape_masks.get(&shape_id).map_or(true, |mask| mask[index])
+        self.native_mask(shape_id).map_or(true, |mask| mask[index])
     }
 
     // ------------------------------------------------------------- slot access
@@ -3565,6 +3589,72 @@ mod tests {
         // The old implementation answered `header + 64` whatever the shape said.
         assert_ne!(heap.object_size(a), GC_HEADER_SIZE + 64);
         assert_ne!(heap.object_size(b), GC_HEADER_SIZE + 64);
+    }
+
+    /// The shape table is a dense direct-indexed vector: a lookup by id must
+    /// name exactly that shape (or nothing), never a neighbouring one, and an
+    /// absent, reserved or retired id must answer `None`.
+    #[test]
+    fn shape_index_is_dense_and_exact_per_id() {
+        let mut region = Region::new();
+        let module = module_with(
+            &mut region,
+            &[
+                ("A", &[Type::I32 { range: None }]),
+                ("B", &[Type::I32 { range: None }, Type::F64]),
+                ("C", &[Type::F64, Type::F64, Type::ShapeObject(1)]),
+            ],
+        );
+        let mut heap = heap_with(1 << 18, 1 << 20);
+        heap.set_module(&module as *const Module);
+        // `module_with` numbers the shapes 1..=3 in table order.
+        assert_eq!(heap.shape(1).map(|s| s.name.as_str()), Some("A"));
+        assert_eq!(heap.shape(2).map(|s| s.name.as_str()), Some("B"));
+        assert_eq!(heap.shape(3).map(|s| s.name.as_str()), Some("C"));
+        assert_eq!(heap.shape(1).map(|s| s.field_types.len()), Some(1));
+        assert_eq!(heap.shape(3).map(|s| s.field_types.len()), Some(3));
+        // Absent, reserved and out-of-table ids are all "not in the module".
+        assert!(heap.shape(0).is_none());
+        assert!(heap.shape(4).is_none());
+        assert!(heap.shape(1000).is_none());
+        assert!(heap.shape(FREE_SHAPE_ID).is_none());
+        assert!(heap.shape(INTERNAL_WEAKMAP_SHAPE_ID).is_none());
+        // Retiring the module retires every entry with it.
+        heap.set_module(std::ptr::null());
+        assert!(heap.shape(1).is_none());
+        assert!(heap.shape(2).is_none());
+        assert!(heap.shape(3).is_none());
+        // Re-installing the same module repopulates exactly, not shifted.
+        heap.set_module(&module as *const Module);
+        assert_eq!(heap.shape(2).map(|s| s.name.as_str()), Some("B"));
+        assert_eq!(heap.shape(3).map(|s| s.field_types.len()), Some(3));
+        assert!(heap.shape(4).is_none());
+    }
+
+    /// Native masks are indexed by id too: a sparse registration must answer
+    /// for its own id only, and a repeated registration must be idempotent.
+    #[test]
+    fn native_shape_masks_are_dense_and_exact_per_id() {
+        let mut heap = heap_with(1 << 16, 1 << 20);
+        heap.register_native_shape(3, &[true]);
+        heap.register_native_shape(7, &[false, true, false]);
+        heap.register_native_shape(400, &[false, true]);
+        assert_eq!(heap.native_shape_mask(3), Some(&[true][..]));
+        assert_eq!(heap.native_shape_mask(7), Some(&[false, true, false][..]));
+        assert_eq!(heap.native_shape_mask(400), Some(&[false, true][..]));
+        assert!(heap.native_shape_mask(0).is_none());
+        assert!(heap.native_shape_mask(2).is_none());
+        assert!(heap.native_shape_mask(399).is_none());
+        assert!(heap.native_shape_mask(401).is_none());
+        assert!(heap.native_shape_mask(INTERNAL_WEAKMAP_SHAPE_ID - 1).is_none());
+        // Idempotent re-registration of an identical mask.
+        heap.register_native_shape(7, &[false, true, false]);
+        assert_eq!(heap.native_shape_mask(7), Some(&[false, true, false][..]));
+        // A later registration for a smaller id does not disturb a larger one.
+        heap.register_native_shape(4, &[true, true]);
+        assert_eq!(heap.native_shape_mask(4), Some(&[true, true][..]));
+        assert!(heap.native_shape_mask(5).is_none());
+        assert_eq!(heap.native_shape_mask(400), Some(&[false, true][..]));
     }
 
     #[test]
