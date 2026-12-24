@@ -752,12 +752,21 @@ impl OwnDataSiteEntry {
     /// given bytecode PC is fixed for the function's lifetime (the sidecar is
     /// rebuilt when the module `Rc` changes identity), so this is defence in
     /// depth rather than the primary guarantee.
+    ///
+    /// A key of up to four bytes is compared as the exact bytes packed into
+    /// [`Self::key_hash`] — the very value [`site_key_fingerprint`] stores for
+    /// it — so the short-key hit path never calls the outlined fingerprint
+    /// function and never hashes anything. Longer keys keep the FNV arm.
     #[inline]
     pub fn key_matches(&self, heap_owner: u64, key: &str) -> bool {
         let bytes = key.as_bytes();
-        self.heap_owner == heap_owner
-            && bytes.len() as u32 == self.key_len
-            && site_key_fingerprint(bytes) == self.key_hash
+        if self.heap_owner != heap_owner || bytes.len() as u32 != self.key_len {
+            return false;
+        }
+        if bytes.len() <= 4 {
+            return pack_short_key(bytes) == self.key_hash;
+        }
+        site_key_fingerprint(bytes) == self.key_hash
     }
 }
 
@@ -766,17 +775,27 @@ impl OwnDataSiteEntry {
 /// embedded NULs and the longer-key path remains the original FNV-1a.
 /// ECMAScript strings are immutable; the cache's owner, shape, key and
 /// per-object guards remain mandatory on every hit.
+///
+/// This is the single source of truth for the short-key fingerprint:
+/// [`OwnDataSiteEntry::new`] stores it, [`OwnDataSiteEntry::key_matches`] and
+/// [`InlineCacheSlot::lookup`] compare against it, and
+/// [`site_key_fingerprint`] delegates its short-key arm here, so the three can
+/// never disagree.
+#[inline]
+fn pack_short_key(bytes: &[u8]) -> u32 {
+    let mut v = 0u32;
+    let mut i = 0usize;
+    while i < bytes.len() && i < 4 {
+        v |= (bytes[i] as u32) << (8 * i);
+        i += 1;
+    }
+    v
+}
+
 #[inline]
 fn site_key_fingerprint(bytes: &[u8]) -> u32 {
     if bytes.len() <= 4 {
-        match bytes {
-            [] => 0,
-            [a] => u32::from(*a),
-            [a, b] => u32::from(*a) | (u32::from(*b) << 8),
-            [a, b, c] => u32::from(*a) | (u32::from(*b) << 8) | (u32::from(*c) << 16),
-            [a, b, c, d] => u32::from(*a) | (u32::from(*b) << 8) | (u32::from(*c) << 16) | (u32::from(*d) << 24),
-            _ => unreachable!(),
-        }
+        pack_short_key(bytes)
     } else {
         fnv1a_32(bytes)
     }
@@ -817,17 +836,47 @@ pub const FRUITLESS_MISS_LIMIT: u8 = 4;
 /// A miss is never a wrong answer: the caller runs the unchanged generic
 /// semantic helper (`try_fast_ordinary_own_load_name` /
 /// `vm_fast_ordinary_own_store_slot`), which is the correctness floor.
+/// `#[repr(C)]` here is load-bearing, not stylistic. The default `repr(Rust)`
+/// sorts fields by alignment, so the declaration order below was ignored: the
+/// 96-byte `ways` array came first and the state bytes landed at offset 112,
+/// i.e. every monomorphic hit touched the state's line *and* the `ways[0]`
+/// line. With `repr(C)` the layout is exactly
+///
+/// | field            | offset    |
+/// |------------------|-----------|
+/// | `state`          | 0         |
+/// | `disabled`       | 1         |
+/// | `fruitless`      | 2         |
+/// | `exact_long_key` | 8..24     |
+/// | `ways`           | 24..120   |
+///
+/// so every byte a monomorphic hit reads — the state byte, the long-key
+/// discriminant, and `ways[0]`'s owner/shape/len/hash — lives inside the
+/// slot's first 48 bytes: one 64-byte line for a 16-byte-aligned base, two
+/// otherwise, never three. `slot_is_compact` asserts these offsets, so a
+/// future field cannot silently push the hot prefix across the line.
+#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct InlineCacheSlot {
-    /// Set-associative ways; `shape_id == 0` marks a free way.
-    ways: [OwnDataSiteEntry; IC_WAYS],
+    /// Hot prefix — the state bytes are the FIRST fields so that a
+    /// monomorphic hit reads them, `exact_long_key`'s discriminant and
+    /// `ways[0]`, from one cache line.
     state: IcStateKind,
-    /// Consecutive fruitless probes; reset by any hit or successful learn.
-    fruitless: u8,
     /// Terminal: this site never probes again (see `FRUITLESS_MISS_LIMIT`).
     disabled: bool,
+    /// Consecutive fruitless probes; reset by any hit or successful learn.
+    fruitless: u8,
     /// Exact key shared by all ways at a long constant-key site.
+    ///
+    /// SOUNDNESS, not a cache: a 32-bit fingerprint cannot prove that two
+    /// long keys differ, and a way is unique per `(owner, shape)`, so a
+    /// collision would answer a different key's slot — a wrong offset, hence
+    /// a wrong value. Storing the key once per SITE (16 B) instead of making
+    /// every way carry 64-bit exactness is the cheap form of the same proof;
+    /// see `constant_long_keys_reject_a_real_fingerprint_collision`.
     exact_long_key: Option<Box<str>>,
+    /// Set-associative ways; `shape_id == 0` marks a free way.
+    ways: [OwnDataSiteEntry; IC_WAYS],
 }
 
 impl Default for InlineCacheSlot {
@@ -839,10 +888,10 @@ impl Default for InlineCacheSlot {
 impl InlineCacheSlot {
     pub fn new() -> Self {
         InlineCacheSlot {
-            ways: [OwnDataSiteEntry::EMPTY; IC_WAYS],
             state: IcStateKind::Uninitialized,
-            fruitless: 0,
             disabled: false,
+            fruitless: 0,
+            ways: [OwnDataSiteEntry::EMPTY; IC_WAYS],
             exact_long_key: None,
         }
     }
@@ -868,45 +917,66 @@ impl InlineCacheSlot {
     /// payload lookup, not the guard.
     #[inline]
     pub fn lookup(&self, heap_owner: u64, shape_id: u32, key: &str) -> Option<OwnDataSiteEntry> {
+        // ONE test on the hot state byte. Monomorphic is the dominant case on
+        // every measured workload; a fractional state byte cannot be
+        // monomorphic, and every other state (uninitialized, terminal,
+        // polymorphic, megamorphic) is decided in the outlined tail. The
+        // previous form tested `disabled`, `Uninitialized`, `Megamorphic` and
+        // finally `Monomorphic` in sequence — four branches on the same byte
+        // for a monomorphic hit.
+        if self.state == IcStateKind::Monomorphic {
+            return self.lookup_mono(heap_owner, shape_id, key);
+        }
+        self.lookup_other(heap_owner, shape_id, key)
+    }
+
+    /// Monomorphic hit path.
+    ///
+    /// The guards run cheapest-first: two integer compares reject a
+    /// shape/owner mismatch before any key work, and the exact-key compare is
+    /// an inlined fixed-width compare rather than a `memcmp` call through
+    /// `str == &str`. Both forms compare the ENTIRE key, so a hash collision
+    /// can never select the wrong slot.
+    #[inline]
+    fn lookup_mono(&self, heap_owner: u64, shape_id: u32, key: &str) -> Option<OwnDataSiteEntry> {
+        // A learned first way is always slot zero, so the monomorphic path
+        // never constructs an iterator or walks four ways. A shape/owner
+        // mismatch, an unlearned way and a terminal site all miss; the caller
+        // then repeats every dynamic object/GC guard.
+        let e = self.ways[0];
+        if e.shape_id != shape_id || e.heap_owner != heap_owner || !e.is_used() || self.disabled {
+            return None;
+        }
+        // A constant property site has one key across all its ways.
+        if let Some(known) = self.exact_long_key.as_deref() {
+            if known.len() != key.len()
+                || !crate::vm::ops_objects::inline_bytes_eq(known.as_bytes(), key.as_bytes())
+            {
+                return None;
+            }
+            return Some(e);
+        }
+        e.key_matches(heap_owner, key).then_some(e)
+    }
+
+    /// Every non-monomorphic state: uninitialized, terminal, polymorphic and
+    /// megamorphic. Out of line so the monomorphic path stays small enough to
+    /// inline into the interpreter's property site.
+    #[inline(never)]
+    fn lookup_other(&self, heap_owner: u64, shape_id: u32, key: &str) -> Option<OwnDataSiteEntry> {
         if self.disabled
             || self.state == IcStateKind::Uninitialized
             || self.state == IcStateKind::Megamorphic
         {
             return None;
         }
-        // Monomorphic is the dominant case on Richards. A learned first way
-        // is always slot zero, so do not construct an iterator or walk four
-        // ways on its successful hot path. A shape/owner mismatch still
-        // misses, and the caller repeats every dynamic object/GC guard.
-        //
-        // The guards run cheapest-first: the two integer compares reject a
-        // shape/owner mismatch before any key work, and the exact-key compare
-        // is an inlined fixed-width byte compare rather than a `memcmp` call
-        // through `str == &str`. Both forms compare the ENTIRE key, so a
-        // hash collision can never select the wrong slot.
-        if self.state == IcStateKind::Monomorphic {
-            let e = self.ways[0];
-            if !e.is_used() || e.shape_id != shape_id || e.heap_owner != heap_owner {
-                return None;
-            }
-            // A constant property site has one key across all its ways.
-            if let Some(known) = self.exact_long_key.as_deref() {
-                if known.len() != key.len()
-                    || !crate::vm::ops_objects::inline_bytes_eq(known.as_bytes(), key.as_bytes())
-                {
-                    return None;
-                }
-                return Some(e);
-            }
-            return e.key_matches(heap_owner, key).then_some(e);
-        }
         // A constant property site has one key across all its ways. Compare
         // long keys exactly once, avoiding the byte-by-byte FNV hash on hits.
         self.lookup_poly(heap_owner, shape_id, key)
     }
 
-    /// The polymorphic / megamorphic tail of [`Self::lookup`], kept out of
-    /// line so the monomorphic hot path stays small enough to inline into the
+    /// The polymorphic tail of [`Self::lookup`], kept out of line so the
+    /// monomorphic hot path stays small enough to inline into the
     /// interpreter's property site.
     #[inline(never)]
     fn lookup_poly(
@@ -2011,22 +2081,90 @@ mod tests {
 
     #[test]
     fn a_free_way_is_never_mistaken_for_a_learned_fact() {
-        // shape_id 0 marks a free way; no live object can carry shape id 0
-        // (`Heap::next_shape_id` starts at 1 and `get_shape(0)` is None), so a
-        // fresh slot must answer every lookup with a miss.
-        let slot = InlineCacheSlot::new();
+        // `shape_id == 0` marks a FREE way: no live object can carry shape id
+        // 0 (`Heap::next_shape_id` starts at 1 and `get_shape(0)` is None), so
+        // the sentinel can never name a real receiver. The invariant is that a
+        // free way is unreadable from BOTH directions:
+        //
+        //  * a lookup must never answer with a free way (its `slot` field is
+        //    the raw offset the direct-load/store terminal uses, so a free way
+        //    answering would be a WRONG OFFSET, not a miss), and
+        //  * the reserved id must never be learned, so no way is ever spent on
+        //    it and `can_learn` fails closed for it.
+        let mut slot = InlineCacheSlot::new();
         assert_eq!(slot.state(), IcStateKind::Uninitialized);
+        // Fresh slot: all four ways are Free. Nothing matches — not the
+        // sentinel shape, not a real shape, not the empty key.
         assert!(slot.lookup(0, 0, "").is_none());
         assert!(slot.lookup(0, 0, "anything").is_none());
         assert!(slot.lookup(7, 0, "x").is_none());
-        assert!(!slot.can_learn(0, 0) == false); // a free way exists -> can learn
+        // The reserved id is refused by the fail-closed guard in `can_learn`
+        // and in `learn_entry`; the site stays uninitialized (no way burnt).
+        assert!(!slot.can_learn(0, 0));
+        assert!(!slot.learn(OwnDataSiteEntry::new(0, 0, 3, "x")));
+        assert_eq!(slot.state(), IcStateKind::Uninitialized);
+        assert!(slot.lookup(0, 0, "x").is_none());
+        // A real shape IS learnable (a free way exists), and the free ways it
+        // leaves behind stay unreadable in both states.
+        assert!(slot.can_learn(0, 11));
+        assert!(slot.learn(OwnDataSiteEntry::new(0, 11, 3, "x")));
+        assert_eq!(slot.state(), IcStateKind::Monomorphic);
+        assert!(slot.lookup(0, 0, "x").is_none());
+        assert!(slot.lookup(0, 0, "").is_none());
+        // Wrong owner / wrong key miss against the learned way too.
+        assert!(slot.lookup(1, 11, "x").is_none());
+        assert!(slot.lookup(0, 11, "").is_none());
+        // Polymorphic scan: `lookup_poly` must not materialize a free way for
+        // any key, including the empty key that a free way's zeroed fields
+        // would otherwise "match".
+        assert!(slot.learn(OwnDataSiteEntry::new(0, 12, 4, "x")));
+        assert_eq!(slot.state(), IcStateKind::Polymorphic);
+        for key in ["", "x", "\0", "anything"] {
+            assert!(slot.lookup(0, 0, key).is_none());
+        }
+        assert_eq!(slot.lookup(0, 11, "x").map(|e| e.slot), Some(3));
+        assert_eq!(slot.lookup(0, 12, "x").map(|e| e.slot), Some(4));
+        // Invalidation frees every way again; nothing may answer.
+        slot.invalidate_all();
+        assert_eq!(slot.state(), IcStateKind::Uninitialized);
+        assert!(slot.lookup(0, 11, "x").is_none());
+        assert!(slot.lookup(0, 12, "x").is_none());
     }
 
     #[test]
     fn slot_is_compact() {
-        // 4 ways x 24 bytes + 1 state byte: the sidecar must stay small enough
-        // that a warm site does not evict the guest's own working set.
+        // Budget: 4 ways x 24 B = 96, plus the exact-long-key box (16) and the
+        // three state bytes (padded to 8) = 120 B. The +16 over the old 104 B
+        // bound is the long-key EXACTNESS proof (see `exact_long_key`), not
+        // slack, and it is paid once per site rather than once per way; the
+        // sidecar therefore stays small enough that a warm site does not evict
+        // the guest's own working set.
         assert!(std::mem::size_of::<OwnDataSiteEntry>() <= 24);
-        assert!(std::mem::size_of::<InlineCacheSlot>() <= 104);
+        assert!(std::mem::size_of::<InlineCacheSlot>() <= 120);
+
+        // The measured win is the HOT SPAN, asserted as offsets so it cannot
+        // rot: everything a monomorphic hit reads (`state`, the long-key
+        // discriminant, and `ways[0]`'s owner/shape/len/hash) must live inside
+        // the slot's first 64-byte cache line. `#[repr(C)]` is what makes this
+        // true; under `repr(Rust)` rustc sorted `ways` first and the state byte
+        // landed at offset 112, i.e. always in a different line.
+        let slot = InlineCacheSlot::new();
+        let base = &slot as *const InlineCacheSlot as usize;
+        let offset_of = |p: usize| p - base;
+        let state_at = offset_of(&slot.state as *const IcStateKind as usize);
+        let key_at = offset_of(&slot.exact_long_key as *const Option<Box<str>> as usize);
+        let ways_at = offset_of(&slot.ways[0] as *const OwnDataSiteEntry as usize);
+        assert_eq!(state_at, 0, "the state byte must be the first field");
+        assert!(
+            key_at + std::mem::size_of::<Option<Box<str>>>() <= 64,
+            "the long-key discriminant left the hot cache line"
+        );
+        assert!(
+            ways_at + std::mem::size_of::<OwnDataSiteEntry>() <= 64,
+            "ways[0] left the state byte's cache line"
+        );
+        assert!(state_at < ways_at, "state must precede the ways array");
+        // The whole slot still spans at most two 64-byte lines (120 B).
+        assert!(std::mem::size_of::<InlineCacheSlot>() <= 2 * 64);
     }
 }
