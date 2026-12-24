@@ -119,13 +119,13 @@ fn r2_smi_elem_load_keeps_i32_through_bindings_and_temps() {
         eprintln!("SKIP: jx binary not found");
         return;
     };
-    // Plain scalar division is the engine's integer semantics.
-    expect_out(&jx, "scalar_div", "let x=6; print(x/4);", "1\n");
+    // Plain scalar division is IEEE-754 double division (node: `6 / 4 === 1.5`).
+    expect_out(&jx, "scalar_div", "let x=6; print(x/4);", "1.5\n");
     // A Smi-array element load must keep I32: through a direct use, through a
     // let-binding, and through a merge/temp.
-    expect_out(&jx, "elem_div", "let a=[6,3]; print(a[0]/4);", "1\n");
-    expect_out(&jx, "elem_div_bind", "let a=[6,3]; let b=a[0]; print(b/4);", "1\n");
-    expect_out(&jx, "elem_div_second", "let a=[6,3]; print(a[1]/4);", "0\n");
+    expect_out(&jx, "elem_div", "let a=[6,3]; print(a[0]/4);", "1.5\n");
+    expect_out(&jx, "elem_div_bind", "let a=[6,3]; let b=a[0]; print(b/4);", "1.5\n");
+    expect_out(&jx, "elem_div_second", "let a=[6,3]; print(a[1]/4);", "0.75\n");
     expect_out(&jx, "elem_mul", "let a=[6,3]; print(a[0]*a[0]);", "36\n");
     expect_out(&jx, "elem_mod", "let a=[6,3]; print(a[0]%4);", "2\n");
     // A PackedDouble element stays F64.
