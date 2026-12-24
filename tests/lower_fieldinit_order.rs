@@ -25,7 +25,7 @@ fn run(src: &str) -> Value {
 /// The value a script's completion produces, as node would print it.
 fn text(v: &Value) -> String {
     match v {
-        Value::String(s) => s.clone(),
+        Value::String(s) => s.to_string(),
         Value::Int(i) => i.to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Undefined => "undefined".to_string(),
