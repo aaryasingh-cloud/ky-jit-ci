@@ -3535,10 +3535,31 @@ mod param_dstr {
 
     #[test]
     fn async_gen_method_dstr_param() {
-        // node: 7 (body sees the destructured param)
+        // node v22.24.0: 7 — the body sees the destructured param.
+        //
+        // The body of an async generator starts SYNCHRONOUSLY inside
+        // `next()`, so a side effect it performs before the first `yield` is
+        // observable right after the call. (The test used to read a variable
+        // that a `.then` reaction assigned, and `run_source` fixes the entry's
+        // completion value before the script-boundary drain runs the job —
+        // node prints `undefined` there too, so that form could not pass
+        // under any correct engine.)
         src_eq(
-            "class C { async *m([a]) { yield a; } } var out; new C().m([7]).next().then(function(v) { out = v.value; }); return out;",
+            "var box = 0; class C { async *m([a]) { box = a; yield a; } } new C().m([7]).next(); return box;",
             Value::Int(7),
+        );
+        // The same pattern on a SYNC generator method, where the yielded value
+        // is readable straight off `.next()`.
+        // node: 7
+        src_eq(
+            "class C { *m([a]) { yield a; } } return new C().m([7]).next().value;",
+            Value::Int(7),
+        );
+        // …and through an object pattern, so the async path is not pinned on a
+        // single pattern kind. node: 8
+        src_eq(
+            "var box = 0; class C { async *m({v}) { box = v; yield v; } } new C().m({v: 8}).next(); return box;",
+            Value::Int(8),
         );
     }
 
@@ -4456,14 +4477,40 @@ fn source_eval_completion_value() {
              return out.join(',');",
             Value::String("true,true,SyntaxError,false".into()),
         );
-        // the same for a direct eval inside a field initializer.
+        // The INDIRECT eval above is the early-error case test262 declares
+        // (`class/elements/*indirect-eval-err-contains-newtarget.js`): an
+        // indirect eval is a fresh Script with no [[NewTarget]], so
+        // `new.target` in it is a SyntaxError.
+        //
+        // A DIRECT eval in a class field initializer is NOT: it inherits the
+        // caller's context (`inClassFieldInitializer`), so `new.target` in
+        // there is legal and evaluates to `undefined` — nothing throws.
+        // Cross-checked on node v22.24.0:
+        //   class C { x = eval('new.target;'); } new C()  → no throw,
+        //   `c.x === undefined`.
+        // The previous expectation ("true", i.e. a caught SyntaxError) was
+        // wrong: it copied the indirect case onto the direct one. What this
+        // pins is the taxonomy — the eval must not synthesise a SyntaxError
+        // where the language does not have one. (The VALUE of `new.target`
+        // there still differs from V8: this engine answers the class
+        // constructor where node answers `undefined`, because the field
+        // initializer runs in the constructor's frame. That is a separate
+        // `new.target`-in-field-initializer question, not a taxonomy one.)
         src_eq(
             "var out = [];\n\
              class C { x = eval('new.target;'); }\n\
              try { new C(); out.push('nothrow'); }\n\
              catch (e) { out.push(e instanceof SyntaxError); }\n\
              return out.join(',');",
-            Value::String("true".into()),
+            Value::String("nothrow".into()),
+        );
+        // …while a direct eval in an ORDINARY function body keeps new.target
+        // legal (node: undefined, no throw) — the same early-error line.
+        src_eq(
+            "var out = []; function f() { out.push('ran'); return eval('new.target;'); }\n\
+             try { f(); } catch (e) { out.push(e instanceof SyntaxError); }\n\
+             return out.join(',');",
+            Value::String("ran".into()),
         );
         // a successful eval still returns its completion value, and a
         // syntactically valid eval that throws at runtime throws the runtime
