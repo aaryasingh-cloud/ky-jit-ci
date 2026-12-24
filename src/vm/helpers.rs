@@ -397,7 +397,10 @@ pub fn push_render(out: &mut String, v: &Value) {
             out.push(')');
         }
         Value::Object(_) => out.push_str("[object Object]"),
-        Value::Closure { .. } => out.push_str("function () { [code] }"),
+        // A callable with no interpreter in reach (host-side rendering of a
+        // synthesized `Function` parameter list) answers the ECMAScript
+        // NativeFunction form, never an invented or truncated source text.
+        Value::Closure { .. } => out.push_str("function () { [native code] }"),
         Value::BuiltinMethod { method, .. } => out.push_str(&builtin_method_source(method)),
         // Internal TDZ sentinel — never a normal JS value (erratum E: it must
         // never be exposed); `CheckTDZ` throws before any observable use.
@@ -510,12 +513,12 @@ pub fn builtin_method_source(method: &str) -> String {
 }
 
 /// ID_Start for the IdentifierName test in `builtin_method_source`.
-fn is_id_start(c: char) -> bool {
+pub(crate) fn is_id_start(c: char) -> bool {
     c == '_' || c == '$' || c.is_ascii_alphabetic() || (!c.is_ascii() && c.is_alphabetic())
 }
 
 /// ID_Continue for the IdentifierName test in `builtin_method_source`.
-fn is_id_continue(c: char) -> bool {
+pub(crate) fn is_id_continue(c: char) -> bool {
     is_id_start(c) || c.is_ascii_digit() || c == '\u{200C}' || c == '\u{200D}'
 }
 
@@ -600,21 +603,55 @@ pub fn abstract_eq(a: &Value, b: &Value) -> bool {
     if matches!((&ua, &ub), (Value::String(_), Value::Number(_) | Value::Int(_) | Value::Float(_)))
         || matches!((&ua, &ub), (Value::Number(_) | Value::Int(_) | Value::Float(_), Value::String(_)))
     {
+        // The enclosing condition is exactly "one side is a String, the other
+        // is numeric", so the `_` arm cannot be taken. It answers the
+        // identity comparison instead of `unreachable!()`: a panic reachable
+        // from a guest comparison would be a crash bug, and this fallback is
+        // the same answer the code below would give.
         let (x, y) = match (&ua, &ub) {
             (Value::String(s), n) => (string_to_number(s), as_f64(n).unwrap_or(f64::NAN)),
             (n, Value::String(s)) => (as_f64(n).unwrap_or(f64::NAN), string_to_number(s)),
-            _ => unreachable!(),
+            _ => return strict_eq(&ua, &ub),
         };
         return x == y;
     }
     strict_eq(&ua, &ub)
 }
 
-/// ToNumber for primitives (objects would go through ToPrimitive — Phase 2
-/// objects route there via `to_primitive` in ops_objects). Strings parse per
-/// ES §7.1.4 StringToNumber (same grammar as the reference interpreter's
-/// `string_to_number`): trim, empty → 0, 0x/0o/0b prefixes, ±Infinity, else
-/// the f64 parser, else NaN.
+/// ToNumber for primitives (objects would go through ToPrimitive — objects
+/// route there via `vm::coerce`, which parks a guest `@@toPrimitive` /
+/// `valueOf` / `toString` call). Strings parse per ES §7.1.4 StringToNumber
+/// (same grammar as the reference interpreter's `string_to_number`): trim,
+/// empty → 0, 0x/0o/0b prefixes, ±Infinity, else the f64 parser, else NaN.
+///
+/// # Failures are GUEST-VISIBLE TypeErrors, never internal errors
+///
+/// Every `Err` this function returns is an abrupt completion with a JS
+/// error-kind prefix, so the interpreter materialises it as a real error
+/// object and raises it through the handler table (`vm::helpers::js_exception`
+/// → `Interpreter::unwind`): `try { +x } catch (e) {}` catches it and the
+/// program continues. An *internal* message here (there used to be a
+/// "… unsupported in Phase 2 skeleton" escape hatch) is a hard `Err` that
+/// terminates the process, so a guest expression could kill the VM. There is
+/// no such arm left: a value this heap-free helper cannot convert fails
+/// closed with the spec's TypeError.
+///
+/// Every `Value` variant is accounted for:
+/// * `Int`/`Float`/`Number`/`Bool`/`Null`/`Undefined`/`String`/`Symbol` →
+///   `coercion::primitive_to_number` (Symbol → the spec's TypeError).
+/// * `Utf16String` → also `primitive_to_number`: a value only carries this
+///   variant when its code units are not well-formed UTF-8, i.e. when it
+///   holds a lone surrogate, which is never white space and never parses
+///   (`+"\uD800"` is NaN in node).
+/// * `Closure`/`BuiltinMethod` → NaN (a function's ToPrimitive answers its
+///   own source text, which never parses; see the note below).
+/// * `Object` → ToPrimitive is guest code this function cannot run, so the
+///   caller must have unwrapped a primitive wrapper first; an ordinary object
+///   here is the spec's §7.1.1 step 5 exhaustion → TypeError. (The VM's
+///   opcodes never take this arm for an ordinary object: `vm::coerce`'s
+///   `needs_coercion` routes it through the re-entrant ToPrimitive first.)
+/// * `TdzSentinel` → an uninitialised binding reached a numeric context
+///   without its `CheckTDZ` guard; ReferenceError is the spec's answer.
 pub fn as_f64(v: &Value) -> Result<f64, String> {
     if let Some(p) = wrapper_prim(None, v) {
         return as_f64(&p);
@@ -634,9 +671,28 @@ pub fn as_f64(v: &Value) -> Result<f64, String> {
         Value::BuiltinMethod { .. } | Value::Closure { .. } => Ok(f64::NAN),
         // `Value::Object` needs ToPrimitive (a user `valueOf`/`toString`/
         // `@@toPrimitive` is observable), which callers with VM access run
-        // first via `to_primitive`; anything reaching here is a clean
-        // refusal rather than a wrong number.
-        other => Err(format!("ToNumber of {other:?} unsupported in Phase 2 skeleton")),
+        // first (wrapper unwrap, then `vm::coerce`). Node's text for the
+        // exhausted OrdinaryToPrimitive (ES §7.1.1 step 5) — e.g.
+        // `+Object.create(null)` — and a CATCHABLE TypeError, not a fatal
+        // refusal. (node v22: "Cannot convert object to primitive value".)
+        Value::Object(_) => Err("TypeError: Cannot convert object to primitive value".into()),
+        // Unreachable through the opcode lanes (every lexical read is guarded
+        // by `CheckTDZ`), but never a panic and never a wrong number.
+        Value::TdzSentinel => {
+            Err("ReferenceError: Cannot access uninitialized variable".into())
+        }
+        // `primitive_to_number` above answers every remaining variant; keep
+        // the arms explicit so adding a `Value` variant is a compile error
+        // rather than a silent refusal.
+        Value::Undefined
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::Utf16String(_)
+        | Value::Symbol(_) => Err("TypeError: Cannot convert value to a number".into()),
     }
 }
 
@@ -1307,8 +1363,12 @@ pub fn add(a: Value, b: Value) -> Result<Value, String> {
         return Ok(concat_units(&a, &b, render));
     }
     if matches!(a, Value::String(_)) || matches!(b, Value::String(_)) {
-        // ONE allocation for the result: reserve the exact rendered length and
-        // push both operands into it (no per-operand `render` temporaries).
+        // Both well-formed strings: lazy rope, O(1) and flatten-on-read, so a
+        // chained `s = s + a + b` is O(n) instead of re-copying the prefix.
+        // A non-string operand falls back to the one-allocation eager render.
+        if let Some(v) = crate::vm::ops_strings::concat_string_values(&a, &b) {
+            return Ok(v);
+        }
         return Ok(Value::String(concat_text(&a, &b, render).into()));
     }
     num_binop(NumOp::Add, a, b)
@@ -1347,13 +1407,12 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Result<bool, String> {
         Eq => Ok(abstract_eq(a, b)),
         Ne => Ok(!abstract_eq(a, b)),
         Lt | Le | Gt | Ge => {
-            if matches!(a,Value::String(_)|Value::Utf16String(_))&&matches!(b,Value::String(_)|Value::Utf16String(_)){
-                let units=|v:&Value|match v{
-                    Value::String(s)=>s.encode_utf16().collect::<Vec<_>>(),
-                    Value::Utf16String(u)=>u.to_vec(),
-                    _=>unreachable!()
-                };
-                let x=units(a);let y=units(b);
+            // Both operands are Strings ⇒ compare UTF-16 code units (ES
+            // §7.2.13 step 3). `string_units` answers `Some` for exactly the
+            // two String carriers, so this needs no `unreachable!()`: any
+            // other shape falls through to the numeric branch, which is the
+            // ToPrimitive-then-ToNumber path those values take.
+            if let (Some(x), Some(y)) = (a.string_units(), b.string_units()) {
                 Ok(match op{Lt=>x<y,Le=>x<=y,Gt=>x>y,_=>x>=y})
             } else {
                 let (x, y) = (as_f64(a)?, as_f64(b)?);
@@ -1776,20 +1835,13 @@ fn install_compacted(interp: &mut Interpreter, fresh: Heap, remap: &[usize]) {
     }
 
     // Per-object metadata keyed by heap index moves with its object; an entry
-    // whose object died describes nothing and is dropped. `reserve` sizes the
-    // destination once instead of letting the reinsertion grow and rehash it
-    // several times — this table can hold several entries per live object.
-    let attrs = std::mem::take(&mut interp.property_attrs);
-    if !attrs.is_empty() {
-        interp.property_attrs.reserve(attrs.len());
-        for ((idx, key), v) in attrs {
-            if let Some(t) = remap.get(idx).copied() {
-                if t != usize::MAX {
-                    interp.property_attrs.insert((t, key), v);
-                }
-            }
-        }
-    }
+    // whose object died describes nothing and is dropped. `AttrTable::rekey`
+    // does the same rewrite for `property_attrs` **and** carries its negative
+    // memo across the same remap under a single epoch step, so the memo
+    // survives the collection instead of being flushed by it. It reserves the
+    // destination once internally, so this table (which can hold several
+    // entries per live object) does not grow and rehash on the way in.
+    interp.property_attrs.rekey(remap);
     let deleted = std::mem::take(&mut interp.deleted_builtin_props);
     if !deleted.is_empty() {
         interp.deleted_builtin_props.reserve(deleted.len());
@@ -1846,21 +1898,23 @@ fn install_compacted(interp: &mut Interpreter, fresh: Heap, remap: &[usize]) {
 const GC_COMPACT_DEAD_NUM: usize = 1;
 const GC_COMPACT_DEAD_DEN: usize = 2;
 /// Never compact a heap smaller than this: the copy costs more than the sweep.
-const GC_COMPACT_MIN_OBJECTS: usize = 256;
-/// Never compact to reclaim fewer than this many dead arena slots.
 ///
-/// A compaction and a plain sweep do the same reclamation of the *payload*:
-/// both hand the dead objects' field buffers to the recycle pool and both
-/// release their native handles, so neither saves that work. What compaction
-/// adds is moving the live objects, relocating every index-keyed side table
-/// and rebuilding the interpreter's maps (`install_compacted`) — and what it
-/// buys is the arena slots themselves, `SLOT_BYTES` each. Below this many
-/// reclaimable slots that trade loses, so a small heap sweeps and carries its
-/// dead slots until the next batch is worth relocating. `GC_BUDGET` sizing
-/// (`Heap::reset_collection_budget`) admits a whole batch between cycles, so
-/// the arena cannot grow past one batch plus this floor without a compaction
-/// becoming worthwhile.
-const GC_COMPACT_MIN_DEAD_OBJECTS: usize = 1 << 13;
+/// This is the "small heap" half of the compaction decision; `GC_COMPACT_DEAD_*`
+/// is the fragmentation half. Both are needed, because a compaction and a plain
+/// sweep do the same reclamation of the *payload* — both hand the dead objects'
+/// field buffers to the recycle pool and both release their native handles, so
+/// neither saves that work. What compaction adds is moving the live objects,
+/// relocating every index-keyed side table and rebuilding the interpreter's
+/// maps (`install_compacted`), and what it buys is the arena slots themselves.
+/// A small arena cannot repay that, and a mostly-live arena has nothing to
+/// reclaim, so those cycles sweep and leave the dead slots for a later cycle
+/// (see `prune_dead_side_tables` for the side-table obligations of that path).
+///
+/// The floor is deliberately left where the pinned compaction contracts put it:
+/// `semantic_compaction_keeps_vm_ordinary_family_physically_native` requires a
+/// 330-object heap to compact, so a higher floor would be a contract change,
+/// not a tuning change.
+const GC_COMPACT_MIN_OBJECTS: usize = 256;
 
 /// Collect the VM heap.
 ///
@@ -2056,7 +2110,6 @@ fn collect_vm_heap_inner(interp: &mut Interpreter, hidden: &[Value]) -> VmGcStat
     };
 
     let worth_compacting = objects_before >= GC_COMPACT_MIN_OBJECTS
-        && dead >= GC_COMPACT_MIN_DEAD_OBJECTS
         && dead * GC_COMPACT_DEAD_DEN >= objects_before * GC_COMPACT_DEAD_NUM;
     if worth_compacting {
         if let Some((fresh, remap)) = interp.heap.compact_live(&live, &roots) {
@@ -2097,7 +2150,11 @@ fn prune_dead_side_tables(interp: &mut Interpreter, live: &[bool]) {
     fn alive(live: &[bool], idx: usize) -> bool {
         live.get(idx).copied().unwrap_or(false)
     }
-    interp.property_attrs.retain(|(idx, _), _| alive(live, *idx));
+    // `retain_live`, not `retain`: only removals happen here, and a negative
+    // memo claim can only be falsified by an insertion, so this collection
+    // does not have to invalidate the memo. `retain` would go through
+    // `DerefMut` and flush it on every sweep-only cycle.
+    interp.property_attrs.retain_live(|idx| alive(live, idx));
     interp.deleted_builtin_props.retain(|(idx, _)| alive(live, *idx));
     interp.regexp_slots.retain(|idx, _| alive(live, *idx));
     interp.temporal_epoch_slots.retain(|idx, _| alive(live, *idx));
@@ -2142,6 +2199,494 @@ impl Interpreter {
     pub fn collect_garbage(&mut self, hidden: &[Value]) -> VmGcStats {
         collect_vm_heap(self, hidden)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Host `print` argument rendering (node `console.log` shape)
+//
+// `render` above is ToString and must stay ToString: `String(obj)` is
+// `[object Object]`, `JSON.stringify` and `+` follow ToPrimitive, and every
+// array/join/`String.fromCharCode` caller depends on that. node's
+// `console.log` is a *different* operation: it inspects the value
+// (`{ a: null }`, `[ 1, null, 2 ]`, `[Function: f]`, `-0`, `10n`,
+// `Symbol(q)`), and the native tier already prints that shape through
+// `runtime.c`'s `jx_print_*` helpers. Rendering a struct through `render`
+// printed `[object Object]` — the whole value was lost — so the VM's host
+// print goes through this renderer instead.
+//
+// Two properties are load-bearing:
+//   * it never calls a guest `toString`/`valueOf` (node's printer inspects,
+//     it does not coerce), so it is side-effect free and cannot reorder a
+//     user callback;
+//   * a value it does not model falls back to the engine's own text
+//     (`render_val`: errors keep "Name: message", BigInt its digits) rather
+//     than inventing something.
+// ---------------------------------------------------------------------------
+
+/// node `util.inspect`'s default depth: a container nested deeper than this
+/// prints as `[Object]` / `[Array]`.
+const INSPECT_MAX_DEPTH: usize = 2;
+/// node's default `maxArrayLength` / `maxSetSize`.
+const INSPECT_MAX_ITEMS: usize = 100;
+
+/// One host-`print` argument, rendered the way node's `console.log` renders
+/// it (a top-level string prints bare, a nested one is quoted).
+pub fn print_arg_text(vm: &mut Interpreter, v: &Value) -> String {
+    let mut out = String::new();
+    push_print(vm, &mut out, v, 0, false);
+    out
+}
+
+/// `print_arg_text` into an existing buffer (one allocation for all args).
+pub fn push_print_arg(vm: &mut Interpreter, out: &mut String, v: &Value) {
+    push_print(vm, out, v, 0, false);
+}
+
+fn push_print(vm: &mut Interpreter, out: &mut String, v: &Value, depth: usize, nested: bool) {
+    use std::fmt::Write as _;
+    // A primitive wrapper (`new Number(5)`) prints as its [[PrimitiveValue]]:
+    // its own properties are not observable on these shapes.
+    if let Some(p) = wrapper_prim(None, v) {
+        return push_print(vm, out, &p, depth, nested);
+    }
+    match v {
+        Value::Undefined | Value::TdzSentinel => out.push_str("undefined"),
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int(i) => {
+            let _ = write!(out, "{i}");
+        }
+        // node prints the sign of `-0` (Number::toString answers `0`); every
+        // other number keeps the exact shortest round-trip form the engine
+        // already prints through `js_number_to_string`.
+        Value::Float(n) | Value::Number(n) => {
+            if *n == 0.0 && n.is_sign_negative() {
+                out.push_str("-0");
+            } else {
+                out.push_str(&js_number_to_string(*n));
+            }
+        }
+        Value::String(s) => push_inspect_string(out, s.as_str(), nested),
+        // `String::from_utf16_lossy` here is the same lossy decode the rest of
+        // the printer uses; an ill-formed string cannot be printed exactly in
+        // a UTF-8 host stream.
+        Value::Utf16String(u) => push_inspect_string(out, &String::from_utf16_lossy(u), nested),
+        Value::Symbol(id) => out.push_str(&symbol_inspect_text(vm, *id)),
+        Value::Closure { .. } | Value::BuiltinMethod { .. } => {
+            out.push_str(&callable_inspect_text(vm, v))
+        }
+        Value::Object(o) => push_object_inspect(vm, out, *o, depth),
+    }
+}
+
+/// A string as node's printer shows it: bare at the top level (that is what
+/// `console.log("x")` writes), single-quoted inside a container.
+fn push_inspect_string(out: &mut String, s: &str, nested: bool) {
+    if !nested {
+        out.push_str(s);
+        return;
+    }
+    out.push('\'');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+}
+
+/// `Symbol(description)`; the registry holds [[Description]], and the id alone
+/// (`Symbol(1)`) is engine state a program must never see.
+fn symbol_inspect_text(vm: &Interpreter, id: u64) -> String {
+    let units = vm.symbol_registry.description(id);
+    match units {
+        Some(u) => format!("Symbol({})", String::from_utf16_lossy(&u)),
+        None => "Symbol()".to_string(),
+    }
+}
+
+/// node's text for a callable: `[Function: f]`, `[AsyncFunction: g]`,
+/// `[GeneratorFunction: h]`, `[class X]`, and the `(anonymous)` forms. The
+/// name comes from the VM's own [[SourceText]] (`vm_function_source_text`), so
+/// this agrees with `Function.prototype.toString` by construction; when the
+/// source text carries no name the answer is the anonymous form, never an
+/// invented name.
+fn callable_inspect_text(vm: &Interpreter, v: &Value) -> String {
+    match vm.vm_function_source_text(v) {
+        Ok(src) => inspect_from_function_source(&src),
+        // A callable the VM cannot name (a proxy, a host builtin with no
+        // source): node's anonymous forms, never a shape dump or an address.
+        Err(_) => "[Function (anonymous)]".to_string(),
+    }
+}
+
+/// Classify a `Function.prototype.toString` text into node's inspect form.
+pub fn inspect_from_function_source(src: &str) -> String {
+    let src = src.trim_start();
+    let (kind, rest) = if let Some(r) = src.strip_prefix("async function*") {
+        ("AsyncGeneratorFunction", r)
+    } else if let Some(r) = src.strip_prefix("async function") {
+        ("AsyncFunction", r)
+    } else if let Some(r) = src.strip_prefix("function*") {
+        ("GeneratorFunction", r)
+    } else if let Some(r) = src.strip_prefix("function") {
+        ("Function", r)
+    } else if let Some(r) = src.strip_prefix("class") {
+        return match identifier_after(r) {
+            Some(name) => format!("[class {name}]"),
+            None => "[class (anonymous)]".to_string(),
+        };
+    } else {
+        // An arrow, a method shorthand, or a `[native code]` blob with no
+        // leading keyword: node prints the anonymous function form.
+        return "[Function (anonymous)]".to_string();
+    };
+    match identifier_after(rest) {
+        Some(name) => format!("[{kind}: {name}]"),
+        None => format!("[{kind} (anonymous)]"),
+    }
+}
+
+/// The IdentifierName a source text starts with, skipping whitespace and the
+/// `*` of a generator. `None` when the next token is not an identifier
+/// (`(` for an anonymous function, `{` for a class body).
+fn identifier_after(mut s: &str) -> Option<String> {
+    s = s.trim_start();
+    if let Some(rest) = s.strip_prefix('*') {
+        s = rest.trim_start();
+    }
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_id_start(first) {
+        return None;
+    }
+    let mut end = s.len();
+    for (i, c) in chars {
+        if !is_id_continue(c) {
+            end = i;
+            break;
+        }
+    }
+    Some(s[..end].to_string())
+}
+
+fn push_object_inspect(vm: &mut Interpreter, out: &mut String, o: ObjectRef, depth: usize) {
+    // BigInt: the digits live in the object's single field.
+    if let Some(d) = bigint_digits(&vm.heap, &Value::Object(o)) {
+        out.push_str(d);
+        out.push('n');
+        return;
+    }
+    // An error keeps the engine's established `Name: message` text (node's
+    // console would prepend a stack trace of its own frames, which is not a
+    // property of the value).
+    if let Some(kind) = vm.error_kind_of(o) {
+        let text = vm
+            .error_to_string(o, &kind)
+            .unwrap_or_else(|_| kind.clone());
+        out.push_str(&text);
+        return;
+    }
+    // Callables that live in the heap: closures, classes, bound functions and
+    // callable proxies.
+    if is_closure(&vm.heap, o)
+        || is_class(&vm.heap, o)
+        || has_bound_function_fields(&vm.heap, o)
+        || is_proxy_callable(&vm.heap, o)
+    {
+        out.push_str(&callable_inspect_text(vm, &Value::Object(o)));
+        return;
+    }
+    if let Some(kind) = collection_kind_text(&vm.heap, o) {
+        push_collection_inspect(vm, out, o, &kind, depth);
+        return;
+    }
+    if let Some(name) = typed_array_name_text(&vm.heap, o) {
+        push_typed_array_inspect(vm, out, o, &name);
+        return;
+    }
+    if is_array(&vm.heap, o) {
+        push_sequence_inspect(vm, out, o, depth);
+        return;
+    }
+    push_plain_object_inspect(vm, out, o, depth);
+}
+
+/// `[ a, b ]` — the array's dense elements. A hole (the VM's `TdzSentinel`
+/// slot, which every lexical read turns into `undefined`) prints as node's
+/// `<N empty item(s)>`. `depth` beyond the cap prints `[Array]`, exactly like
+/// node's default `depth: 2`.
+fn push_sequence_inspect(vm: &mut Interpreter, out: &mut String, o: ObjectRef, depth: usize) {
+    if depth > INSPECT_MAX_DEPTH {
+        out.push_str("[Array]");
+        return;
+    }
+    // Only the first `INSPECT_MAX_ITEMS` elements are copied: a 4M-element
+    // array must not be cloned just to be printed. Named properties live in a
+    // sidecar (`Heap::array_named`), never in `fields`, so `fields` holds
+    // elements only.
+    let (len, fields) = match heap_get(&vm.heap, o) {
+        Ok(h) => (
+            vm.heap.array_length(o),
+            h.fields[..h.fields.len().min(INSPECT_MAX_ITEMS)].to_vec(),
+        ),
+        Err(_) => {
+            out.push_str("[Array]");
+            return;
+        }
+    };
+    let shown = len.min(INSPECT_MAX_ITEMS);
+    if shown == 0 {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[ ");
+    let mut i = 0usize;
+    let mut first = true;
+    while i < shown {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        let hole = matches!(fields.get(i), None | Some(Value::TdzSentinel));
+        if hole {
+            let mut n = 1usize;
+            while i + n < shown
+                && matches!(fields.get(i + n), None | Some(Value::TdzSentinel))
+            {
+                n += 1;
+            }
+            if n == 1 {
+                out.push_str("<1 empty item>");
+            } else {
+                out.push_str(&format!("<{n} empty items>"));
+            }
+            i += n;
+        } else {
+            push_print(vm, out, &fields[i], depth + 1, true);
+            i += 1;
+        }
+    }
+    if len > shown {
+        out.push_str(&format!(", ... {} more items", len - shown));
+    }
+    out.push_str(" ]");
+}
+
+/// `{ k: v }` — the shape's own field names in slot order. A `«…»`-prefixed
+/// name is internal (`«entries»`, `«indexId»`, `«target»`, …) and is not a
+/// property, so it is never printed; an `@@symbol:<id>` key is the VM's encoded
+/// Symbol key and prints as `[Symbol(description)]`.
+fn push_plain_object_inspect(vm: &mut Interpreter, out: &mut String, o: ObjectRef, depth: usize) {
+    if depth > INSPECT_MAX_DEPTH {
+        out.push_str("[Object]");
+        return;
+    }
+    // A null [[Prototype]] is NOT marked (`[Object: null prototype] {}`): the
+    // VM allocates a number of internal objects through the raw
+    // `Heap::allocate`, which leaves the proto link unset, so "no link" does
+    // not mean "guest-visible null prototype" here. Guessing the marker would
+    // mislabel those objects; the plain form is what the native tier prints.
+    let (names, fields) = match heap_get(&vm.heap, o) {
+        Ok(h) => (
+            vm.heap
+                .get_shape(h.shape_id)
+                .map(|s| s.field_names.clone())
+                .unwrap_or_default(),
+            h.fields.clone(),
+        ),
+        Err(_) => {
+            out.push_str("[Object]");
+            return;
+        }
+    };
+    let visible: Vec<(&String, &Value)> = names
+        .iter()
+        .zip(fields.iter())
+        .filter(|(n, _)| !is_internal_field_name(n.as_str()))
+        .collect();
+    if visible.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    out.push_str("{ ");
+    for (i, (name, value)) in visible.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        push_property_key_inspect(vm, out, name.as_str());
+        out.push_str(": ");
+        push_print(vm, out, *value, depth + 1, true);
+    }
+    out.push_str(" }");
+}
+
+/// A property key as node prints it: bare when it is an IdentifierName,
+/// single-quoted otherwise, and `[Symbol(d)]` for the VM's encoded symbol key.
+fn push_property_key_inspect(vm: &Interpreter, out: &mut String, name: &str) {
+    if let Some(id) = encoded_symbol_key(name) {
+        out.push('[');
+        out.push_str(&symbol_inspect_text(vm, id));
+        out.push(']');
+        return;
+    }
+    if is_identifier_name(name) {
+        out.push_str(name);
+    } else {
+        push_inspect_string(out, name, true);
+    }
+}
+
+/// The id in the VM's encoded Symbol property key (`@@symbol:<id>`), written by
+/// `to_prop_key`.
+fn encoded_symbol_key(name: &str) -> Option<u64> {
+    name.strip_prefix("@@symbol:")?.parse().ok()
+}
+
+/// A `«…»`-marked shape field is engine storage, not a property (private
+/// names, collection tables, bound-function slots).
+fn is_internal_field_name(name: &str) -> bool {
+    name.starts_with('«') && name.ends_with('»')
+}
+
+fn is_identifier_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if is_id_start(c) => {}
+        _ => return false,
+    }
+    chars.all(is_id_continue)
+}
+
+/// `Map(n) { k => v }` / `Set(n) { v }` — the `«collectionKind»` marker names
+/// the built-in collection whose `«entries»` field holds `[key, value]` pairs.
+fn collection_kind_text(heap: &Heap, o: ObjectRef) -> Option<String> {
+    let h = heap_get(heap, o).ok()?;
+    let shape = heap.get_shape(h.shape_id)?;
+    let i = shape.field_names.iter().position(|n| n == "«collectionKind»")?;
+    match h.fields.get(i) {
+        Some(Value::String(s)) => Some(s.as_str().to_string()),
+        _ => None,
+    }
+}
+
+fn push_collection_inspect(
+    vm: &mut Interpreter,
+    out: &mut String,
+    o: ObjectRef,
+    kind: &str,
+    depth: usize,
+) {
+    if depth > INSPECT_MAX_DEPTH {
+        out.push_str("[Object]");
+        return;
+    }
+    // A weak collection's entries are not observable through any API, so node
+    // prints the marker rather than an entry list.
+    if kind.starts_with("Weak") {
+        out.push_str(kind);
+        out.push_str(" { <items unknown> }");
+        return;
+    }
+    // Only the first `INSPECT_MAX_ITEMS` entries are copied (a large Map must
+    // not be cloned just to be printed); the real entry count comes from the
+    // live `«entries»` array, so the `Map(n)` header stays exact.
+    let mut size = 0usize;
+    let mut entries: Vec<Value> = Vec::new();
+    if let Ok(h) = heap_get(&vm.heap, o) {
+        if let Some(Value::Object(e)) = h.fields.first() {
+            let e = *e;
+            if let Ok(eh) = heap_get(&vm.heap, e) {
+                size = eh.fields.len();
+                entries = eh.fields[..size.min(INSPECT_MAX_ITEMS)].to_vec();
+            }
+        }
+    }
+    out.push_str(kind);
+    out.push('(');
+    out.push_str(&size.to_string());
+    out.push(')');
+    if size == 0 {
+        out.push_str(" {}");
+        return;
+    }
+    out.push_str(" { ");
+    let shown = entries.len();
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let pair: Vec<Value> = match entry {
+            Value::Object(e) => heap_get(&vm.heap, *e)
+                .ok()
+                .map(|h| h.fields.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if kind == "Map" {
+            push_print(vm, out, pair.first().unwrap_or(&Value::Undefined), depth + 1, true);
+            out.push_str(" => ");
+            push_print(vm, out, pair.get(1).unwrap_or(&Value::Undefined), depth + 1, true);
+        } else {
+            push_print(vm, out, pair.first().unwrap_or(&Value::Undefined), depth + 1, true);
+        }
+    }
+    if size > shown {
+        out.push_str(&format!(", ... {} more items", size - shown));
+    }
+    out.push_str(" }");
+}
+
+/// The typed-array constructor name of a `«buffer»`/`«off»`/`«len»` view.
+fn typed_array_name_text(heap: &Heap, o: ObjectRef) -> Option<String> {
+    let h = heap_get(heap, o).ok()?;
+    let shape = heap.get_shape(h.shape_id)?;
+    if !is_typed_array_name(&shape.name) {
+        return None;
+    }
+    Some(shape.name.clone())
+}
+
+/// `Float64Array(2) [ 1.5, 2 ]` — node's view form. The length and the
+/// elements come from the canonical reader, so a detached or out-of-bounds
+/// view renders exactly the values a guest read would see (`undefined`).
+fn push_typed_array_inspect(vm: &mut Interpreter, out: &mut String, o: ObjectRef, name: &str) {
+    let len = vm.ta_length(o);
+    out.push_str(name);
+    out.push('(');
+    out.push_str(&len.to_string());
+    out.push(')');
+    if len == 0 {
+        out.push_str(" []");
+        return;
+    }
+    let shown = len.min(INSPECT_MAX_ITEMS);
+    out.push_str(" [ ");
+    for i in 0..shown {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        // Read one element, render it, drop it: no guest value is held across
+        // a later element read (a BigInt element allocates, and this printer
+        // holds no root of its own).
+        let v = match vm.ta_fast_get(o, i) {
+            Ok(v) => v,
+            // An element whose bytes cannot be decoded reads as `undefined`
+            // through the canonical reader, so print exactly that rather than
+            // aborting the whole view.
+            Err(_) => Value::Undefined,
+        };
+        push_print(vm, out, &v, 1, true);
+    }
+    if len > shown {
+        out.push_str(&format!(", ... {} more items", len - shown));
+    }
+    out.push_str(" ]");
 }
 
 #[cfg(test)]
@@ -2516,6 +3061,39 @@ mod vm_gc_tests {
         assert!(!stats.compacted, "an unaccounted root must refuse compaction");
         assert_eq!(stats.live, 1);
         assert_eq!(vm.heap.get(keep).fields[0], Value::Int(11));
+    }
+
+    /// A heap below `GC_COMPACT_MIN_OBJECTS` sweeps instead of relocating, and
+    /// that path must still do the collector's full job: release the dead
+    /// objects' native handles and drop their index-keyed side-table entries
+    /// instead of keeping them (with their key `String`s) until a later
+    /// compaction that may never come.
+    #[test]
+    fn small_heap_sweeps_and_still_releases_handles_and_side_tables() {
+        let mut vm = Interpreter::new();
+        let shape = vm.object_shape();
+        let keep = vm.heap.allocate(shape, 1);
+        vm.heap.get_mut(keep).fields[0] = Value::Int(41);
+        let dead = vm.heap.allocate(shape, 1);
+        vm.heap.get_mut(dead).fields[0] = Value::Int(42);
+        // A per-object side-table entry for the object that is about to die,
+        // and one for the object that must survive.
+        vm.property_attrs.insert((dead.0, "gone".to_string()), (true, false, false));
+        vm.property_attrs.insert((keep.0, "kept".to_string()), (true, false, false));
+
+        let mut f = frame_with_regs(vec![Value::Object(keep)]);
+        f.args = vec![Value::Object(keep)];
+        vm.frames.push(f);
+        let stats = collect(&mut vm);
+
+        assert!(!stats.compacted,
+            "a heap this small must sweep, not pay for a relocation");
+        assert_eq!(vm.heap.get(keep).fields[0], Value::Int(41),
+            "the live object must be untouched by a sweep");
+        assert!(vm.property_attrs.contains_key(&(keep.0, "kept".to_string())),
+            "a live object keeps its own side-table entries");
+        assert!(!vm.property_attrs.contains_key(&(dead.0, "gone".to_string())),
+            "a swept cycle must drop the dead object's side-table entries");
     }
 
     #[test]
