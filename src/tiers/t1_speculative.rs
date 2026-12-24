@@ -400,6 +400,30 @@ impl<'a> T1Compiler<'a> {
             );
         }
 
+        // --- double remainder admission: T1 has no exact `%` ---
+        // `F64Mod` is the one arithmetic op T1 cannot speculate on. Its result
+        // is *legitimately* NaN (a zero divisor, an infinite dividend) and
+        // legitimately `-0` (`-4 % 2`), and T1's float-arithmetic guard set
+        // pins both away (`NonNaN`, `NonNegZero`) because it assumes every
+        // double it computes is a plain number — so a body carrying this op
+        // would trap on the first negative even remainder. The op also has no
+        // T1 instruction: it is the x87 `fprem` sequence, which this tier's
+        // emitter does not run. The defined fallback is to keep the T2 body,
+        // which does compute it exactly.
+        let has_f64_mod = inlined.blocks.as_slice().iter().any(|b| {
+            b.ops
+                .as_slice()
+                .iter()
+                .any(|o| matches!(o, Op::F64Mod { .. }))
+        });
+        if has_f64_mod {
+            return Err(
+                "function computes a double remainder (`%`), which T1 does not speculate on; \
+                 keeping the T2 body"
+                    .to_string(),
+            );
+        }
+
         // --- pass 5: gap enumeration ---
         let analysis = analyze(&inlined);
         let types = TypeEnv::build(&inlined, &analysis);
@@ -1534,7 +1558,8 @@ pub fn visit_op_operands(op: &Op, f: &mut dyn FnMut(VReg)) {
         | I32Div { left, right } | I32Mod { left, right }
         | CheckedI32Add { left, right, .. } | CheckedI32Sub { left, right, .. }
         | CheckedI32Mul { left, right, .. } | F64Add { left, right } | F64Sub { left, right }
-        | F64Mul { left, right } | F64Div { left, right } | I32Eq { left, right }
+        | F64Mul { left, right } | F64Div { left, right } | F64Mod { left, right }
+        | I32Eq { left, right }
         | I32Ne { left, right } | I32Lt { left, right } | I32Le { left, right }
         | I32Gt { left, right } | I32Ge { left, right } | F64Eq { left, right }
         | F64Lt { left, right } | F64Le { left, right } => {
@@ -1625,7 +1650,7 @@ fn op_result_type(op: &Op) -> Option<Type> {
         I32Add { ty, .. } | I32Sub { ty, .. } | I32Mul { ty, .. } => ty.clone(),
         I32Div { .. } | I32Mod { .. } => Type::I32 { range: None },
         CheckedI32Add { .. } | CheckedI32Sub { .. } | CheckedI32Mul { .. } => Type::I32 { range: None },
-        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } => Type::F64,
+        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } | F64Mod { .. } => Type::F64,
         I32ToF64 { .. } => Type::F64,
         F64ToI32 { .. } => Type::I32 { range: None },
         I32Eq { .. } | I32Ne { .. } | I32Lt { .. } | I32Le { .. } | I32Gt { .. }
@@ -2573,6 +2598,7 @@ fn rewrite_vregs(op: &Op, remap: &impl Fn(VReg) -> Option<VReg>) -> Op {
         Op::F64Sub { left, right } => Op::F64Sub { left: rw(*left), right: rw(*right) },
         Op::F64Mul { left, right } => Op::F64Mul { left: rw(*left), right: rw(*right) },
         Op::F64Div { left, right } => Op::F64Div { left: rw(*left), right: rw(*right) },
+        Op::F64Mod { left, right } => Op::F64Mod { left: rw(*left), right: rw(*right) },
         Op::I32ToF64 { value } => Op::I32ToF64 { value: rw(*value) },
         Op::F64ToI32 { value } => Op::F64ToI32 { value: rw(*value) },
         Op::I32Eq { left, right } => Op::I32Eq { left: rw(*left), right: rw(*right) },
