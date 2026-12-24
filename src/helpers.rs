@@ -328,7 +328,9 @@ pub fn render(v: &Value) -> String {
         Value::Utf16String(u)=>String::from_utf16_lossy(u),
         Value::Symbol(id) => format!("Symbol({id})"),
         Value::Object(_) => "[object Object]".into(),
-        Value::Closure { .. } => "function () { [code] }".into(),
+        // See `vm::helpers`: the NativeFunction form is the only honest
+        // answer for a callable whose [[SourceText]] is not in reach here.
+        Value::Closure { .. } => "function () { [native code] }".into(),
         Value::BuiltinMethod { method, .. } => builtin_method_source(method),
         // Internal TDZ sentinel — never a normal JS value (erratum E: it must
         // never be exposed); `CheckTDZ` throws before any observable use.
