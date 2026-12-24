@@ -99,13 +99,37 @@ impl CoerceState {
     }
 }
 
-/// True when `v` needs a re-entrant ToPrimitive: an ordinary object that is
-/// neither a primitive wrapper (unwrapped inline by `to_prim_wrapper`) nor a
-/// BigInt box (handled by the BigInt binop path).
-pub(crate) fn needs_coercion(heap: &crate::runtime::value::Heap, v: &Value) -> bool {
+/// True when `v` is the VM's BigInt box.
+///
+/// A BigInt is a *primitive* in ES (§6.1.6.2) that this VM carries as a heap
+/// object with a `«digits»` slot. It therefore NEVER runs ToPrimitive: node
+/// does not consult a patched `BigInt.prototype.valueOf` for `+1n`, it applies
+/// ToNumber to the primitive directly. Every coercion below treats it as the
+/// primitive it is; only `ToNumber` rejects it (ES §7.1.4: "If Type(argument)
+/// is BigInt, throw a TypeError").
+#[inline]
+pub(crate) fn is_bigint_box(heap: &crate::runtime::value::Heap, v: &Value) -> bool {
+    matches!(v, Value::Object(_)) && crate::vm::helpers::bigint_digits(heap, v).is_some()
+}
+
+/// True when `v` is an ORDINARY object: an `Object` that is neither a
+/// primitive wrapper (unwrapped inline by `to_prim_wrapper`) nor a BigInt box
+/// (a primitive, see [`is_bigint_box`]). This is the only shape whose
+/// ToPrimitive is a *guest call*, i.e. the only one that must park.
+pub(crate) fn needs_object_coercion(heap: &crate::runtime::value::Heap, v: &Value) -> bool {
     match v {
         Value::Object(_) => crate::vm::helpers::wrapper_prim(Some(heap), v).is_none()
-            && crate::vm::helpers::bigint_digits(heap, v).is_none(),
+            && !is_bigint_box(heap, v),
+        _ => false,
+    }
+}
+
+/// True when `v` must enter the coercion machinery: an ordinary object (its
+/// ToPrimitive is a guest call) or a BigInt box (unary `+` must reject it with
+/// the spec's TypeError). Both are `Value::Object`; nothing else coerces.
+pub(crate) fn needs_coercion(heap: &crate::runtime::value::Heap, v: &Value) -> bool {
+    match v {
+        Value::Object(_) => crate::vm::helpers::wrapper_prim(Some(heap), v).is_none(),
         _ => false,
     }
 }
@@ -142,14 +166,20 @@ pub(crate) fn coerce_start(
     // Coercing both operands instead turns every pair of ordinary objects into
     // the same "[object Object]" string, so `new Object() == new Object()`,
     // `[] == []` and `new Date() == new Date()` all answered `true`.
+    //
+    // A BigInt box is an `Object` here but a BigInt PRIMITIVE in ES, so it is
+    // excluded: `1n == 1n` must compare the values (true), not the two box
+    // identities (false).
     if matches!(kind, CoerceKind::LooseEq(_))
         && matches!(a, Value::Object(_))
         && matches!(b, Value::Object(_))
+        && !is_bigint_box(&interp.heap, &a)
+        && !is_bigint_box(&interp.heap, &b)
     {
         let eq = crate::vm::helpers::abstract_eq(&a, &b);
         let v = Value::Bool(match kind {
             CoerceKind::LooseEq(negate) => eq != negate,
-            _ => unreachable!(),
+            _ => false,
         });
         return Ok(BuiltinOutcome::Direct(v));
     }
@@ -200,7 +230,22 @@ fn coerce_next(
             return coerce_finish(interp, state);
         }
         let operand = if state.side == 0 { state.a.clone() } else { state.b.clone() };
-        if !needs_coercion(&interp.heap, &operand) {
+        // A BigInt box is the primitive the operator wants: it never runs
+        // ToPrimitive (node does not call a patched
+        // `BigInt.prototype.valueOf` for `+1n`), so it is accepted as-is —
+        // EXCEPT for `ToNumber`, which rejects a BigInt per ES §7.1.4 with
+        // this exact TypeError. That rejection is the whole reason a BigInt
+        // box enters this path (unary `+` must throw a CATCHABLE TypeError,
+        // never terminate the process).
+        if is_bigint_box(&interp.heap, &operand) {
+            if matches!(state.kind, CoerceKind::ToNumber) {
+                return Err("TypeError: Cannot convert a BigInt value to a number".into());
+            }
+            state.side += 1;
+            state.stage = 0;
+            continue;
+        }
+        if !needs_object_coercion(&interp.heap, &operand) {
             state.side += 1;
             state.stage = 0;
             continue;
@@ -349,6 +394,22 @@ fn coerce_finish(
     }
     let v = match kind {
         CoerceKind::Add => {
+            // ES §13.15.3 step 7-8: once both operands are primitives and
+            // either is a String, the result is `ToString(l) + ToString(r)` —
+            // and ToString(Symbol) throws (only `String(sym)` and
+            // `sym.toString()` are allowed to spell a symbol). The other
+            // branch is numeric addition, whose ToNumber(Symbol) throws with
+            // the number message. Rendering the symbol instead (`Symbol(3)`)
+            // reported engine identity AND swallowed an abrupt completion.
+            let concat = matches!(a, Value::String(_) | Value::Utf16String(_))
+                || matches!(b, Value::String(_) | Value::Utf16String(_));
+            if matches!(a, Value::Symbol(_)) || matches!(b, Value::Symbol(_)) {
+                return Err(if concat {
+                    "TypeError: Cannot convert a Symbol value to a string".into()
+                } else {
+                    "TypeError: Cannot convert a Symbol value to a number".into()
+                });
+            }
             // `+`: string concat when either coerced operand is a string
             // (node: `1n + "a" === "1a"`), else numeric addition, with the
             // exact BigInt path when both sides are BigInt.
@@ -412,14 +473,17 @@ fn coerce_finish(
             }
         }
         CoerceKind::ToNumber => {
-            // `Number(x)` accepts a BigInt result (node: `Number(1n) === 1`),
-            // unlike unary `+` and the arithmetic operators, which throw.
-            if let Some(n) = crate::vm::helpers::bigint_value(&interp.heap, &a) {
-                use num_traits::ToPrimitive;
-                Value::Float(n.to_f64().ok_or("RangeError: cannot convert BigInt to Number")?)
-            } else {
-                Value::Float(crate::vm::helpers::as_f64(&a)?)
+            // `ToNumber` (unary `+`, and the `++`/`--` lowering's numeric
+            // step) REJECTS a BigInt: ES §7.1.4 step 2, node v22's
+            // "TypeError: Cannot convert a BigInt value to a number".
+            // The `Number(x)` builtin is a different algorithm (ES §21.1.1.1
+            // applies ToNumeric and CONVERTS: `Number(1n) === 1`); it never
+            // reaches this kind (see `ops_async::call_builtin`'s "Number"
+            // arm), so nothing here may convert a BigInt to a Number.
+            if crate::vm::helpers::bigint_digits(&interp.heap, &a).is_some() {
+                return Err("TypeError: Cannot convert a BigInt value to a number".into());
             }
+            Value::Float(crate::vm::helpers::as_f64(&a)?)
         }
         CoerceKind::ToNumeric => {
             // ToNumeric keeps a BigInt as-is and numbers everything else.

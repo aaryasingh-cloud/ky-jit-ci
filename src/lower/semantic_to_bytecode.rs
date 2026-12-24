@@ -16,17 +16,31 @@ use std::collections::{HashMap, HashSet};
 use crate::frontend::ast::{
     BinOp, CatchClause, ClassDecl, ClassMember, ClassMemberKind, Expr, ForBinding, ForInit,
     FunctionBody, FunctionDecl, FunctionExpr, Literal, PatElem, PatProp, Pattern, Program,
-    PropertyKind, Stmt, SwitchCase, UnOp, UpdateOp, VarKind,
+    Property, PropertyKind, Stmt, SwitchCase, UnOp, UpdateOp, VarKind,
 };
+use crate::runtime::value::Value as RtValue;
 use crate::vm::bytecode::{
     Block, BytecodeFunction, BytecodeModule, Constant, Handler, Marker, MarkerKind, Pc,
 };
+use crate::vm::helpers::{self as vm_helpers, BitOp, CmpOp, NumOp};
 use crate::vm::opcodes::{BlockId, ConstIdx, FuncIdx, Instr, Reg};
 use crate::vm::verify::verify_module;
 
 /// Result of lowering: a verified bytecode module.
 pub struct LoweredModule {
     pub module: BytecodeModule,
+    /// `fn_sources[i]` is the exact source text of `module.functions[i]`
+    /// (ECMAScript [[SourceText]], whitespace and comments as written), or
+    /// `None` when the front end recorded no span for that function —
+    /// `<main>`, a synthesized implicit constructor, a harness stub, a
+    /// wrapped eval body. `Function.prototype.toString` answers a `Some`
+    /// verbatim and falls back to the implementation-defined NativeFunction
+    /// form for a `None`; it never reconstructs text.
+    ///
+    /// Deliberately NOT a `BytecodeFunction` field: this is front-end
+    /// provenance, it is not serialized into a package or artifact, and the
+    /// bytecode format stays byte-identical.
+    pub fn_sources: Vec<Option<std::rc::Rc<str>>>,
 }
 
 /// Strip the parser's function-kind markers (`«gen»`/`«async»`) off a
@@ -57,6 +71,69 @@ fn key_var_name(key: &Expr) -> String {
         Expr::Lit(Literal::Int(i)) => i.to_string(),
         _ => String::new(),
     }
+}
+
+/// Canonical OWN-property key of a NON-computed object-literal entry, or
+/// `None` when the key is not a compile-time constant (a computed `[k]` key,
+/// or a literal form the lowerer refuses anyway).
+///
+/// `{1: v}` and `{"1": v}` define the SAME property (ES
+/// PropertyDefinitionEvaluation → ToPropertyKey), so both canonicalize to
+/// `"1"`; `{"01": v}` stays the distinct string key `"01"`. This is the key
+/// text the emitted `Str`/`Const` operand carries at run time, so a duplicate
+/// detected here is a duplicate there.
+fn object_literal_static_key(p: &Property) -> Option<String> {
+    if p.computed {
+        return None;
+    }
+    match &p.key {
+        Expr::Lit(Literal::Str(s)) => Some(strip_esc_sentinel(s).to_string()),
+        Expr::Lit(Literal::Int(i)) => Some(i.to_string()),
+        _ => None,
+    }
+}
+
+/// Is this entry the object-literal `[[Prototype]]` setter form
+/// (`__proto__: v`, also spelled `{"__proto__": v}`)?
+///
+/// It is NOT a property definition — `{__proto__: v}` has no own keys at all
+/// (only `["__proto__"]: v` does) — so it never takes part in the
+/// duplicate-key rule, exactly like the emitted `SetLiteralProto`.
+fn object_literal_is_proto_setter(p: &Property) -> bool {
+    p.kind == PropertyKind::Normal
+        && !p.computed
+        && !p.shorthand
+        && matches!(&p.key, Expr::Lit(Literal::Str(k)) if strip_esc_sentinel(k) == "__proto__")
+}
+
+/// Does this object literal need the duplicate-key plan (see
+/// [`BytecodeLowerer::lower_object_literal_dup_plan`])?
+///
+/// Only when every entry has a compile-time key AND two entries share one: a
+/// computed key can collide with anything at run time, and a spread entry
+/// copies keys the lowerer cannot see, so both keep the straight-line
+/// per-entry emission. A literal without duplicates — the overwhelmingly
+/// common case — never pays for the plan.
+fn object_literal_needs_dup_plan(props: &[Property]) -> bool {
+    let mut seen: HashSet<String> = HashSet::with_capacity(props.len());
+    let mut dup = false;
+    for p in props {
+        if p.kind == PropertyKind::Spread {
+            return false;
+        }
+        if object_literal_is_proto_setter(p) {
+            continue;
+        }
+        match object_literal_static_key(p) {
+            Some(k) => {
+                if !seen.insert(k) {
+                    dup = true;
+                }
+            }
+            None => return false,
+        }
+    }
+    dup
 }
 
 /// Strip the frontend's escape sentinel (`\u{fdd1}`) off a name that is about
@@ -1503,6 +1580,598 @@ fn collect_free_mentions_expr(e: &Expr, out: &mut Vec<String>) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Global-mirror elision: which names can NESTED code observe?
+//
+// `mirror_global` publishes every `<main>`-level binding into the global env
+// object so that code which is NOT `<main>`'s own straight-line body — a
+// function/arrow/method body (it reads globals with `GetEnv`), a class
+// initializer, a callback — sees the current value. A name that no nested code
+// can reach needs no publication at all: `<main>` reads it from its binding
+// register.
+//
+// The rule here is deliberately BROAD, because this engine's global env object
+// is load-bearing in ways a purely lexical "is this a free reference?" answer
+// does not capture:
+//
+//   * a non-simple parameter list (`function f(a = 1)`, `f({a})`) builds a
+//     parameter environment inside the function and the desugared
+//     default/pattern prologue reads and writes the parameter BY NAME, so a
+//     parameter that simply SHADOWS a top-level binding still touches the
+//     global slot machinery (measured: `var a = 42; function f(a = 1){…}`
+//     lost the global `a` when the mirror was elided on a purely-free-name
+//     analysis);
+//   * `<main>` reads a global that some function body assigns through the env
+//     (`env_read`), so the mirror is the only writer of that slot;
+//   * a `var`/`let`/`catch`/function/class binding *declared inside* nested
+//     code is a different binding, but its name is still a name the nested
+//     code mentions, and keeping the mirror for it costs one store per
+//     program while removing a whole class of aliasing mistakes.
+//
+// So a top-level binding keeps its mirror when ANY nested-code position
+// MENTIONS or BINDS its name:
+//
+//   * any function/arrow/method/getter/setter/static-block body (declaration
+//     or expression),
+//   * that function's parameters — plain, rest, and the identifier names
+//     inside a destructuring pattern's lossy marker text,
+//   * the names that nested code binds (`var`/`let`/`const`/`function`/
+//     `class`/`catch`/`for-of` bindings, at any depth inside it),
+//   * every class-body expression the lowering evaluates in a class
+//     initializer or constructor (superclass, decorators, computed keys, field
+//     initializers — `emit_field_init_slots` runs them inside the constructor),
+//   * and the function's own name.
+//
+// Identifiers of `<main>`'s OWN code are deliberately NOT collected: those are
+// register accesses, which is what makes the elision pay off in the first
+// place (a top-level scalar loop has no nested code at all). Only top-level
+// bindings are ever elided, and only those whose name appears NOWHERE inside a
+// nested scope — the fail-closed direction this optimization must keep.
+// ---------------------------------------------------------------------------
+
+/// Add every name a parameter list can bind: plain names, `...rest` names and
+/// the identifiers inside a destructuring pattern's marker text (the parser
+/// keeps only `Pattern::to_marker_text()` for `f({a, b: [c]} = {})`, so the
+/// tokens are scraped out of it; over-approximating is the safe direction —
+/// these strings are only compared against top-level binding names).
+fn collect_param_names(params: &[String], out: &mut HashSet<String>) {
+    for p in params {
+        let mut s: &str = p;
+        loop {
+            let next = s
+                .strip_prefix("«async»")
+                .or_else(|| s.strip_prefix("«gen»"))
+                .or_else(|| s.strip_prefix("«default-param»"))
+                .or_else(|| s.strip_prefix("..."));
+            match next {
+                Some(r) => s = r,
+                None => break,
+            }
+        }
+        let s = s.trim();
+        if !s.is_empty() {
+            out.insert(s.to_string());
+        }
+        for tok in s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '«' || c == '»')) {
+            let tok = tok.trim_matches('«').trim_matches('»');
+            if tok.is_empty() {
+                continue;
+            }
+            // A token that starts with a digit is an index/literal, not a name.
+            if tok.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+            out.insert(tok.to_string());
+        }
+    }
+}
+
+/// Every name a function declaration's nested scope mentions or binds, plus its
+/// parameters and its own name (see the block comment above).
+fn collect_nested_scope_names_decl(fd: &FunctionDecl, out: &mut HashSet<String>) {
+    collect_param_names(&fd.params, out);
+    let decl_name = strip_fn_markers(&fd.name).to_string();
+    if !decl_name.is_empty() && !decl_name.starts_with('«') {
+        out.insert(decl_name);
+    }
+    for s in &fd.body {
+        let mut mentioned = Vec::new();
+        collect_mentioned_names_stmt(s, &mut mentioned);
+        out.extend(mentioned);
+        collect_bound_names_stmt(s, out);
+    }
+}
+
+/// Same for a function/arrow expression body.
+fn collect_nested_scope_names_fn(fe: &FunctionExpr, out: &mut HashSet<String>) {
+    collect_param_names(&fe.params, out);
+    match &fe.body {
+        FunctionBody::Block(stmts) => {
+            for s in stmts {
+                let mut mentioned = Vec::new();
+                collect_mentioned_names_stmt(s, &mut mentioned);
+                out.extend(mentioned);
+                collect_bound_names_stmt(s, out);
+            }
+        }
+        FunctionBody::Expr(e) => {
+            let mut mentioned = Vec::new();
+            collect_mentioned_names_expr(e, &mut mentioned);
+            out.extend(mentioned);
+            collect_bound_names_expr(e, out);
+        }
+    }
+}
+
+/// Every name a class body mentions or binds: the superclass, decorator,
+/// computed-key and field-initializer expressions (all lowered inside the
+/// class-initialization / constructor code) plus each member function's own
+/// nested scope.
+fn collect_nested_scope_names_class(cd: &ClassDecl, out: &mut HashSet<String>) {
+    let mut mentioned = Vec::new();
+    if let Some(e) = &cd.superclass {
+        collect_mentioned_names_expr(e, &mut mentioned);
+    }
+    for d in &cd.decorators {
+        collect_mentioned_names_expr(d, &mut mentioned);
+    }
+    for m in &cd.members {
+        if let Some(ck) = &m.computed_key {
+            collect_mentioned_names_expr(ck, &mut mentioned);
+        }
+        if let Some(init) = &m.init {
+            collect_mentioned_names_expr(init, &mut mentioned);
+        }
+    }
+    out.extend(mentioned);
+    for m in &cd.members {
+        collect_nested_scope_names_decl(&m.func, out);
+    }
+}
+
+/// Names mentioned or bound by nested code reachable from `s` (see the block
+/// comment above). Used by `lower_program` to decide which global mirrors are
+/// live. The `Stmt`/`Expr` matches are exhaustive, so a new AST variant cannot
+/// escape the walk.
+fn collect_nested_scope_names_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match s {
+        // A whole function body is nested code: take its scope (params,
+        // mentions and bindings).
+        Stmt::Function(fd) => collect_nested_scope_names_decl(fd, out),
+        // A class body is evaluated by nested code (the class-initialization
+        // function, the constructor's field-initializer slots, method
+        // closures), so its names count too.
+        Stmt::Class(cd) => collect_nested_scope_names_class(cd, out),
+        Stmt::VarDecl { decls, .. } => {
+            for d in decls {
+                if let Some(i) = &d.init {
+                    collect_nested_scope_names_expr(i, out);
+                }
+                if let Some(p) = &d.pattern {
+                    collect_nested_scope_names_pattern(p, out);
+                }
+            }
+        }
+        Stmt::Expr(e) | Stmt::Throw(e) => collect_nested_scope_names_expr(e, out),
+        Stmt::Return(Some(e)) => collect_nested_scope_names_expr(e, out),
+        Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Empty => {}
+        Stmt::If { cond, then, else_ } => {
+            collect_nested_scope_names_expr(cond, out);
+            collect_nested_scope_names_stmt(then, out);
+            if let Some(e) = else_ {
+                collect_nested_scope_names_stmt(e, out);
+            }
+        }
+        Stmt::While { cond, body } => {
+            collect_nested_scope_names_expr(cond, out);
+            collect_nested_scope_names_stmt(body, out);
+        }
+        Stmt::DoWhile { body, cond } => {
+            collect_nested_scope_names_stmt(body, out);
+            collect_nested_scope_names_expr(cond, out);
+        }
+        Stmt::For { init, cond, update, body } => {
+            match init {
+                ForInit::None => {}
+                ForInit::Expr(e) => collect_nested_scope_names_expr(e, out),
+                ForInit::Var { decls, .. } => {
+                    for d in decls {
+                        if let Some(i) = &d.init {
+                            collect_nested_scope_names_expr(i, out);
+                        }
+                        if let Some(p) = &d.pattern {
+                            collect_nested_scope_names_pattern(p, out);
+                        }
+                    }
+                }
+            }
+            if let Some(c) = cond {
+                collect_nested_scope_names_expr(c, out);
+            }
+            if let Some(u) = update {
+                collect_nested_scope_names_expr(u, out);
+            }
+            collect_nested_scope_names_stmt(body, out);
+        }
+        Stmt::ForOf { binding, iterable, body, .. } => {
+            collect_nested_scope_names_expr(iterable, out);
+            collect_nested_scope_names_binding(binding, out);
+            collect_nested_scope_names_stmt(body, out);
+        }
+        Stmt::ForIn { binding, object, body } => {
+            collect_nested_scope_names_expr(object, out);
+            collect_nested_scope_names_binding(binding, out);
+            collect_nested_scope_names_stmt(body, out);
+        }
+        Stmt::Switch { disc, cases } => {
+            collect_nested_scope_names_expr(disc, out);
+            for c in cases {
+                if let Some(t) = &c.test {
+                    collect_nested_scope_names_expr(t, out);
+                }
+                for s in &c.body {
+                    collect_nested_scope_names_stmt(s, out);
+                }
+            }
+        }
+        Stmt::Block(stmts) => {
+            for s in stmts {
+                collect_nested_scope_names_stmt(s, out);
+            }
+        }
+        Stmt::Try { body, catch, finally } => {
+            collect_nested_scope_names_stmt(body, out);
+            if let Some(cc) = catch {
+                collect_nested_scope_names_stmt(&cc.body, out);
+            }
+            if let Some(f) = finally {
+                collect_nested_scope_names_stmt(f, out);
+            }
+        }
+        Stmt::With { obj, body } => {
+            collect_nested_scope_names_expr(obj, out);
+            collect_nested_scope_names_stmt(body, out);
+        }
+    }
+}
+
+fn collect_nested_scope_names_binding(b: &ForBinding, out: &mut HashSet<String>) {
+    match b {
+        ForBinding::Decl(_, _) => {}
+        ForBinding::Target(e) => collect_nested_scope_names_expr(e, out),
+        ForBinding::PatternDecl(_, p) => collect_nested_scope_names_pattern(p, out),
+    }
+}
+
+fn collect_nested_scope_names_pattern(p: &Pattern, out: &mut HashSet<String>) {
+    match p {
+        Pattern::Name(_) => {}
+        Pattern::Array(elems) => {
+            for e in elems {
+                if let Some(d) = &e.default {
+                    collect_nested_scope_names_expr(d, out);
+                }
+                collect_nested_scope_names_pattern(&e.pat, out);
+            }
+        }
+        Pattern::Object(props) => {
+            for p in props {
+                if let Some(ck) = &p.computed_key {
+                    collect_nested_scope_names_expr(ck, out);
+                }
+                if let Some(d) = &p.default {
+                    collect_nested_scope_names_expr(d, out);
+                }
+                collect_nested_scope_names_pattern(&p.pat, out);
+            }
+        }
+    }
+}
+
+fn collect_nested_scope_names_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        // A `<main>`-level identifier use is a register access, not a nested
+        // reference — deliberately NOT collected.
+        Expr::Var(_) | Expr::Lit(_) => {}
+        Expr::Function(f) => {
+            if let Some(cd) = &f.class_expr {
+                collect_nested_scope_names_class(cd, out);
+            }
+            collect_nested_scope_names_fn(f, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_nested_scope_names_expr(left, out);
+            collect_nested_scope_names_expr(right, out);
+        }
+        Expr::Unary { arg, .. } | Expr::Update { arg, .. } => {
+            collect_nested_scope_names_expr(arg, out)
+        }
+        Expr::Assign { target, value, .. } => {
+            collect_nested_scope_names_expr(target, out);
+            collect_nested_scope_names_expr(value, out);
+        }
+        Expr::Ternary { cond, then, else_ } => {
+            collect_nested_scope_names_expr(cond, out);
+            collect_nested_scope_names_expr(then, out);
+            collect_nested_scope_names_expr(else_, out);
+        }
+        Expr::Call { callee, args } | Expr::New { callee, args } => {
+            collect_nested_scope_names_expr(callee, out);
+            for a in args {
+                collect_nested_scope_names_expr(a, out);
+            }
+        }
+        Expr::Member { obj, prop, .. } => {
+            collect_nested_scope_names_expr(obj, out);
+            collect_nested_scope_names_expr(prop, out);
+        }
+        Expr::Array(elems) => {
+            for e in elems {
+                collect_nested_scope_names_expr(e, out);
+            }
+        }
+        Expr::Object(props) => {
+            for p in props {
+                collect_nested_scope_names_expr(&p.key, out);
+                collect_nested_scope_names_expr(&p.value, out);
+                if let Some(f) = &p.func {
+                    collect_nested_scope_names_fn(f, out);
+                }
+            }
+        }
+    }
+}
+
+/// `JX_LOWER_JCC_FLIP=0` disables the `Not`-before-`Jcc` elimination (see
+/// `FnBuilder::jcc_flip`), so one binary can A/B both arms of the change.
+/// Read once per process: the lowering result must be deterministic.
+static JCC_FLIP_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `JX_LOWER_LOOP_JCC=0` disables the loop-condition `Not` elimination (see
+/// `FnBuilder::loop_jcc_flip`), so one binary can A/B both arms.
+static LOOP_JCC_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `JX_LOWER_DEAD_MOV=0` disables dead-copy removal (see
+/// `FnBuilder::dead_mov_elim`), so one binary can A/B both arms.
+static DEAD_MOV_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `JX_LOWER_NO_GLOBAL_MIRROR=1` ENABLES the global-mirror elision: a
+/// `<main>`-level `var`/`let`/`const` store is published into the global env
+/// object (`FnBuilder::mirror_global`) only when nested code can reach that
+/// slot — no nested scope mentions or binds the name (parameters included) and
+/// the program has no dynamic observer (see the `mirror_dead` set built by
+/// `lower_program`).
+///
+/// **Default OFF while the elision is re-validated on CI.** Its first version
+/// classified a top-level binding as unobserved when its name was a nested
+/// function's PARAMETER (a shadowing param is not a free reference), which left
+/// `var a = 42; function f(a = 1){…}` with an undefined global `a` — a wrong
+/// answer. The analysis now keeps the mirror for every name nested code
+/// mentions OR binds, and `tests/globalmirror_fast.rs` pins the parameter /
+/// default-parameter / destructuring / `catch` / nested-`let` / class-field
+/// collisions against node in both arms. The always-mirror lowering stays the
+/// shipped default until a CI run shows the elision answer-preserving on the
+/// test262 differential plus the 5 kernels.
+static NO_GLOBAL_MIRROR_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// May the lowering drop a global-mirror store it can prove unobserved?
+fn no_global_mirror_enabled() -> bool {
+    if let Some(on) = NO_GLOBAL_MIRROR_OVERRIDE.with(|c| c.get()) {
+        return on;
+    }
+    *NO_GLOBAL_MIRROR_FLAG.get_or_init(|| {
+        std::env::var("JX_LOWER_NO_GLOBAL_MIRROR")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+thread_local! {
+    /// Test-only override for the global-mirror elision. `None` uses the
+    /// process default (env `JX_LOWER_NO_GLOBAL_MIRROR=1` opts the elision in);
+    /// `Some(false)` forces the old always-mirror lowering, `Some(true)` the
+    /// elision, so a test can lower and run the SAME program both ways and
+    /// compare the computed value (`tests/globalmirror_fast.rs`).
+    static NO_GLOBAL_MIRROR_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Force the global-mirror elision for the current thread (`Some(true)` =
+/// elide provably-dead stores, `Some(false)` = always mirror, `None` = process
+/// default). Test-only; always restore `None` so a failure cannot leak the
+/// setting.
+pub fn set_global_mirror(on: Option<bool>) {
+    NO_GLOBAL_MIRROR_OVERRIDE.with(|c| c.set(on));
+}
+
+/// `JX_LOWER_LOGICAL_JCC=1` ENABLES the `&&`/`||` layout that drops the
+/// `ToBoolean` (both operators) and the `Not` (`&&`) from the short-circuit
+/// test (see `FnBuilder::lower_logical_flipped`). It is **off by default**
+/// (fail-closed) after a wrong-answer regression in its first version, which
+/// let the last value arm fall into the join; the current layout is the
+/// original one with each arm sealed and jumping to a distinct join block.
+/// `tests/bcbloat_fast.rs` lowers the same program both ways and requires the
+/// identical value, so a green run of that test is what licenses turning it on.
+static LOGICAL_JCC_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `JX_LOWER_IF_JCC=0` disables the else-less `if` layout that replaces the
+/// `Not` with a one-instruction exit stub (see `FnBuilder::if_jcc_flip`).
+static IF_JCC_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `JX_LOWER_KEY_STR=0` keeps the (identity) `ToPropKey` in front of a
+/// computed key that is already a string literal (see
+/// `FnBuilder::literal_string_key`).
+static KEY_STR_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `JX_LOWER_TMPL_HOIST=0` keeps the historical per-substitution
+/// `GetEnv "«template.ToString»"` read instead of hoisting it once into the
+/// function prologue (see `FnBuilder::hoist_tmpl_sentinel`), so one binary can
+/// A/B both arms — and so a differential test can lower the SAME program both
+/// ways and require the identical value.
+static TMPL_HOIST_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// May the lowering hoist the template-substitution sentinel read?
+fn tmpl_hoist_enabled() -> bool {
+    if let Some(on) = TMPL_HOIST_OVERRIDE.with(|c| c.get()) {
+        return on;
+    }
+    *TMPL_HOIST_FLAG.get_or_init(|| {
+        std::env::var("JX_LOWER_TMPL_HOIST")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+thread_local! {
+    /// Test-only override for the template-sentinel hoist. `None` uses the
+    /// process default (env `JX_LOWER_TMPL_HOIST`, ON by default);
+    /// `Some(false)` forces the historical per-use read, `Some(true)` the
+    /// hoist, so a test can lower and run the SAME program both ways and
+    /// compare the computed value (`tests/template_hoist.rs`).
+    static TMPL_HOIST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Force the template-sentinel hoist for the current thread (`Some(true)` =
+/// hoist, `Some(false)` = historical per-use read, `None` = process default).
+/// Test-only; always restore `None` so a failure cannot leak the setting.
+pub fn set_tmpl_hoist(on: Option<bool>) {
+    TMPL_HOIST_OVERRIDE.with(|c| c.set(on));
+}
+
+thread_local! {
+    /// Test-only override for the `&&`/`||` layout toggle
+    /// (`FnBuilder::logical_jcc_flip`). `None` uses the process default (env
+    /// `JX_LOWER_LOGICAL_JCC`, off by default); `Some(on)` forces one arm so a
+    /// differential test can lower the SAME program both ways and compare the
+    /// computed values — the toggle must never change an answer.
+    static LOGICAL_JCC_OVERRIDE: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+}
+
+/// Force the `&&`/`||` layout for the current thread (`Some(true)` = flipped
+/// layout, `Some(false)` = original layout, `None` = process default).
+/// Test-only; always restore `None` so a failure cannot leak the setting.
+pub fn set_logical_jcc_flip(on: Option<bool>) {
+    LOGICAL_JCC_OVERRIDE.with(|c| c.set(on));
+}
+
+/// The effective `&&`/`||` layout toggle for the current thread.
+fn logical_jcc_flip_enabled() -> bool {
+    if let Some(on) = LOGICAL_JCC_OVERRIDE.with(|c| c.get()) {
+        return on;
+    }
+    *LOGICAL_JCC_FLAG.get_or_init(|| {
+        std::env::var("JX_LOWER_LOGICAL_JCC").map(|v| v == "1").unwrap_or(false)
+    })
+}
+
+/// `JX_LOWER_IF_COND_FUSE=0` restores the historical `if` layout, in which the
+/// condition is evaluated in a block of its OWN (`seal_jmp` before the
+/// condition), so one binary can A/B both arms.
+///
+/// The separate condition block costs one `Jmp` dispatch on EVERY execution of
+/// every `if` — the block it leaves is jumped into the very next block, so the
+/// `Jmp` carries no information. Nothing else depends on it: `Expr::Ternary`
+/// has always lowered its condition into the enclosing block and emits its
+/// `Jcc` there, and `lower_if`'s own comment already states that the `Jcc`
+/// lands in whatever block the condition finished in (a condition containing
+/// `&&`/`||` seals blocks of its own). Only the block partition changes, so
+/// dominance, handler ranges and the register file are untouched.
+static IF_COND_FUSE_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `JX_LOWER_NEG_COND=0` restores the historical `Not`-before-`Jcc` emission
+/// for a NEGATED condition (`if (!(a < b))`, `while (!x)`, `do … while (!x)`,
+/// `c ? a : b` with `c` negated), so one binary can A/B both arms.
+///
+/// A negated condition needs no `Not` at all: `Jcc` applies ToBoolean to its
+/// operand, so `!(e)` is the SAME test with the two edges exchanged. See
+/// `strip_negations` — the operand is never rewritten, which is what keeps
+/// NaN (`!(NaN < 1)` is true, `NaN >= 1` is false) exact.
+static NEG_COND_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// Test-only override for the `if` condition-block fuse. `None` uses the
+    /// process default (env `JX_LOWER_IF_COND_FUSE`, ON); `Some(on)` forces one
+    /// arm so a differential test can lower the SAME program both ways.
+    static IF_COND_FUSE_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// Test-only override for the negated-condition fold. `None` uses the
+    /// process default (env `JX_LOWER_NEG_COND`, ON); `Some(on)` forces one arm
+    /// so a differential test can lower the SAME program both ways.
+    static NEG_COND_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Force the `if` condition-block fuse for the current thread (`Some(true)` =
+/// no separate condition block, `Some(false)` = historical split, `None` =
+/// process default). Test-only; always restore `None`.
+pub fn set_if_cond_fuse(on: Option<bool>) {
+    IF_COND_FUSE_OVERRIDE.with(|c| c.set(on));
+}
+
+/// Force the negated-condition fold for the current thread (`Some(true)` =
+/// exchange the branch edges, `Some(false)` = historical `Not`, `None` =
+/// process default). Test-only; always restore `None`.
+pub fn set_neg_cond(on: Option<bool>) {
+    NEG_COND_OVERRIDE.with(|c| c.set(on));
+}
+
+/// The effective `if` condition-block fuse for the current thread.
+fn if_cond_fuse_enabled() -> bool {
+    if let Some(on) = IF_COND_FUSE_OVERRIDE.with(|c| c.get()) {
+        return on;
+    }
+    *IF_COND_FUSE_FLAG.get_or_init(|| {
+        std::env::var("JX_LOWER_IF_COND_FUSE").map(|v| v != "0").unwrap_or(true)
+    })
+}
+
+/// The effective negated-condition fold for the current thread.
+fn neg_cond_enabled() -> bool {
+    if let Some(on) = NEG_COND_OVERRIDE.with(|c| c.get()) {
+        return on;
+    }
+    *NEG_COND_FLAG.get_or_init(|| {
+        std::env::var("JX_LOWER_NEG_COND").map(|v| v != "0").unwrap_or(true)
+    })
+}
+
+/// Split a *test position* condition into (operand, negated?).
+///
+/// Only the TRUTHINESS of a condition reaches `Jcc` (`Jcc` applies ToBoolean to
+/// its operand and nothing else reads the value), so an odd number of `!`
+/// around a condition is exactly the same test with the two branch edges
+/// exchanged: `if (!(e)) A` runs `A` when ToBoolean(e) is false, which the
+/// layout expresses by jumping to the other edge. The operand is NEVER
+/// rewritten — turning `!(a < b)` into `a >= b` would be wrong for NaN (both
+/// `NaN < 1` and `NaN >= 1` are false, so `!(NaN < 1)` is true), and turning
+/// `!(x)` into `x == false` would be wrong for `0`, `""`, `null`, `undefined`
+/// and objects. Testing the same value on the same predicate keeps every NaN /
+/// `-0` / string / object case byte-identical: `ToBoolean` never calls
+/// `valueOf`, so no user code runs either way.
+///
+/// Must only be used where the condition's VALUE is discarded — the five test
+/// positions: `if`, `while`, `do … while`, the `for` test and `?:` (whose
+/// arm-lowering order is exchanged instead). A value context (`x = !(a<b)`,
+/// `f(!(a<b))`) must keep its `Not`, and does: those go through `lower_expr`.
+fn strip_negations(e: &Expr) -> (&Expr, bool) {
+    let mut cur = e;
+    let mut neg = false;
+    while let Expr::Unary { op: UnOp::Not, arg } = cur {
+        neg = !neg;
+        cur = &**arg;
+    }
+    (cur, neg)
+}
+
+/// `JX_LOWER_HOIST_NULL_BOOL=0` keeps `null`/boolean constants out of the
+/// loop-invariant hoist (`FnBuilder::hoist_loop_invariant_consts`), so one
+/// binary can A/B both arms.
+static HOIST_NULL_BOOL_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// Does this expression contain an IdentifierReference named `name`?
 /// A NON-arrow function body is a fresh scope where the name is legal again,
 /// so the walk does not descend into one (ES `ContainsArguments` returns
@@ -1731,6 +2400,175 @@ fn pattern_has_id_ref(p: Option<&Pattern>, name: &str) -> bool {
                     .map(|d| expr_has_id_ref(d, name))
                     .unwrap_or(false)
                 || pattern_has_id_ref(Some(&p.pat), name)
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Template-substitution sentinel hoisting (T1)
+// ---------------------------------------------------------------------------
+
+/// The parser's internal template-substitution sentinel: `` `${x}` `` is
+/// `Call{callee: Var(TMPL_SUBST_SENTINEL), args: [x]}` and the lowering turns
+/// it into `GetEnv "«template.ToString»"` + `Call`.
+const TMPL_SUBST_SENTINEL: &str = "\u{fdd2}";
+
+/// The compiler-private environment name the substitution lowering reads to
+/// obtain the shared, resumable ToString builtin.
+const TMPL_TOSTRING_SENTINEL: &str = "«template.ToString»";
+
+/// Does this expression contain a template-substitution sentinel call **at
+/// the current function level**?
+///
+/// Nested function/arrow/method bodies are lowered by their own `FnBuilder`
+/// (which hoists its own sentinel), so they are deliberately NOT descended
+/// into. A false here only costs that inner builder nothing, and every
+/// substitution site keeps its own fallback read, so a miss can never change
+/// semantics — the hoist is an optimization of the *number* of reads, never
+/// of their meaning.
+fn tmpl_subst_in_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(_) => false,
+        Expr::Var(n) => n == TMPL_SUBST_SENTINEL,
+        // A function/arrow body is a fresh builder; a class expression is
+        // evaluated in this scope (its superclass and computed keys are).
+        Expr::Function(f) => match &f.class_expr {
+            Some(cd) => tmpl_subst_in_class(cd),
+            None => false,
+        },
+        Expr::Binary { left, right, .. } => {
+            tmpl_subst_in_expr(left) || tmpl_subst_in_expr(right)
+        }
+        Expr::Unary { arg, .. } | Expr::Update { arg, .. } => tmpl_subst_in_expr(arg),
+        Expr::Assign { target, value, .. } => {
+            tmpl_subst_in_expr(target) || tmpl_subst_in_expr(value)
+        }
+        Expr::Ternary { cond, then, else_ } => {
+            tmpl_subst_in_expr(cond) || tmpl_subst_in_expr(then) || tmpl_subst_in_expr(else_)
+        }
+        Expr::Call { callee, args } | Expr::New { callee, args } => {
+            tmpl_subst_in_expr(callee) || args.iter().any(tmpl_subst_in_expr)
+        }
+        Expr::Member { obj, prop, .. } => {
+            tmpl_subst_in_expr(obj) || tmpl_subst_in_expr(prop)
+        }
+        Expr::Array(elems) => elems.iter().any(tmpl_subst_in_expr),
+        // A method entry's `value` is its `Expr::Function` (own builder, so
+        // false); a computed key is evaluated here.
+        Expr::Object(props) => props.iter().any(|p| {
+            (p.computed && tmpl_subst_in_expr(&p.key)) || tmpl_subst_in_expr(&p.value)
+        }),
+    }
+}
+
+/// Class-level companion: superclass expression, computed member keys and
+/// instance/static field initializers are evaluated in the enclosing scope
+/// when the class is *declared*; method bodies are their own builder.
+fn tmpl_subst_in_class(cd: &ClassDecl) -> bool {
+    cd.superclass
+        .as_ref()
+        .map(|e| tmpl_subst_in_expr(e))
+        .unwrap_or(false)
+        || cd.members.iter().any(|m| {
+            m.computed_key
+                .as_ref()
+                .map(|e| tmpl_subst_in_expr(e))
+                .unwrap_or(false)
+                || m.init.as_ref().map(|e| tmpl_subst_in_expr(e)).unwrap_or(false)
+        })
+}
+
+/// Statement-level companion of `tmpl_subst_in_expr`.
+fn tmpl_subst_in_stmt(s: &Stmt) -> bool {
+    match s {
+        Stmt::Expr(e) => tmpl_subst_in_expr(e),
+        Stmt::VarDecl { decls, .. } => decls.iter().any(|d| {
+            d.init.as_ref().map(|e| tmpl_subst_in_expr(e)).unwrap_or(false)
+                || tmpl_subst_in_pattern(d.pattern.as_ref())
+        }),
+        // A function declaration body is its own builder.
+        Stmt::Function(_) => false,
+        Stmt::Class(cd) => tmpl_subst_in_class(cd),
+        Stmt::Return(e) => e.as_ref().map(|e| tmpl_subst_in_expr(e)).unwrap_or(false),
+        Stmt::If { cond, then, else_ } => {
+            tmpl_subst_in_expr(cond)
+                || tmpl_subst_in_stmt(then)
+                || else_.as_ref().map(|s| tmpl_subst_in_stmt(s)).unwrap_or(false)
+        }
+        Stmt::While { cond, body } => tmpl_subst_in_expr(cond) || tmpl_subst_in_stmt(body),
+        Stmt::DoWhile { body, cond } => tmpl_subst_in_expr(cond) || tmpl_subst_in_stmt(body),
+        Stmt::Switch { disc, cases } => {
+            tmpl_subst_in_expr(disc)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().map(|e| tmpl_subst_in_expr(e)).unwrap_or(false)
+                        || c.body.iter().any(tmpl_subst_in_stmt)
+                })
+        }
+        Stmt::For { init, cond, update, body } => {
+            let i = match init {
+                ForInit::Expr(e) => tmpl_subst_in_expr(e),
+                ForInit::Var { decls, .. } => decls.iter().any(|d| {
+                    d.init.as_ref().map(|e| tmpl_subst_in_expr(e)).unwrap_or(false)
+                        || tmpl_subst_in_pattern(d.pattern.as_ref())
+                }),
+                ForInit::None => false,
+            };
+            i || cond.as_ref().map(|e| tmpl_subst_in_expr(e)).unwrap_or(false)
+                || update.as_ref().map(|e| tmpl_subst_in_expr(e)).unwrap_or(false)
+                || tmpl_subst_in_stmt(body)
+        }
+        Stmt::ForIn { binding, object, body } => {
+            tmpl_subst_in_binding(binding)
+                || tmpl_subst_in_expr(object)
+                || tmpl_subst_in_stmt(body)
+        }
+        Stmt::ForOf { binding, iterable, body, .. } => {
+            tmpl_subst_in_binding(binding)
+                || tmpl_subst_in_expr(iterable)
+                || tmpl_subst_in_stmt(body)
+        }
+        Stmt::Block(stmts) => stmts.iter().any(tmpl_subst_in_stmt),
+        Stmt::Break | Stmt::Continue | Stmt::Empty => false,
+        Stmt::With { obj, body } => tmpl_subst_in_expr(obj) || tmpl_subst_in_stmt(body),
+        Stmt::Try { body, catch, finally } => {
+            tmpl_subst_in_stmt(body)
+                || catch
+                    .as_ref()
+                    .map(|c| tmpl_subst_in_stmt(&c.body))
+                    .unwrap_or(false)
+                || finally.as_ref().map(|s| tmpl_subst_in_stmt(s)).unwrap_or(false)
+        }
+        Stmt::Throw(e) => tmpl_subst_in_expr(e),
+    }
+}
+
+/// The binding of a `for-in`/`for-of` loop, which may carry an assignment
+/// target expression or a destructuring pattern with defaults.
+fn tmpl_subst_in_binding(b: &ForBinding) -> bool {
+    match b {
+        ForBinding::Decl(_, _) => false,
+        ForBinding::Target(e) => tmpl_subst_in_expr(e),
+        ForBinding::PatternDecl(_, p) => tmpl_subst_in_pattern(Some(p)),
+    }
+}
+
+/// Do the default sub-expressions of a binding pattern contain a template
+/// substitution? (The pattern's own bound names never do.)
+fn tmpl_subst_in_pattern(p: Option<&Pattern>) -> bool {
+    let Some(p) = p else { return false };
+    match p {
+        Pattern::Name(_) => false,
+        Pattern::Array(elems) => elems.iter().any(|e| {
+            e.default.as_ref().map(|d| tmpl_subst_in_expr(d)).unwrap_or(false)
+                || tmpl_subst_in_pattern(Some(&e.pat))
+        }),
+        Pattern::Object(props) => props.iter().any(|p| {
+            p.computed_key
+                .as_ref()
+                .map(|k| tmpl_subst_in_expr(k))
+                .unwrap_or(false)
+                || p.default.as_ref().map(|d| tmpl_subst_in_expr(d)).unwrap_or(false)
+                || tmpl_subst_in_pattern(Some(&p.pat))
         }),
     }
 }
@@ -2417,8 +3255,15 @@ impl BytecodeLowerer {
         // bodies come first so Closure/ClosureEnv fid operands are in range
         // when `<main>` (pushed last) references them.
         let mut functions: Vec<BytecodeFunction> = Vec::new();
+        // Parallel to `functions`: the AST span the parser recorded for each
+        // node, in the same order (`fn_ids` maps node → fid in this order, and
+        // pass 2 below pushes exactly one function per node in this order, so
+        // `fn_sources[i]` describes `functions[i]`). The synthesized harness
+        // stubs and `<main>` are appended after the loop and have no span.
+        let mut fn_sources: Vec<Option<std::rc::Rc<str>>> = Vec::new();
         let priv_pf = cs.priv_pf_map();
         for node in &nodes {
+            fn_sources.push(fn_node_source(node, &cs.classes));
             let bf = match node {
                 FnNode::Decl(fd) => {
                     lower_function_decl(fd, &globals, &fn_ids, &cs.ctor_fid, &cs.routed, &cs.inferred_classes, &cs.fn_strict, &priv_pf, &cs.fn_class_init, &cs.fn_in_with)?
@@ -2553,6 +3398,128 @@ impl BytecodeLowerer {
             for stmt in &p.body { collect_mentioned_names_stmt(stmt, &mut eval_refs); }
         }
         main.eval_anywhere = eval_anywhere || eval_refs.iter().any(|n| n == "eval");
+        // ---- global-mirror elision (see `mirror_global`) ----------------
+        // The mirror store is DEAD for a top-level binding when nothing but
+        // `<main>`'s own code can reach it, i.e. when
+        //   (1) no nested-code position MENTIONS OR BINDS the name — no
+        //       function / arrow / method / getter / setter / static-block
+        //       body, no callback, no parameter (a shadowing parameter still
+        //       pins the global slot: `function f(a = 1)` builds a parameter
+        //       environment and the desugared prologue reads/writes `a` by
+        //       name), no nested `var`/`let`/`const`/`catch`/`for-of` binding
+        //       of that name, no class-body expression the lowering evaluates
+        //       in a class-initialization or constructor function (superclass,
+        //       decorators, computed keys, field initializers) — and
+        //   (2) the program has no DYNAMIC observer that could reach the
+        //       global env object by a name the lowering cannot see: `eval`
+        //       (direct or aliased), the `Function` constructor, a `with`
+        //       statement, `globalThis`, a bare `this` (sloppy `this` IS the
+        //       global env object, in a function as much as at top level), the
+        //       harness realm aliases (`$262.global`, `fnGlobalObject`), or
+        //       module import/export live bindings.
+        // `<main>` reads its globals from the binding registers, and the only
+        // names it reads through the env are `env_read` — written inside some
+        // function body. So dropping a dead mirror changes no value, no timing
+        // and no ReferenceError; anything the analysis cannot prove keeps the
+        // store (fail-closed), and `JX_LOWER_NO_GLOBAL_MIRROR` selects the arm
+        // so one binary can A/B both.
+        let mut nested_seen: HashSet<String> = HashSet::new();
+        for s in &p.body {
+            collect_nested_scope_names_stmt(s, &mut nested_seen);
+        }
+        // Belt-and-braces: `nodes` is pass 1's flat list of EVERY function in
+        // the module (nested at any depth, method bodies, static blocks and
+        // field-initializer closures included), so sweeping it guarantees no
+        // nested scope's parameters or bindings can be missed by the AST walk
+        // above. Over-approximating here only keeps more mirrors.
+        for node in &nodes {
+            match node {
+                FnNode::Decl(fd) => {
+                    collect_param_names(&fd.params, &mut nested_seen);
+                    for s in &fd.body {
+                        collect_bound_names_stmt(s, &mut nested_seen);
+                    }
+                }
+                FnNode::Expr(fe) => {
+                    collect_param_names(&fe.params, &mut nested_seen);
+                    match &fe.body {
+                        FunctionBody::Block(stmts) => {
+                            for s in stmts {
+                                collect_bound_names_stmt(s, &mut nested_seen);
+                            }
+                        }
+                        FunctionBody::Expr(e) => collect_bound_names_expr(e, &mut nested_seen),
+                    }
+                }
+                FnNode::ClassMember(m, _) => {
+                    collect_param_names(&m.func.params, &mut nested_seen);
+                    for s in &m.func.body {
+                        collect_bound_names_stmt(s, &mut nested_seen);
+                    }
+                }
+                FnNode::ImplicitCtor(_) => {}
+            }
+        }
+        let mut prog_mentions: Vec<String> = Vec::new();
+        for s in &p.body {
+            collect_mentioned_names_stmt(s, &mut prog_mentions);
+        }
+        // A `with` body resolves names dynamically against the with-object and
+        // then the env chain, so its stores can land on the global env object
+        // without the lowering naming them as globals (this includes a `with`
+        // inside any function body, and a function declared inside one).
+        let with_anywhere = p.body.iter().any(stmt_contains_with)
+            || nodes.iter().any(|n| match n {
+                FnNode::Decl(fd) => fd.body.iter().any(stmt_contains_with),
+                FnNode::Expr(fe) => match &fe.body {
+                    FunctionBody::Block(stmts) => stmts.iter().any(stmt_contains_with),
+                    FunctionBody::Expr(e) => expr_contains_with(e),
+                },
+                FnNode::ClassMember(m, _) => m.func.body.iter().any(stmt_contains_with),
+                FnNode::ImplicitCtor(_) => false,
+            })
+            || !cs.fn_in_with.is_empty();
+        let dynamic_observer = main.eval_anywhere
+            || with_anywhere
+            || p.dynamic
+            || p.module_goal
+            || p.module.is_some()
+            // A large Script (≥512 declared global `var`s) takes the bulk
+            // declaration prologue, which forces `eval_anywhere` on `<main>`
+            // AFTER this point (see `bulk_script_vars`) — every global read
+            // then goes through GetEnv, so no mirror may be dropped.
+            || globals
+                .iter()
+                .filter(|(n, k)| *k == GlobalKind::Var && declared.contains(n))
+                .count()
+                >= 512
+            || prog_mentions.iter().any(|n| {
+                matches!(
+                    n.as_str(),
+                    // The realm object itself, the two spellings a sloppy
+                    // script has for it, the `Function` constructor (whose
+                    // `Function("return this")()` is the classic realm escape
+                    // — it is also how the test262 harness builds
+                    // `fnGlobalObject`), and the harness aliases that hand the
+                    // realm object out (`$262.global`, `fnGlobalObject()`).
+                    "Function" | "globalThis" | "this" | "$262" | "fnGlobalObject"
+                )
+            });
+        main.mirror_dead = if no_global_mirror_enabled() && !dynamic_observer {
+            globals
+                .iter()
+                // `nested_seen` is every name any nested code position
+                // mentions OR binds (parameters included — see the
+                // `collect_nested_scope_names_*` block comment: a shadowing
+                // parameter still pins the global slot). `env_read` is
+                // repeated as a belt-and-braces invariant: a name `<main>`
+                // itself reads through the global env always keeps its mirror.
+                .filter(|(n, _)| !nested_seen.contains(n) && !env_read.contains(n))
+                .map(|(n, _)| n.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         main.globals = globals.clone();
         main.env_read = env_read;
         // Top-level names that are only assigned (no declaration): registered
@@ -2664,6 +3631,16 @@ impl BytecodeLowerer {
         }
         // Pre-seed lexical globals with the TDZ sentinel: a read (from any
         // function) before the declaration runs throws ReferenceError.
+        //
+        // This loop is UNCONDITIONAL, deliberately: see the argument at
+        // `let_with_init_keeps_the_seed_only_where_a_read_can_reach_it`, which
+        // pins the seed for a first-statement `let x = <literal>` even though
+        // nothing can observe that binding before it is initialized. Eliding
+        // the dead seed there is sound but it rewrites the `<main>` prologue of
+        // four of the five pinned kernels (nbody/spectral/fannkuch/mandelbrot
+        // each begin `let N = <literal>`), so it has to land together with a
+        // re-pin of `backend::x86_64::kernel_spill_counts_are_pinned` — not as
+        // a drive-by.
         for (name, kind) in &globals {
             if matches!(kind, GlobalKind::Lexical | GlobalKind::Const) {
                 let t = main.alloc_reg();
@@ -2697,6 +3674,15 @@ impl BytecodeLowerer {
                 main.emit(Instr::SetProp { dst: sr, obj: genv, key: k, val: r });
             }
         }
+        // T1: the `<main>` activation is entered ONCE, so the template
+        // substitution sentinel can be read once for the whole script instead
+        // of once per substitution per loop iteration. `<main>` is lowered
+        // here rather than through `lower_fn_body`, so it hoists explicitly —
+        // still inside the still-open entry block, after the environment
+        // prologue the Tier-1 bootstrap recognises (`NewObject` and
+        // `SetGlobalEnv` stay the first two instructions).
+        let tmpl_hoist = tmpl_hoist_enabled() && p.body.iter().any(tmpl_subst_in_stmt);
+        main.hoist_tmpl_sentinel(tmpl_hoist);
         // Lower the top-level statements with completion-value tracking
         // enabled: the entry's return value is the script's completion value
         // — the last NON-EMPTY statement completion (`var x = 5;` completes
@@ -2733,7 +3719,7 @@ impl BytecodeLowerer {
             }
             s
         })?;
-        Ok(LoweredModule { module })
+        Ok(LoweredModule { module, fn_sources })
     }
 
     /// Compile runtime-eval source (`eval(src)` / `Function(...)` bodies):
@@ -2870,8 +3856,14 @@ impl BytecodeLowerer {
         // Pass 2: lower each node (dynamic scope; no static globals — the
         // caller's scope is consulted through the env chain at runtime).
         let mut functions: Vec<BytecodeFunction> = Vec::new();
+        // Same provenance as the Script lane: an eval body's inner functions
+        // keep the span the parser recorded when the eval text was parsed.
+        // Node 0 is the synthesized `__eval_body__` wrapper (its `source` is
+        // `None`), so its slot is `None` and it falls back.
+        let mut fn_sources: Vec<Option<std::rc::Rc<str>>> = Vec::new();
         let priv_pf = cs.priv_pf_map();
         for (i, node) in nodes.iter().enumerate() {
+            fn_sources.push(fn_node_source(node, &cs.classes));
             // Only the wrapper (the first collected node) returns its
             // completion value; nested functions fall through to undefined.
             let comp_ret = i == 0;
@@ -2909,7 +3901,7 @@ impl BytecodeLowerer {
             }
             s
         })?;
-        Ok(LoweredModule { module })
+        Ok(LoweredModule { module, fn_sources })
     }
 }
 
@@ -3018,6 +4010,50 @@ enum FnNode<'a> {
     /// The synthesized implicit constructor of a class without an explicit
     /// one (derived: `constructor(...args) { super(...args); }`; base: empty).
     ImplicitCtor(usize),
+}
+
+/// Is this class member the class's OWN constructor — the function that
+/// `C.prototype.constructor` (and `new C().constructor`) names?
+fn is_class_own_ctor(m: &ClassMember) -> bool {
+    m.kind == ClassMemberKind::Method
+        && m.name == "constructor"
+        && !m.is_static
+        && m.computed_key.is_none()
+}
+
+/// The ECMAScript [[SourceText]] of one pass-1 function node, in exactly the
+/// order pass 2 lowers the nodes into `module.functions` (see the two call
+/// sites: `functions[i]` is `nodes[i]`).
+///
+/// A class's OWN constructor is the one place where the node's own span is NOT
+/// the answer: V8 gives `C.prototype.constructor.toString()` the WHOLE CLASS
+/// TEXT — verified against node v22.24.0 for an explicit constructor, an
+/// implicit one, a derived class and a class expression — because the
+/// constructor function's source range is the class. Answering the
+/// `constructor(…) {…}` member span there would produce a text the oracle never
+/// answers, so the class span is used. Every other member answers its own
+/// member span (`m(){…}`, `get x(){…}`, `s(){…}` with no `static`, matching
+/// node).
+///
+/// `None` means "no text recorded" — `<main>`, a harness stub, a synthesized
+/// body, or a source the parser could not attribute at all. A `None` falls back
+/// to the spec's NativeFunction form (ES §20.2.4.6 step 3); no text is ever
+/// reconstructed, and a mis-aligned entry is rejected by
+/// `vm::fn_source::fn_fingerprint` at lookup time.
+fn fn_node_source(node: &FnNode<'_>, classes: &[&ClassDecl]) -> Option<std::rc::Rc<str>> {
+    let span = match node {
+        FnNode::Decl(fd) => fd.source.as_ref(),
+        FnNode::Expr(fe) => fe.source.as_ref(),
+        FnNode::ClassMember(m, ci) => {
+            if is_class_own_ctor(m) {
+                classes.get(*ci).and_then(|cd| cd.source.as_ref())
+            } else {
+                m.func.source.as_ref()
+            }
+        }
+        FnNode::ImplicitCtor(ci) => classes.get(*ci).and_then(|cd| cd.source.as_ref()),
+    };
+    span.map(|s| std::rc::Rc::from(s.as_str()))
 }
 
 /// Pass-1 collection state for classes: every `ClassDecl` seen (declaration
@@ -5215,6 +6251,27 @@ struct LoopCtx {
     continue_sites: Vec<BlockId>,
 }
 
+/// The block span of one lowered loop, recorded by `lower_while` /
+/// `lower_do_while` / `lower_for` for the loop-invariant `Str`/`Const` hoist in
+/// `finish` (`hoist_loop_invariant_consts`).
+///
+/// * `start..end` are the blocks that execute on every iteration (the loop
+///   head — the condition test for `while`/`for`, the body for `do…while` —
+///   plus every body / update / copy block, up to but not including the exit).
+/// * `preheader` is the block immediately before `start`; the loop lowerer
+///   seals it with `Jmp start`, so it runs exactly ONCE before the loop and
+///   dominates every iteration.
+///
+/// Regions are pushed as each loop finishes, so an INNER loop's region is
+/// recorded before its enclosing loop's (the inner loop's body completes
+/// first). The hoist walks them in reverse (outermost first) so a constant is
+/// lifted as far out as a single `Str`/`Const` allows.
+struct LoopRegion {
+    preheader: BlockId,
+    start: BlockId,
+    end: BlockId,
+}
+
 /// One active lexical environment that is NOT the frame's pushed env: a
 /// for-of/for-in per-iteration environment or a loop-head TDZ environment.
 /// The env object lives in a register, so there is no runtime push/pop —
@@ -5322,6 +6379,10 @@ struct FnBuilder<'a> {
     /// every `switch` (a `switch` is a `break` target but never a `continue`
     /// target, so it pushes here only).
     breakables: Vec<LoopCtx>,
+    /// Every lowered loop's block span (inner before outer), for the
+    /// loop-invariant `Str`/`Const` hoist in `finish`. Empty for functions
+    /// with no loops, so the pass is a no-op there.
+    loop_regions: Vec<LoopRegion>,
     /// True for `<main>`: top-level code. In `<main>` an unknown variable is
     /// a clean lower-time Err (closed world, pinned by tests); in function
     /// bodies unknown names lower to a runtime ReferenceError instead.
@@ -5337,6 +6398,12 @@ struct FnBuilder<'a> {
     env_read: HashSet<String>,
     /// Catch params currently shadowing an `env_read` global.
     env_shadowed: HashSet<String>,
+    /// Global bindings whose env-object mirror store in `<main>` is PROVABLY
+    /// DEAD: no nested scope mentions or binds the name (parameters included)
+    /// and the program has no dynamic observer. `mirror_global` skips these.
+    /// Built by `lower_program`; empty everywhere else (and always empty when
+    /// the elision is not opted in with `JX_LOWER_NO_GLOBAL_MIRROR=1`).
+    mirror_dead: HashSet<String>,
     /// True inside a generator body (`function*`): `yield`/`yield*` legal.
     is_gen: bool,
     /// True for an arrow function body: no own `arguments`/`this` bindings.
@@ -5404,6 +6471,92 @@ struct FnBuilder<'a> {
     /// Cleared whenever a new basic block starts, so a reuse always
     /// dominates its definition.
     str_reg_cache: HashMap<String, Reg>,
+    /// Registers whose CURRENT value is provably not the TDZ sentinel
+    /// ("definitely initialized" facts, one per binding register).
+    ///
+    /// Soundness (a fact may only ever cause a `CheckTDZ` to be dropped):
+    ///   * A register enters the set at exactly one kind of site — the
+    ///     lowering of the INITIALIZATION of its own binding (`let`/`const`/
+    ///     `class` declaration, a `for`/`for-in`/`for-of` head binding, or a
+    ///     successful write to the binding). Every one of those sites stores a
+    ///     value produced by an expression, and an expression can never yield
+    ///     the sentinel: any read that could see it is guarded by a
+    ///     `CheckTDZ` that throws instead of producing a value.
+    ///   * `emit` removes a register from the set on EVERY definition
+    ///     (`defs()`), so a fact can never outlive the store it describes —
+    ///     `Tdz` re-seeding (per-iteration `for-of` heads, the parameter
+    ///     prologue, a self-referential initializer) drops the fact.
+    ///   * Registers are allocated monotonically (`alloc_reg`) and are never
+    ///     reused, so a stale fact cannot leak onto a different binding.
+    ///   * Every construct whose body may NOT execute — or may be entered at
+    ///     a point that skipped a declaration — saves and restores the set
+    ///     (`lower_if`, `lower_logical`, `Expr::Ternary`, `switch` cases,
+    ///     `catch`/`finally`), so a fact established inside a conditional
+    ///     region is never visible after it.
+    ///   * A read/write of a CAPTURED binding, a `with` body, a dynamic-scope
+    ///     (eval) body or any env-override binding never consults the set:
+    ///     those bindings also live in a heap environment a nested closure can
+    ///     mutate, so the register may be stale (`provably_initialized`).
+    ///
+    /// An empty set means "nothing is known", never "everything is safe" —
+    /// every unknown is fail-closed and keeps its `CheckTDZ`.
+    prov_init: HashSet<Reg>,
+    /// Nesting depth of `switch` clause bodies being lowered. The clauses of
+    /// one `switch` share a single lexical scope, so a dispatch can enter the
+    /// scope AFTER an earlier clause's declaration — the one construct that
+    /// can start executing a block midway. Non-zero therefore forbids
+    /// dropping a TDZ seed (`tdz_seed_needed`) and a definite-initialization
+    /// fact is restored at every clause boundary (`lower_switch`).
+    switch_clause_depth: usize,
+    /// Emit `Jcc` on the condition itself instead of `Not` + `Jcc` where the
+    /// block layout already provides both edges (an `if`/`else` and the
+    /// short-circuit right-hand side of `&&`). `Jcc` applies ToBoolean to its
+    /// operand, so `Jcc(c) → then` / fallthrough-else is exactly
+    /// `Jcc(!c) → else` / fallthrough-then with one dispatch less, and no
+    /// instruction is added on either path. Read once per program from
+    /// `JX_LOWER_JCC_FLIP` (`0` disables), so one binary can A/B both arms.
+    jcc_flip: bool,
+    /// Emit a loop condition as `Jcc(cond) → body` with the false edge
+    /// falling through to a one-instruction `Jmp exit` stub, instead of
+    /// `Not(cond)` + `Jcc(!cond) → exit`. `Jcc` applies ToBoolean itself, so
+    /// the two shapes test exactly the same thing and both edges go to the
+    /// same places — but the iterating path loses one whole `Not` dispatch
+    /// per iteration while only the (once-per-loop) exit path pays the stub.
+    /// Read once per program from `JX_LOWER_LOOP_JCC` (`0` disables), so one
+    /// binary can A/B both arms.
+    loop_jcc_flip: bool,
+    /// Drop a `Mov` whose destination register is dead (the whole-function
+    /// liveness fixpoint in `eliminate_dead_copies` proves no later
+    /// instruction reads it). A `Mov` has no effect, cannot throw and
+    /// allocates nothing, so removing a dead one changes no observable
+    /// behaviour; the fold mostly removes the per-statement completion-value
+    /// copies in `<main>`/eval bodies and write-back copies the coalescer
+    /// cannot retarget. Read once from `JX_LOWER_DEAD_MOV`.
+    dead_mov_elim: bool,
+    /// Lay out `a && b` / `a || b` so the short-circuit value paths need no
+    /// `Not` before the `Jcc` and the last one falls into the join instead of
+    /// jumping to it (see `lower_logical_flipped`). Read once per program from
+    /// `JX_LOWER_LOGICAL_JCC` (`0` disables).
+    logical_jcc_flip: bool,
+    /// Else-less `if` layout: `Jcc(cond) → then` plus a one-instruction exit
+    /// stub on the false edge, instead of `Not(cond)` + `Jcc(!cond) → exit`
+    /// over a synthetic empty else block. Read once per program from
+    /// `JX_LOWER_IF_JCC` (`0` disables).
+    if_jcc_flip: bool,
+    /// Evaluate an `if` condition in the CURRENT block instead of sealing a
+    /// block of its own first (the seal costs one `Jmp` dispatch per `if`
+    /// execution and carries no information — see the flag's doc comment).
+    /// Read once per program from `JX_LOWER_IF_COND_FUSE` (`0` disables).
+    if_cond_fuse: bool,
+    /// Fold a negated test-position condition (`if (!(a < b))`, `while (!x)`,
+    /// `do … while (!x)`, `?:` test) into an edge swap instead of emitting a
+    /// `Not` (see `strip_negations`). Read once per program from
+    /// `JX_LOWER_NEG_COND` (`0` disables).
+    neg_cond: bool,
+    /// Skip the identity `ToPropKey` on a computed key that is already a
+    /// string literal (`o["abc"]`). Read once per program from
+    /// `JX_LOWER_KEY_STR` (`0` disables).
+    key_str_skip: bool,
     /// When set (static blocks / static field initializers), `this` reads
     /// resolve to this register (the class object).
     this_override: Option<Reg>,
@@ -5480,6 +6633,10 @@ struct FnBuilder<'a> {
     /// entry. Safe only when the function's `this` binding cannot change
     /// (exclude classes/derived constructors and lexical arrows).
     stable_this_reg: Option<Reg>,
+    /// T1: the register holding this activation's `«template.ToString»`
+    /// sentinel read, materialized ONCE in the prologue (see
+    /// `hoist_tmpl_sentinel`). `None` when the body has no substitution.
+    tmpl_ts_reg: Option<Reg>,
     /// True when the body contains a direct `eval(...)` call: unknown names
     /// may be created in the scope at runtime, so reads resolve dynamically
     /// (GetEnvStrict) instead of a lower-time closed-world Err.
@@ -6505,6 +7662,313 @@ fn collect_captured_names(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Lowering-time constant folding
+// ---------------------------------------------------------------------------
+//
+// Every AST operator used to cost its own dispatched opcode: `2+3` emitted
+// `Const, Const, Add`, `-5` emitted `Const, Neg`, `"abc".length` emitted
+// `Str, GetPropConst`, `!!x` emitted `Not, Not`. When the operands are
+// compile-time values (or when an identity is provable), the whole
+// subexpression denotes ONE value, so it is emitted as that value instead.
+//
+// Soundness — a fold must leave the program's meaning untouched, so:
+//
+//   * **Same helper, same variant.** Every numeric/string fold calls the very
+//     helper the interpreter's opcode arm calls (`vm_helpers::add`,
+//     `num_binop`, `bit_binop`, `pow`, `neg`, `compare`, `to_int32`,
+//     `to_boolean`, `as_f64`) and stores the answer back in the `Constant`
+//     shape that reproduces the SAME `Value` variant (`Int` stays `Int`,
+//     `-0` stays `Float(-0.0)`). `-0`, NaN, ±Infinity, i32 overflow (→
+//     `Float`) and string/number coercion are therefore decided by the same
+//     code as before the fold: the folded constant IS the value the unfolded
+//     op computed.
+//   * **Fail closed.** A shape the folder cannot evaluate exactly (a `BigInt`
+//     operand, `in`/`instanceof`, a call, a name, an object) is not folded at
+//     all — the ordinary lowering runs and the program is byte-for-byte what
+//     it was.
+//   * **Identities need a type proof.** `x*1`, `x-0`, `+x` and `-(-x)` are
+//     only equal to `x` when `x` is already a Number, so they require
+//     `provably_number`. `x+0` is NEVER folded: `-0 + 0` is `+0`, so it is not
+//     an identity. `-(+x)`/`+(-x)` are never folded either: `ToNumber` throws
+//     on a `BigInt` where the surviving unary minus would return one.
+//   * **No user code is skipped.** Nothing here removes a call, a property
+//     read on an object, or anything whose value a running program can
+//     change. `"lit".length` is folded (a primitive carries no own
+//     properties and `String.length` is not on the prototype), while a
+//     string METHOD call is not (a program can patch `String.prototype`).
+
+thread_local! {
+    /// Whether `lower_expr` folds constant subexpressions (default: on).
+    /// [`set_const_fold_enabled`] turns it off so a differential test can
+    /// lower the same program both ways — the folded stream against the
+    /// pre-fold stream it replaces — and measure both opcode counts. Turning
+    /// the fold OFF is always sound (it only emits the unfolded opcodes), so
+    /// the switch can never change what a program computes.
+    static CONST_FOLD: std::cell::Cell<bool> = std::cell::Cell::new(true);
+}
+
+/// Enable or disable lowering-time constant folding on the CURRENT thread.
+/// Production always runs with folding on (the default); this hook exists so
+/// `tests/bytecode_constfold.rs` can prove, for the same source, that the
+/// folded and unfolded modules compute the same value and that the fold
+/// removes opcodes.
+pub fn set_const_fold_enabled(on: bool) {
+    CONST_FOLD.with(|c| c.set(on));
+}
+
+/// Whether lowering-time constant folding is enabled on this thread.
+pub fn const_fold_enabled() -> bool {
+    CONST_FOLD.with(|c| c.get())
+}
+
+/// The bytecode constant a literal denotes — exactly the `Constant` that
+/// `lower_expr`'s `Expr::Lit` arms emit for it (a string literal keeps its
+/// text verbatim: the frontend's escape sentinel only ever marks an
+/// identifier token, never a string literal).
+fn literal_constant(l: &Literal) -> Constant {
+    match l {
+        Literal::Int(i) => Constant::Int(*i),
+        Literal::Float(f) => Constant::Float(*f),
+        Literal::Str(s) | Literal::Template(s) => Constant::Str(s.clone()),
+        Literal::Utf16(u) => Constant::Utf16(u.clone()),
+        Literal::Bool(b) => Constant::Bool(*b),
+        Literal::Null => Constant::Null,
+        Literal::Undefined => Constant::Undefined,
+    }
+}
+
+/// The `Constant` denoting a runtime value a fold produced, or `None` for a
+/// value with no constant form (object, symbol, closure, …). The conversion
+/// is VARIANT-preserving (`Int` stays `Int`, `-0` stays `Float(-0.0)`,
+/// ill-formed strings stay `Utf16`), because the VM distinguishes them.
+fn value_constant(v: &RtValue) -> Option<Constant> {
+    Some(match v {
+        RtValue::Undefined => Constant::Undefined,
+        RtValue::Null => Constant::Null,
+        RtValue::Bool(b) => Constant::Bool(*b),
+        RtValue::Int(i) => Constant::Int(*i as i64),
+        RtValue::Float(f) | RtValue::Number(f) => Constant::Float(*f),
+        RtValue::String(s) => Constant::Str(s.as_str().to_string()),
+        RtValue::Utf16String(u) => Constant::Utf16(u.to_vec()),
+        _ => return None,
+    })
+}
+
+/// The compile-time value of `e` when every leaf is a literal and every
+/// operator is one the interpreter evaluates with a PURE helper (no heap
+/// access, no user code, no exception edge). `None` ⇒ not foldable, so the
+/// caller lowers `e` the ordinary way (fail closed).
+///
+/// The helpers are the interpreter's own, so the answer is the value the
+/// unfolded op would produce — including the `Int`/`Float` variant choice.
+fn const_eval_expr(e: &Expr) -> Option<Constant> {
+    let v = match e {
+        Expr::Lit(l) => return Some(literal_constant(l)),
+        // `"literal".length`. A string primitive's own `length` is its UTF-16
+        // code-unit count; the VM answers exactly `Value::Int(len_units as
+        // i32)` for it, and a primitive carries no own properties, so no user
+        // code can observe the read. (A string METHOD call is deliberately NOT
+        // folded: a program can patch `String.prototype`.)
+        Expr::Member { obj, prop, computed: false } => {
+            let Expr::Lit(l) = &**obj else { return None };
+            let Expr::Lit(Literal::Str(k)) = &**prop else { return None };
+            if strip_esc_sentinel(k) != "length" {
+                return None;
+            }
+            // Mirror the VM's `as i32` cast exactly.
+            let len = literal_len_units(l)? as i32;
+            return Some(Constant::Int(len as i64));
+        }
+        Expr::Unary { op, arg } => {
+            let a = const_eval_expr(arg)?.to_value();
+            match op {
+                UnOp::Neg => vm_helpers::neg(a).ok()?,
+                // `+x` is ToNumber; the interpreter keeps an `Int` operand an
+                // `Int` and turns every other primitive into a `Float`.
+                UnOp::Plus => match a {
+                    RtValue::Int(i) => RtValue::Int(i),
+                    other => RtValue::Float(vm_helpers::as_f64(&other).ok()?),
+                },
+                UnOp::Not => RtValue::Bool(!vm_helpers::to_boolean(&a)),
+                UnOp::BitNot => RtValue::Int(!vm_helpers::to_int32(&a).ok()?),
+                // `void <constant>` — the operand is a constant, so
+                // discarding its value has no observable effect.
+                UnOp::Void => RtValue::Undefined,
+                _ => return None,
+            }
+        }
+        Expr::Binary { op, left, right } => {
+            let a = const_eval_expr(left)?.to_value();
+            let b = const_eval_expr(right)?.to_value();
+            match op {
+                BinOp::Add => vm_helpers::add(a, b).ok()?,
+                BinOp::Sub => vm_helpers::num_binop(NumOp::Sub, a, b).ok()?,
+                BinOp::Mul => vm_helpers::num_binop(NumOp::Mul, a, b).ok()?,
+                BinOp::Div => vm_helpers::num_binop(NumOp::Div, a, b).ok()?,
+                BinOp::Mod => vm_helpers::num_binop(NumOp::Mod, a, b).ok()?,
+                BinOp::Pow => vm_helpers::pow(a, b).ok()?,
+                BinOp::BitAnd => vm_helpers::bit_binop(BitOp::And, a, b).ok()?,
+                BinOp::BitOr => vm_helpers::bit_binop(BitOp::Or, a, b).ok()?,
+                BinOp::BitXor => vm_helpers::bit_binop(BitOp::Xor, a, b).ok()?,
+                BinOp::Shl => vm_helpers::bit_binop(BitOp::Shl, a, b).ok()?,
+                BinOp::Shr => vm_helpers::bit_binop(BitOp::Shr, a, b).ok()?,
+                BinOp::UShr => vm_helpers::bit_binop(BitOp::UShr, a, b).ok()?,
+                BinOp::Eq => RtValue::Bool(vm_helpers::compare(CmpOp::Eq, &a, &b).ok()?),
+                BinOp::Ne => RtValue::Bool(vm_helpers::compare(CmpOp::Ne, &a, &b).ok()?),
+                BinOp::StrictEq => {
+                    RtValue::Bool(vm_helpers::compare(CmpOp::StrictEq, &a, &b).ok()?)
+                }
+                BinOp::StrictNe => {
+                    RtValue::Bool(vm_helpers::compare(CmpOp::StrictNe, &a, &b).ok()?)
+                }
+                BinOp::Lt => RtValue::Bool(vm_helpers::compare(CmpOp::Lt, &a, &b).ok()?),
+                BinOp::Le => RtValue::Bool(vm_helpers::compare(CmpOp::Le, &a, &b).ok()?),
+                BinOp::Gt => RtValue::Bool(vm_helpers::compare(CmpOp::Gt, &a, &b).ok()?),
+                BinOp::Ge => RtValue::Bool(vm_helpers::compare(CmpOp::Ge, &a, &b).ok()?),
+                // Short-circuit operators over constants: `a && b` is `b`
+                // when ToBoolean(a), else `a` (spec §13.13); both operands
+                // are constants, so no evaluation is skipped.
+                BinOp::And => {
+                    if vm_helpers::to_boolean(&a) {
+                        b
+                    } else {
+                        a
+                    }
+                }
+                BinOp::Or => {
+                    if vm_helpers::to_boolean(&a) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                BinOp::NullishCoalesce => {
+                    if matches!(a, RtValue::Null | RtValue::Undefined) {
+                        b
+                    } else {
+                        a
+                    }
+                }
+                // `in` / `instanceof` consult the heap (prototype chain,
+                // callable check): never folded.
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    value_constant(&v)
+}
+
+/// True when `e` provably evaluates to a Number — never a `BigInt`, string,
+/// boolean, object or `undefined`. This is the licence for the numeric
+/// identities (`x*1`, `x-0`, `+x`, `-(-x)`).
+///
+/// Every production is a Number for EVERY input: unary `+` is ToNumber, which
+/// yields a Number (a `BigInt` operand throws there, exactly as it does
+/// unfolded), and the arithmetic/bitwise operators only produce a `BigInt`
+/// when BOTH operands are `BigInt`s — which a Number operand excludes.
+fn provably_number(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Literal::Int(_) | Literal::Float(_)) => true,
+        Expr::Unary { op: UnOp::Plus, .. } => true,
+        Expr::Unary { op: UnOp::Neg | UnOp::BitNot, arg } => provably_number(arg),
+        Expr::Binary { op, left, right } => match op {
+            // A Number op Number is a Number (never a BigInt, never a string:
+            // string concat needs a string operand).
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Pow
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr => provably_number(left) && provably_number(right),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// True when `e` provably evaluates to an object — never a primitive.
+///
+/// This is the licence the computed-store relax asks for in STRICT code (see
+/// `BytecodeLowerer::computed_store_named_lane_is_equivalent`): an object
+/// literal, an array literal, a function/arrow/class expression and `new C(…)`
+/// all yield an object for every input, so the named store lane and the
+/// computed one cannot disagree on them. A property read, a call, a variable,
+/// a ternary or any other expression is NOT provable (`o.m` may be a string,
+/// `f()` may return one) and stays on the computed lane.
+fn provably_object(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Object(_) | Expr::Array(_) | Expr::Function(_) | Expr::New { .. }
+    )
+}
+
+/// True when `e` provably evaluates to a Boolean. `!` is ToBoolean, the
+/// comparison operators and `in`/`instanceof` answer a Boolean (spec §13.10,
+/// §13.12), and a boolean literal is one.
+fn provably_boolean(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Literal::Bool(_)) => true,
+        Expr::Unary { op: UnOp::Not, .. } => true,
+        Expr::Binary { op, .. } => matches!(
+            op,
+            BinOp::Eq
+                | BinOp::Ne
+                | BinOp::StrictEq
+                | BinOp::StrictNe
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::In
+                | BinOp::InstanceOf
+        ),
+        _ => false,
+    }
+}
+
+/// True when `e` is the numeric literal `1` (`1` or `1.0`), the `x * 1`
+/// identity's right-hand side.
+fn is_one_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Literal::Int(i)) => *i == 1,
+        Expr::Lit(Literal::Float(f)) => *f == 1.0,
+        _ => false,
+    }
+}
+
+/// True when `e` is the numeric literal `+0`, the SUBTRACTION identity
+/// (`x - 0` is `x` for every Number, `-0` included, because subtraction
+/// preserves the sign of a zero result).
+///
+/// A negative-zero literal is excluded: `x - (-0)` is `x + 0`, which turns
+/// `-0` into `+0` — not an identity. For the same reason `x + 0` is never
+/// folded at all.
+fn is_plus_zero_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Literal::Int(i)) => *i == 0,
+        Expr::Lit(Literal::Float(f)) => *f == 0.0 && !f.is_sign_negative(),
+        _ => false,
+    }
+}
+
+/// UTF-16 code-unit length of a string literal — what the VM answers for
+/// `String.length` on a string primitive.
+fn literal_len_units(l: &Literal) -> Option<usize> {
+    match l {
+        Literal::Str(s) | Literal::Template(s) => Some(s.encode_utf16().count()),
+        Literal::Utf16(u) => Some(u.len()),
+        _ => None,
+    }
+}
+
 impl<'a> FnBuilder<'a> {
     fn new(name: String, param_count: u32) -> Self {
         FnBuilder {
@@ -6534,12 +7998,14 @@ impl<'a> FnBuilder<'a> {
             comp: None,
             loops: Vec::new(),
             breakables: Vec::new(),
+            loop_regions: Vec::new(),
             is_main: false,
             global_env: None,
             with_closure: false,
             globals: Vec::new(),
             env_read: HashSet::new(),
             env_shadowed: HashSet::new(),
+            mirror_dead: HashSet::new(),
             is_gen: false,
             fn_ids: HashMap::new(),
             hoisted: HashSet::new(),
@@ -6554,6 +8020,26 @@ impl<'a> FnBuilder<'a> {
             env_extra: HashSet::new(),
             env_extra_no_tdz: HashSet::new(),
             str_reg_cache: HashMap::new(),
+            prov_init: HashSet::new(),
+            switch_clause_depth: 0,
+            jcc_flip: *JCC_FLIP_FLAG.get_or_init(|| {
+                std::env::var("JX_LOWER_JCC_FLIP").map(|v| v != "0").unwrap_or(true)
+            }),
+            loop_jcc_flip: *LOOP_JCC_FLAG.get_or_init(|| {
+                std::env::var("JX_LOWER_LOOP_JCC").map(|v| v != "0").unwrap_or(true)
+            }),
+            dead_mov_elim: *DEAD_MOV_FLAG.get_or_init(|| {
+                std::env::var("JX_LOWER_DEAD_MOV").map(|v| v != "0").unwrap_or(true)
+            }),
+            logical_jcc_flip: logical_jcc_flip_enabled(),
+            if_jcc_flip: *IF_JCC_FLAG.get_or_init(|| {
+                std::env::var("JX_LOWER_IF_JCC").map(|v| v != "0").unwrap_or(true)
+            }),
+            if_cond_fuse: if_cond_fuse_enabled(),
+            neg_cond: neg_cond_enabled(),
+            key_str_skip: *KEY_STR_FLAG.get_or_init(|| {
+                std::env::var("JX_LOWER_KEY_STR").map(|v| v != "0").unwrap_or(true)
+            }),
             this_override: None,
             class_name_reg: None,
             ctor_fids: HashMap::new(),
@@ -6573,6 +8059,7 @@ impl<'a> FnBuilder<'a> {
             strict_eval_body: false,
             this_via_env: false,
             stable_this_reg: None,
+            tmpl_ts_reg: None,
             has_direct_eval: false,
             eval_anywhere: false,
             global_var_regs: HashSet::new(),
@@ -6654,6 +8141,87 @@ impl<'a> FnBuilder<'a> {
         let r = self.alloc_reg();
         self.vars.insert(name.to_string(), r);
         r
+    }
+
+    /// Record that binding register `r` now provably holds a non-sentinel
+    /// value (its initialization just ran, or a write to it just succeeded).
+    /// See `prov_init` for why this is sound.
+    fn bind_initialized(&mut self, r: Reg) {
+        self.prov_init.insert(r);
+    }
+
+    /// True when a `CheckTDZ` on the read/write of binding `name` (register
+    /// `r`) is provably dead: the binding is lexical, its register is
+    /// definitely initialized at this program point, and no construct is
+    /// active that could make the register a stale mirror of a heap
+    /// environment (a closure can mutate those behind our back, so the guard
+    /// stays). Every condition must hold — this is the single gate through
+    /// which a guard may ever be dropped.
+    fn provably_initialized(&self, name: &str, r: Reg) -> bool {
+        self.lexical.contains(name)
+            && self.prov_init.contains(&r)
+            && !self.captured.contains(name)
+            && !self.with_closure
+            && !self.dynamic_scope
+            && self.with_depth == 0
+            // A direct `eval` resolves guest names through the environment
+            // chain at run time; treat every lexical binding as env-visible
+            // then (fail-closed).
+            && !self.has_direct_eval
+            && !self.eval_anywhere
+            && !self.env_override_declares(name)
+    }
+
+    /// True when the declaration of lexical `name` must seed the TDZ sentinel
+    /// into its register before evaluating `init`.
+    ///
+    /// The seed exists so a read that runs BEFORE the initializer observes the
+    /// sentinel (and throws ReferenceError) instead of a stale value. There is
+    /// exactly one way to reach such a read inside a single scope instance:
+    ///
+    ///   * the initializer itself reads the binding (`let x = x`,
+    ///     `let x = (x = 1)`, `let x = f(() => x)` — a mention anywhere in the
+    ///     initializer expression is counted, nested functions included), and
+    ///   * a `switch` clause entered directly: the clauses share ONE lexical
+    ///     scope, so a dispatch that starts at a later clause skips an earlier
+    ///     clause's declaration and its read must still see the sentinel.
+    ///
+    /// Every other read of the register requires `vars[name] == r`, which is
+    /// only populated when the declaration is lowered, and JavaScript offers
+    /// no other way to enter a block midway. Captured bindings, `with` bodies,
+    /// dynamic-scope (eval) bodies and env-override bindings are excluded
+    /// outright: those also read/write through a heap environment whose slot
+    /// is seeded separately, so their register path is not the whole story.
+    ///
+    /// Anything unknown keeps the seed — the cost of a conservative seed is one
+    /// dispatch, the cost of a missing one is a silently wrong answer.
+    fn tdz_seed_needed(&self, name: &str, init: Option<&Expr>) -> bool {
+        let Some(init) = init else {
+            // `let x;` — the seed is followed immediately by the `Undef` that
+            // ends the TDZ, and nothing can run between them. Still kept: the
+            // declaration is not hot, and this is the shape a TDZ test pins.
+            return true;
+        };
+        if self.switch_clause_depth > 0 {
+            return true;
+        }
+        if self.captured.contains(name) {
+            return true;
+        }
+        if self.with_depth > 0 || self.with_closure || self.dynamic_scope {
+            return true;
+        }
+        // A direct `eval` can read (and write) an enclosing lexical binding by
+        // name through the environment chain while this initializer runs, so
+        // the seed keeps the TDZ visible to it.
+        if self.has_direct_eval || self.eval_anywhere {
+            return true;
+        }
+        if self.env_override_declares(name) {
+            return true;
+        }
+        // A self-referential initializer observes the TDZ.
+        expr_has_id_ref(init, name)
     }
 
     fn undef_reg(&mut self) -> Reg {
@@ -6778,6 +8346,15 @@ impl<'a> FnBuilder<'a> {
             self.markers.push(Marker { pc, kind: MarkerKind::Safepoint });
         }
         self.instr_lines.push(self.src_line);
+        // TDZ provenance: any definition invalidates the "this register is
+        // provably not the sentinel" fact. The fact is re-established
+        // explicitly by the declaration / write sites (`bind_initialized`),
+        // so a `Tdz` re-seed always wins over a stale fact.
+        if !self.prov_init.is_empty() {
+            for d in i.defs() {
+                self.prov_init.remove(&d);
+            }
+        }
         // P3(d): a cached string register is only reusable while nothing has
         // written it. Drop every entry the instruction defines, so a later
         // `str_reg` can never hand back a clobbered register.
@@ -6819,6 +8396,323 @@ impl<'a> FnBuilder<'a> {
     /// control-flow head block).
     fn seal_jmp(&mut self, target: BlockId) -> BlockId {
         self.seal(Instr::Jmp { target })
+    }
+
+    /// Hoist loop-invariant `Str`/`Const` out of loops: one emission at the
+    /// preheader instead of one per iteration.
+    ///
+    /// `Str`/`Const` are pure definitions of a compile-time constant — no
+    /// operands, no effects, never throwing, and re-executing always writes the
+    /// same value (string constants compare by value; numbers / booleans /
+    /// null / undefined are identical). Re-emitting such an instruction on
+    /// every iteration is pure dispatch overhead, so it is moved to the loop's
+    /// preheader — the block the loop lowerer seals with `Jmp head`, which runs
+    /// exactly once before the loop and dominates every iteration.
+    ///
+    /// Soundness (the computed result never changes):
+    ///   * **Single definition inside the loop.** The destination register is
+    ///     written by NO other instruction in `[start, end)`, so a hoisted
+    ///     value can never be clobbered mid-loop; every read still sees the
+    ///     constant.
+    ///   * **Every read is in the defining block, after the definition.** A
+    ///     candidate is hoisted only when *all* its uses in the whole function
+    ///     lie in the SAME basic block at a later offset. The preheader
+    ///     dominates that block, and a basic block is single-entry, so no read
+    ///     can run on a path that skipped the (now hoisted) definition.
+    ///   * **Pure and non-throwing.** `Str`/`Const` have no effects and never
+    ///     throw, so moving them changes no exception edge, no TDZ check and no
+    ///     order of observable work. The `Str` allocation marker (which the
+    ///     verifier requires exactly at the op's PC) moves with the instruction;
+    ///     `Frame::gc_roots` traces every register, so the earlier allocation
+    ///     stays reachable at any safepoint.
+    ///   * **Handler boundaries untouched.** An instruction sitting on a
+    ///     handler `start` / `end` / `handler` PC is left in place, so no
+    ///     protected range grows or shrinks.
+    ///
+    /// A candidate that fails any condition stays where it is — the fallback is
+    /// always the un-hoisted (correct) code. Only instructions are relocated;
+    /// the block graph is unchanged, so every branch target stays valid.
+    fn hoist_loop_invariant_consts(&mut self) {
+        let n = self.blocks.len();
+        if n == 0 || self.loop_regions.is_empty() {
+            return;
+        }
+        // `Null`/`Bool` participate in the same hoist (see the candidate
+        // match below); `JX_LOWER_HOIST_NULL_BOOL=0` restores the
+        // `Str`/`Const`-only behaviour so one binary A/Bs both arms.
+        let hoist_null_bool = *HOIST_NULL_BOOL_FLAG.get_or_init(|| {
+            std::env::var("JX_LOWER_HOIST_NULL_BOOL").map(|v| v != "0").unwrap_or(true)
+        });
+        let nreg = self.register_count as usize;
+        if nreg == 0 {
+            return;
+        }
+        // Compile-time guard (same shape as `eliminate_dead_copies`): skip a
+        // pathological function rather than pay a large per-loop scan.
+        let total_instrs: usize = self.blocks.iter().map(|b| b.instrs.len()).sum();
+        if total_instrs.saturating_mul(nreg) > 8_000_000 {
+            return;
+        }
+        // Per-instruction def/use sets, computed once.
+        let defs: Vec<Vec<Vec<Reg>>> = self
+            .blocks
+            .iter()
+            .map(|b| b.instrs.iter().map(|i| i.defs()).collect())
+            .collect();
+        let uses: Vec<Vec<Vec<Reg>>> = self
+            .blocks
+            .iter()
+            .map(|b| b.instrs.iter().map(|i| i.uses()).collect())
+            .collect();
+        // Global use positions per register (whole function), so a candidate is
+        // hoisted only when EVERY read is in its defining block.
+        let mut global_uses: HashMap<Reg, Vec<(usize, usize)>> = HashMap::new();
+        for b in 0..n {
+            for (off, us) in uses[b].iter().enumerate() {
+                for &u in us {
+                    global_uses.entry(u).or_default().push((b, off));
+                }
+            }
+        }
+        // Instructions inside a handler-protected range `[start, end)` are
+        // never relocated: moving one out would shrink the protected range
+        // (and could even empty it, which the verifier rejects). Constant
+        // instructions never throw, so leaving them put costs nothing.
+        let mut protected: Vec<Vec<bool>> = self
+            .blocks
+            .iter()
+            .map(|b| vec![false; b.instrs.len()])
+            .collect();
+        for h in &self.handlers {
+            let (sb, so) = (h.start.block as usize, h.start.offset as usize);
+            let (eb, eo) = (h.end.block as usize, h.end.offset as usize);
+            if sb >= n || eb >= n || sb > eb {
+                continue;
+            }
+            for b in sb..=eb {
+                let len = self.blocks[b].instrs.len();
+                let lo = (if b == sb { so } else { 0 }).min(len);
+                let hi = if b == eb { eo.min(len) } else { len };
+                for off in lo..hi {
+                    protected[b][off] = true;
+                }
+            }
+        }
+        let mut deleted: Vec<Vec<bool>> = self
+            .blocks
+            .iter()
+            .map(|b| vec![false; b.instrs.len()])
+            .collect();
+        let mut moved: Vec<Vec<bool>> = deleted.clone();
+        // Instructions to insert into each preheader, with the source line to
+        // keep the debug line table pointing at the original literal.
+        let mut insertions: Vec<Vec<(Instr, u32)>> = vec![Vec::new(); n];
+        // Flat base offset of each block in the parallel `instr_lines` table.
+        let mut line_base: Vec<usize> = Vec::with_capacity(n);
+        {
+            let mut acc = 0usize;
+            for b in 0..n {
+                line_base.push(acc);
+                acc += self.blocks[b].instrs.len();
+            }
+        }
+        let mut any = false;
+        // Outer loops are recorded last, so walk the regions in reverse to lift
+        // a constant as far out as a single move allows.
+        for region in self.loop_regions.iter().rev() {
+            let (p, s, e) = (
+                region.preheader as usize,
+                region.start as usize,
+                region.end as usize,
+            );
+            // The preheader must be the real single-entry block right before
+            // the head, sealed with `Jmp head`. Anything else: skip (sound).
+            if p >= n || p + 1 != s || s >= e || e > n {
+                continue;
+            }
+            let pre_term_ok = self.blocks[p]
+                .instrs
+                .last()
+                .map(|i| matches!(i, Instr::Jmp { target } if *target as usize == s))
+                .unwrap_or(false);
+            if !pre_term_ok {
+                continue;
+            }
+            // Count definitions of each register within `[s, e)`.
+            let mut def_count: HashMap<Reg, usize> = HashMap::new();
+            for b in s..e {
+                for ds in &defs[b] {
+                    for &d in ds {
+                        *def_count.entry(d).or_insert(0) += 1;
+                    }
+                }
+            }
+            for b in s..e {
+                let len = self.blocks[b].instrs.len();
+                for off in 0..len {
+                    if moved[b][off] || protected[b][off] {
+                        continue;
+                    }
+                    let dst = match &self.blocks[b].instrs[off] {
+                        Instr::Str { dst, .. } | Instr::Const { dst, .. } => *dst,
+                        // `Null`/`Bool` are exactly like `Const`: a pure,
+                        // marker-free definition of a compile-time constant
+                        // that always writes the same value, into a register
+                        // the lowering always allocates fresh for it
+                        // (`null_reg`/`bool_true_reg`/the literal arms).
+                        Instr::Null { dst } | Instr::Bool { dst, .. } if hoist_null_bool => *dst,
+                        _ => continue,
+                    };
+                    // Single definition of `dst` in the loop.
+                    if def_count.get(&dst).copied().unwrap_or(0) != 1 {
+                        continue;
+                    }
+                    // Every read anywhere is in this same block, later.
+                    let ok = match global_uses.get(&dst) {
+                        None => true,
+                        Some(poss) => poss.iter().all(|&(ub, uoff)| ub == b && uoff > off),
+                    };
+                    if !ok {
+                        continue;
+                    }
+                    // Move it: drop from the loop block, queue for the
+                    // preheader (spliced in before the preheader's terminator).
+                    let instr = self.blocks[b].instrs[off].clone();
+                    let line = self
+                        .instr_lines
+                        .get(line_base[b] + off)
+                        .copied()
+                        .unwrap_or(0);
+                    deleted[b][off] = true;
+                    moved[b][off] = true;
+                    insertions[p].push((instr, line));
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        // Insertion point per block (before the terminator, from the ORIGINAL
+        // instruction shape), reused by the offset map, rebuild and line table.
+        let mut ins_at: Vec<usize> = Vec::with_capacity(n);
+        for b in 0..n {
+            let len = self.blocks[b].instrs.len();
+            let term = self.blocks[b]
+                .instrs
+                .last()
+                .map(|i| i.opcode().is_terminator())
+                .unwrap_or(false);
+            ins_at.push(if term && len > 0 { len - 1 } else { len });
+        }
+        // Old offset (0..=len, one-past-end included) → new offset per block.
+        let mut omap: Vec<Vec<u32>> = Vec::with_capacity(n);
+        for b in 0..n {
+            let old_len = self.blocks[b].instrs.len();
+            let ins = insertions[b].len() as u32;
+            let at = ins_at[b];
+            let mut m = vec![0u32; old_len + 1];
+            let mut kept = 0u32;
+            for o in 0..old_len {
+                m[o] = kept + (if o >= at { ins } else { 0 });
+                if !deleted[b][o] {
+                    kept += 1;
+                }
+            }
+            m[old_len] = kept + ins;
+            omap.push(m);
+        }
+        // Build the new instruction vectors.
+        let mut new_blocks: Vec<Block> = Vec::with_capacity(n);
+        for b in 0..n {
+            let old_len = self.blocks[b].instrs.len();
+            let at = ins_at[b];
+            let old = std::mem::take(&mut self.blocks[b].instrs);
+            let mut keep: Vec<Instr> = Vec::with_capacity(old_len + insertions[b].len());
+            for (o, ins) in old.into_iter().enumerate() {
+                if o == at {
+                    for (mi, _) in &insertions[b] {
+                        keep.push(mi.clone());
+                    }
+                }
+                if !deleted[b][o] {
+                    keep.push(ins);
+                }
+            }
+            if at == old_len {
+                for (mi, _) in &insertions[b] {
+                    keep.push(mi.clone());
+                }
+            }
+            new_blocks.push(Block { instrs: keep });
+        }
+        // Remap markers: drop those attached to a deleted instruction (its
+        // instruction moved), remap the rest, then add the `Alloc` markers the
+        // moved `Str`s require at their new PCs.
+        let old_markers = std::mem::take(&mut self.markers);
+        let mut new_markers: Vec<Marker> = Vec::with_capacity(old_markers.len() + 4);
+        for m in old_markers {
+            let (b, o) = (m.pc.block as usize, m.pc.offset as usize);
+            if b < n && o < deleted[b].len() && deleted[b][o] {
+                continue;
+            }
+            if let Some(block) = omap.get(b) {
+                if let Some(&no) = block.get(o) {
+                    new_markers.push(Marker { pc: Pc::new(m.pc.block, no), kind: m.kind });
+                }
+            }
+        }
+        for b in 0..n {
+            let ins = insertions[b].len();
+            if ins == 0 {
+                continue;
+            }
+            let base = omap[b][ins_at[b]] as usize - ins;
+            for (j, (mi, _)) in insertions[b].iter().enumerate() {
+                if mi.opcode().may_allocate() {
+                    new_markers.push(Marker {
+                        pc: Pc::new(b as BlockId, (base + j) as u32),
+                        kind: crate::vm::bytecode::MarkerKind::Alloc,
+                    });
+                }
+            }
+        }
+        self.markers = new_markers;
+        // Remap handler PCs onto the surviving instructions.
+        for h in &mut self.handlers {
+            for pc in [&mut h.start, &mut h.end, &mut h.handler] {
+                if let Some(block) = omap.get(pc.block as usize) {
+                    if let Some(&no) = block.get(pc.offset as usize) {
+                        pc.offset = no;
+                    }
+                }
+            }
+        }
+        // Rebuild the parallel line table to match the new instruction stream.
+        let old_lines = std::mem::take(&mut self.instr_lines);
+        let mut new_lines: Vec<u32> = Vec::with_capacity(old_lines.len() + 8);
+        for b in 0..n {
+            let old_len = omap[b].len() - 1;
+            let base = line_base[b];
+            let at = ins_at[b];
+            for o in 0..old_len {
+                if o == at {
+                    for (_, line) in &insertions[b] {
+                        new_lines.push(*line);
+                    }
+                }
+                if !deleted[b][o] {
+                    new_lines.push(old_lines.get(base + o).copied().unwrap_or(0));
+                }
+            }
+            if at == old_len {
+                for (_, line) in &insertions[b] {
+                    new_lines.push(*line);
+                }
+            }
+        }
+        self.instr_lines = new_lines;
+        self.blocks = new_blocks;
     }
 
     /// Copy coalescing at lowering: fold `X dst=v` + `Mov r, v` into
@@ -6972,6 +8866,7 @@ impl<'a> FnBuilder<'a> {
             .map(|b| vec![false; b.instrs.len()])
             .collect();
         let mut folded = 0usize;
+        let mut dropped = 0usize;
         for b in 0..n {
             let len = self.blocks[b].instrs.len();
             if len < 2 {
@@ -7072,6 +8967,27 @@ impl<'a> FnBuilder<'a> {
                     p -= 1;
                     continue;
                 }
+                // Dead-copy removal (`dead_mov_elim`): a `Mov` whose
+                // destination is not live after it can never be observed.
+                // `Mov` has no effect, allocates nothing, cannot throw and
+                // ends no protected range, so dropping it leaves the
+                // observable behaviour of the program — including the
+                // completion value, whose final read is an explicit `Ret`
+                // operand — exactly as it was. `live` here already holds the
+                // registers live after `p`; an out-of-range or unbounded
+                // register is treated as live (fail closed).
+                if self.dead_mov_elim && !boundary[b][p] && !boundary[b][p + 1] {
+                    let dead_copy = match &self.blocks[b].instrs[p] {
+                        Instr::Mov { dst, src } => {
+                            dst != src && !live.get(*dst as usize).copied().unwrap_or(true)
+                        }
+                        _ => false,
+                    };
+                    if dead_copy {
+                        deleted[b][p] = true;
+                        dropped += 1;
+                    }
+                }
                 for &d in &defs[b][p] {
                     if let Some(slot) = live.get_mut(d as usize) {
                         *slot = false;
@@ -7085,7 +9001,7 @@ impl<'a> FnBuilder<'a> {
                 p -= 1;
             }
         }
-        if folded == 0 {
+        if folded == 0 && dropped == 0 {
             return;
         }
         // Old-offset → surviving-offset map per block (one-past-the-end
@@ -7142,6 +9058,9 @@ impl<'a> FnBuilder<'a> {
 
     fn finish(mut self) -> BytecodeFunction {
         debug_assert!(self.cur.is_empty(), "unfinished block at end of function");
+        // Lift loop-invariant `Str`/`Const` out of loop bodies first, so the
+        // dead-copy pass below sees (and can coalesce) the final stream.
+        self.hoist_loop_invariant_consts();
         self.eliminate_dead_copies();
         // Order the handler table innermost-LAST: the interpreter's `unwind`
         // selects the LAST covering entry in table order, so the smallest
@@ -7420,6 +9339,8 @@ impl<'a> FnBuilder<'a> {
                 if cls != r {
                     self.emit(Instr::Mov { dst: r, src: cls });
                 }
+                // ClassDefinitionEvaluation just initialized the binding.
+                self.bind_initialized(r);
                 // A block / loop-head environment declares this name (a
                 // block-scoped `class C {}`): publish the class into it so a
                 // nested closure reading `C` through the env chain sees the
@@ -8772,6 +10693,134 @@ impl<'a> FnBuilder<'a> {
         dst
     }
 
+    /// An object literal whose key set is fully static and has DUPLICATES
+    /// (`{a: 1, get a() {}}`) — ES `PropertyDefinitionEvaluation` order.
+    ///
+    /// Three rules the straight-line per-entry emission cannot express:
+    ///
+    ///  * **Every definition is evaluated in source order, only the LAST one
+    ///    survives.** A shadowed value expression still runs (`{a: log("v1"),
+    ///    a: log("v2")}` logs both) — skipping it would drop an observable
+    ///    side effect, i.e. a wrong answer.
+    ///  * **A data property and an accessor REPLACE each other across kinds.**
+    ///    `{a: 2, get a(){ return 1 }}.a` is `1` (node), not `2`: the accessor
+    ///    definition drops `[[Value]]`/`[[Writable]]` and installs `[[Get]]`.
+    ///    The mirror case (`{get a(){return 1}, a: 2}`) drops the accessor.
+    ///    Among accessor definitions the last getter and the last setter BOTH
+    ///    survive (ES defines each with only its own component present and
+    ///    leaves the other unchanged), so `{get a(){}, set a(v){}}` is a real
+    ///    pair.
+    ///  * **A key keeps the insertion position of its FIRST definition**
+    ///    (`[[OwnPropertyKeys]]`), so `Object.keys({a:1,b:2,a:3})` is
+    ///    `["a","b"]`. Deleting and re-defining would move the key to the end,
+    ///    which is why this cannot be done per entry.
+    ///
+    /// So: phase A evaluates every entry in source order into a register;
+    /// phase B defines each DISTINCT key exactly once, in first-appearance
+    /// order, in its final state. Nothing observes the object between the two
+    /// phases — `dst` is a fresh, still-unreachable register — and defining a
+    /// data property never runs user code (`DefineField` is
+    /// `[[DefineOwnProperty]]`, not a `[[Set]]`), so no evaluation order is
+    /// reordered.
+    ///
+    /// The caller emits `NewObject dst` and returns `dst`; literals without
+    /// duplicate static keys never reach here.
+    fn lower_object_literal_dup_plan(&mut self, props: &[Property], dst: Reg) -> Result<(), String> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Kind {
+            Data,
+            Getter,
+            Setter,
+        }
+        struct Def {
+            key: String,
+            kind: Kind,
+            slot: Reg,
+        }
+
+        // ── Phase A: evaluate every entry, in source order. ────────────────
+        let mut defs: Vec<Def> = Vec::with_capacity(props.len());
+        for p in props {
+            // `__proto__: v` is not an own property: its RHS is evaluated in
+            // place and `[[Prototype]]` is set — exactly the emitted
+            // `SetLiteralProto` — so it never takes part in the key rule.
+            if object_literal_is_proto_setter(p) {
+                let proto = self.lower_expr(&p.value)?;
+                self.emit(Instr::SetLiteralProto { obj: dst, proto });
+                continue;
+            }
+            let key = object_literal_static_key(p)
+                .ok_or("duplicate-key object literal needs static keys")?;
+            let (kind, slot) = match p.kind {
+                // A method shorthand is an own ENUMERABLE data property whose
+                // value is the method (only CLASS methods are non-enumerable),
+                // so it stores under the plain key.
+                PropertyKind::Method => {
+                    let f = p.func.as_deref().ok_or("method entry without a function")?;
+                    (Kind::Data, self.lower_fn_expr_with_home(f, Some(dst))?)
+                }
+                PropertyKind::Getter => {
+                    let f = p.func.as_deref().ok_or("getter entry without a function")?;
+                    (Kind::Getter, self.lower_fn_expr_with_home(f, Some(dst))?)
+                }
+                PropertyKind::Setter => {
+                    let f = p.func.as_deref().ok_or("setter entry without a function")?;
+                    (Kind::Setter, self.lower_fn_expr_with_home(f, Some(dst))?)
+                }
+                _ => (Kind::Data, self.lower_expr(&p.value)?),
+            };
+            defs.push(Def { key, kind, slot });
+        }
+
+        // ── Phase B: one definition per distinct key, first-appearance
+        // order, final state. ──────────────────────────────────────────────
+        let mut order: Vec<String> = Vec::new();
+        let mut last_kind: HashMap<String, Kind> = HashMap::new();
+        let mut data_slot: HashMap<String, Reg> = HashMap::new();
+        let mut get_slot: HashMap<String, Reg> = HashMap::new();
+        let mut set_slot: HashMap<String, Reg> = HashMap::new();
+        for d in &defs {
+            // `insert` answers the PREVIOUS value: `None` means this is the
+            // first definition of the key, which fixes its enumeration
+            // position.
+            if last_kind.insert(d.key.clone(), d.kind).is_none() {
+                order.push(d.key.clone());
+            }
+            match d.kind {
+                Kind::Data => {
+                    data_slot.insert(d.key.clone(), d.slot);
+                }
+                Kind::Getter => {
+                    get_slot.insert(d.key.clone(), d.slot);
+                }
+                Kind::Setter => {
+                    set_slot.insert(d.key.clone(), d.slot);
+                }
+            }
+        }
+        for key in &order {
+            let k = self.str_reg(key);
+            if last_kind.get(key) == Some(&Kind::Data) {
+                let Some(&val) = data_slot.get(key) else { continue };
+                self.emit(Instr::DefineField { obj: dst, key: k, val });
+                continue;
+            }
+            // Accessor: the surviving getter and setter components (a data
+            // definition would have dropped both — handled above).
+            if let Some(&g) = get_slot.get(key) {
+                let slot = self.prefix_key("«get»", k);
+                let r = self.alloc_reg();
+                self.emit(Instr::SetProp { dst: r, obj: dst, key: slot, val: g });
+            }
+            if let Some(&s) = set_slot.get(key) {
+                let slot = self.prefix_key("«set»", k);
+                let r = self.alloc_reg();
+                self.emit(Instr::SetProp { dst: r, obj: dst, key: slot, val: s });
+            }
+        }
+        Ok(())
+    }
+
     /// Lower a class definition (declaration or expression) to the class
     /// object register, mirroring the reference `eval_class`: class object
     /// (shape "Class"), prototype object linked to the superclass's
@@ -9409,11 +11458,23 @@ impl<'a> FnBuilder<'a> {
                         // scoping is not modelled) drops the const marker.
                         self.consts.remove(name);
                     }
-                    self.emit(Instr::Tdz { dst: r });
+                    // The TDZ seed is required only when something can observe
+                    // the binding before its initializer runs — see
+                    // `tdz_seed_needed`. A provably-dead seed is one VM
+                    // dispatch per execution of this declaration (per loop
+                    // iteration for a body-local `let`).
+                    if self.tdz_seed_needed(name, d.init.as_ref()) {
+                        self.emit(Instr::Tdz { dst: r });
+                    }
                     if let Some(init) = &d.init {
                         let v = self.lower_expr(init)?;
                         if v != r {
                             self.emit(Instr::Mov { dst: r, src: v });
+                            // The declaration just ran: from here on the
+                            // binding's register is provably initialized (see
+                            // `prov_init`). Only claimed when a store really
+                            // happened — no store means no fact.
+                            self.bind_initialized(r);
                         }
                     } else {
                         // `let l;` (no initializer) still initializes the
@@ -9421,6 +11482,7 @@ impl<'a> FnBuilder<'a> {
                         // keeps the TDZ sentinel and every later read/write
                         // wrongly throws ReferenceError.
                         self.emit(Instr::Undef { dst: r });
+                        self.bind_initialized(r);
                     }
                     self.mirror_env(name, r);
                     self.mirror_global(name, r);
@@ -9588,6 +11650,11 @@ impl<'a> FnBuilder<'a> {
         // (which may share a block with preceding statements — those offsets
         // stay outside the range).
         let try_start = Pc::new(self.blocks.len() as BlockId, self.cur.len() as u32);
+        // TDZ facts: a handler is entered from ANY instruction of the
+        // protected range (and of the catch block), so a clause must not
+        // inherit facts established inside the regions it can be entered
+        // from. Restore the entry state before lowering each clause.
+        let entry_facts = self.prov_init.clone();
         self.lower_stmt(body)?;
         // Seal the try tail with a placeholder jump; the real target (finally
         // normal block or exit) is known only after the clause blocks exist.
@@ -9602,6 +11669,7 @@ impl<'a> FnBuilder<'a> {
         let catch_info = if let Some(cc) = catch {
             let c_id = self.blocks.len() as BlockId;
             debug_assert_eq!(c_id, tail_seal + 1);
+            self.prov_init = entry_facts.clone();
             let pr = self.alloc_reg();
             let saved_var = cc.param.as_ref().and_then(|n| self.vars.get(n).copied());
             let saved_lex = cc.param.as_ref().map(|n| self.lexical.remove(n)).unwrap_or(false);
@@ -9669,11 +11737,13 @@ impl<'a> FnBuilder<'a> {
         // duplicated normal-path block FN.
         let fin_info = if let Some(fbody) = finally {
             let fe_id = self.blocks.len() as BlockId;
+            self.prov_init = entry_facts.clone();
             let t = self.alloc_reg();
             self.emit(Instr::Catch { dst: t });
             self.lower_stmt(fbody)?;
             self.seal_finally_resume(fe_id, t);
             let fn_id = self.blocks.len() as BlockId;
+            self.prov_init = entry_facts.clone();
             // Normal path (FN): a finally that completes normally does NOT
             // contribute its own completion value — the try's completion
             // survives. Save the tracked value, run the duplicated body
@@ -10038,25 +12108,116 @@ impl<'a> FnBuilder<'a> {
         if !matches!(cond, Expr::Var(n) if Self::is_label_flag(n)) {
             self.set_comp_undef();
         }
-        let cond_b = self.blocks.len() as BlockId + 1;
-        self.seal_jmp(cond_b);
-        debug_assert_eq!(self.blocks.len() as BlockId, cond_b);
+        // A negated condition (`if (!(a < b)) …`) is the SAME test with the two
+        // edges exchanged: `Jcc` applies ToBoolean to its operand, so no `Not`
+        // is needed and the predicate is never rewritten (see
+        // `strip_negations` — that is what keeps NaN exact). Only the
+        // `jcc_flip` layouts have both edges materialised, so the fold is
+        // restricted to them (its `Not`-based fallback stays untouched).
+        let (cond, negated) = if self.neg_cond && self.jcc_flip {
+            strip_negations(cond)
+        } else {
+            (cond, false)
+        };
+        // The condition does NOT need a block of its own: the `Jmp` this used to
+        // emit jumped into the block that immediately follows it, so it cost one
+        // dispatch per `if` execution and carried no information. `Expr::Ternary`
+        // has always lowered its test into the enclosing block, and a condition
+        // that seals blocks of its own (`a || b`) already lands its `Jcc`
+        // wherever the condition finished.
+        if !self.if_cond_fuse {
+            let cond_b = self.blocks.len() as BlockId + 1;
+            self.seal_jmp(cond_b);
+            debug_assert_eq!(self.blocks.len() as BlockId, cond_b);
+        }
         let rc = self.lower_expr(cond)?;
+        // `Jcc` tests truthiness, so an `if`/`else` needs no `Not`: jump on the
+        // condition itself to the then-arm and let the fallthrough run the
+        // else-arm (emitted first, then patched in as the jump target). Both
+        // arms keep exactly one `Jmp` to the exit, so this removes one dispatch
+        // per `if` evaluation and adds none (`jcc_flip`). An `if` WITHOUT an
+        // `else` uses the same trick with a one-instruction exit stub on its
+        // false edge (see below), which likewise removes the `Not`.
+        if self.jcc_flip {
+            if let Some(e) = else_ {
+                // A negated test swaps which arm the fallthrough is and which
+                // one the `Jcc` targets (see `strip_negations`).
+                let (fall_arm, target_arm): (&Stmt, &Stmt) =
+                    if negated { (then, &**e) } else { (&**e, then) };
+                let cond_blk = self.seal(Instr::Jcc { cond: rc, target: 0 });
+                // TDZ facts: an arm may not execute, so nothing it establishes
+                // may be visible after the `if`, and the arms must each start
+                // from the state that holds on entry to the `if`.
+                let entry_facts = self.prov_init.clone();
+                self.lower_if_annex_b_branch(fall_arm)?;
+                let else_jmp = self.seal(Instr::Jmp { target: 0 });
+                self.prov_init = entry_facts.clone();
+                let then_b = self.blocks.len() as BlockId;
+                self.lower_if_annex_b_branch(target_arm)?;
+                let then_jmp = self.seal(Instr::Jmp { target: 0 });
+                self.prov_init = entry_facts;
+                let exit_b = self.blocks.len() as BlockId;
+                self.patch_jmp(cond_blk, then_b);
+                self.patch_jmp(else_jmp, exit_b);
+                self.patch_jmp(then_jmp, exit_b);
+                return Ok(());
+            }
+            if negated {
+                // `if (!c) body`: jump to the exit when `c` is TRUTHY and let
+                // the body be the fallthrough, so the skipping path costs one
+                // `Jcc` and no `Jmp` at all. (`!(c)` truthiness is `c` falsy —
+                // the same operand, the swapped edges.)
+                let cond_blk = self.seal(Instr::Jcc { cond: rc, target: 0 });
+                let entry_facts = self.prov_init.clone();
+                self.lower_if_annex_b_branch(then)?;
+                let then_jmp = self.seal(Instr::Jmp { target: 0 });
+                self.prov_init = entry_facts;
+                let exit_b = self.blocks.len() as BlockId;
+                self.patch_jmp(cond_blk, exit_b);
+                self.patch_jmp(then_jmp, exit_b);
+                return Ok(());
+            }
+        }
+        if self.jcc_flip && self.if_jcc_flip {
+            // `if (cond) then` WITHOUT an `else`: jump on the condition itself
+            // into the `then` arm and let the false edge fall through to a
+            // one-instruction exit stub. The `Not` that the old shape needed
+            // (to jump over the arm) disappears; the stub costs one dispatch
+            // only when the condition is false, so both a taken and a skipped
+            // branch save exactly one `Not`.
+            let cond_blk = self.seal(Instr::Jcc { cond: rc, target: 0 });
+            let stub = self.seal(Instr::Jmp { target: 0 });
+            let then_b = stub + 1;
+            self.patch_jmp(cond_blk, then_b);
+            let entry_facts = self.prov_init.clone();
+            self.lower_if_annex_b_branch(then)?;
+            let then_jmp = self.seal(Instr::Jmp { target: 0 });
+            self.prov_init = entry_facts;
+            let exit_b = self.blocks.len() as BlockId;
+            self.patch_jmp(stub, exit_b);
+            self.patch_jmp(then_jmp, exit_b);
+            return Ok(());
+        }
         let rn = self.alloc_reg();
         self.emit(Instr::Not { dst: rn, a: rc });
-        // !cond → else (patched below); fallthrough → then (next block).
         // (The condition may itself seal blocks — e.g. `a || b` — so the
         // Jcc lands in the current block, not necessarily cond_b.)
         let cond_blk = self.seal(Instr::Jcc { cond: rn, target: 0 });
+        // TDZ facts: an arm may not execute, so nothing it establishes may be
+        // visible after the `if`, and the arms must each start from the state
+        // that holds on entry to the `if`.
+        let entry_facts = self.prov_init.clone();
         self.lower_if_annex_b_branch(then)?;
         // then fallthrough → exit (patched below).
         let then_jmp = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts.clone();
         let else_b = self.blocks.len() as BlockId;
         if let Some(e) = else_ {
             self.lower_if_annex_b_branch(e)?;
         }
         // else fallthrough → exit (patched below).
         let else_jmp = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts;
         let exit_b = self.blocks.len() as BlockId;
         self.patch_jmp(cond_blk, else_b);
         self.patch_jmp(then_jmp, exit_b);
@@ -10064,24 +12225,218 @@ impl<'a> FnBuilder<'a> {
         Ok(())
     }
 
+    /// True for a short-circuit condition (`a && b …` / `a || b …`), the shape
+    /// `lower_test_chain` fuses into branches.
+    fn is_test_chain(e: &Expr) -> bool {
+        matches!(
+            e,
+            Expr::Binary {
+                op: BinOp::And | BinOp::Or,
+                ..
+            }
+        )
+    }
+
+    /// Flatten a left-associative short-circuit chain of ONE operator:
+    /// `a && b && c` → `[a, b, c]`, `a || b || c` → `[a, b, c]`. A nested
+    /// operand of the OTHER operator stops the walk
+    /// (`(a && b) || c` → `[a && b, c]`) and is lowered as a value, which is
+    /// always correct (just not fused).
+    fn collect_chain<'b>(e: &'b Expr, is_and: bool, out: &mut Vec<&'b Expr>) {
+        if let Expr::Binary { op, left, right } = e {
+            let same = match op {
+                BinOp::And => is_and,
+                BinOp::Or => !is_and,
+                _ => false,
+            };
+            if same {
+                Self::collect_chain(left, is_and, out);
+                out.push(&**right);
+                return;
+            }
+        }
+        out.push(e);
+    }
+
+    /// Emit a short-circuit loop condition in TEST position.
+    ///
+    /// Only a loop condition's TRUTHINESS is observable, and `Jcc` applies
+    /// exactly that ToBoolean to its own operand. Materialising the value (as
+    /// `lower_logical` must, for `x = a && b`) therefore wastes dispatches:
+    /// `while (k < n && f(k))` paid `ToBoolean` + `Not` + `Jcc` + two `Mov`s +
+    /// `Jmp` for the short-circuit and then a second `Jcc` for the loop test,
+    /// where the fused shape is one `Jcc` per operand and nothing else.
+    ///
+    /// Contract: on return the current block holds no instructions and the loop
+    /// BODY is the block at `self.blocks.len()`, i.e. it is entered exactly
+    /// when `ToBoolean(chain) == want_true`. Every path that must leave the
+    /// loop ends in one of the returned blocks; the caller patches each of them
+    /// to the loop's exit.
+    ///
+    /// Exactness: the operands are evaluated left to right, each at most once,
+    /// and each `Jcc` converts the SAME operand value the value-shaped lowering
+    /// would have converted — `ToBoolean` never runs user code (`valueOf` /
+    /// `Symbol.toPrimitive` are not consulted; only `document.all`-style
+    /// exotic objects differ, and they differ identically in both shapes), so
+    /// no evaluation order, evaluation count or coercion changes. Operands
+    /// after the first are only evaluated on the paths the short-circuit
+    /// permits, exactly as in a value context, and `defer_unknown` defers an
+    /// unresolvable name inside them the same way `lower_logical` does.
+    fn lower_test_chain(&mut self, e: &Expr, want_true: bool) -> Result<Vec<BlockId>, String> {
+        let is_and = matches!(
+            e,
+            Expr::Binary {
+                op: BinOp::And,
+                ..
+            }
+        );
+        let mut ops: Vec<&Expr> = Vec::new();
+        Self::collect_chain(e, is_and, &mut ops);
+        // TDZ facts: an operand may never evaluate, so nothing the chain
+        // establishes may survive the test (same rule as `lower_logical`).
+        let entry_facts = self.prov_init.clone();
+        // Blocks to patch to the loop EXIT / to the BODY (the next block).
+        let mut sites: Vec<BlockId> = Vec::new();
+        let mut to_body: Vec<BlockId> = Vec::new();
+        let last = ops.len().saturating_sub(1);
+        if is_and {
+            if want_true {
+                // `a && b …`: a falsy operand leaves the loop; a truthy one
+                // continues with the next test (the last one enters the body).
+                for (i, op) in ops.iter().enumerate() {
+                    if i > 0 {
+                        self.defer_unknown += 1;
+                    }
+                    let rc = self.lower_expr(op);
+                    if i > 0 {
+                        self.defer_unknown -= 1;
+                    }
+                    let rc = rc?;
+                    let jcc = self.seal(Instr::Jcc { cond: rc, target: 0 });
+                    let stub = self.seal(Instr::Jmp { target: 0 });
+                    // Fallthrough of the stub is the next test — or the body.
+                    self.patch_jmp(jcc, stub + 1);
+                    sites.push(stub);
+                }
+            } else {
+                // `!(a && b …)`: a falsy operand enters the body, a truthy last
+                // one leaves the loop; any earlier truthy one keeps testing.
+                for (i, op) in ops.iter().enumerate() {
+                    if i > 0 {
+                        self.defer_unknown += 1;
+                    }
+                    let rc = self.lower_expr(op);
+                    if i > 0 {
+                        self.defer_unknown -= 1;
+                    }
+                    let rc = rc?;
+                    let jcc = self.seal(Instr::Jcc { cond: rc, target: 0 });
+                    if i == last {
+                        // Truthy last operand → the whole chain is truthy.
+                        // Its fallthrough (the next block) is the body.
+                        sites.push(jcc);
+                    } else {
+                        let stub = self.seal(Instr::Jmp { target: 0 });
+                        self.patch_jmp(jcc, stub + 1);
+                        to_body.push(stub);
+                    }
+                }
+            }
+        } else if want_true {
+            // `a || b …`: any truthy operand enters the body.
+            for (i, op) in ops.iter().enumerate() {
+                if i > 0 {
+                    self.defer_unknown += 1;
+                }
+                let rc = self.lower_expr(op);
+                if i > 0 {
+                    self.defer_unknown -= 1;
+                }
+                let rc = rc?;
+                to_body.push(self.seal(Instr::Jcc { cond: rc, target: 0 }));
+            }
+            sites.push(self.seal(Instr::Jmp { target: 0 }));
+        } else {
+            // `!(a || b …)`: every operand must be falsy to enter the body, so
+            // a truthy one leaves the loop and the last fallthrough is the
+            // body — no stub, no extra `Jmp` at all.
+            for (i, op) in ops.iter().enumerate() {
+                if i > 0 {
+                    self.defer_unknown += 1;
+                }
+                let rc = self.lower_expr(op);
+                if i > 0 {
+                    self.defer_unknown -= 1;
+                }
+                let rc = rc?;
+                sites.push(self.seal(Instr::Jcc { cond: rc, target: 0 }));
+            }
+        }
+        self.prov_init = entry_facts;
+        let body_b = self.blocks.len() as BlockId;
+        for b in to_body {
+            self.patch_jmp(b, body_b);
+        }
+        Ok(sites)
+    }
+
     /// Layout: [cond][body…][back-edge][exit]; the body's fallthrough ends
     /// in a `LoopPoll` back-edge to the head (safepoint marker, spec §1.7).
     /// `break` targets the exit, `continue` the head `cond_b`. Both are
     /// patched after the body lowers (the body may seal any number of
     /// blocks).
-    fn lower_while(&mut self, cond: &Expr, body: &Stmt) -> Result<(), String> {
-        // Loop entry: the iteration algorithm starts `V = undefined`, so a
+    fn lower_while(&mut self, cond: &Expr, body: &Stmt) -> Result<(), String> {        // Loop entry: the iteration algorithm starts `V = undefined`, so a
         // zero-iteration loop completes with `undefined` regardless of any
         // earlier statement value.
         self.set_comp_undef();
+        // A negated condition (`while (!(a < b))`) is the same test with the
+        // two edges exchanged — no `Not`, and the predicate is never rewritten
+        // (see `strip_negations`).
+        let (cond, negated) = if self.neg_cond && self.loop_jcc_flip {
+            strip_negations(cond)
+        } else {
+            (cond, false)
+        };
         let cond_b = self.blocks.len() as BlockId + 1;
         self.seal_jmp(cond_b);
         debug_assert_eq!(self.blocks.len() as BlockId, cond_b);
-        let rc = self.lower_expr(cond)?;
-        let rn = self.alloc_reg();
-        self.emit(Instr::Not { dst: rn, a: rc });
-        // !cond → exit (patched below); fallthrough → body (next block).
-        let cond_blk = self.seal(Instr::Jcc { cond: rn, target: 0 });
+        // No condition block of its own is needed for the head when the test
+        // is fused (`lower_test_chain`), otherwise fall through to the layouts
+        // below. Either way the loop's exit sites are collected here.
+        let mut exit_sites: Vec<BlockId> = Vec::new();
+        if self.neg_cond && self.loop_jcc_flip && Self::is_test_chain(cond) {
+            // `while (a && b …)` / `while (a || b …)`: fuse the short-circuit
+            // into the loop test itself (see `lower_test_chain`).
+            exit_sites = self.lower_test_chain(cond, !negated)?;
+        } else {
+            let rc = self.lower_expr(cond)?;
+            // `Jcc` applies ToBoolean to its operand, so `Not(cond)` + `Jcc`
+            // tests exactly what `Jcc(cond)` tests with the two edges swapped.
+            // Emit the condition itself, jumping INTO the body, and let the
+            // false edge fall through to a one-instruction `Jmp exit` stub:
+            // the iterating path saves one `Not` dispatch per iteration, and
+            // only the (once-per-loop) exit path pays for the stub.
+            let (cond_blk, exit_stub) = if self.loop_jcc_flip {
+                if negated {
+                    // `while (!c)`: jump to the exit on a truthy `c` and let
+                    // the body be the fallthrough — the iterating path is one
+                    // `Jcc` and the exiting path is one `Jcc`, no stub at all.
+                    (self.seal(Instr::Jcc { cond: rc, target: 0 }), None)
+                } else {
+                    let jcc = self.seal(Instr::Jcc { cond: rc, target: 0 });
+                    let stub = self.seal(Instr::Jmp { target: 0 });
+                    // The body is the block laid out right after the stub.
+                    self.patch_jmp(jcc, stub + 1);
+                    (jcc, Some(stub))
+                }
+            } else {
+                let rn = self.alloc_reg();
+                self.emit(Instr::Not { dst: rn, a: rc });
+                // !cond → exit (patched below); fallthrough → body.
+                (self.seal(Instr::Jcc { cond: rn, target: 0 }), None)
+            };
+            exit_sites.push(exit_stub.unwrap_or(cond_blk));
+        }
         self.loops.push(LoopCtx::default());
         self.breakables.push(LoopCtx::default());
         let r = self.lower_stmt(body);
@@ -10096,7 +12451,12 @@ impl<'a> FnBuilder<'a> {
         r?;
         self.seal(Instr::LoopPoll { target: cond_b });
         let exit_b = self.blocks.len() as BlockId;
-        self.patch_jmp(cond_blk, exit_b);
+        self.loop_regions.push(LoopRegion { preheader: cond_b - 1, start: cond_b, end: exit_b });
+        // Every exit edge (a stub `Jmp`, a `Jcc`, or one site per fused
+        // short-circuit operand) lands on the exit.
+        for s in exit_sites {
+            self.patch_jmp(s, exit_b);
+        }
         self.patch_loop(&ctx, exit_b, cond_b);
         self.patch_loop(&bctx, exit_b, cond_b);
         Ok(())
@@ -10130,15 +12490,52 @@ impl<'a> FnBuilder<'a> {
         let cond_b = self.blocks.len() as BlockId + 1;
         self.seal(Instr::Jmp { target: cond_b });
         debug_assert_eq!(self.blocks.len() as BlockId, cond_b);
-        let rc = self.lower_expr(cond)?;
-        let rn = self.alloc_reg();
-        self.emit(Instr::Not { dst: rn, a: rc });
-        // !cond → exit (patched below); cond → fallthrough to poll block.
-        let cond_blk = self.seal(Instr::Jcc { cond: rn, target: 0 });
+        let (cond, negated) = if self.neg_cond && self.loop_jcc_flip {
+            strip_negations(cond)
+        } else {
+            (cond, false)
+        };
+        let mut exit_sites: Vec<BlockId> = Vec::new();
+        if self.neg_cond && self.loop_jcc_flip && Self::is_test_chain(cond) {
+            // `do … while (a && b …)`: fuse the short-circuit into the test.
+            // The "body" of the test here is the `LoopPoll` block, which is the
+            // block laid out immediately after these tests.
+            exit_sites = self.lower_test_chain(cond, !negated)?;
+        } else {
+            let rc = self.lower_expr(cond)?;
+            // `Jcc` applies ToBoolean itself, so `do … while (c)` needs no
+            // `Not` either — the same trick `lower_while`/`lower_for` already
+            // use, which was simply missed here. The pushed block's terminator
+            // is patched to the exit below: the `Jcc` itself when the condition
+            // is negated (jump out on a truthy `c`, fall through to the poll)
+            // or the one-instruction `Jmp` stub on the exiting edge otherwise
+            // (iterating path: one `Jcc`; exiting: `Jcc` + `Jmp`, the same two
+            // dispatches the old `Not` + `Jcc` cost).
+            let cond_blk = if self.loop_jcc_flip {
+                if negated {
+                    self.seal(Instr::Jcc { cond: rc, target: 0 })
+                } else {
+                    let jcc = self.seal(Instr::Jcc { cond: rc, target: 0 });
+                    let stub = self.seal(Instr::Jmp { target: 0 });
+                    // `Jcc` taken → the poll block, laid out right after.
+                    self.patch_jmp(jcc, stub + 1);
+                    stub
+                }
+            } else {
+                let rn = self.alloc_reg();
+                self.emit(Instr::Not { dst: rn, a: rc });
+                // !cond → exit (patched below); cond → fallthrough to poll.
+                self.seal(Instr::Jcc { cond: rn, target: 0 })
+            };
+            exit_sites.push(cond_blk);
+        }
         // Back-edge safepoint: poll → body.
         self.seal(Instr::LoopPoll { target: body_b });
         let exit_b = self.blocks.len() as BlockId;
-        self.patch_jmp(cond_blk, exit_b);
+        self.loop_regions.push(LoopRegion { preheader: body_b - 1, start: body_b, end: exit_b });
+        for s in exit_sites {
+            self.patch_jmp(s, exit_b);
+        }
         self.patch_loop(&ctx, exit_b, cond_b);
         self.patch_loop(&bctx, exit_b, cond_b);
         Ok(())
@@ -10249,18 +12646,54 @@ impl<'a> FnBuilder<'a> {
         // body (the next block) and must NOT be patched. The condition may
         // itself seal blocks (e.g. `a || b`), so the body start is whatever
         // block is current after the cond lowers.
-        let cond_patch = match cond {
+        let mut cond_body: Option<BlockId> = None;
+        let mut cond_patches: Vec<BlockId> = Vec::new();
+        match cond {
             Some(c) => {
-                let rc = self.lower_expr(c)?;
-                let rn = self.alloc_reg();
-                self.emit(Instr::Not { dst: rn, a: rc });
-                // !cond → exit (patched below); fallthrough → body.
-                Some(self.seal(Instr::Jcc { cond: rn, target: 0 }))
+                // A negated test exchanges the two edges (no `Not`; the
+                // predicate is never rewritten — see `strip_negations`).
+                let (c, negated) = if self.neg_cond && self.loop_jcc_flip {
+                    strip_negations(c)
+                } else {
+                    (c, false)
+                };
+                if self.neg_cond && self.loop_jcc_flip && Self::is_test_chain(c) {
+                    // `for (; a && b …; )`: fuse the short-circuit into the
+                    // loop test (`lower_test_chain`); the body is the block
+                    // laid out right after the tests.
+                    cond_patches = self.lower_test_chain(c, !negated)?;
+                    cond_body = Some(self.blocks.len() as BlockId);
+                } else {
+                    let rc = self.lower_expr(c)?;
+                    // Same toggle as `lower_while`: `Jcc(cond)` jumps INTO the
+                    // body and the false edge falls through to a `Jmp exit`
+                    // stub, so the iterating path loses the per-iteration
+                    // `Not`.
+                    if self.loop_jcc_flip {
+                        if negated {
+                            // `for (; !c; )`: jump out on a truthy `c`, fall
+                            // through into the body — no stub at all.
+                            let jcc = self.seal(Instr::Jcc { cond: rc, target: 0 });
+                            cond_body = Some(self.blocks.len() as BlockId);
+                            cond_patches.push(jcc);
+                        } else {
+                            let jcc = self.seal(Instr::Jcc { cond: rc, target: 0 });
+                            let stub = self.seal(Instr::Jmp { target: 0 });
+                            self.patch_jmp(jcc, stub + 1);
+                            cond_body = Some(stub + 1);
+                            cond_patches.push(stub);
+                        }
+                    } else {
+                        let rn = self.alloc_reg();
+                        self.emit(Instr::Not { dst: rn, a: rc });
+                        // !cond → exit (patched below); fallthrough → body.
+                        cond_patches.push(self.seal(Instr::Jcc { cond: rn, target: 0 }));
+                    }
+                }
             }
             None => {
                 let body_b = self.blocks.len() as BlockId + 1;
                 self.seal(Instr::Jmp { target: body_b });
-                None
             }
         };
         self.loops.push(LoopCtx::default());
@@ -10331,11 +12764,18 @@ impl<'a> FnBuilder<'a> {
         // safepoint) is unchanged.
         let no_continue = ctx.continue_sites.is_empty() && bctx.continue_sites.is_empty();
         let falls_through = if self.cur.is_empty() {
-            match self.blocks.last().and_then(|b| b.instrs.last()) {
-                // A `Jcc` falls through to the next block in layout order.
-                Some(Instr::Jcc { .. }) => true,
-                Some(Instr::Jmp { target }) => *target == self.blocks.len() as BlockId,
-                _ => false,
+            match cond_body {
+                // Flipped loop whose body emitted nothing: the still-open
+                // current block IS the block the condition jumps into, so the
+                // update can be emitted right there instead of behind a
+                // per-iteration `Jmp`.
+                Some(t) if t == self.blocks.len() as BlockId => true,
+                _ => match self.blocks.last().and_then(|b| b.instrs.last()) {
+                    // A `Jcc` falls through to the next block in layout order.
+                    Some(Instr::Jcc { .. }) => true,
+                    Some(Instr::Jmp { target }) => *target == self.blocks.len() as BlockId,
+                    _ => false,
+                },
             }
         } else {
             true
@@ -10367,8 +12807,12 @@ impl<'a> FnBuilder<'a> {
         // twice.
         let dispose_entry = self.leave_using_scope()?;
         let exit_b = self.blocks.len() as BlockId;
-        if let Some(cond_blk) = cond_patch {
-            self.patch_jmp(cond_blk, dispose_entry.unwrap_or(exit_b));
+        self.loop_regions.push(LoopRegion { preheader: cond_b - 1, start: cond_b, end: exit_b });
+        if !cond_patches.is_empty() {
+            let dest = dispose_entry.unwrap_or(exit_b);
+            for cond_blk in cond_patches {
+                self.patch_jmp(cond_blk, dest);
+            }
         }
         let cont_b = copy_b.unwrap_or(upd_b);
         self.patch_loop(&ctx, exit_b, cont_b);
@@ -11093,6 +13537,12 @@ impl<'a> FnBuilder<'a> {
                 if val != r {
                     self.emit(Instr::Mov { dst: r, src: val });
                 }
+                if matches!(kind, VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing) {
+                    // The head binding's initialization for THIS iteration
+                    // just ran (a `Tdz` re-seed precedes it, which drops the
+                    // fact again on every iteration).
+                    self.bind_initialized(r);
+                }
                 // `for (using x of …)`: the iteration's value IS the resource.
                 // AddDisposableResource runs here (per iteration), and the
                 // per-iteration disposal scope entered by
@@ -11321,9 +13771,10 @@ impl<'a> FnBuilder<'a> {
                 }
                 let name = n.clone();
                 let r = self.bind(&name);
-                if self.lexical.contains(&name) {
+                if self.lexical.contains(&name) && !self.provably_initialized(&name, r) {
                     // Assigning to a let/const binding still in its TDZ throws
-                    // ReferenceError — guard the write too.
+                    // ReferenceError — guard the write too. Dropped only when
+                    // the binding is provably initialized here.
                     let tmp = self.alloc_reg();
                     self.emit(Instr::CheckTDZ { dst: tmp, src: r });
                 }
@@ -11340,6 +13791,7 @@ impl<'a> FnBuilder<'a> {
                 if v != r {
                     self.emit(Instr::Mov { dst: r, src: v });
                 }
+                self.bind_initialized(r);
                 self.mirror_env(&name, r);
                 // In <main>, mirror the write into the global env so function
                 // bodies (and post-loop reads through the env) see it.
@@ -11348,12 +13800,27 @@ impl<'a> FnBuilder<'a> {
             }
             Expr::Member { obj, prop, computed } => {
                 let o = self.lower_expr(obj)?;
-                if *computed {
-                    let k = self.member_key(prop, *computed)?;
-                    self.emit(Instr::SetElem { arr: o, idx: k, val: v });
-                } else if let Some(kidx) = self.member_key_const_idx(prop, *computed) {
+                // `o["x"] = v` (a computed store whose key is a LITERAL
+                // non-index string) is `o.x = v`: ES §13.15.2 builds the same
+                // Reference and runs the same [[Set]], so the two lower to the
+                // same store. The named lane (`SetPropConst`, key resolved from
+                // the constant pool) is what the native baseline answers
+                // inline; the computed `SetElem` lane has no native lowering
+                // for a non-element receiver and parks the whole operation on
+                // the JX-VM (measured 1.000 park per store). Numeric-index
+                // strings, runtime keys and `#`-private names keep `SetElem` —
+                // see `computed_store_const_idx`.
+                let kidx = if *computed {
+                    self.computed_store_const_idx(obj, prop)
+                } else {
+                    self.member_key_const_idx(prop, *computed)
+                };
+                if let Some(kidx) = kidx {
                     let r = self.alloc_reg();
                     self.emit(Instr::SetPropConst { dst: r, obj: o, key: kidx, val: v });
+                } else if *computed {
+                    let k = self.member_key(prop, *computed)?;
+                    self.emit(Instr::SetElem { arr: o, idx: k, val: v });
                 } else {
                     let k = self.member_key(prop, *computed)?;
                     let r = self.alloc_reg();
@@ -11876,10 +14343,45 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// T1 — read the template-substitution sentinel ONCE per activation.
+    ///
+    /// The lowering spells every `` `${x}` `` substitution as
+    /// `GetEnv "«template.ToString»"` + `Call`. That name is a *compiler*
+    /// sentinel, not a guest binding: `vm_get_env` answers it before any
+    /// environment walk (`ops_calls.rs`, "Pure compiler sentinel, handled
+    /// before ordinary guest env lookup"), so every read yields the same
+    /// `BuiltinMethod{«Null», TemplateToString}` value. A guest cannot shadow
+    /// it — a source identifier cannot spell `«…»`, and the `with`-object
+    /// lane is consulted only *after* that arm — so one read dominates and
+    /// equals every per-use read. Hoisting it to the prologue therefore
+    /// removes one read per substitution *per loop iteration*; the `Call`
+    /// itself is untouched (it must still park for ToString/`toPrimitive`).
+    ///
+    /// Emitted after the generator's `GenParamBound` marker so a generator
+    /// body still parks at exactly the same instruction, and before any body
+    /// statement so the register dominates every use.
+    fn hoist_tmpl_sentinel(&mut self, want: bool) {
+        // Fail closed: only the still-open ENTRY block dominates every use.
+        // If the entry block was already sealed by some earlier prologue
+        // emission, keep the historical per-use read instead of hoisting
+        // into a block that might not run.
+        if !want || self.tmpl_ts_reg.is_some() || !self.blocks.is_empty() {
+            return;
+        }
+        let name = self.str_reg(TMPL_TOSTRING_SENTINEL);
+        let dst = self.alloc_reg();
+        self.emit(Instr::GetEnv { dst, name });
+        self.tmpl_ts_reg = Some(dst);
+    }
+
     fn lower_fn_body(&mut self, stmts: &[Stmt]) -> Result<(), String> {
         let had_prologue = !self.dstr_srcs.is_empty();
         let mut bound_emitted = false;
         self.in_prologue = had_prologue;
+        // T1: does this body (at its own level) contain a template
+        // substitution whose sentinel read can be hoisted?
+        let tmpl_hoist =
+            tmpl_hoist_enabled() && self.tmpl_ts_reg.is_none() && stmts.iter().any(tmpl_subst_in_stmt);
         // A function body is an explicit-resource-management scope: a direct
         // `using` declaration is disposed when the body completes (normal
         // return, throw, or generator finish) — spec GeneratorStart /
@@ -11900,6 +14402,13 @@ impl<'a> FnBuilder<'a> {
             self.emit(Instr::GenParamBound);
             bound_emitted = true;
         }
+        // T1: hoist the template-substitution sentinel read into the
+        // prologue. A generator body with a parameter prologue emits its
+        // `GenParamBound` later, so it hoists there instead (below) — the
+        // park instruction stays the body's first body-level operation.
+        if !self.is_gen || !had_prologue {
+            self.hoist_tmpl_sentinel(tmpl_hoist);
+        }
         let mut i = 0;
         while i < stmts.len() {
             let s = &stmts[i];
@@ -11916,6 +14425,9 @@ impl<'a> FnBuilder<'a> {
                     self.emit(Instr::GenParamBound);
                     bound_emitted = true;
                 }
+                // T1: the parameter prologue is over — hoist the template
+                // sentinel here (after the generator park marker).
+                self.hoist_tmpl_sentinel(tmpl_hoist);
             }
             // `var X = [M][0]; if (X === undefined) { X = D; }` — the
             // parser's default-parameter desugaring. Lowered as
@@ -11979,6 +14491,9 @@ impl<'a> FnBuilder<'a> {
             if self.is_gen && !bound_emitted {
                 self.emit(Instr::GenParamBound);
             }
+            // T1: a body whose parameter prologue ran to the end still hoists
+            // its template sentinel — after the generator park marker.
+            self.hoist_tmpl_sentinel(tmpl_hoist);
         }
         // Dispose the body's `using` resources before the caller seals `Ret`.
         self.leave_using_scope()?;
@@ -12013,11 +14528,12 @@ impl<'a> FnBuilder<'a> {
         self.set_comp_undef();
         let cond = self.alloc_reg();
         let undef = self.undef_reg();
-        self.emit(Instr::StrictEq { dst: cond, a: tmp, b: undef });
-        let rn = self.alloc_reg();
-        self.emit(Instr::Not { dst: rn, a: cond });
+        // `!(tmp === undefined)` is exactly `tmp !== undefined` (strict
+        // comparison, no coercion), so the test needs no separate `Not`
+        // dispatch: one fewer opcode per default-parameter evaluation.
+        self.emit(Instr::StrictNe { dst: cond, a: tmp, b: undef });
         // !cond → else (patched below); fallthrough → then (next block).
-        let cond_blk = self.seal(Instr::Jcc { cond: rn, target: 0 });
+        let cond_blk = self.seal(Instr::Jcc { cond, target: 0 });
         let d = self.lower_expr(default)?;
         self.emit(Instr::Mov { dst: tmp, src: d });
         // then fallthrough → exit (patched below).
@@ -12629,8 +15145,17 @@ impl<'a> FnBuilder<'a> {
         self.breakables.push(LoopCtx::default());
         let mut body_starts: Vec<BlockId> = Vec::with_capacity(cases.len());
         let mut fallthrough_sites: Vec<BlockId> = Vec::with_capacity(cases.len());
+        // TDZ facts: the clauses share ONE lexical scope, so a `let` declared
+        // in an earlier clause is visible in a later one — and a dispatch that
+        // enters at the later clause SKIPS that declaration, leaving the
+        // binding in its TDZ. Every clause body therefore starts from the
+        // state that holds where the `switch` is entered, and nothing a clause
+        // establishes is visible after the `switch`.
+        let entry_facts = self.prov_init.clone();
+        self.switch_clause_depth += 1;
         for c in cases {
             body_starts.push(self.blocks.len() as BlockId);
+            self.prov_init = entry_facts.clone();
             for s in &c.body {
                 if let Stmt::Function(fd)=s{
                     self.lower_switch_fn_annex_b_copy(fd)?;
@@ -12640,6 +15165,8 @@ impl<'a> FnBuilder<'a> {
             }
             fallthrough_sites.push(self.seal(Instr::Jmp { target: 0 }));
         }
+        self.switch_clause_depth -= 1;
+        self.prov_init = entry_facts;
         if switch_env.is_some(){self.leave_env_override();}
         let dispose_entry = self.leave_using_scope()?;
         self.leave_lexical_scope();
@@ -12686,6 +15213,19 @@ impl<'a> FnBuilder<'a> {
         // `let x='outside'; for (let x of [1]){}` leaves the outer `x`
         // untouched).
         if self.lexical_shadowed.contains(name) {
+            return;
+        }
+        // Provably dead publication (`lower_program::mirror_dead`): nothing
+        // outside `<main>`'s own registers can reach this binding — no nested
+        // scope mentions or binds the name (parameters included; a shadowing
+        // parameter still pins the global slot, see the
+        // `collect_nested_scope_names_*` block comment) and the program has no
+        // dynamic observer (eval / `Function` / with / globalThis / `this` /
+        // module import-export). Skipping the `SetPropConst` removes one VM
+        // dispatch per write (the whole cost, in a top-level scalar loop) and
+        // leaves `<main>`'s reads — which use the binding register —
+        // byte-identical. The elision is opt-in (`JX_LOWER_NO_GLOBAL_MIRROR=1`).
+        if self.mirror_dead.contains(name) {
             return;
         }
         if let Some(g) = self.global_env {
@@ -13156,6 +15696,15 @@ impl<'a> FnBuilder<'a> {
                     // Every read of a let/const binding is guarded by CheckTDZ
                     // (erratum E): a read while the binding still holds the TDZ
                     // sentinel throws ReferenceError at runtime.
+                    //
+                    // The guard is dropped when this program point provably
+                    // post-dates the binding's own initialization
+                    // (`provably_initialized`): the register then cannot hold
+                    // the sentinel, so the check cannot throw and the read is
+                    // the register itself — no guard, no copy.
+                    if self.provably_initialized(name, r) {
+                        return Ok(r);
+                    }
                     let dst = self.alloc_reg();
                     self.emit(Instr::CheckTDZ { dst, src: r });
                     return Ok(dst);
@@ -13232,6 +15781,12 @@ impl<'a> FnBuilder<'a> {
         }
         if let Some(r) = self.vars.get(name).copied() {
             if self.lexical.contains(name) {
+                // Fail-closed guard; dropped only when this point provably
+                // post-dates the binding's initialization (see
+                // `provably_initialized`).
+                if self.provably_initialized(name, r) {
+                    return Ok(r);
+                }
                 let dst = self.alloc_reg();
                 self.emit(Instr::CheckTDZ { dst, src: r });
                 Ok(dst)
@@ -13358,6 +15913,18 @@ impl<'a> FnBuilder<'a> {
             }
             let o=self.lower_expr(obj)?;
             let recv=self.alloc_reg();self.emit(Instr::Mov{dst:recv,src:o});
+            // Optional-chain COMPUTED READ (`a?.["x"]`, `a.b?.["c"]`) with a
+            // literal string key: same named `GetPropConst` lane as `o["x"]`
+            // (see `computed_read_const_idx`), with the computed spelling's
+            // `CheckBase` kept in front of the [[Get]].
+            if *computed {
+                if let Some(kidx)=self.computed_read_const_idx(prop){
+                    self.emit(Instr::CheckBase{obj:recv});
+                    let value=self.alloc_reg();
+                    self.emit(Instr::GetPropConst{dst:value,obj:recv,key:kidx});
+                    return Ok((value,recv));
+                }
+            }
             let key=self.member_key_read(recv,prop,*computed)?;
             let value=self.alloc_reg();self.emit(Instr::GetProp{dst:value,obj:recv,key});
             return Ok((value,recv));
@@ -13401,7 +15968,119 @@ impl<'a> FnBuilder<'a> {
         Ok(dst)
     }
 
+    /// Emit a constant into a fresh register, using the opcode family that
+    /// matches it: `Str` for the two string families (which is also the
+    /// allocation marker the verifier expects at that PC) and `Const` for
+    /// every scalar — the same choice `lower_expr`'s `Expr::Lit` arms make.
+    fn emit_constant(&mut self, c: Constant) -> Reg {
+        let is_str = matches!(c, Constant::Str(_) | Constant::Utf16(_));
+        let k = self.const_idx(c);
+        let dst = self.alloc_reg();
+        if is_str {
+            self.emit(Instr::Str { dst, k });
+        } else {
+            self.emit(Instr::Const { dst, k });
+        }
+        dst
+    }
+
+    /// Fold `e` at lowering time when a rule applies EXACTLY; `None` means
+    /// "not foldable" and the caller lowers `e` the ordinary way. Every rule
+    /// is fail-closed: an unrecognised shape, an unprovable operand type or a
+    /// helper that cannot answer leaves the expression untouched, so the
+    /// fallback is always the unfolded (correct) code.
+    fn try_fold(&mut self, e: &Expr) -> Result<Option<Reg>, String> {
+        if !const_fold_enabled() {
+            return Ok(None);
+        }
+        // (1) A whole constant subexpression (`2+3`, `"a"+"b"`, `1*0.5`,
+        //     `-x` on a literal, `void 0`, `1 < 2`, `!0`, …) is ONE constant.
+        //     Plain literals keep the existing `Expr::Lit` path so the opcode
+        //     emitted for a bare literal never changes.
+        if !matches!(e, Expr::Lit(_)) {
+            if let Some(c) = const_eval_expr(e) {
+                return Ok(Some(self.emit_constant(c)));
+            }
+        }
+        match e {
+            // (2) Numeric identities. Exact only when the surviving operand is
+            //     provably a Number (`provably_number`), because `+`/`-` on a
+            //     string, `undefined` or an object would coerce instead.
+            //
+            //     Only `x * 1` and `x - 0` are folded, and both preserve the
+            //     operand's carrier (`Int` stays `Int`). `x / 1` is NOT
+            //     folded: `num_binop` answers a `Float` for every division
+            //     (even `Int / Int`), so the identity would change it. `x + 0`
+            //     is NOT folded either: `-0 + 0` is `+0`.
+            Expr::Binary { op: BinOp::Mul, left, right } => {
+                if provably_number(left) && is_one_literal(right) {
+                    return Ok(Some(self.lower_expr(left)?));
+                }
+                if provably_number(right) && is_one_literal(left) {
+                    return Ok(Some(self.lower_expr(right)?));
+                }
+                Ok(None)
+            }
+            Expr::Binary { op: BinOp::Sub, left, right } => {
+                if provably_number(left) && is_plus_zero_literal(right) {
+                    return Ok(Some(self.lower_expr(left)?));
+                }
+                Ok(None)
+            }
+            // `+x` on a value that is already a Number: ToNumber is the
+            // identity there. `++x` is `+x` for EVERY operand — ToNumber's
+            // result is a Number, so the second ToNumber changes nothing (a
+            // BigInt throws at the inner `+` in both shapes).
+            Expr::Unary { op: UnOp::Plus, arg } => {
+                if provably_number(arg) {
+                    return Ok(Some(self.lower_expr(arg)?));
+                }
+                if let Expr::Unary { op: UnOp::Plus, arg: inner } = &**arg {
+                    let src = self.lower_expr(inner)?;
+                    let dst = self.alloc_reg();
+                    self.emit(Instr::ToNumber { dst, src });
+                    return Ok(Some(dst));
+                }
+                Ok(None)
+            }
+            // `-(-x)` on a provably numeric `x` is `x`: negation is an
+            // involution on Numbers (`-(-0)` is `+0`, `-(-NaN)` is `NaN`,
+            // `-(-Infinity)` is `Infinity`). The one carrier nuance is
+            // `x = Int(0)`, where the two-op form yields `Float(+0.0)`; `+0`
+            // with either carrier is spec-indistinguishable (same value, same
+            // sign, same `1/x`, same `Object.is`, same ToString).
+            Expr::Unary { op: UnOp::Neg, arg } => {
+                if let Expr::Unary { op: UnOp::Neg, arg: inner } = &**arg {
+                    if provably_number(inner) {
+                        return Ok(Some(self.lower_expr(inner)?));
+                    }
+                }
+                Ok(None)
+            }
+            // `!!x` is `ToBoolean(x)` — one opcode instead of two, for EVERY
+            // operand (`to_boolean_heap` decides the `Not` pair and the
+            // `ToBoolean` op alike, BigInt and objects included). On a
+            // provably boolean `x` it is `x` itself.
+            Expr::Unary { op: UnOp::Not, arg } => {
+                if let Expr::Unary { op: UnOp::Not, arg: inner } = &**arg {
+                    if provably_boolean(inner) {
+                        return Ok(Some(self.lower_expr(inner)?));
+                    }
+                    let src = self.lower_expr(inner)?;
+                    let dst = self.alloc_reg();
+                    self.emit(Instr::ToBoolean { dst, src });
+                    return Ok(Some(dst));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn lower_expr(&mut self, e: &Expr) -> Result<Reg, String> {
+        if let Some(folded) = self.try_fold(e)? {
+            return Ok(folded);
+        }
         if is_new_target(e) {
             // Class field/static initializers have an undefined new.target,
             // even when the initializer is lowered into a constructor.
@@ -13525,7 +16204,18 @@ impl<'a> FnBuilder<'a> {
                 // a temp register written in both arms and read at the merge
                 // block. Layout: [cond][Jcc c → then][else…][Mov join][Jmp]
                 //   then: […][Mov join][Jmp] join: …
-                let c = self.lower_expr(cond)?;
+                //
+                // A negated test (`!(…) ? a : b`) is the same test with the two
+                // arms exchanged — no `Not`, and the predicate is never
+                // rewritten (see `strip_negations`).
+                let (cond_e, negated): (&Expr, bool) = if self.neg_cond {
+                    strip_negations(&**cond)
+                } else {
+                    (&**cond, false)
+                };
+                let (fall_arm, target_arm): (&Expr, &Expr) =
+                    if negated { (&**then, &**else_) } else { (&**else_, &**then) };
+                let c = self.lower_expr(cond_e)?;
                 // The condition's value is read by `Jcc` AFTER both arms are
                 // lowered, so an arm that writes the condition's binding
                 // (`x ? (x = 1) : 2`) must not clobber its register.
@@ -13534,20 +16224,26 @@ impl<'a> FnBuilder<'a> {
                 let join = self.alloc_reg();
                 // Jcc jumps when ToBoolean(cond) — the then arm (patched).
                 let jcc = self.seal(Instr::Jcc { cond: c, target: 0 });
+                // TDZ facts: an arm may not execute, so nothing it
+                // establishes may survive the merge, and each arm starts from
+                // the state that holds where the `?:` is evaluated.
+                let entry_facts = self.prov_init.clone();
                 // fallthrough → else arm (may never execute: defer unknowns)
                 self.defer_unknown += 1;
-                let ev = self.lower_expr(else_);
+                let ev = self.lower_expr(fall_arm);
                 self.defer_unknown -= 1;
                 let ev = ev?;
                 self.emit(Instr::Mov { dst: join, src: ev });
                 let else_jmp = self.seal(Instr::Jmp { target: 0 });
+                self.prov_init = entry_facts.clone();
                 let then_b = self.blocks.len() as BlockId;
                 self.defer_unknown += 1;
-                let tv = self.lower_expr(then);
+                let tv = self.lower_expr(target_arm);
                 self.defer_unknown -= 1;
                 let tv = tv?;
                 self.emit(Instr::Mov { dst: join, src: tv });
                 let then_jmp = self.seal(Instr::Jmp { target: 0 });
+                self.prov_init = entry_facts;
                 let join_b = self.blocks.len() as BlockId;
                 self.patch_jmp(jcc, then_b);
                 self.patch_jmp(else_jmp, join_b);
@@ -13803,7 +16499,20 @@ impl<'a> FnBuilder<'a> {
                 }
                 let o = self.lower_expr(obj)?;
                 let dst = self.alloc_reg();
-                if let Some(kidx) = self.member_key_const_idx(prop, *computed) {
+                // A non-computed string-literal key resolves from the constant
+                // pool (`GetPropConst`); so does a COMPUTED literal string key
+                // (`o["x"]` is `o.x` — see `computed_read_const_idx`), which
+                // also keeps the computed spelling's `CheckBase`
+                // RequireObjectCoercible ahead of the [[Get]].
+                let kidx = if *computed {
+                    self.computed_read_const_idx(prop)
+                } else {
+                    self.member_key_const_idx(prop, *computed)
+                };
+                if let Some(kidx) = kidx {
+                    if *computed {
+                        self.emit(Instr::CheckBase { obj: o });
+                    }
                     self.emit(Instr::GetPropConst { dst, obj: o, key: kidx });
                 } else {
                     let k = self.member_key_read(o, prop, *computed)?;
@@ -13876,11 +16585,19 @@ impl<'a> FnBuilder<'a> {
             Expr::Object(props) => {
                 let dst = self.alloc_reg();
                 self.emit(Instr::NewObject { dst });
+                // A literal with duplicate STATIC keys takes the whole-literal
+                // plan (ES PropertyDefinitionEvaluation: every entry is
+                // evaluated in source order, the last definition of a key
+                // wins, a data property and an accessor replace each other,
+                // and a key keeps its first insertion position). Everything
+                // else — the overwhelmingly common case — keeps the
+                // straight-line per-entry emission below: no extra register,
+                // no extra instruction.
+                if object_literal_needs_dup_plan(props) {
+                    self.lower_object_literal_dup_plan(props, dst)?;
+                    return Ok(dst);
+                }
                 for p in props {
-                    match p.kind {
-                        PropertyKind::Normal | PropertyKind::Method => {}
-                        PropertyKind::Getter | PropertyKind::Setter | PropertyKind::Spread => {}
-                    }
                     // Object spread `{...o}`: copy every own enumerable key
                     // (reads go through GetProp, so getters fire, per spec).
                     if p.kind == PropertyKind::Spread {
@@ -13914,9 +16631,7 @@ impl<'a> FnBuilder<'a> {
                     // semantics from computed ["__proto__"], method definitions
                     // and shorthand properties. Evaluate the RHS once and
                     // set [[Prototype]] only for object/null values.
-                    if p.kind==PropertyKind::Normal && !p.computed && !p.shorthand
-                        && matches!(&p.key,Expr::Lit(Literal::Str(k))
-                            if strip_esc_sentinel(k)=="__proto__") {
+                    if object_literal_is_proto_setter(p) {
                         let proto=self.lower_expr(&p.value)?;
                         self.emit(Instr::SetLiteralProto { obj:dst, proto });
                         continue;
@@ -13969,7 +16684,19 @@ impl<'a> FnBuilder<'a> {
                                 None => return Err("method entry without a function".into()),
                             };
                             let cl = self.lower_fn_expr_with_home(f, Some(dst))?;
-                            (self.prefix_key("«m»", key_reg), cl, false)
+                            // An object-literal method shorthand is an own
+                            // ENUMERABLE data property whose value is the
+                            // method — {writable: true, enumerable: true,
+                            // configurable: true} (ES
+                            // PropertyDefinitionEvaluation →
+                            // CreateDataPropertyOrThrow), so
+                            // `Object.keys({m(){}})` is ["m"] and `for-in`,
+                            // spread and `JSON.stringify` see it too. ONLY
+                            // class methods are non-enumerable: they keep the
+                            // `«m»` slot (`lower_class`, which the interpreter
+                            // records as {writable: true, enumerable: false,
+                            // configurable: true}).
+                            (key_reg, cl, true)
                         }
                         PropertyKind::Getter => {
                             let f = match &p.func {
@@ -14048,15 +16775,28 @@ impl<'a> FnBuilder<'a> {
                                 }
                             }
                             let o = self.lower_expr(obj)?;
-                            if *computed {
-                                let k = self.member_key(prop, *computed)?;
-                                let v = self.lower_expr(value)?;
-                                self.emit(Instr::SetElem { arr: o, idx: k, val: v });
-                                Ok(v)
-                            } else if let Some(kidx) = self.member_key_const_idx(prop, *computed) {
+                            // `o["x"] = v` with a literal non-index string key
+                            // is `o.x = v` (same Reference, same [[Set]]): take
+                            // the named `SetPropConst` lane so the native
+                            // baseline answers the store inline instead of
+                            // parking the computed store on the JX-VM. A
+                            // numeric-index string, a runtime key and a
+                            // `#`-private name keep `SetElem` — see
+                            // `computed_store_const_idx`.
+                            let kidx = if *computed {
+                                self.computed_store_const_idx(obj, prop)
+                            } else {
+                                self.member_key_const_idx(prop, *computed)
+                            };
+                            if let Some(kidx) = kidx {
                                 let v = self.lower_expr(value)?;
                                 let r = self.alloc_reg();
                                 self.emit(Instr::SetPropConst { dst: r, obj: o, key: kidx, val: v });
+                                Ok(v)
+                            } else if *computed {
+                                let k = self.member_key(prop, *computed)?;
+                                let v = self.lower_expr(value)?;
+                                self.emit(Instr::SetElem { arr: o, idx: k, val: v });
                                 Ok(v)
                             } else {
                                 let k = self.member_key(prop, *computed)?;
@@ -14101,12 +16841,26 @@ impl<'a> FnBuilder<'a> {
                 // The parser's internal template-substitution sentinel must
                 // never be interpreted as a guest identifier. Route through
                 // the existing shared, resumable ToString conversion.
-                if matches!(callee.as_ref(),Expr::Var(n) if n=="\u{fdd2}"){
+                if matches!(callee.as_ref(),Expr::Var(n) if n==TMPL_SUBST_SENTINEL){
                     if args.len()!=1{return Err("InternalError: invalid template substitution".into());}
                     let value=self.lower_expr(&args[0])?;
-                    let name=self.str_reg("«template.ToString»");
-                    let callee=self.alloc_reg();
-                    self.emit(Instr::GetEnv{dst:callee,name});
+                    // T1: reuse the prologue's single sentinel read when the
+                    // body was found to contain a substitution (it always is
+                    // for a site we are lowering, so this is the normal path);
+                    // fall back to the historical per-use read otherwise (a
+                    // body lowered outside `lower_fn_body`, e.g. an arrow
+                    // expression body — one activation, no loop to hoist out
+                    // of). The sentinel is a pure compiler constant, so both
+                    // spellings are the same value (see `hoist_tmpl_sentinel`).
+                    let callee = match self.tmpl_ts_reg {
+                        Some(r) => r,
+                        None => {
+                            let name=self.str_reg(TMPL_TOSTRING_SENTINEL);
+                            let callee=self.alloc_reg();
+                            self.emit(Instr::GetEnv{dst:callee,name});
+                            callee
+                        }
+                    };
                     let dst=self.alloc_reg();
                     self.emit(Instr::Call{dst,callee,args:vec![value]});
                     return Ok(dst);
@@ -14555,16 +17309,20 @@ impl<'a> FnBuilder<'a> {
             return Ok(());
         }
         let r = self.bind(name);
-        if self.lexical.contains(name) {
+        if self.lexical.contains(name) && !self.provably_initialized(name, r) {
             // Assigning to a let/const binding still in its TDZ throws
             // ReferenceError (ECMAScript PutValue on an uninitialized
-            // lexical binding) — guard the write too.
+            // lexical binding) — guard the write too. Dropped only when the
+            // binding is provably initialized here (`provably_initialized`):
+            // the register then cannot hold the sentinel, so the guard cannot
+            // throw.
             let tmp = self.alloc_reg();
             self.emit(Instr::CheckTDZ { dst: tmp, src: r });
         }
         if v != r {
             self.emit(Instr::Mov { dst: r, src: v });
         }
+        self.bind_initialized(r);
         // A captured local also lives in the heap env: mirror the write so
         // nested closures (reading through GetEnv) see the new value.
         self.mirror_env(name, r);
@@ -14697,6 +17455,24 @@ impl<'a> FnBuilder<'a> {
                     return Ok((Some((home, k)), None, old));
                 }
                 let o = self.lower_expr(obj)?;
+                // READ half of a compound assignment (`o["x"] += 1`): a
+                // computed literal string key takes the same named
+                // `GetPropConst` lane as `o.x` (see
+                // `computed_read_const_idx`): the named lane's per-site IC
+                // instead of the dynamic lane's per-read shape/name/slot walk.
+                // The WRITE half still needs a key REGISTER for its
+                // `SetElem`, so the key is materialized exactly as before;
+                // `CheckBase` keeps the computed spelling's
+                // RequireObjectCoercible diagnostic ahead of the get.
+                if *computed {
+                    if let Some(kidx) = self.computed_read_const_idx(prop) {
+                        let k = self.member_key(prop, *computed)?;
+                        self.emit(Instr::CheckBase { obj: o });
+                        let old = self.alloc_reg();
+                        self.emit(Instr::GetPropConst { dst: old, obj: o, key: kidx });
+                        return Ok((Some((o, k)), None, old));
+                    }
+                }
                 let k = self.member_key_read(o, prop, *computed)?;
                 let old = self.alloc_reg();
                 self.emit(Instr::GetProp { dst: old, obj: o, key: k });
@@ -14950,6 +17726,13 @@ impl<'a> FnBuilder<'a> {
         // (postfix) or `new` (prefix) — both fresh registers — so the
         // snapshot was dead in every case. One whole VM dispatch per `++`/
         // `--` disappears from every counting loop.
+        //
+        // Do NOT try to skip this `ToNumeric` when the operand is provably a
+        // Number: the interpreter's ToNumeric arm executes an adjacent
+        // `NumericStep` (and its trailing write-back `Mov`) in the SAME
+        // dispatch, but only after it has seen a numeric primitive here. The
+        // proof needed to skip it is exactly the condition that enables that
+        // fusion, so eliding it would turn one dispatch into two.
         let num = self.alloc_reg();
         self.emit(Instr::ToNumeric { dst: num, src: old_raw });
         let new = self.alloc_reg();
@@ -14995,13 +17778,26 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// `a || b` / `a && b` — short-circuit: the left side decides whether
-    /// the right side evaluates. Layout: [a][ToBoolean][Jcc → use_a]
-    /// [b][Mov join, b][Jmp → join] use_a: [Mov join, a][Jmp → join] join: …
+    /// the right side evaluates. Fallback layout (no `logical_jcc_flip`):
+    /// [a][ToBoolean][Jcc → use_a][b][Mov join, b][Jmp → join]
+    /// use_a: [Mov join, a][Jmp → join] join: …
+    /// See `lower_logical_flipped` for the default (shorter) layout.
     fn lower_logical(&mut self, left: &Expr, right: &Expr, is_or: bool) -> Result<Reg, String> {
         let a = self.lower_expr(left)?;
+        if self.logical_jcc_flip {
+            // `Jcc` applies ToBoolean itself, so it can test the operand
+            // directly: no `ToBoolean` register and no `Not` are needed.
+            return self.lower_logical_flipped(a, right, is_or);
+        }
         let ab = self.alloc_reg();
         self.emit(Instr::ToBoolean { dst: ab, src: a });
         // `a || b`: ab → a, else b. `a && b`: !ab → a, else b.
+        //
+        // `Jcc` only tests TRUTHINESS, so the `&&` arm genuinely needs the
+        // negation (`ab` true ⇒ the right-hand value wins, so the jump to the
+        // left-value block must fire on false). `lower_if` is the shape where
+        // the polarity can be flipped for free, because both of its edges are
+        // already materialised.
         let cond = if is_or {
             ab
         } else {
@@ -15012,6 +17808,10 @@ impl<'a> FnBuilder<'a> {
         let join = self.alloc_reg();
         // cond → use_a (patched below); fallthrough → evaluate right.
         let jcc = self.seal(Instr::Jcc { cond, target: 0 });
+        // TDZ facts: the RHS may never execute, so nothing it establishes may
+        // survive the merge — and the `use_a` block is reached from the `Jcc`
+        // with exactly the entry state.
+        let entry_facts = self.prov_init.clone();
         // Short-circuit RHS: may never execute, so unknown names inside it
         // must not fail the lowering (defer to a runtime RefError).
         self.defer_unknown += 1;
@@ -15020,14 +17820,106 @@ impl<'a> FnBuilder<'a> {
         let b = b?;
         self.emit(Instr::Mov { dst: join, src: b });
         let jmp_b = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts.clone();
         // The block current now is the use_a block.
         let use_a_b = self.blocks.len() as BlockId;
         self.emit(Instr::Mov { dst: join, src: a });
         let jmp_a = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts;
         let join_b = self.blocks.len() as BlockId;
         self.patch_jmp(jcc, use_a_b);
         self.patch_jmp(jmp_b, join_b);
         self.patch_jmp(jmp_a, join_b);
+        Ok(join)
+    }
+
+    /// `a && b` / `a || b` with the SHORT-CIRCUIT value paths laid out so that
+    /// neither needs a `Not` (or even a `ToBoolean` — `Jcc` applies ToBoolean
+    /// to its operand) and the last path needs no `Jmp`:
+    ///
+    /// ```text
+    ///   a || b : [Jcc(a) → use_a][rhs: …b… Mov join,b; Jmp join][use_a: Mov join,a][join…]
+    ///   a && b : [Jcc(a) → rhs  ][use_a: Mov join,a; Jmp join][rhs: …b… Mov join,b][join…]
+    /// ```
+    ///
+    /// `Jcc` jumps on TRUTHINESS, so for `&&` the jump can target the RHS
+    /// directly and the `Not(ab)` disappears; for both operators the value
+    /// path that is laid out last falls straight into the join instead of
+    /// jumping to it, because a block is delimited by its terminator (a `Mov`
+    /// at the end simply continues into the next block's code). `a` is
+    /// computed exactly as before and `Jcc` applies ToBoolean to it, so the
+    /// value semantics are untouched: the result is the left operand when the
+    /// operator short-circuits and the right operand otherwise.
+    /// `a && b` / `a || b` with the short-circuit test taken straight from the
+    /// left operand (`Jcc` applies ToBoolean itself, so neither a `ToBoolean`
+    /// register nor — for `&&` — a `Not` is needed):
+    ///
+    /// ```text
+    ///   a || b : [Jcc(a) → use_a][rhs: …b… Mov join,b; Jmp join][use_a: Mov join,a; Jmp join][join…]
+    ///   a && b : [Jcc(a) → rhs  ][use_a: Mov join,a; Jmp join][rhs: …b… Mov join,b; Jmp join][join…]
+    /// ```
+    ///
+    /// `Jcc` jumps on TRUTHINESS, so for `&&` the jump can target the `b` arm
+    /// directly (the fallthrough is then the short-circuit value `a`), and for
+    /// `||` the jump targets the `a` arm. Both value arms end in their own
+    /// `Jmp` to a DISTINCT join block: that is load-bearing — the arm that does
+    /// NOT produce the value must skip the other arm's code entirely, and a
+    /// block's entry label cannot express "after it" (an earlier version let
+    /// the last arm fall into the join, so the other arm's jump landed on that
+    /// arm's `Mov` and overwrote the result, yielding `b` for `a && b` and `a`
+    /// for `a || b` regardless of truthiness). The only dispatches this layout
+    /// saves are the `ToBoolean` (both operators) and the `Not` (for `&&`);
+    /// the two trailing `Jmp`s are what the shared join costs.
+    fn lower_logical_flipped(
+        &mut self,
+        a: Reg,
+        right: &Expr,
+        is_or: bool,
+    ) -> Result<Reg, String> {
+        let join = self.alloc_reg();
+        // TDZ facts: the RHS may never execute, so nothing it establishes may
+        // survive the merge — and both arms start from the entry state.
+        let entry_facts = self.prov_init.clone();
+        let jcc = self.seal(Instr::Jcc { cond: a, target: 0 });
+        if is_or {
+            // `a || b`: truthy `a` yields `a` (the `Jcc` target); the
+            // fallthrough evaluates the right operand.
+            self.defer_unknown += 1;
+            let b = self.lower_expr(right);
+            self.defer_unknown -= 1;
+            let b = b?;
+            self.emit(Instr::Mov { dst: join, src: b });
+            let jmp_b = self.seal(Instr::Jmp { target: 0 });
+            self.prov_init = entry_facts.clone();
+            let use_a_b = self.blocks.len() as BlockId;
+            self.emit(Instr::Mov { dst: join, src: a });
+            let jmp_a = self.seal(Instr::Jmp { target: 0 });
+            self.prov_init = entry_facts;
+            let join_b = self.blocks.len() as BlockId;
+            self.patch_jmp(jcc, use_a_b);
+            self.patch_jmp(jmp_b, join_b);
+            self.patch_jmp(jmp_a, join_b);
+            return Ok(join);
+        }
+        // `a && b`: truthy `a` evaluates the right operand (the `Jcc` target);
+        // the fallthrough yields the short-circuit value `a`. The arms are laid
+        // out in the opposite order from `||` so the jump can reach the `b`
+        // arm; each arm still gets its own `Jmp` to the distinct join block.
+        self.emit(Instr::Mov { dst: join, src: a });
+        let jmp_a = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts.clone();
+        let rhs_b = self.blocks.len() as BlockId;
+        self.defer_unknown += 1;
+        let b = self.lower_expr(right);
+        self.defer_unknown -= 1;
+        let b = b?;
+        self.emit(Instr::Mov { dst: join, src: b });
+        let jmp_b = self.seal(Instr::Jmp { target: 0 });
+        self.prov_init = entry_facts;
+        let join_b = self.blocks.len() as BlockId;
+        self.patch_jmp(jcc, rhs_b);
+        self.patch_jmp(jmp_a, join_b);
+        self.patch_jmp(jmp_b, join_b);
         Ok(join)
     }
 
@@ -15232,9 +18124,27 @@ impl<'a> FnBuilder<'a> {
         }
         let v = self.lower_expr(prop)?;
         self.emit(Instr::CheckBase { obj });
+        if self.key_str_skip && Self::literal_string_key(prop) {
+            return Ok(v);
+        }
         let k = self.alloc_reg();
         self.emit(Instr::ToPropKey { dst: k, src: v });
         Ok(k)
+    }
+
+    /// True when a COMPUTED key expression is already a property key: a string
+    /// literal (or a submission-free template literal, which the parser stores
+    /// as a plain string). `ToPropertyKey` is the identity on a String —
+    /// `runtime::property_key::primitive_key` returns `Value::String` verbatim
+    /// and only canonicalizes numbers, booleans, `null`/`undefined` and
+    /// symbols — and evaluating a literal has no observable effect (no
+    /// `valueOf`/`toString`, no throw), so the `ToPropKey` dispatch is pure
+    /// overhead for `o["abc"]`. Everything else about the access (the
+    /// receiver's nullish `CheckBase`, the op's own key handling) is
+    /// unchanged: the register handed to `GetProp`/`SetElem`/… holds exactly
+    /// the string `ToPropKey` would have written.
+    fn literal_string_key(prop: &Expr) -> bool {
+        matches!(prop, Expr::Lit(Literal::Str(_)) | Expr::Lit(Literal::Template(_)))
     }
 
     fn member_key(&mut self, prop: &Expr, computed: bool) -> Result<Reg, String> {
@@ -15244,6 +18154,12 @@ impl<'a> FnBuilder<'a> {
             // `o[{toString: …}]` etc. A computed `o["#x"]` is an ordinary
             // string key, never a private-name access.
             let v = self.lower_expr(prop)?;
+            // A string literal is already a key (`literal_string_key`), so the
+            // identity `ToPropKey` is skipped — one dispatch less per
+            // `o["abc"]` access.
+            if self.key_str_skip && Self::literal_string_key(prop) {
+                return Ok(v);
+            }
             let k = self.alloc_reg();
             self.emit(Instr::ToPropKey { dst: k, src: v });
             Ok(k)
@@ -15286,6 +18202,162 @@ impl<'a> FnBuilder<'a> {
         match prop {
             Expr::Lit(Literal::Str(s)) if !s.starts_with('#') => {
                 Some(self.const_idx(Constant::Str(strip_esc_sentinel(s).to_string())))
+            }
+            _ => None,
+        }
+    }
+
+    /// Constant-pool index for a **computed store** key that is a literal
+    /// string — `o["x"] = v`, `o["a b"] = v`, `o["length"] = v`.
+    ///
+    /// `o["x"] = v` IS `o.x = v`: ES §13.15.2 evaluates the same Reference
+    /// (`o`, `"x"`) and runs the same [[Set]], so both must lower to the same
+    /// store. Before this, EVERY computed store lowered to `SetElem`, whose
+    /// native baseline lane only covers element receivers: a non-element store
+    /// declined and parked the whole operation on the JX-VM (measured 1.000
+    /// park per store, ~22 µs, 145× node on a computed-store loop) while
+    /// `o.x = v` ran inline through `SetPropConst` with **zero** parks.
+    ///
+    /// **REFUSED for a canonical numeric-index string** (`o["0"]`, `o["1.5"]`,
+    /// `o["-0"]`, `o["NaN"]`, `o["Infinity"]`, `o["4294967296"]` — ES §7.1.17
+    /// CanonicalNumericIndexString): on an Array or a TypedArray that key is an
+    /// ELEMENT store, not a named property, and the lowerer cannot prove the
+    /// receiver is not one. `a["0"] = v` keeps `SetElem` exactly as today.
+    /// `"01"`, `"1.0"`, `"+1"`, `" 1"` are NOT canonical numeric strings and
+    /// are ordinary property names on every receiver — the VM's own
+    /// `SetPropConst`/`SetElem` [[Set]] dispatch agrees, so they convert.
+    ///
+    /// A `#`-private name is refused for the same reason as
+    /// `member_key_const_idx` (a non-computed `o.#x` is a private-name access;
+    /// the computed spelling is an ordinary string key, but it keeps the
+    /// conservative `SetElem` path). Anything else — a runtime key, an object
+    /// key, a template literal — is `None`, leaving the dynamic `SetElem`
+    /// lowering untouched.
+    ///
+    /// The receiver's static shape is the last input: see
+    /// [`Self::computed_store_named_lane_is_equivalent`] — a strict store on an
+    /// unproven receiver stays computed, because that is the one receiver class
+    /// where the two lanes still disagree.
+    fn computed_store_const_idx(&mut self, obj: &Expr, prop: &Expr) -> Option<ConstIdx> {
+        match prop {
+            Expr::Lit(Literal::Str(s)) if !s.starts_with('#') => {
+                let key = strip_esc_sentinel(s);
+                if crate::runtime::property_key::canonical_numeric_index(key).is_some() {
+                    return None;
+                }
+                if !self.computed_store_named_lane_is_equivalent(obj) {
+                    return None;
+                }
+                Some(self.const_idx(Constant::Str(key.to_string())))
+            }
+            _ => None,
+        }
+    }
+
+    /// Is the NAMED store lane (`SetPropConst`) provably equivalent to the
+    /// computed `SetElem` lane for a receiver with this static shape?
+    ///
+    /// Both lanes run the SAME generic [[Set]] for a string key
+    /// (`set_prop_dispatch` → `vm_set_until_proxy`, the one `SetElem` reaches
+    /// through its non-element branch), which is why 23 receiver shapes —
+    /// plain object, array (named + `length`), typed array, Proxy (set trap and
+    /// a trap returning false), accessor (own, inherited, getter-only,
+    /// non-writable), frozen / sealed / non-extensible, `arguments`, Map, Date,
+    /// function, `new String`, `Object.create(null)`, nullish — answer
+    /// identically on both tiers.
+    ///
+    /// **Sloppy code**: equivalent for every receiver, and for a PRIMITIVE
+    /// receiver the named lane is the *correct* one — `SetElem` raises
+    /// `TypeError: set_elem of String("abc"): not an object`, while [[Set]] on
+    /// a primitive is the sloppy silent no-op node performs. Converting fixes
+    /// `var s = "abc"; s["x"] = 1;`.
+    ///
+    /// **Strict code**: NOT for an unproven receiver. A strict `PutValue` on a
+    /// primitive base must throw `TypeError`; `SetElem` does, while the named
+    /// lane currently swallows the write (a pre-existing divergence inside the
+    /// shared [[Set]] walker, owned elsewhere — `"use strict"; s.x = 1` does
+    /// not throw today). Converting would spread that defect to every
+    /// `o["x"] = v`, so a strict store converts only when the receiver is
+    /// provably an object. Fail-closed: the computed lane is always correct,
+    /// it just parks.
+    ///
+    /// Strictness comes from `self.fn_strict` — the SAME flag this builder
+    /// stamps into the bytecode's function metadata (`encode_fn_meta`), i.e.
+    /// exactly what the VM's `cur_strict()` reads back for this body. It is
+    /// assigned before pass 2 lowers the body at every construction site
+    /// (`enter_strict_fn` / `enter_strict_expr_fn` inherit the enclosing
+    /// scope's strictness and OR in a `"use strict"` prologue; class members
+    /// are always strict; `<main>` takes the script's directive prologue; an
+    /// eval/module wrapper takes the caller's `force_strict`).
+    fn computed_store_named_lane_is_equivalent(&self, obj: &Expr) -> bool {
+        !self.fn_strict || provably_object(obj)
+    }
+
+    /// Constant-pool index for a **computed READ** key that is a literal
+    /// string — `o["x"]`, `o["a b"]`, `s["length"]` — and for the READ half
+    /// of a compound assignment `o["x"] += 1` (see `read_target`).
+    ///
+    /// `o["x"]` IS `o.x`: ES §13.3.2 evaluates the base, then the key
+    /// expression and its ToPropertyKey, then runs [[Get]] with the string
+    /// key `"x"` — the very same [[Get]] a non-computed `o.x` runs. Before
+    /// this, every computed read lowered to the DYNAMIC `GetProp` (key held
+    /// in a register), which the emitter can give no per-site IC: at
+    /// constant-key sites the native baseline learns the receiver shape's
+    /// own slot and answers a hit with one shape compare, while a dynamic-key
+    /// site is emitted with `SITE_NONE` and therefore re-walks shape → name →
+    /// own slot on EVERY execution (`jx_bl_prop_load` never learns without a
+    /// site). Worse, the lanes that are emitted only for a CONSTANT key are
+    /// never emitted at all — the primitive-String `length` lane's guard is
+    /// "the site's key is exactly `length`" — so `s["length"]` parked
+    /// **1.000 operation per read** (measured 300 006 parks for a 300 000-read
+    /// loop) against `s.length`'s 6 parks for the whole run. A literal key is
+    /// known at compile time, so the read can take the named lane `o.x` takes.
+    ///
+    /// **No receiver gate** — this is the one deliberate asymmetry with
+    /// [`Self::computed_store_const_idx`], and it is sound because the two
+    /// READ lanes are the same operation: `GetPropConst`'s own short-cuts
+    /// (`ic_fast_own_load`, `try_fast_ordinary_own_load_name`, the
+    /// primitive-`"length"` lane) all fall through to the SAME
+    /// `get_prop_dispatch` that the dynamic `GetProp` calls directly, so
+    /// accessors, Proxy traps, the prototype walk and missing→undefined
+    /// cannot differ. The STORE pair did diverge (strict PutValue over a
+    /// primitive base: `SetElem` throws, the named lane swallowed it), which
+    /// is why that side needs `fn_strict` + `provably_object`. On the read
+    /// side `o.x` already lowers to `GetPropConst` for EVERY receiver
+    /// expression (`null.x`, `"abc".length`, an Array, a Proxy), so
+    /// `o["x"]` converting to that very op cannot introduce a divergence
+    /// `o.x` does not already have.
+    ///
+    /// The caller still emits `CheckBase` first: the computed spelling owns
+    /// its RequireObjectCoercible diagnostic (`TypeError: Cannot read
+    /// properties of null`, BEFORE the key's ToPropertyKey — node's order),
+    /// and a bare `GetPropConst` would reach that same nullish base through
+    /// the generic [[Get]] and report a different text. A literal key has no
+    /// side effects, so `CheckBase` is the only ordering input and it is
+    /// preserved unchanged.
+    ///
+    /// **REFUSED for a canonical numeric-index string** (`a["0"]`, `t["1.5"]`,
+    /// `o["-0"]`, `o["NaN"]`, `o["Infinity"]`, `o["4294967296"]` — ES §7.1.17
+    /// CanonicalNumericIndexString): on an Array or a TypedArray that key
+    /// names an ELEMENT, never a named property, and the lowerer cannot prove
+    /// the receiver is not one. Those keep today's dynamic read byte for byte
+    /// (same answer, same park). `"01"`, `"1.0"`, `"+1"`, `" 1"`, `""` are
+    /// NOT canonical numeric strings and are ordinary property names on every
+    /// receiver, so they convert.
+    ///
+    /// A `#`-private name is refused exactly like
+    /// [`Self::computed_store_const_idx`] (kept conservative; a computed
+    /// `o["#x"]` is an ordinary string key). Anything else — a runtime key, an
+    /// object key, a template with substitutions — is `None`, leaving the
+    /// dynamic `GetProp` lowering untouched.
+    fn computed_read_const_idx(&mut self, prop: &Expr) -> Option<ConstIdx> {
+        match prop {
+            Expr::Lit(Literal::Str(s)) if !s.starts_with('#') => {
+                let key = strip_esc_sentinel(s);
+                if crate::runtime::property_key::canonical_numeric_index(key).is_some() {
+                    return None;
+                }
+                Some(self.const_idx(Constant::Str(key.to_string())))
             }
             _ => None,
         }
@@ -15353,6 +18425,25 @@ mod tests {
             .collect()
     }
 
+    /// The instructions of the ONE lowered function called `name`.
+    ///
+    /// A top-level program is wrapped in `<main>`, and `<main>` publishes every
+    /// top-level binding to the global record through `SetPropConst` — so a
+    /// whole-module view cannot prove that a *store under test* took (or did
+    /// not take) the named lane. These tests keep the store in a function of
+    /// its own and assert on that function only.
+    fn fn_instrs(lm: &LoweredModule, name: &str) -> Vec<Instr> {
+        lm.module
+            .functions
+            .iter()
+            .find(|f| crate::vm::helpers::display_fn_name(&f.name) == name)
+            .unwrap_or_else(|| panic!("function {name} was not lowered"))
+            .blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter().cloned())
+            .collect()
+    }
+
     fn run(lm: &LoweredModule) -> Result<Value, String> {
         let mut vm = Interpreter::new();
         vm.run(&lm.module)
@@ -15409,38 +18500,32 @@ mod tests {
     }
 
     #[test]
-    fn let_without_init_emits_tdz_sentinel_and_checktdz_guard() {
+    fn let_without_init_emits_tdz_sentinel_and_drops_the_dead_guard() {
         let lm = lower("let x; return x;");
         let instrs = all_instrs(&lm);
-        // The read of `x` is guarded by a CheckTDZ on the binding's register;
-        // that register must be defined by a Tdz sentinel (not Undef). (The
-        // global-env pre-seed also emits Tdz+SetProp for top-level lexical
-        // globals, so key off the CheckTDZ's src register.)
-        let tdz_dst = instrs
-            .iter()
-            .find_map(|i| match i {
-                Instr::CheckTDZ { src, .. } => Some(*src),
-                _ => None,
-            })
-            .expect("`let x; return x;` must guard the read with CheckTDZ");
+        // The binding's register is seeded with the TDZ sentinel at scope
+        // entry (the top-level pre-seed emits one per lexical global).
         assert!(
-            instrs.iter().any(|i| matches!(i, Instr::Tdz { dst } if *dst == tdz_dst)),
-            "the read binding's register must be defined by a TDZ sentinel, got: {instrs:?}"
+            instrs.iter().any(|i| matches!(i, Instr::Tdz { .. })),
+            "a lexical binding must start in its TDZ, got: {instrs:?}"
         );
-        // ES `LexicalBinding : BindingIdentifier` with no Initializer binds
-        // `undefined` (InitializeBoundName with rhs = undefined), so the read
-        // answers undefined — node agrees (`let x; x` → undefined). The TDZ
-        // sentinel is still what the register holds at scope entry; the
-        // declaration's own initialization clears it before the read, so the
-        // register legitimately carries BOTH a `Tdz` (scope entry) and an
-        // `Undef` (the initializer-less declaration) definition — the guard is
-        // what matters, not which definition wins.
+        // `let x;` initializes the binding to `undefined` at the declaration
+        // (ES LexicalBinding: BindingIdentifier with no Initializer), so the
+        // read that follows is provably past the TDZ and needs no guard — a
+        // guard there could never fire.
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::CheckTDZ { .. })),
+            "the read post-dates the declaration, so its guard is dead: {instrs:?}"
+        );
         assert_eq!(run(&lm).expect("`let x;` must run"), Value::Undefined);
         // A read that reaches the binding BEFORE its declaration still throws
-        // ReferenceError (node: "Cannot access 'x' before initialization").
-        // A read from a function CALLED after the declaration is ordinary —
-        // the binding is initialized by then, so it answers undefined.
+        // ReferenceError (node: "Cannot access 'x' before initialization"),
+        // and that read keeps its guard.
         let lm2 = lower("x; let x;");
+        assert!(
+            all_instrs(&lm2).iter().any(|i| matches!(i, Instr::CheckTDZ { .. })),
+            "a pre-declaration read must keep its TDZ guard"
+        );
         let err = run(&lm2).expect_err("read before the declaration must throw");
         assert!(err.contains("ReferenceError"), "got: {err}");
         let lm3 = lower("function f() { return x; } let x; return f();");
@@ -15457,16 +18542,59 @@ mod tests {
     }
 
     #[test]
-    fn let_with_init_emits_tdz_then_init_and_reads_back_value() {
+    fn let_with_init_keeps_the_seed_only_where_a_read_can_reach_it() {
         let lm = lower("let x = 1; return x;");
         let instrs = all_instrs(&lm);
-        // Sentinel def at scope entry, initializer Mov, CheckTDZ on the read.
-        let tdz_pos = instrs.iter().position(|i| matches!(i, Instr::Tdz { .. }));
-        let mov_pos = instrs.iter().position(|i| matches!(i, Instr::Mov { .. }));
-        let check_pos = instrs.iter().position(|i| matches!(i, Instr::CheckTDZ { .. }));
-        assert!(tdz_pos.is_some() && mov_pos.is_some() && check_pos.is_some());
-        assert!(tdz_pos.unwrap() < mov_pos.unwrap(), "sentinel def must precede the initializer");
+        // (1) The seed IS emitted, and that is CORRECT as the lowerer stands:
+        // `<main>` mirrors every top-level lexical binding into the global env
+        // object, and that mirror is what a hoisted function body reads
+        // through `GetEnv`. A binding is therefore observable by nested code
+        // while its initializer runs, which is why the preseed loop in
+        // `lower_program` is unconditional.
+        //
+        // Nothing can reach `x` here (its initializer is a literal and its
+        // declaration is the program's first statement), so this particular
+        // seed is DEAD — eliding it is sound, and it is not implemented: it
+        // rewrites the `<main>` prologue of four of the five pinned kernels
+        // (nbody, spectral, fannkuch and mandelbrot each begin
+        // `let N = <literal>`), so it must land together with a re-pin of
+        // `backend::x86_64::kernel_spill_counts_are_pinned` rather than as a
+        // drive-by. Pinning the seed's presence keeps that a deliberate change.
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::Tdz { .. })),
+            "a top-level lexical binding is mirrored into the global env and \
+             starts in its TDZ: {instrs:?}"
+        );
+        // (2) The read provably post-dates the initialization, so its guard is
+        // dead and must not be emitted — a guard there could never fire.
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::CheckTDZ { .. })),
+            "the read post-dates the initializer, so no guard can fire: {instrs:?}"
+        );
         assert_eq!(run(&lm).expect("initialized let must run"), Value::Int(1));
+
+        // (3) The mirror really is observable DURING the initializer — the
+        // reason (1) cannot be dropped for a general initializer. A nested
+        // function called from the initializer reads the global through
+        // `GetEnv` and must see the sentinel.
+        // node v22.24.0: ReferenceError: Cannot access 'z' before initialization
+        let nested = lower("let z = (function(){ return z; })(); return z;");
+        assert!(
+            all_instrs(&nested).iter().any(|i| matches!(i, Instr::Tdz { .. })),
+            "an initializer that can run code must be seeded"
+        );
+        let err = run(&nested).expect_err("a nested read during the initializer must throw");
+        assert!(err.contains("ReferenceError"), "got: {err}");
+
+        // (4) A SELF-REFERENTIAL initializer must still be seeded: the read
+        // inside the initializer observes the sentinel and throws.
+        let self_ref = lower("let y = y; return y;");
+        assert!(
+            all_instrs(&self_ref).iter().any(|i| matches!(i, Instr::Tdz { .. })),
+            "`let y = y` must seed the sentinel"
+        );
+        let err = run(&self_ref).expect_err("self-referential initializer must throw");
+        assert!(err.contains("ReferenceError"), "got: {err}");
     }
 
     #[test]
@@ -15729,13 +18857,23 @@ mod tests {
 
     #[test]
     fn member_array_and_method_call_lower_to_object_ops() {
-        // it.next() → CallMethod; [2,3] → NewArray+SetElem; r.value → GetProp
+        // it.next() → a method call on the iterator; [2,3] → NewArray+SetElem;
+        // r.value → GetProp. The method-call form is whichever the current
+        // lowering picks for `it.next()` (a keyed method call, or a
+        // receiver-carrying direct call when the target is a statically known
+        // own property) — the observable behaviour is what this pins.
         let lm = lower(
             "function* g() { yield* [2, 3]; } var it = g(); var r = it.next(); return r.value;",
         );
         verify_module(&lm.module).expect("must verify");
         let instrs = all_instrs(&lm);
-        assert!(instrs.iter().any(|i| matches!(i, Instr::CallMethod { .. })), "got: {instrs:?}");
+        assert!(
+            instrs.iter().any(|i| matches!(
+                i,
+                Instr::CallMethod { .. } | Instr::CallMethodConst { .. } | Instr::CallThis { .. }
+            )),
+            "got: {instrs:?}"
+        );
         assert!(instrs.iter().any(|i| matches!(i, Instr::NewArray { .. })), "got: {instrs:?}");
         assert!(instrs.iter().any(|i| matches!(i, Instr::GetProp { .. } | Instr::GetPropConst { .. })), "got: {instrs:?}");
         assert_eq!(run(&lm).expect("must run"), Value::Int(2));
@@ -15813,6 +18951,454 @@ mod tests {
             "a computed key must never lower to GetPropConst, got: {instrs:?}"
         );
         assert_eq!(run(&lm).expect("must run"), Value::Int(7));
+    }
+
+    // -----------------------------------------------------------------------
+    // Computed-store relax (storepark S2′): `o["x"] = v` with a LITERAL
+    // non-index string key IS `o.x = v` and takes the named `SetPropConst`
+    // lane (0 native parks) instead of the computed `SetElem` lane (1 park per
+    // store — the baseline's array lane declines a non-element receiver and
+    // delegates to the JX-VM). A canonical numeric-index string
+    // (`a["0"]`, `t["1.5"]`, `o["-0"]`, …) stays `SetElem`: on an Array /
+    // TypedArray that key is an ELEMENT, not a property name.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn computed_literal_string_store_takes_the_named_lane() {
+        // Wrapped in a function so the store under test is the module's ONLY
+        // property store (a top-level `let` would also be published to the
+        // global record through `SetPropConst`, which would make the positive
+        // assertion vacuous).
+        let lm = lower("function t(){ let o = {}; o[\"x\"] = 5; return o[\"x\"]; } return t();");
+        verify_module(&lm.module).expect("must verify");
+        let instrs = fn_instrs(&lm, "t");
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::SetPropConst { .. })),
+            "o[\"x\"] = 5 must lower to SetPropConst, got: {instrs:?}"
+        );
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::SetElem { .. })),
+            "a literal non-index string store must not park as SetElem, got: {instrs:?}"
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(5));
+    }
+
+    #[test]
+    fn computed_literal_string_store_forms_that_are_not_index_strings() {
+        // `"a b"`, `"length"`, `"01"`, `"1.0"`, `"+1"`, `" 1"` and `""` are
+        // ordinary property names on every receiver (ES §7.1.17: only the
+        // canonical numeric spellings are element keys), so each takes the
+        // named lane and stores the own property.
+        //
+        // `"-1"` is NOT in this list: `CanonicalNumericIndexString("-1")` is
+        // `"-1"` (ToString(ToNumber(s)) === s), so it keeps the computed
+        // store exactly like `"1"` does — see
+        // `computed_numeric_index_string_store_stays_an_element_store`.
+        for key in ["a b", "length", "01", "1.0", "+1", " 1", ""] {
+            let src = format!(
+                "function t() {{ let o = {{}}; o[\"{key}\"] = 4; return o[\"{key}\"]; }} return t();"
+            );
+            let lm = lower(&src);
+            verify_module(&lm.module).unwrap_or_else(|e| panic!("{key}: verify: {e:?}"));
+            let instrs = fn_instrs(&lm, "t");
+            assert!(
+                instrs.iter().any(|i| matches!(i, Instr::SetPropConst { .. })),
+                "{key}: must lower to SetPropConst, got: {instrs:?}"
+            );
+            assert!(
+                !instrs.iter().any(|i| matches!(i, Instr::SetElem { .. })),
+                "{key}: must not stay SetElem, got: {instrs:?}"
+            );
+            assert_eq!(run(&lm).expect("must run"), Value::Int(4), "key {key:?}");
+        }
+    }
+
+    #[test]
+    fn computed_numeric_index_string_store_stays_an_element_store() {
+        // Canonical numeric index strings keep `SetElem`: on an Array they are
+        // elements (length grows, `a[0]` reads back), and on a TypedArray an
+        // out-of-range one is the spec's silent no-op — neither is a named
+        // property, so neither may take the named lane.
+        //
+        // Every program is wrapped in a function so the ONLY property store in
+        // the module is the one under test (a top-level `let` would also be
+        // published to the global record through `SetPropConst`).
+        for key in ["0", "1", "1.5", "-0", "NaN", "Infinity", "-Infinity", "4294967296", "-1", "-1.5"] {
+            let src = format!("function t() {{ let a = []; a[\"{key}\"] = 7; return 1; }} return t();");
+            let lm = lower(&src);
+            verify_module(&lm.module).unwrap_or_else(|e| panic!("{key}: verify: {e:?}"));
+            let instrs = fn_instrs(&lm, "t");
+            assert!(
+                instrs.iter().any(|i| matches!(i, Instr::SetElem { .. })),
+                "{key}: a numeric-index string must stay SetElem, got: {instrs:?}"
+            );
+            assert!(
+                !instrs.iter().any(|i| matches!(i, Instr::SetPropConst { .. })),
+                "{key}: a numeric-index string must never take the named lane, got: {instrs:?}"
+            );
+        }
+        // End-to-end: `a["0"] = 7` grows the array like `a[0] = 7`.
+        let lm = lower("function t(){ let a = []; a[\"0\"] = 7; return a.length * 10 + a[0]; } return t();");
+        assert_eq!(run(&lm).expect("must run"), Value::Int(17));
+        // A TypedArray's canonical index string is an element too, and an
+        // out-of-range one is a silent no-op (never an expando property).
+        // The answer is compared numerically: `1.5 * 10 + 2 + 100` is a JS
+        // Number, and whether the VM hands it back as `Int` or `Float`/`Number`
+        // is a representation choice, not part of this test's subject.
+        let lm = lower(
+            "function f(){ let ta = new Float64Array(2); ta[\"0\"] = 1.5; ta[\"9\"] = 4; \
+             return ta[0] * 10 + ta.length + (ta[\"9\"] === undefined ? 100 : 0); } return f();",
+        );
+        let n = match run(&lm).expect("must run") {
+            Value::Int(n) => n as f64,
+            Value::Float(n) | Value::Number(n) => n,
+            other => panic!("expected 117, got {other:?}"),
+        };
+        assert_eq!(n, 117.0);
+    }
+
+    #[test]
+    fn computed_runtime_key_store_stays_dynamic() {
+        // A key held in a register is not a literal: it keeps the dynamic
+        // `SetElem` path (the value could be any type, and `o[k]` with a
+        // numeric key on an array must stay an element store).
+        let lm = lower("function t(){ let o = {}; let k = \"x\"; o[k] = 9; return o[k]; } return t();");
+        verify_module(&lm.module).expect("must verify");
+        let instrs = fn_instrs(&lm, "t");
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::SetElem { .. })),
+            "o[k] = 9 must stay SetElem, got: {instrs:?}"
+        );
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::SetPropConst { .. })),
+            "a runtime key must never take the named lane, got: {instrs:?}"
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(9));
+    }
+
+    #[test]
+    fn computed_literal_string_store_matches_the_named_form() {
+        // The two spellings must be indistinguishable: descriptor, setter,
+        // Proxy trap count, frozen receiver, `Object.keys` order.
+        let named = lower(
+            "let log = []; \
+             let o = {}; \
+             Object.defineProperty(o, \"s\", {set(v){ log.push(\"set:\" + v); }, \
+                                             get(){ return 1; }, configurable: true}); \
+             o.s = 3; \
+             let p = new Proxy({}, {set(t, k, v, r){ log.push(\"trap:\" + k + \"=\" + v); \
+                                                    return Reflect.set(t, k, v, r); }}); \
+             p.z = 8; \
+             let f = Object.freeze({a: 1}); \
+             f.a = 2; \
+             let plain = {}; plain.b = 1; plain.a = 2; \
+             return log.join(\",\") + \"|\" + o.s + \"|\" + p.z + \"|\" + f.a + \"|\" + Object.keys(plain).join(\",\");",
+        );
+        let computed = lower(
+            "let log = []; \
+             let o = {}; \
+             Object.defineProperty(o, \"s\", {set(v){ log.push(\"set:\" + v); }, \
+                                             get(){ return 1; }, configurable: true}); \
+             o[\"s\"] = 3; \
+             let p = new Proxy({}, {set(t, k, v, r){ log.push(\"trap:\" + k + \"=\" + v); \
+                                                    return Reflect.set(t, k, v, r); }}); \
+             p[\"z\"] = 8; \
+             let f = Object.freeze({a: 1}); \
+             f[\"a\"] = 2; \
+             let plain = {}; plain[\"b\"] = 1; plain[\"a\"] = 2; \
+             return log.join(\",\") + \"|\" + o.s + \"|\" + p.z + \"|\" + f.a + \"|\" + Object.keys(plain).join(\",\");",
+        );
+        let want = run(&named).expect("named form must run");
+        let got = run(&computed).expect("computed form must run");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "computed == named");
+    }
+
+    #[test]
+    fn computed_literal_string_store_reaches_a_setter_and_a_frozen_object() {
+        let lm = lower(
+            "let seen = 0; \
+             let o = {}; \
+             Object.defineProperty(o, \"s\", {set(v){ seen = v; }, configurable: true}); \
+             o[\"s\"] = 12; \
+             return seen;",
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(12));
+        // Non-extensible: the write is refused exactly like the named form.
+        let lm = lower(
+            "let o = Object.preventExtensions({}); o[\"n\"] = 1; return Object.keys(o).length;",
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(0));
+    }
+
+    #[test]
+    fn sloppy_primitive_computed_store_is_a_silent_no_op() {
+        // Sloppy [[Set]] on a primitive receiver is a silent no-op (node:
+        // `3 undefined`). The computed lane used to raise
+        // `TypeError: set_elem of String("abc"): not an object`; the named
+        // lane performs the correct no-op, so the relax converts it.
+        let lm = lower(
+            "function t(){ var s = \"abc\"; s[\"x\"] = 1; \
+             return s.length * 10 + (s[\"x\"] === undefined ? 1 : 0); } return t();",
+        );
+        verify_module(&lm.module).expect("must verify");
+        let instrs = fn_instrs(&lm, "t");
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::SetPropConst { .. })),
+            "a sloppy primitive store must take the named lane, got: {instrs:?}"
+        );
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::SetElem { .. })),
+            "a sloppy primitive store must not stay SetElem, got: {instrs:?}"
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(31));
+        // A number receiver behaves the same way.
+        let lm = lower("function t(){ var n = 5; n[\"x\"] = 1; return n; } return t();");
+        assert_eq!(run(&lm).expect("must run"), Value::Int(5));
+    }
+
+    #[test]
+    fn strict_computed_store_on_an_unproven_receiver_stays_computed() {
+        // A strict PutValue on a primitive base must throw TypeError. `SetElem`
+        // does; the named lane currently swallows the write (a pre-existing
+        // divergence in the shared [[Set]] walker, owned elsewhere), so a
+        // strict store whose receiver is not provably an object stays on the
+        // computed lane — fail-closed, and node-exact.
+        let lm = lower(
+            "function t(){ \"use strict\"; \
+             var q = \"abc\"; var r = \"none\"; \
+             try { q[\"x\"] = 1; } catch (e) { r = e.constructor.name; } \
+             return r; } return t();",
+        );
+        verify_module(&lm.module).expect("must verify");
+        let instrs = fn_instrs(&lm, "t");
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::SetElem { .. })),
+            "a strict store on an unproven receiver must stay SetElem, got: {instrs:?}"
+        );
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::SetPropConst { .. })),
+            "a strict store on an unproven receiver must not take the named lane, got: {instrs:?}"
+        );
+        let got = format!("{:?}", run(&lm).expect("must run"));
+        assert!(got.contains("TypeError"), "strict primitive store must throw, got: {got}");
+        // A strict store on a PROVABLY object receiver converts: `({})` is an
+        // object literal, so the two lanes cannot disagree.
+        let lm = lower("function t(){ \"use strict\"; return ({})[\"x\"] = 7; } return t();");
+        verify_module(&lm.module).expect("must verify");
+        assert!(
+            fn_instrs(&lm, "t").iter().any(|i| matches!(i, Instr::SetPropConst { .. })),
+            "a strict store on an object literal must take the named lane"
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(7));
+    }
+
+    // -----------------------------------------------------------------------
+    // Computed-read relax (storepark S2′-read): `o["x"]` with a LITERAL
+    // non-index string key IS `o.x` and takes the named `GetPropConst` lane —
+    // the per-site own-data IC (one shape compare per read) instead of the
+    // dynamic `GetProp` lane, which re-walks shape → name → own slot on every
+    // execution and cannot use the constant-key-only lanes at all (so
+    // `s["length"]` parked 1.000 per read; measured 300 006 parks / 300 000
+    // reads vs the named form's 6). A canonical numeric-index string
+    // (`a["0"]`, `t["1.5"]`, …) stays dynamic: on an Array / TypedArray that
+    // key names an ELEMENT.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn computed_literal_string_read_takes_the_named_lane() {
+        // Kept inside a function so the read under test is the module's own
+        // subject and `<main>`'s global-record traffic cannot mask it.
+        let lm = lower("function t(){ let o = {x: 5}; return o[\"x\"]; } return t();");
+        verify_module(&lm.module).expect("must verify");
+        let instrs = fn_instrs(&lm, "t");
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::GetPropConst { .. })),
+            "o[\"x\"] must lower to GetPropConst, got: {instrs:?}"
+        );
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::GetProp { .. })),
+            "a literal non-index string read must not park as dynamic GetProp, got: {instrs:?}"
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(5));
+    }
+
+    #[test]
+    fn computed_literal_string_read_forms_that_are_not_index_strings() {
+        // `"a b"`, `"length"`, `"01"`, `"1.0"`, `"+1"`, `" 1"` and `""` are
+        // ordinary property names on every receiver (ES §7.1.17: only the
+        // canonical numeric spellings are element keys), so each takes the
+        // named lane and reads the own property.
+        //
+        // `"-1"` is NOT in this list: `CanonicalNumericIndexString("-1")` is
+        // `"-1"` (ToString(ToNumber(s)) === s), so it is as numeric-looking as
+        // `"1"` and keeps the dynamic read — see the refusal test below.
+        for key in ["a b", "length", "01", "1.0", "+1", " 1", ""] {
+            let src = format!(
+                "function t() {{ let o = {{\"{key}\": 4}}; return o[\"{key}\"]; }} return t();"
+            );
+            let lm = lower(&src);
+            verify_module(&lm.module).unwrap_or_else(|e| panic!("{key}: verify: {e:?}"));
+            let instrs = fn_instrs(&lm, "t");
+            assert!(
+                instrs.iter().any(|i| matches!(i, Instr::GetPropConst { .. })),
+                "{key}: must lower to GetPropConst, got: {instrs:?}"
+            );
+            assert!(
+                !instrs.iter().any(|i| matches!(i, Instr::GetProp { .. })),
+                "{key}: must not stay dynamic GetProp, got: {instrs:?}"
+            );
+            assert_eq!(run(&lm).expect("must run"), Value::Int(4), "key {key:?}");
+        }
+    }
+
+    #[test]
+    fn computed_numeric_index_string_read_stays_dynamic() {
+        // Canonical numeric index strings keep the dynamic read: on an Array
+        // they are elements (`a["0"]`, `a["1.5"]`), and the lowerer cannot
+        // prove the receiver is not one. Same answer as the named lane would
+        // give — it simply keeps today's park.
+        for key in ["0", "1.5", "-0", "NaN", "Infinity", "-Infinity", "4294967296", "-1", "-1.5"] {
+            let src = format!(
+                "function t() {{ let a = [10, 20, 30]; return a[\"{key}\"]; }} return t();"
+            );
+            let lm = lower(&src);
+            verify_module(&lm.module).unwrap_or_else(|e| panic!("{key}: verify: {e:?}"));
+            let instrs = fn_instrs(&lm, "t");
+            assert!(
+                instrs.iter().any(|i| matches!(i, Instr::GetProp { .. })),
+                "{key}: a numeric-index string must stay dynamic, got: {instrs:?}"
+            );
+            assert!(
+                !instrs.iter().any(|i| matches!(i, Instr::GetPropConst { .. })),
+                "{key}: a numeric-index string must never take the named lane, got: {instrs:?}"
+            );
+        }
+        // End-to-end element answers (node: `10 20 1.5`).
+        let lm = lower("function t(){ let a = [10, 20, 30]; return a[\"0\"] + a[\"1\"]; } return t();");
+        assert_eq!(run(&lm).expect("must run"), Value::Int(30));
+        // `"-1"` is a canonical numeric string, so it keeps the dynamic read —
+        // and it is still a plain property on an object (node: 4).
+        let lm = lower("function t(){ let o = {\"-1\": 4}; return o[\"-1\"]; } return t();");
+        assert_eq!(run(&lm).expect("must run"), Value::Int(4));
+        let lm = lower(
+            "function f(){ let ta = new Float64Array([1.5, 2.5]); \
+             return (ta[\"0\"] === 1.5 && ta[\"1\"] === 2.5 && ta[\"9\"] === undefined) ? 7 : 0; } return f();",
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(7));
+    }
+
+    #[test]
+    fn computed_runtime_key_read_stays_dynamic() {
+        // A key held in a register is not a literal: it keeps the dynamic
+        // `GetProp` path (the value could be any type, and `a[k]` with a
+        // numeric key on an array must stay an element read).
+        let lm = lower(
+            "function t(){ let o = {x: 9}; let k = \"x\"; return o[\"x\"] + o[k]; } return t();",
+        );
+        verify_module(&lm.module).expect("must verify");
+        let instrs = fn_instrs(&lm, "t");
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::GetProp { .. })),
+            "o[k] must stay dynamic GetProp, got: {instrs:?}"
+        );
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::GetPropConst { .. })),
+            "o[\"x\"] must take the named lane, got: {instrs:?}"
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(18));
+    }
+
+    #[test]
+    fn computed_literal_string_read_matches_the_named_form() {
+        // The two spellings must be indistinguishable: own data, inherited,
+        // accessor getter (counted), Proxy get trap (counted), frozen
+        // receiver, missing → undefined, and `in`.
+        let named = lower(
+            "let hits = 0; \
+             let o = {x: 1}; \
+             let base = {p: 2}; \
+             Object.setPrototypeOf(o, base); \
+             Object.defineProperty(o, \"g\", {get(){ hits++; return 3; }, configurable: true}); \
+             let p = new Proxy({z: 4}, {get(t, k, r){ hits++; return Reflect.get(t, k, r); }}); \
+             let f = Object.freeze({a: 5}); \
+             let miss = o.nope === undefined && (\"nope\" in o) === false; \
+             return [o.x, o.p, o.g, p.z, f.a, miss, hits, o.missing].join(\",\");",
+        );
+        let computed = lower(
+            "let hits = 0; \
+             let o = {x: 1}; \
+             let base = {p: 2}; \
+             Object.setPrototypeOf(o, base); \
+             Object.defineProperty(o, \"g\", {get(){ hits++; return 3; }, configurable: true}); \
+             let p = new Proxy({z: 4}, {get(t, k, r){ hits++; return Reflect.get(t, k, r); }}); \
+             let f = Object.freeze({a: 5}); \
+             let miss = o[\"nope\"] === undefined && (\"nope\" in o) === false; \
+             return [o[\"x\"], o[\"p\"], o[\"g\"], p[\"z\"], f[\"a\"], miss, hits, o[\"missing\"]].join(\",\");",
+        );
+        let want = run(&named).expect("named form must run");
+        let got = run(&computed).expect("computed form must run");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "computed == named");
+        // node: `1,2,3,4,5,true,2,undefined` — the getter and the trap each
+        // fire exactly once, so a bypassed lane would still print 1 here.
+        assert!(format!("{got:?}").contains("1,2,3,4,5,true,2"), "got: {got:?}");
+    }
+
+    #[test]
+    fn computed_literal_string_read_keeps_the_nullish_diagnostic() {
+        // A computed read owns its RequireObjectCoercible diagnostic:
+        // `TypeError: Cannot read properties of null`, thrown BEFORE the key's
+        // ToPropertyKey (node's order). The named lane must not replace it with
+        // the generic [[Get]] text, and a throwing key expression must still
+        // win over the nullish receiver... which for a literal key means the
+        // base check is the only observable step.
+        let lm = lower(
+            "function t(){ \
+               let a = \"\"; let b = \"\"; \
+               try { let n = null; n[\"x\"]; } catch (e) { a = e.constructor.name + \": \" + e.message; } \
+               try { let u; u[\"x\"]; } catch (e) { b = e.constructor.name + \": \" + e.message; } \
+               return a + \"|\" + b; } return t();",
+        );
+        verify_module(&lm.module).expect("must verify");
+        let got = format!("{:?}", run(&lm).expect("must run"));
+        assert!(
+            got.contains("TypeError: Cannot read properties of null")
+                && got.contains("TypeError: Cannot read properties of undefined"),
+            "nullish computed reads must keep the CheckBase text, got: {got}"
+        );
+        // A non-nullish base proceeds through the named lane unchanged.
+        let lm = lower("function t(){ let s = \"abc\"; return s[\"length\"]; } return t();");
+        assert_eq!(run(&lm).expect("must run"), Value::Int(3));
+    }
+
+    #[test]
+    fn computed_literal_string_read_compound_assignment_read_half() {
+        // The READ half of `o["x"] += 1` takes the named lane; the WRITE half
+        // is still the computed `SetElem` (S2′ only relaxed plain stores) —
+        // recorded here so the remaining park is visible, not silent.
+        let lm = lower(
+            "function t(){ let o = {n: 1}; o[\"n\"] += 2; return o[\"n\"]; } return t();",
+        );
+        verify_module(&lm.module).expect("must verify");
+        let instrs = fn_instrs(&lm, "t");
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::GetPropConst { .. })),
+            "the compound READ half must take the named lane, got: {instrs:?}"
+        );
+        assert!(
+            instrs.iter().any(|i| matches!(i, Instr::SetElem { .. })),
+            "the compound WRITE half is still the computed store, got: {instrs:?}"
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(3));
+        // A runtime key keeps both halves dynamic.
+        let lm = lower(
+            "function t(){ let o = {n: 1}; let k = \"n\"; o[k] += 2; return o[k]; } return t();",
+        );
+        verify_module(&lm.module).expect("must verify");
+        assert!(
+            !fn_instrs(&lm, "t").iter().any(|i| matches!(i, Instr::GetPropConst { .. })),
+            "o[k] += 2 must stay fully dynamic"
+        );
+        assert_eq!(run(&lm).expect("must run"), Value::Int(3));
     }
 
     #[test]
@@ -15924,5 +19510,371 @@ return out;";
             Ok(_) => panic!("lower must reject {src:?}"),
             Err(e) => e,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bytecode bloat: branch fusion (negated tests, `if` condition blocks,
+    // short-circuit loop tests). Every structural assertion is about how many
+    // opcodes the VM has to dispatch; every semantic assertion is a node v22
+    // answer or an A/B identity (the toggle may never change an answer).
+    // -----------------------------------------------------------------------
+
+    /// Run `src` and render the outcome, so two lowerings can be compared
+    /// without naming the `Value` representation.
+    fn outcome(src: &str) -> String {
+        format!("{:?}", crate::vm::source::run_source(src))
+    }
+
+    /// Run `src` on both arms of one toggle and require the identical outcome.
+    /// `None` is restored before returning, so a failure cannot leak.
+    fn toggle_keeps_the_answer(toggle: fn(Option<bool>), label: &str, src: &str) {
+        toggle(Some(true));
+        let on = outcome(src);
+        toggle(Some(false));
+        let off = outcome(src);
+        toggle(None);
+        assert_eq!(
+            on, off,
+            "{label}: the toggle changed the answer for {src:?} (on {on} / off {off})"
+        );
+    }
+
+    /// The exact node v22 answer of `src` (a program whose completion value is
+    /// a Boolean), for the negated / short-circuit rewrites.
+    #[track_caller]
+    fn node_true(src: &str) {
+        match crate::vm::source::run_source(src) {
+            Ok(Value::Bool(true)) => {}
+            other => panic!("expected `true` for {src:?}, got {other:?}"),
+        }
+    }
+
+    /// `!(…)` in a test position is an EDGE SWAP, never a rewritten predicate:
+    /// no `Not` may be emitted for it.
+    #[test]
+    fn negated_tests_emit_no_not() {
+        let lm = lower(
+            "function f(a, b, c) { \
+                 if (!(a < b)) { c = c + 1; } \
+                 while (!(a < 3)) { a = a + 1; } \
+                 do { c = c + 1; } while (!(c > 2)); \
+                 for (; !(a >= 9); a = a + 1) { c = c + 1; } \
+                 c = !(a) ? 1 : 2; \
+                 return c; \
+             } \
+             f(0, 1, 0);",
+        );
+        verify_module(&lm.module).expect("must verify");
+        let instrs = fn_instrs(&lm, "f");
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::Not { .. })),
+            "a negated test must be an edge swap, not a `Not`: {instrs:?}"
+        );
+        assert!(
+            instrs.iter().filter(|i| matches!(i, Instr::Jcc { .. })).count() >= 5,
+            "every negated test must still branch: {instrs:?}"
+        );
+    }
+
+    /// The `if` condition needs no block of its own: the `Jmp` that used to
+    /// introduce it dispatched into the block immediately after it. Asserted
+    /// as an A/B on the static `Jmp` count (one fewer per `if`), which is what
+    /// the per-`if`-execution dispatch saving is made of.
+    #[test]
+    fn if_condition_shares_the_enclosing_block() {
+        let src = "function f(a) { var s = 0; if (a) { s = 1; } if (!a) { s = 2; } \
+                   if (a) { s = 3; } else { s = 4; } return s; } f(1);";
+        set_if_cond_fuse(Some(true));
+        let fused = lower(src);
+        set_if_cond_fuse(Some(false));
+        let split = lower(src);
+        set_if_cond_fuse(None);
+        verify_module(&fused.module).expect("fused must verify");
+        verify_module(&split.module).expect("split must verify");
+        let jmps = |lm: &LoweredModule| {
+            fn_instrs(lm, "f")
+                .iter()
+                .filter(|i| matches!(i, Instr::Jmp { .. }))
+                .count()
+        };
+        assert_eq!(
+            jmps(&fused) + 3,
+            jmps(&split),
+            "each of the three `if`s must save exactly one `Jmp` \
+             (fused {} / split {})",
+            jmps(&fused),
+            jmps(&split)
+        );
+        assert_eq!(outcome(src), outcome(src));
+    }
+
+    /// `while (a && b)` in TEST position must not materialise the condition's
+    /// value: no `ToBoolean`, no `Not`, one `Jcc` per operand.
+    #[test]
+    fn short_circuit_loop_tests_fuse_into_branches() {
+        let lm = lower(
+            "function f(n, m) { var i = 0; var s = 0; \
+                 while (i < n && s < m) { s = s + i; i = i + 1; } \
+                 do { s = s - 1; } while (s > m || i < 2); \
+                 for (; i < n && s < m; i = i + 1) { s = s + 1; } \
+                 return s; } \
+             f(4, 100);",
+        );
+        verify_module(&lm.module).expect("must verify");
+        let instrs = fn_instrs(&lm, "f");
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::ToBoolean { .. })),
+            "a fused loop test needs no `ToBoolean`: {instrs:?}"
+        );
+        assert!(
+            !instrs.iter().any(|i| matches!(i, Instr::Not { .. })),
+            "a fused loop test needs no `Not`: {instrs:?}"
+        );
+        let jcc = instrs.iter().filter(|i| matches!(i, Instr::Jcc { .. })).count();
+        assert!(
+            jcc >= 6,
+            "two `Jcc` per two-operand chain across three chains, got {jcc}: {instrs:?}"
+        );
+    }
+
+    /// The negated-test fold never changes an answer — node's, over the cases
+    /// the rewrite could plausibly break (NaN, `-0`, `Infinity`, coercion,
+    /// `valueOf` never being consulted, `&&`/`||` evaluation order and count).
+    #[test]
+    fn negated_and_short_circuit_answers_match_node() {
+        // `!(NaN < 1)` and `NaN >= 1` are both false, so `!(NaN < 1)` is true;
+        // rewriting the predicate instead of swapping the edges would answer
+        // false here.
+        node_true("return !(0/0 < 1);");
+        node_true("return !(0/0 >= 1);");
+        node_true("return 0/0 != 0/0;");
+        node_true("return !(0/0 === 0/0);");
+        // `-0` and `Infinity`.
+        node_true("var z = -0; return !(z < 0) && (1/z === -Infinity);");
+        node_true("return !(Infinity < 1) && (Infinity > 1);");
+        node_true("return !(0) === true && !!([]) === true && !('') === true;");
+        // ToBoolean never consults `valueOf`/`Symbol.toPrimitive`.
+        node_true(
+            "var calls = 0; var o = { valueOf: function () { calls = calls + 1; return 0; } }; \
+             if (!o) { return false; } return calls === 0;",
+        );
+        // `&&` / `||` operand evaluation order AND count (node v22 answers,
+        // verified on the pre-change engine too).
+        node_true(
+            "var log = ''; \
+             function a() { log += 'a'; return 1; } \
+             function b() { log += 'b'; return 0; } \
+             var i = 0; \
+             while (i < 3 && a() && b()) { i = i + 1; } \
+             return log === 'ab';",
+        );
+        node_true(
+            "var calls = 0; \
+             function t(v) { calls = calls + 1; return v; } \
+             var i = 0; var s = 0; \
+             while (i < 3 && t(i) < 2) { s = s + 1; i = i + 1; } \
+             return calls === 3 && s === 2;",
+        );
+        node_true(
+            "var log = ''; \
+             function a() { log += 'a'; return 0; } \
+             var i = 0; \
+             while (i < 2 || a()) { i = i + 1; } \
+             return log === 'a';",
+        );
+        node_true(
+            "var calls = 0; \
+             function t() { calls = calls + 1; return 1; } \
+             var i = 0; \
+             while (t() && i < 3) { i = i + 1; } \
+             return calls === 4 && i === 3;",
+        );
+        node_true(
+            "var calls = 0; \
+             function t(v) { calls = calls + 1; return v; } \
+             var i = 0; \
+             do { i = i + 1; } while (i < 3 && t(0)); \
+             return calls === 1;",
+        );
+        // String / null / undefined coercion is untouched by a test rewrite.
+        node_true("return !('0') === false && !(null) === true && !(undefined) === true;");
+        node_true("return ('a' + 1) === 'a1' && (null + 1) === 1 && (1/undefined !== 1/undefined);");
+    }
+
+    /// Both new toggles must be answer-preserving on the same program lowered
+    /// both ways — the licence for shipping them ON by default.
+    #[test]
+    fn bloat_toggles_never_change_an_answer() {
+        let programs = [
+            "var s = 0; for (var i = 0; i < 10; i++) { if (!(i < 5)) { s = s + i; } } return s;",
+            "var s = 0; var i = 0; while (!(i >= 5)) { s = s + i; i = i + 1; } return s;",
+            "var s = 0; var i = 0; do { s = s + i; i = i + 1; } while (!(i >= 5)); return s;",
+            "var s = 0; var i = 0; for (; !(i >= 5); i = i + 1) { s = s + i; } return s;",
+            "var s = 0; var i = 0; while (i < 5 && s < 4) { s = s + 1; i = i + 1; } return s;",
+            "var s = 0; var i = 0; while (i < 2 || s < 3) { s = s + 1; i = i + 1; } return s;",
+            "var s = 0; var i = 0; while (!(i > 2 || s > 1)) { s = s + 1; i = i + 1; } return s;",
+            "var s = 0; var i = 0; do { s = s + 1; i = i + 1; } while (!(i > 2 && s > 1)); return s;",
+            "var s = 0; var i = 0; for (; i < 5 && !(s > 2); i = i + 1) { s = s + 1; } return s;",
+            "var s = 0; var i = 0; while (i < 5) { if (!(i % 2)) { s = s + i; } i = i + 1; } return s;",
+            "var s = 0; for (var i = 0; i < 4; i++) { if (i === 1) { continue; } s = s + i; } return s;",
+            "var s = 0; for (var i = 0; i < 4; i++) { if (!(i !== 1)) { break; } s = s + i; } return s;",
+            "outer: for (var i = 0; i < 3; i++) { for (var j = 0; j < 3; j++) \
+                 { if (!(j !== 1)) { continue outer; } } } return i;",
+            "function f(a) { if (!(a < 2)) { return 'big'; } return 'small'; } \
+             return f(1) + f(5);",
+            "function f(o) { if (!o) { return 0; } if (!o.x) { return 1; } return 2; } \
+             return f(null) + f({}) + f({x: 1});",
+            "var nan = 0/0; if (!(nan < 1)) { return 'nan-lt'; } return 'bad';",
+            "var nan = 0/0; if (!(nan >= 1)) { return 'nan-ge'; } return 'bad';",
+            "var z = -0; if (!(z < 0)) { return 1/z; } return 'bad';",
+            "var s = 0; try { if (!(1 < 2)) { throw 1; } s = 5; } catch (e) { s = 9; } return s;",
+            "var s = 0; var i = 0; while (i < 3) { try { if (!(i < 2)) { throw i; } s = s + 1; } \
+                 catch (e) { s = s + e; } i = i + 1; } return s;",
+            "var o = { valueOf: function () { return 0; } }; if (!o) { return 'falsy'; } return 'truthy';",
+            "var calls = 0; var o = { toString: function () { calls = calls + 1; return 'k'; } }; \
+             var s = 0; var i = 0; while (i < 3 && o) { s = s + 1; i = i + 1; } return s + ':' + calls;",
+            "var s = ''; var i = 0; while (i < 3) { s = s + i; i = i + 1; } return s;",
+            "var s = 0; var i = 0; while (i < 10) { if (i > 3 && i < 7) { s = s + i; } i = i + 1; } return s;",
+            "var a = [1, 2, 3]; var s = 0; for (var i = 0; i < a.length && a[i] > 1; i++) { s = s + a[i]; } return s;",
+            "var o = { n: 3 }; while (o.n && o.n > 0) { o.n = o.n - 1; } return o.n;",
+        ];
+        for src in programs {
+            toggle_keeps_the_answer(set_neg_cond, "neg_cond", src);
+            toggle_keeps_the_answer(set_if_cond_fuse, "if_cond_fuse", src);
+        }
+    }
+
+    /// An object-literal METHOD SHORTHAND is an own, ENUMERABLE data property
+    /// whose value is the method (ES PropertyDefinitionEvaluation →
+    /// CreateDataPropertyOrThrow with {writable:true, enumerable:true,
+    /// configurable:true}). Storing it under the non-enumerable `«m»`
+    /// class-method slot made the property invisible to `Object.keys`,
+    /// `for-in`, spread, `Object.assign` and `JSON.stringify`.
+    ///
+    /// Every expectation is node v22.24.0's answer for the identical source.
+    /// `JSON.stringify({m(){}})` is `{}` because a FUNCTION value is not
+    /// serialisable — the key is still enumerable, which `Object.keys` and the
+    /// spread check below prove.
+    #[test]
+    fn object_literal_method_shorthand_is_an_enumerable_own_data_property() {
+        let src = r#"
+var bad = [];
+var o = { m() { return 1; } };
+if (Object.keys(o).join() !== 'm') { bad.push('keys'); }
+var seen = '';
+for (var k in o) { seen += k; }
+if (seen !== 'm') { bad.push('forin'); }
+if (Object.keys({ ...o }).join() !== 'm') { bad.push('spread'); }
+if (Object.keys(Object.assign({}, o)).join() !== 'm') { bad.push('assign'); }
+var d = Object.getOwnPropertyDescriptor(o, 'm');
+if (!(d.writable && d.enumerable && d.configurable)) { bad.push('attrs'); }
+if (typeof d.value !== 'function') { bad.push('value'); }
+if (JSON.stringify(o) !== '{}') { bad.push('json'); }
+if (o.m() !== 1) { bad.push('call'); }
+if (o.m.name !== 'm') { bad.push('name'); }
+if (o.m.length !== 0) { bad.push('length'); }
+if (Object.getOwnPropertyNames(o).join() !== 'm') { bad.push('ownnames'); }
+if (bad.length) { throw new Error('object literal method shorthand: ' + bad.join(',')); }
+"#;
+        run(&lower(src)).expect("an object-literal method shorthand must be an enumerable own property");
+    }
+
+    /// Duplicate keys follow ES `PropertyDefinitionEvaluation`: every
+    /// definition is evaluated in source order (a shadowed value expression's
+    /// side effects still run), only the LAST definition of a key survives, a
+    /// data property and an accessor REPLACE each other across kinds, and the
+    /// key keeps the insertion position of its FIRST definition.
+    ///
+    /// Every expectation is node v22.24.0's answer for the identical source.
+    #[test]
+    fn object_literal_duplicate_keys_follow_property_definition_order() {
+        let src = r#"
+var bad = [];
+if (({ a: 1, a: 2 }).a !== 2) { bad.push('data/data'); }
+if (({ a: 1, a: 2, a: 3 }).a !== 3) { bad.push('data x3'); }
+// A later accessor REPLACES an earlier data property …
+if (({ a: 2, get a() { return 1; } }).a !== 1) { bad.push('data/getter'); }
+// … and a later data property REPLACES an earlier accessor.
+if (({ get a() { return 1; }, a: 2 }).a !== 2) { bad.push('getter/data'); }
+if (typeof ({ a: 1, set a(v) { this._a = v; } }).a !== 'undefined') { bad.push('data/setter'); }
+if (({ get a() { return 1; }, get a() { return 2; } }).a !== 2) { bad.push('getter/getter'); }
+var pair = { get a() { return 1; }, set a(v) { this._a = v; } };
+pair.a = 5;
+if (pair.a !== 1 || pair._a !== 5) { bad.push('get/set pair'); }
+var pair2 = { set a(v) { this._a = v; }, get a() { return 3; } };
+pair2.a = 7;
+if (pair2.a !== 3 || pair2._a !== 7) { bad.push('set/get pair'); }
+// Method shorthands participate as data properties.
+if (({ m() { return 1; }, m() { return 2; } }).m() !== 2) { bad.push('method/method'); }
+if (typeof ({ m() { return 1; }, m: 7 }).m !== 'number') { bad.push('method/data'); }
+if (({ m: 7, m() { return 1; } }).m() !== 1) { bad.push('data/method'); }
+// A key keeps its FIRST insertion position.
+if (Object.keys({ a: 1, b: 2, a: 3 }).join() !== 'a,b') { bad.push('order'); }
+if (Object.keys({ get a() { return 1; }, b: 2, a: 3 }).join() !== 'a,b') { bad.push('order accessor first'); }
+if (Object.keys({ b: 1, a: 2, b: 3, a: 4 }).join() !== 'b,a') { bad.push('order mixed'); }
+if (Object.getOwnPropertyNames({ a: 1, b: 2, a: 3 }).join() !== 'a,b') { bad.push('ownnames'); }
+// Numeric and string keys that collide are the SAME property.
+if (({ 1: 1, '1': 2 })[1] !== 2) { bad.push('numeric/string'); }
+if (Object.keys({ 2: 1, 1: 2, 2: 3 }).join() !== '1,2') { bad.push('index order'); }
+// A shadowed definition's value expression still runs, in source order.
+var log = '';
+var shadowed = { a: (log += 'v1'), a: (log += 'v2') };
+if (log !== 'v1v2') { bad.push('shadowed side effects'); }
+if (shadowed.a !== 'v1v2') { bad.push('shadowed value'); }
+var calls = 0;
+var counted = { a: (calls += 1), a: (calls += 1), a: (calls += 1) };
+if (calls !== 3) { bad.push('every definition evaluates'); }
+if (counted.a !== 3) { bad.push('last definition wins'); }
+// Computed keys keep the straight-line per-entry path: both key expressions
+// are evaluated in source order and both keys exist.
+var klog = '';
+var computed = { [klog += 'k1']: 1, [klog += 'k2']: 2 };
+if (klog !== 'k1k2') { bad.push('computed key order'); }
+if (Object.keys(computed).join() !== 'k1,k1k2') { bad.push('computed keys'); }
+// `__proto__: v` is not an own property, and does not disturb the plan.
+var proto = { __proto__: { z: 9 }, a: 1, a: 2 };
+if (proto.z !== 9) { bad.push('proto'); }
+if (proto.a !== 2) { bad.push('proto dup'); }
+if (Object.keys(proto).join() !== 'a') { bad.push('proto keys'); }
+if (Object.keys({ __proto__() { return 1; } }).join() !== '__proto__') { bad.push('proto method'); }
+if (Object.keys({ ['__proto__']: 1 }).join() !== '__proto__') { bad.push('computed proto own'); }
+// Literals inside loops, class fields and arrow bodies.
+var loopValues = [];
+for (var i = 0; i < 2; i++) { var li = { a: i, a: i + 10 }; loopValues.push(li.a); }
+if (loopValues.join() !== '10,11') { bad.push('loop'); }
+if ((function () { var f = () => ({ a: 1, get a() { return 5; } }); return f().a; })() !== 5) { bad.push('arrow'); }
+if (bad.length) { throw new Error('object literal duplicate keys: ' + bad.join(',')); }
+"#;
+        run(&lower(src)).expect("duplicate object-literal keys must follow ES PropertyDefinitionEvaluation");
+    }
+
+    /// Structural half of the method-shorthand fix: an OBJECT-literal method
+    /// must not carry the `«m»` non-enumerable class-method slot, while a
+    /// CLASS method still must (classes are non-enumerable and unchanged).
+    #[test]
+    fn object_literal_method_uses_the_plain_key_but_class_methods_keep_the_slot() {
+        fn string_constants(lm: &LoweredModule) -> Vec<String> {
+            lm.module
+                .functions
+                .iter()
+                .flat_map(|f| f.constants.iter())
+                .filter_map(|c| match c {
+                    Constant::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+        let literal = lower("var o = { m() { return 1; } }; return o;");
+        let consts = string_constants(&literal);
+        assert!(
+            !consts.iter().any(|s| s.contains("«m»")),
+            "an object-literal method must store under its plain key, got constants {consts:?}"
+        );
+        let class = lower("class C { m() { return 1; } } return new C();");
+        let consts = string_constants(&class);
+        assert!(
+            consts.iter().any(|s| s == "«m»"),
+            "a class method must keep the non-enumerable `«m»` slot, got constants {consts:?}"
+        );
     }
 }

@@ -16,6 +16,17 @@ use crate::vm::interpreter::Interpreter;
 /// Maximum array length accepted by `new_array` (spec: RangeError above this).
 pub const MAX_ARRAY_LENGTH: i64 = 4_294_967_295; // 2^32 - 1
 
+/// `JX_ARRAYS_ATTR_SCAN=1` restores the whole-table descriptor scan in the
+/// dense `splice`/`sort` guards (the A/B arm of the O(1) predicate). Read
+/// once; both arms compute the same one-bit answer — "does this receiver
+/// carry any attribute row?" — so the flag only selects how it is obtained.
+fn arrays_attr_scan_legacy()->bool{
+    static LEGACY:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *LEGACY.get_or_init(||{
+        std::env::var_os("JX_ARRAYS_ATTR_SCAN").as_deref()==Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 /// A resumable implementation of Array.prototype.forEach. Snapshot the
 /// length once, but perform HasProperty/Get at each visit.
 #[derive(Debug,Clone)]
@@ -246,9 +257,9 @@ impl Interpreter {
         // presence bits are conservative: rejecting an object with a stale
         // bit takes the original spec path; it never invents a successful
         // fast write. Eliminate duplicate arena lookups on EVERY append.
-        if own_shape.flags & FLAG_ARRAY == 0
+        if index != own.fields.len()
+            || own_shape.flags & FLAG_ARRAY == 0
             || own_shape.name != "Array"
-            || index != own.fields.len()
             || own.flags & (crate::runtime::object::ARRAY_LENGTH_OVERRIDE
                 |crate::runtime::object::ARRAY_NAMED_PROPERTIES) != 0
             || crate::runtime::object::has_indexed_descriptors(own)
@@ -2001,18 +2012,43 @@ impl Interpreter {
             let i=index as usize;
             let h=heap_get(&self.heap,*o)?;
             let dense=h.fields.len();
-            let logical=self.heap.array_length(*o);
+            // `Heap::array_length` is exactly `array_length_override(..)
+            // .unwrap_or(fields.len())`, and the override bit and the sidecar
+            // map are written together, so a clear bit proves the dense prefix
+            // and skips a whole object resolution on EVERY created element.
+            let overridden=h.flags&crate::runtime::object::ARRAY_LENGTH_OVERRIDE!=0;
+            let logical=if overridden{self.heap.array_length(*o)}else{dense};
             if self.heap.get_shape(h.shape_id).is_some_and(|s|s.name=="Array"&&s.field_names.is_empty())
                 && !crate::runtime::object::has_indexed_descriptors(h)
-                && self.heap.array_named(*o).is_none()
+                // `Heap::array_named` tests exactly this bit before touching
+                // its map, so the flag short-circuits the resolution.
+                && !(h.flags&crate::runtime::object::ARRAY_NAMED_PROPERTIES!=0
+                    && self.heap.array_named(*o).is_some())
                 && i.saturating_sub(dense)<=16384 && i < (1<<22) {
-                let h=heap_get_mut(&mut self.heap,*o)?;
-                if i>=dense{
-                    h.fields.try_reserve(i+1-dense).map_err(|_|"RangeError: array allocation failed".to_string())?;
-                    h.fields.resize(i+1,Value::TdzSentinel);
+                // With the override bit clear the logical length IS the dense
+                // prefix, so the canonical `set_array_logical_length(logical
+                // .max(i+1))` call would only clear an already-clear bit and
+                // drop a sidecar entry that cannot exist (`set_array_logical_
+                // length` / `clear_array_logical_length` are the only writers
+                // and always write bit and map together — the invariant the
+                // relocation path at `runtime/value.rs:1749` also relies on).
+                // Every reader (`array_length_override`, `array_length`) tests
+                // the bit first, so skipping the call is observably identical
+                // and saves the two further resolutions it performs per
+                // created element.
+                let mut logical_after=None;
+                {
+                    let h=heap_get_mut(&mut self.heap,*o)?;
+                    if i>=dense{
+                        h.fields.try_reserve(i+1-dense).map_err(|_|"RangeError: array allocation failed".to_string())?;
+                        h.fields.resize(i+1,Value::TdzSentinel);
+                    }
+                    h.fields[i]=value;
+                    if overridden{logical_after=Some(logical.max(i+1));}
                 }
-                h.fields[i]=value;
-                self.heap.set_array_logical_length(*o,logical.max(i+1));
+                if let Some(len)=logical_after{
+                    self.heap.set_array_logical_length(*o,len);
+                }
                 return Ok(());
             }
         }
@@ -2114,7 +2150,11 @@ impl Interpreter {
                 // every guard this access needs — the previous three separate
                 // lookups (shape flags, length override, object header) are gone.
                 let h = heap_get(&self.heap, o)?;
-                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                // ONE interned-shape lookup for the whole read: the same
+                // borrow answers "ordinary Array?" (flags) and, on the
+                // non-Array branch, "TypedArray view?" (name).
+                let shape = self.heap.get_shape(h.shape_id);
+                let shape_flags = shape.map(|s| s.flags).unwrap_or(0);
                 if shape_flags & FLAG_ARRAY != 0 && i >= 0 {
                     let index = i as usize;
                     // A descriptor-carrying array needs the observable checks
@@ -2148,14 +2188,11 @@ impl Interpreter {
                     });
                 }
                 // Ordinary arrays have no TypedArray capability: the interned
-                // shape is already in hand (`h.shape_id`), so one borrowed name
-                // lookup answers the typed-array question without a String
-                // clone on every dense indexed access.
+                // shape is already in hand, so the name test reuses the ONE
+                // shape lookup above instead of resolving it a second time on
+                // every non-Array indexed read.
                 let ta = i >= 0
-                    && self
-                        .heap
-                        .get_shape(h.shape_id)
-                        .is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
+                    && shape.is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
                 if ta {
                     // TypedArray receiver: a canonical view takes the Tier-0
                     // element reader (one header fetch, one shape fetch, one
@@ -2185,16 +2222,19 @@ impl Interpreter {
             (Value::Object(o), Value::Int(i)) => {
                 let o = *o;
                 let i = *i;
-                // One heap resolution: the shape flags answer "ordinary
-                // Array?" and "TypedArray view?" from the same interned
-                // shape. `ta_make_view` allocates its shapes with flags 0
+                // One heap resolution and ONE interned-shape lookup for the
+                // whole dispatch: the shape flags answer "ordinary Array?"
+                // and the shape name answers "TypedArray view?" from the same
+                // borrow. `ta_make_view` allocates its shapes with flags 0
                 // and `array_shape` with FLAG_ARRAY, so the two families are
                 // disjoint — the previous code cloned the shape name into a
                 // fresh String on EVERY element write just to test for the
-                // TypedArray family. That allocation now happens only on the
+                // TypedArray family, and then looked the shape up a second
+                // time to answer it. That allocation now happens only on the
                 // (uncommon) non-Array branch that actually needs the name.
                 let h = heap_get(&self.heap, o)?;
-                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                let shape = self.heap.get_shape(h.shape_id);
+                let shape_flags = shape.map(|s| s.flags).unwrap_or(0);
                 if i >= 0 {
                     if shape_flags & FLAG_ARRAY != 0 {
                         return vm_set_elem_index(self, o, i as i64, val).map(|_| ());
@@ -2203,9 +2243,7 @@ impl Interpreter {
                     // already in hand (`h.shape_id`), so one borrowed name
                     // lookup answers the typed-array question without a String
                     // clone on every element write.
-                    let ta = self
-                        .heap
-                        .get_shape(h.shape_id)
+                    let ta = shape
                         .is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
                     if ta {
                         // TypedArray indexed write (with per-type clamping).
@@ -2233,7 +2271,31 @@ impl Interpreter {
             (Value::Null | Value::Undefined, _) => Err(format!(
                 "TypeError: set_elem of {arr:?}"
             )),
-            _ => Err(format!("TypeError: set_elem of {arr:?}: not an object")),
+            // A PRIMITIVE receiver is not a failure. ES §10.1.9 +
+            // §6.2.5.6 (`PutValue`): the write is `[[Set]]` on the transient
+            // wrapper, whose own properties (`length`, in-range indices) are
+            // non-writable and which cannot be extended — a silent no-op in
+            // sloppy code and a `TypeError` in strict code. That split (and
+            // node's exact wording, including the read-only spelling for a
+            // String's own `length`/indices) is owned by the shared `[[Set]]`
+            // walker, so route through it instead of raising here: the old
+            // raise made `var s = "abc"; s[0] = "z"` throw in SLOPPY code,
+            // where node performs the no-op, and gave strict code a
+            // non-node message.
+            //
+            // Every arm above already claimed heap objects, functions and the
+            // null/undefined bases, so only primitive values arrive here. The
+            // walker cannot produce a setter for one (every `Setter` exit of
+            // `vm_set_prop_walk` requires a heap receiver), so that arm is
+            // unreachable; it declines rather than silently dropping a call.
+            _ => {
+                use crate::vm::ops_classes::SetOutcome;
+                match self.vm_set_prop_or_accessor(arr.clone(), idx, val)? {
+                    SetOutcome::Done(_) => Ok(()),
+                    SetOutcome::Setter(..) =>
+                        Err("VM continuation required for primitive element setter".into()),
+                }
+            }
         }
     }
 
@@ -2636,11 +2698,19 @@ impl Interpreter {
         let proto=self.builtin_proto_for("Array");
         let h=heap_get(&self.heap,o)?;
         let shape=self.heap.get_shape(h.shape_id).ok_or("Array.splice missing shape")?;
+        // "Does this receiver carry any attribute row?" is answered in O(1)
+        // (`AttrTable::has_rows_for`, exact — see its contract); the whole-table
+        // scan it replaces grew with every descriptor row ever recorded.
+        let attr_rows=if arrays_attr_scan_legacy(){
+            self.property_attrs.keys().any(|(id,_)|*id==o.0)
+        }else{
+            self.property_attrs.has_rows_for(o.0)
+        };
         if shape.name!="Array"||!shape.field_names.is_empty()||crate::vm::helpers::proto_of(h)!=Some(proto)
             ||self.heap.array_length_override(o).is_some()||crate::runtime::object::has_indexed_descriptors(h)
             ||self.heap.array_named(o).is_some()||!crate::runtime::object::is_extensible(h)
             ||h.fields.iter().any(|v|matches!(v,Value::TdzSentinel))
-            ||self.property_attrs.keys().any(|(id,_)|*id==o.0){
+            ||attr_rows{
             return Err("Array.splice descriptor-aware path required (clean refusal)".into());
         }
         let len=h.fields.len();
@@ -2708,7 +2778,20 @@ impl Interpreter {
         match &arr {
             Value::Object(o) => {
                 let o = *o;
-                if obj_flags(&self.heap, o)? & FLAG_ARRAY == 0 {
+                // ONE object resolution and ONE shape lookup for the whole
+                // kind decision: `obj_flags` (a second resolution) and the
+                // shape re-reads below are gone. `flags`/`shape_id` are copied
+                // out so the borrow ends before any `&mut self` call in the
+                // non-Array branch.
+                let (shape_id, obj_flags_word) = {
+                    let h = heap_get(&self.heap, o)?;
+                    (h.shape_id, h.flags)
+                };
+                let is_array = self
+                    .heap
+                    .get_shape(shape_id)
+                    .is_some_and(|s| s.flags & FLAG_ARRAY != 0);
+                if !is_array {
                     // ArraySpeciesCreate is ordinary ArrayCreate for a
                     // non-array receiver. Restrict this migration to ordinary
                     // objects until proxy/typed-array callbacks are available.
@@ -2742,8 +2825,17 @@ impl Interpreter {
                     }
                     return self.vm_array_from_values(values);
                 }
-                if self.heap.array_length_override(o).is_some(){
-                    let len=self.heap.array_length(o);
+                // The header bit is the authoritative sparse signal
+                // (`set_array_logical_length`/`clear_array_logical_length`
+                // maintain bit and sidecar together). A clear bit therefore
+                // proves the dense prefix with the flags already in hand and
+                // skips `array_length_override`'s second object resolution; a
+                // set bit still reads the canonical value, so even a stale bit
+                // behaves exactly as before.
+                let sparse_len = if obj_flags_word & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0 {
+                    self.heap.array_length_override(o)
+                } else { None };
+                if let Some(len) = sparse_len {
                     let a=crate::vm::helpers::to_number(&start)? as i64;
                     let b=if matches!(end,Value::Undefined){len as i64}else{crate::vm::helpers::to_number(&end)? as i64};
                     let range=crate::runtime::string::slice_range(len,a,b,crate::runtime::string::SliceKind::Slice);
@@ -2769,14 +2861,17 @@ impl Interpreter {
                 // Value traffic and making tiny slices of large arrays O(len).
                 // This path accepts only primitive numeric conversions, so
                 // no guest callback can mutate the backing store between the
-                // length snapshot and the indexed copy.
-                let len = heap_get(&self.heap, o)?.fields.len();
+                // length snapshot and the indexed copy. ONE borrow serves both
+                // the length snapshot and the range copy (the second
+                // resolution is gone).
+                let h = heap_get(&self.heap, o)?;
+                let len = h.fields.len();
                 let start_i = crate::vm::helpers::to_number(&start)? as i64;
                 let end_i = if matches!(end, Value::Undefined) { len as i64 }
                     else { crate::vm::helpers::to_number(&end)? as i64 };
                 let range = crate::runtime::string::slice_range(len, start_i, end_i,
                     crate::runtime::string::SliceKind::Slice);
-                let values = heap_get(&self.heap, o)?.fields[range].to_vec();
+                let values = h.fields[range].to_vec();
                 self.vm_array_from_values(values)
             }
             Value::Null | Value::Undefined => Err(format!("TypeError: Array.prototype.slice on {arr:?}")),
@@ -4095,13 +4190,23 @@ impl Interpreter {
         const MAX_OUTPUT:usize=isize::MAX as usize;
         let Value::Object(o)=receiver else{return None};
         let h=heap_get(&self.heap,*o).ok()?;
-        if !crate::vm::helpers::is_array(&self.heap,*o)
-            || self.heap.array_length_override(*o).is_some()
+        // ONE object resolution and ONE shape lookup for the whole guard set.
+        // `is_array` (itself an `obj_flags` resolution), `array_length_override`
+        // (a second resolution) and `array_named` (a third, and a bit test that
+        // is already on this header) all collapse into reads of the header and
+        // interned shape in hand. `is_array` is exactly
+        // `get_shape(h.shape_id).flags & FLAG_ARRAY`, and `array_named`
+        // returns None whenever the sidecar bit is clear, so the substituted
+        // tests are the same tests.
+        let shape=self.heap.get_shape(h.shape_id);
+        if shape.map(|s|s.flags).unwrap_or(0) & FLAG_ARRAY == 0
+            || h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0
             || crate::runtime::object::has_indexed_descriptors(h)
-            || self.heap.array_named(*o).is_some()
+            || (h.flags & crate::runtime::object::ARRAY_NAMED_PROPERTIES != 0
+                && self.heap.array_named(*o).is_some())
             || self.heap.indexed_accessors(*o).is_some()
             || h.fields.len()!=len
-            || !self.heap.get_shape(h.shape_id).is_some_and(|s|s.field_names.is_empty())
+            || !shape.is_some_and(|s|s.field_names.is_empty())
         {return None;}
         let mut out=Vec::<u16>::new();
         for (index,value) in h.fields.iter().enumerate(){
@@ -4896,7 +5001,14 @@ impl Interpreter {
         }
         let h=heap_get(&self.heap,o)?;
         let shape=self.heap.get_shape(h.shape_id).ok_or("Array.sort missing shape")?;
-        if self.heap.array_length_override(o).is_some() || !shape.field_names.is_empty()||!crate::runtime::object::is_extensible(h)||self.property_attrs.keys().any(|(id,_)|*id==o.0){
+        // O(1) exact form of "any attribute row for this receiver"; the scan it
+        // replaces was O(rows ever recorded) on every default sort.
+        let attr_rows=if arrays_attr_scan_legacy(){
+            self.property_attrs.keys().any(|(id,_)|*id==o.0)
+        }else{
+            self.property_attrs.has_rows_for(o.0)
+        };
+        if self.heap.array_length_override(o).is_some() || !shape.field_names.is_empty()||!crate::runtime::object::is_extensible(h)||attr_rows{
             return Err("Array.sort custom descriptors unavailable (clean refusal)".into());
         }
         let mut items=Vec::with_capacity(h.fields.len());
@@ -5188,7 +5300,7 @@ mod tests {
         let data=&vm.heap.get(sorted_o).fields;
         assert_eq!(data.len(),96);
         assert!(data[..94].windows(2).all(|pair|match (&pair[0],&pair[1]){
-            (Value::String(a),Value::String(b))=>a.encode_utf16().le(b.encode_utf16()),
+            (Value::String(a),Value::String(b))=>a.as_str()<=b.as_str(),
             _=>false,
         }));
         assert_eq!(&data[94..],[Value::Undefined,Value::Undefined]);
@@ -5293,9 +5405,52 @@ pub fn vm_set_elem_index(vm: &mut Interpreter, o: ObjectRef, i: i64, val: Value)
     if !(0..4_294_967_295).contains(&i) {
         return vm.vm_set_prop(Value::Object(o), Value::String(i.to_string().into()), val);
     }
+    let idx=i as usize;
+    // ONE object resolution for the whole dense store.
+    //
+    // `Heap::object_at` is a two-level chase (semantic slot table → handle →
+    // payload), so this borrows the header ONCE and reads every fact the
+    // dense store needs from it: the dense prefix length, the
+    // `ARRAY_LENGTH_OVERRIDE` bit, the indexed-descriptor sidecar bit and
+    // extensibility. The previous shape resolved the object once for the
+    // guards and again for the store, paying two chases on EVERY in-range
+    // element write and on every append inside the dense-growth window.
+    //
+    // The guard recipe is unchanged, and every case it does not prove still
+    // runs the canonical body below byte for byte:
+    //   * `ARRAY_LENGTH_OVERRIDE` set → the logical length differs from the
+    //     dense prefix, so the ordered/grow rules below must decide,
+    //   * indexed descriptors or a non-extensible header → the observable
+    //     `[[Set]]` denial checks below must run,
+    //   * growth beyond `16384` dense slots → the ordered named-property
+    //     store below.
+    // When those bits are all clear, an in-range store is exactly
+    // `fields[idx] = val` and a growth of at most 16384 slots is exactly
+    // `resize` + store: the same two writes the canonical body performs, in
+    // the same order, with no guest-visible operation in between (no
+    // allocation that can reach the collector, no callback, no getter).
+    {
+        let h=heap_get_mut(&mut vm.heap,o)?;
+        let n=h.fields.len();
+        let guarded=h.flags&crate::runtime::object::ARRAY_LENGTH_OVERRIDE!=0
+            || crate::runtime::object::has_indexed_descriptors(h)
+            || !crate::runtime::object::is_extensible(h);
+        if !guarded {
+            if idx<n {
+                h.fields[idx]=val;
+                return Ok(true);
+            }
+            if idx-n<=16384 {
+                h.fields.try_reserve(idx+1-n)
+                    .map_err(|_|"RangeError: array allocation failed".to_string())?;
+                h.fields.resize(idx+1,Value::TdzSentinel);
+                h.fields[idx]=val;
+                return Ok(true);
+            }
+        }
+    }
     let h=heap_get(&vm.heap,o)?;
     let n=h.fields.len();
-    let idx=i as usize;
     // The ARRAY_LENGTH_OVERRIDE bit on the header already in hand is the
     // authoritative sparse signal: `set_array_logical_length` /
     // `clear_array_logical_length` maintain the bit and the sidecar map
