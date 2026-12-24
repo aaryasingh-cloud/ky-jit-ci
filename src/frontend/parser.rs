@@ -7840,11 +7840,20 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frontend::ast::SourceSpan;
     use crate::frontend::lexer::tokenize;
     use crate::frontend::{parse, parse_dynamic};
 
     fn prog(src: &str) -> Program {
         parse(src).unwrap_or_else(|e| panic!("parse failed for {:?}: {}", src, e))
+    }
+
+    /// The `source` span a whole-program single declaration parses with: the
+    /// entire source, `[0, len)`. `FunctionDecl::source` is load-bearing — it
+    /// is the text a deopt/diagnostic position re-parses — so these tests pin
+    /// it exactly instead of writing `None` and silently losing the source.
+    fn whole(src: &str) -> Option<SourceSpan> {
+        Some(SourceSpan { text: src.to_string(), start: 0, end: src.len() })
     }
 
     fn expr(src: &str) -> Expr {
@@ -7956,9 +7965,10 @@ mod tests {
 
     #[test]
     fn test_function_declaration() {
+        let src = "function add(a, b) { return a + b; }";
         assert_eq!(
-            prog("function add(a, b) { return a + b; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(src).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(src),
                 name: "add".into(),
                 params: vec!["a".into(), "b".into()],
                 body: vec![Stmt::Return(Some(bin(BinOp::Add, v("a"), v("b"))))],
@@ -7968,9 +7978,10 @@ mod tests {
 
     #[test]
     fn test_function_with_trailing_comma_in_params() {
+        let src = "function f(a, b,) { return a; }";
         assert_eq!(
-            prog("function f(a, b,) { return a; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(src).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(src),
                 name: "f".into(),
                 params: vec!["a".into(), "b".into()],
                 body: vec![Stmt::Return(Some(v("a")))],
@@ -7980,17 +7991,19 @@ mod tests {
 
     #[test]
     fn test_return_with_and_without_value() {
+        let bare = "function f() { return; }";
         assert_eq!(
-            prog("function f() { return; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(bare).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(bare),
                 name: "f".into(),
                 params: vec![],
                 body: vec![Stmt::Return(None)],
             })]
         );
+        let valued = "function f() { return 42; }";
         assert_eq!(
-            prog("function f() { return 42; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(valued).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(valued),
                 name: "f".into(),
                 params: vec![],
                 body: vec![Stmt::Return(Some(i(42)))],
@@ -9447,9 +9460,10 @@ class_expr: None
 
     #[test]
     fn test_empty_function_body_and_empty_blocks() {
+        let src = "function f() {}";
         assert_eq!(
-            prog("function f() {}").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(src).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(src),
                 name: "f".into(),
                 params: vec![],
                 body: vec![],
@@ -10445,10 +10459,23 @@ kind: PropertyKind::Normal, func: None
         let Expr::Object(props) = target.as_ref() else {
             panic!("expected object target, got {:?}", target)
         };
+        // `{ x = yield }` is a `CoverInitializedName`: the property value keeps
+        // the key and its default apart as `x = <default>` (see
+        // `parse_property` — "Keep CoverInitializedName explicit"), so the
+        // `Yield` operator is the *default* of property `x`, never the whole
+        // property value. Asserting on `props[0].value` alone would have
+        // accepted a parser that dropped the key.
+        let Expr::Assign { target: bind, value: default, .. } = &props[0].value else {
+            panic!(
+                "expected a cover-initialized-name property `x = <default>`, got {:?}",
+                props[0].value
+            )
+        };
+        assert!(matches!(bind.as_ref(), Expr::Var(n) if n == "x"), "got {:?}", bind);
         assert!(
-            matches!(&props[0].value, Expr::Unary { op: UnOp::Yield, .. }),
+            matches!(default.as_ref(), Expr::Unary { op: UnOp::Yield, .. }),
             "got {:?}",
-            props[0].value
+            default
         );
     }
 
