@@ -752,12 +752,21 @@ impl OwnDataSiteEntry {
     /// given bytecode PC is fixed for the function's lifetime (the sidecar is
     /// rebuilt when the module `Rc` changes identity), so this is defence in
     /// depth rather than the primary guarantee.
+    ///
+    /// A key of up to four bytes is compared as the exact bytes packed into
+    /// [`Self::key_hash`] — the very value [`site_key_fingerprint`] stores for
+    /// it — so the short-key hit path never calls the outlined fingerprint
+    /// function and never hashes anything. Longer keys keep the FNV arm.
     #[inline]
     pub fn key_matches(&self, heap_owner: u64, key: &str) -> bool {
         let bytes = key.as_bytes();
-        self.heap_owner == heap_owner
-            && bytes.len() as u32 == self.key_len
-            && site_key_fingerprint(bytes) == self.key_hash
+        if self.heap_owner != heap_owner || bytes.len() as u32 != self.key_len {
+            return false;
+        }
+        if bytes.len() <= 4 {
+            return pack_short_key(bytes) == self.key_hash;
+        }
+        site_key_fingerprint(bytes) == self.key_hash
     }
 }
 
@@ -766,17 +775,27 @@ impl OwnDataSiteEntry {
 /// embedded NULs and the longer-key path remains the original FNV-1a.
 /// ECMAScript strings are immutable; the cache's owner, shape, key and
 /// per-object guards remain mandatory on every hit.
+///
+/// This is the single source of truth for the short-key fingerprint:
+/// [`OwnDataSiteEntry::new`] stores it, [`OwnDataSiteEntry::key_matches`] and
+/// [`InlineCacheSlot::lookup`] compare against it, and
+/// [`site_key_fingerprint`] delegates its short-key arm here, so the three can
+/// never disagree.
+#[inline]
+fn pack_short_key(bytes: &[u8]) -> u32 {
+    let mut v = 0u32;
+    let mut i = 0usize;
+    while i < bytes.len() && i < 4 {
+        v |= (bytes[i] as u32) << (8 * i);
+        i += 1;
+    }
+    v
+}
+
 #[inline]
 fn site_key_fingerprint(bytes: &[u8]) -> u32 {
     if bytes.len() <= 4 {
-        match bytes {
-            [] => 0,
-            [a] => u32::from(*a),
-            [a, b] => u32::from(*a) | (u32::from(*b) << 8),
-            [a, b, c] => u32::from(*a) | (u32::from(*b) << 8) | (u32::from(*c) << 16),
-            [a, b, c, d] => u32::from(*a) | (u32::from(*b) << 8) | (u32::from(*c) << 16) | (u32::from(*d) << 24),
-            _ => unreachable!(),
-        }
+        pack_short_key(bytes)
     } else {
         fnv1a_32(bytes)
     }
@@ -819,13 +838,17 @@ pub const FRUITLESS_MISS_LIMIT: u8 = 4;
 /// `vm_fast_ordinary_own_store_slot`), which is the correctness floor.
 #[derive(Debug, Clone)]
 pub struct InlineCacheSlot {
-    /// Set-associative ways; `shape_id == 0` marks a free way.
-    ways: [OwnDataSiteEntry; IC_WAYS],
+    /// Hot prefix — the three state bytes are the FIRST fields so that a
+    /// monomorphic hit reads them, and `ways[0]`, from one cache line. When
+    /// they trailed `ways` (4 * 24 bytes) they sat in a second line, so every
+    /// hit touched two random lines in the per-function slot vector.
     state: IcStateKind,
-    /// Consecutive fruitless probes; reset by any hit or successful learn.
-    fruitless: u8,
     /// Terminal: this site never probes again (see `FRUITLESS_MISS_LIMIT`).
     disabled: bool,
+    /// Consecutive fruitless probes; reset by any hit or successful learn.
+    fruitless: u8,
+    /// Set-associative ways; `shape_id == 0` marks a free way.
+    ways: [OwnDataSiteEntry; IC_WAYS],
     /// Exact key shared by all ways at a long constant-key site.
     exact_long_key: Option<Box<str>>,
 }
@@ -839,10 +862,10 @@ impl Default for InlineCacheSlot {
 impl InlineCacheSlot {
     pub fn new() -> Self {
         InlineCacheSlot {
-            ways: [OwnDataSiteEntry::EMPTY; IC_WAYS],
             state: IcStateKind::Uninitialized,
-            fruitless: 0,
             disabled: false,
+            fruitless: 0,
+            ways: [OwnDataSiteEntry::EMPTY; IC_WAYS],
             exact_long_key: None,
         }
     }
@@ -868,45 +891,66 @@ impl InlineCacheSlot {
     /// payload lookup, not the guard.
     #[inline]
     pub fn lookup(&self, heap_owner: u64, shape_id: u32, key: &str) -> Option<OwnDataSiteEntry> {
+        // ONE test on the hot state byte. Monomorphic is the dominant case on
+        // every measured workload; a fractional state byte cannot be
+        // monomorphic, and every other state (uninitialized, terminal,
+        // polymorphic, megamorphic) is decided in the outlined tail. The
+        // previous form tested `disabled`, `Uninitialized`, `Megamorphic` and
+        // finally `Monomorphic` in sequence — four branches on the same byte
+        // for a monomorphic hit.
+        if self.state == IcStateKind::Monomorphic {
+            return self.lookup_mono(heap_owner, shape_id, key);
+        }
+        self.lookup_other(heap_owner, shape_id, key)
+    }
+
+    /// Monomorphic hit path.
+    ///
+    /// The guards run cheapest-first: two integer compares reject a
+    /// shape/owner mismatch before any key work, and the exact-key compare is
+    /// an inlined fixed-width compare rather than a `memcmp` call through
+    /// `str == &str`. Both forms compare the ENTIRE key, so a hash collision
+    /// can never select the wrong slot.
+    #[inline]
+    fn lookup_mono(&self, heap_owner: u64, shape_id: u32, key: &str) -> Option<OwnDataSiteEntry> {
+        // A learned first way is always slot zero, so the monomorphic path
+        // never constructs an iterator or walks four ways. A shape/owner
+        // mismatch, an unlearned way and a terminal site all miss; the caller
+        // then repeats every dynamic object/GC guard.
+        let e = self.ways[0];
+        if e.shape_id != shape_id || e.heap_owner != heap_owner || !e.is_used() || self.disabled {
+            return None;
+        }
+        // A constant property site has one key across all its ways.
+        if let Some(known) = self.exact_long_key.as_deref() {
+            if known.len() != key.len()
+                || !crate::vm::ops_objects::inline_bytes_eq(known.as_bytes(), key.as_bytes())
+            {
+                return None;
+            }
+            return Some(e);
+        }
+        e.key_matches(heap_owner, key).then_some(e)
+    }
+
+    /// Every non-monomorphic state: uninitialized, terminal, polymorphic and
+    /// megamorphic. Out of line so the monomorphic path stays small enough to
+    /// inline into the interpreter's property site.
+    #[inline(never)]
+    fn lookup_other(&self, heap_owner: u64, shape_id: u32, key: &str) -> Option<OwnDataSiteEntry> {
         if self.disabled
             || self.state == IcStateKind::Uninitialized
             || self.state == IcStateKind::Megamorphic
         {
             return None;
         }
-        // Monomorphic is the dominant case on Richards. A learned first way
-        // is always slot zero, so do not construct an iterator or walk four
-        // ways on its successful hot path. A shape/owner mismatch still
-        // misses, and the caller repeats every dynamic object/GC guard.
-        //
-        // The guards run cheapest-first: the two integer compares reject a
-        // shape/owner mismatch before any key work, and the exact-key compare
-        // is an inlined fixed-width byte compare rather than a `memcmp` call
-        // through `str == &str`. Both forms compare the ENTIRE key, so a
-        // hash collision can never select the wrong slot.
-        if self.state == IcStateKind::Monomorphic {
-            let e = self.ways[0];
-            if !e.is_used() || e.shape_id != shape_id || e.heap_owner != heap_owner {
-                return None;
-            }
-            // A constant property site has one key across all its ways.
-            if let Some(known) = self.exact_long_key.as_deref() {
-                if known.len() != key.len()
-                    || !crate::vm::ops_objects::inline_bytes_eq(known.as_bytes(), key.as_bytes())
-                {
-                    return None;
-                }
-                return Some(e);
-            }
-            return e.key_matches(heap_owner, key).then_some(e);
-        }
         // A constant property site has one key across all its ways. Compare
         // long keys exactly once, avoiding the byte-by-byte FNV hash on hits.
         self.lookup_poly(heap_owner, shape_id, key)
     }
 
-    /// The polymorphic / megamorphic tail of [`Self::lookup`], kept out of
-    /// line so the monomorphic hot path stays small enough to inline into the
+    /// The polymorphic tail of [`Self::lookup`], kept out of line so the
+    /// monomorphic hot path stays small enough to inline into the
     /// interpreter's property site.
     #[inline(never)]
     fn lookup_poly(
