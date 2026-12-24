@@ -1341,11 +1341,14 @@ mod tests {
     fn test_execute_arithmetic() {
         assert_eq!(run("let x = 2 + 3 * 4; x;").unwrap(), Value::Number(14.0));
         assert_eq!(run("let x = (2 + 3) * 4; x;").unwrap(), Value::Number(20.0));
-        // Integer-by-default division (the engine's declared contract, the
-        // one `emit_binop` lowers and every binary test pins: `7/2` is 3,
-        // `7.5/2` is 3.75). The old expectation `2.5` predates it and would
-        // make the interpreter answer differently from compiled code.
-        assert_eq!(run("let x = 10 / 4; x;").unwrap(), Value::Number(2.0));
+        // `/` is IEEE-754 division, never truncating integer division —
+        // ECMAScript Number::divide, and what node v22.23.5 answers
+        // (`10/4` is `2.5`). The engine's compiled path and this reference
+        // interpreter agree on that (verified against the shipped binary:
+        // `10/4`→2.5, `7/2`→3.5), and AGENTS.md lists the old int `/`
+        // truncation as an invalid measurement cell, so the earlier `2.0`
+        // expectation encoded a retracted non-JS contract.
+        assert_eq!(run("let x = 10 / 4; x;").unwrap(), Value::Number(2.5));
         assert_eq!(run("let x = 10.5 / 4; x;").unwrap(), Value::Number(2.625));
         assert_eq!(run("let x = 10 % 3; x;").unwrap(), Value::Number(1.0));
         assert_eq!(run("let x = 1.5 + 2.5; x;").unwrap(), Value::Number(4.0));

@@ -427,6 +427,13 @@ pub fn split_artifact_trailers(
 mod tests {
     use super::*;
 
+    /// Builds whose `jxgm` codec is present and absent differ in what the walk
+    /// can be asked to decode, so the GC-section cases below are cfg-gated:
+    /// a VM-only build (`--no-default-features`, the CI `unit` configuration)
+    /// deliberately has no codec — `jxgm`'s fail-closed stub refuses every
+    /// encode/decode — and `no_codec_refuses_a_gc_section` covers that side
+    /// instead of silently dropping the case.
+
     /// A summaries section in trailer form, as `Package::encode` writes it.
     fn summaries_trailer() -> Vec<u8> {
         let section = ArtifactSummaries::default();
@@ -435,33 +442,77 @@ mod tests {
         out
     }
 
-    /// A GC stack map section in trailer form, as the artifact emitters write
-    /// it. Built by hand rather than through a backend so this module's tests
-    /// do not need a compiler.
+    /// A GC stack map section in trailer form (`body | magic | version |
+    /// body_len`), as the artifact emitters write it.
+    ///
+    /// With a native backend the real encoder produces the bytes, so the walk
+    /// is tested against what `jxgm` actually writes. A VM-only build has no
+    /// codec by design (`jxgm`'s fail-closed stub refuses to encode), so the
+    /// same frame is hand-written around an empty body: the walk never
+    /// decodes a body, and the frame layout is the one `jxgm` pins in its own
+    /// tests. That keeps the framing cases covered in *both* configurations
+    /// instead of skipping them where the CI `unit` job runs.
     fn gc_trailer() -> Vec<u8> {
-        let section = GcStackMapSection {
-            version: jxgm::GC_STACK_MAP_SECTION_VERSION,
-            func_id: 7,
-            frame_size: 32,
-            offset_kind: jxgm::GC_SITE_LOGICAL,
-            records: vec![jxgm::GcStackMapRecord {
-                safepoint_id: 3,
-                instruction_offset: 1,
-                live_gc_refs: vec![jxgm::GcStackMapLocation {
-                    value_id: 1,
-                    kind: jxgm::LOC_KIND_STACK,
-                    reg_or_const: 0,
-                    offset: 8,
+        #[cfg(any(feature = "llvm-backend", feature = "cranelift-backend"))]
+        let out = {
+            let section = GcStackMapSection {
+                version: jxgm::GC_STACK_MAP_SECTION_VERSION,
+                func_id: 7,
+                frame_size: 32,
+                offset_kind: jxgm::GC_SITE_LOGICAL,
+                records: vec![jxgm::GcStackMapRecord {
+                    safepoint_id: 3,
+                    instruction_offset: 1,
+                    live_gc_refs: vec![jxgm::GcStackMapLocation {
+                        value_id: 1,
+                        kind: jxgm::LOC_KIND_STACK,
+                        reg_or_const: 0,
+                        offset: 8,
+                    }],
+                    live_values: Vec::new(),
+                    record_hash: [0; 32],
                 }],
-                live_values: Vec::new(),
-                record_hash: [0; 32],
-            }],
-            section_hash: [0; 32],
+                section_hash: [0; 32],
+            };
+            let mut out = Vec::new();
+            jxgm::append_gc_stack_map_trailer(&mut out, &section)
+                .expect("a hand-built section encodes");
+            out
         };
-        let mut out = Vec::new();
-        jxgm::append_gc_stack_map_trailer(&mut out, &section)
-            .expect("a hand-built section encodes");
+        #[cfg(not(any(feature = "llvm-backend", feature = "cranelift-backend")))]
+        let out = {
+            let mut out = Vec::new();
+            out.extend_from_slice(&jxgm::GC_STACK_MAP_SECTION_MAGIC);
+            out.extend_from_slice(&jxgm::GC_STACK_MAP_SECTION_VERSION.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out
+        };
         out
+    }
+
+    /// `magic | version | body_len | body` around an empty body: the *section*
+    /// form of the same frame, hand-written for the same reason.
+    fn gc_section() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&jxgm::GC_STACK_MAP_SECTION_MAGIC);
+        out.extend_from_slice(&jxgm::GC_STACK_MAP_SECTION_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out
+    }
+
+    #[cfg(not(any(feature = "llvm-backend", feature = "cranelift-backend")))]
+    #[test]
+    fn no_codec_refuses_a_gc_section() {
+        // `base | JXGM | version | body_len | body`, hand-framed: the walk
+        // locates the section, then `decode_gc_stack_map_section` refuses
+        // because this build has no codec.
+        let mut container = b"base".to_vec();
+        container.extend_from_slice(&jxgm::GC_STACK_MAP_SECTION_MAGIC);
+        container.extend_from_slice(&jxgm::GC_STACK_MAP_SECTION_VERSION.to_le_bytes());
+        container.extend_from_slice(&0u64.to_le_bytes());
+        let err = split_artifact_trailers(&container, Some(4))
+            .expect_err("a section this build cannot decode is a refusal");
+        assert!(err.contains("no JXGM codec"), "got: {err}");
     }
 
     #[test]
@@ -497,6 +548,7 @@ mod tests {
             assert_eq!(found.body_len, bytes.len() - TRAILER_HEADER_LEN);
         }
     }
+
 
     #[test]
     fn both_sections_are_found_in_either_order() {
@@ -550,16 +602,10 @@ mod tests {
     fn two_section_form_sections_are_both_found() {
         let mut container = b"base".to_vec();
         summaries::append_section(&mut container, &ArtifactSummaries::default());
-        let section = GcStackMapSection {
-            version: jxgm::GC_STACK_MAP_SECTION_VERSION,
-            func_id: 1,
-            frame_size: 0,
-            offset_kind: jxgm::GC_SITE_LOGICAL,
-            records: Vec::new(),
-            section_hash: [0; 32],
-        };
-        let encoded = jxgm::encode_gc_stack_map_section(&section).expect("encodes");
-        container.extend_from_slice(&encoded);
+        // The GC section in *section* form. Hand-framed with an empty body so
+        // the case runs in a VM-only build too: the walk locates frames and
+        // never decodes a body.
+        container.extend_from_slice(&gc_section());
         let walk = walk_trailers(&container, Some(4)).expect("walks");
         assert_eq!(walk.base_len, 4);
         assert_eq!(
@@ -658,6 +704,7 @@ mod tests {
         assert!(walk.trailers.is_empty());
     }
 
+    #[cfg(any(feature = "llvm-backend", feature = "cranelift-backend"))]
     #[test]
     fn the_decoded_sections_are_the_sections_that_were_written() {
         let mut container = b"base".to_vec();
