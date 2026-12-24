@@ -10,7 +10,16 @@
 // All multi-byte accesses are little-endian on the wire; the `little_endian`
 // flag of DataView accessors selects the byte order at read/write time.
 
-use std::collections::HashMap;
+// The backing-store side table is probed once or twice per typed-array /
+// DataView element access and is keyed by a VM object id (`usize`), so the
+// default SipHash-1-3 hasher is pure overhead on the hottest numeric path:
+// its output is never exposed, the key space is a dense internal id, and every
+// probe still compares the full key for equality (see the FxHasher note in
+// `vm/fast_hash.rs` — the hash is only an addressing hint, never an identity).
+// `FxHashMap` is the same `std::collections::HashMap` with a multiplicative
+// hasher, so iteration order semantics, `retain`/`take`/`into_iter` and the
+// full-equality probe are unchanged; only the cost of hashing a `usize` drops.
+use crate::vm::fast_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::marker::PhantomData;
@@ -240,7 +249,7 @@ impl Clone for BufferData {
 /// Side table: buffer object id -> backing store.
 #[derive(Debug, Default)]
 pub struct BufferTable {
-    map: HashMap<usize, BufferData>,
+    map: FxHashMap<usize, BufferData>,
     /// Monotonic backing lifetime generation (nonzero after first mutation).
     backing_epoch: u64,
 }
@@ -443,7 +452,7 @@ impl BufferTable {
     }
 
     pub fn new() -> Self {
-        Self { map: HashMap::new(), backing_epoch: 0 }
+        Self { map: FxHashMap::default(), backing_epoch: 0 }
     }
 
     pub fn insert(&mut self, id: usize, bytes: Vec<u8>, max_byte_length: Option<usize>) {
@@ -1221,5 +1230,143 @@ mod backing_lease_p0_tests {
         table.remap_live(&[usize::MAX,usize::MAX,1]);
         assert_eq!(table.acquire_backing_lease(2, 0, 1, ElemType::U8).unwrap_err(), LeaseError::Missing);
         assert_eq!(table.read_range(1, 0, 4), Some(vec![3,4,77,6]));
+    }
+}
+
+#[cfg(test)]
+mod backing_table_hasher_tests {
+    //! The backing-store side table (`BufferTable::map`) is probed on every
+    //! typed-array / DataView element access, so it uses the VM's
+    //! multiplicative `FxHashMap` instead of SipHash-1-3. These tests pin the
+    //! two properties that make that swap admissible:
+    //!
+    //! 1. **Full equality, not a fingerprint.** The hasher only chooses a
+    //!    bucket; every probe still compares the whole `usize` key. A dense id
+    //!    sweep (including ids that share FxHash buckets) must therefore be
+    //!    indistinguishable from a SipHash map: same hits, same misses, same
+    //!    removals, same iteration set.
+    //! 2. **Measured benefit.** `fx_vs_siphash_usize_probe_ab` times the two
+    //!    maps over the same probe sequence (min-of-N, interleaved) and prints
+    //!    ns/probe, so the swap is admitted on a number rather than a hunch.
+    use super::*;
+
+    /// Probe a key set through both maps and require identical answers.
+    #[test]
+    fn fx_map_matches_siphash_map_on_dense_and_colliding_keys() {
+        // 0..4096 is the realistic id space; `usize::MAX`, `usize::MAX-1`
+        // and the low bits of the multiplicative constant are the keys most
+        // likely to collide under an Fx-style hash.
+        let mut keys: Vec<usize> = (0..4096).collect();
+        keys.extend([
+            usize::MAX,
+            usize::MAX - 1,
+            usize::MAX / 2,
+            0x51_7c_c1_b7_27_22_0a_95usize & 0xffff,
+            1 << 32,
+            (1 << 32) + 1,
+            0,
+        ]);
+        let mut sip: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+        let mut fx: FxHashMap<usize, u64> = FxHashMap::default();
+        for (n, &k) in keys.iter().enumerate() {
+            let v = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            assert_eq!(sip.insert(k, v), fx.insert(k, v), "insert {k}");
+        }
+        assert_eq!(sip.len(), fx.len());
+        for &k in &keys {
+            assert_eq!(sip.get(&k), fx.get(&k), "get {k}");
+            assert_eq!(sip.contains_key(&k), fx.contains_key(&k), "contains {k}");
+        }
+        // Misses (never inserted) answer None on both.
+        for k in [7usize, 4097, usize::MAX - 2, 123_456_789] {
+            if keys.contains(&k) {
+                continue;
+            }
+            assert_eq!(sip.get(&k), fx.get(&k), "miss {k}");
+            assert_eq!(fx.get(&k), None, "miss must be None: {k}");
+        }
+        // Removals leave the same residue.
+        for &k in keys.iter().step_by(3) {
+            assert_eq!(sip.remove(&k), fx.remove(&k), "remove {k}");
+        }
+        assert_eq!(sip.len(), fx.len());
+        let mut a: Vec<usize> = sip.keys().copied().collect();
+        let mut b: Vec<usize> = fx.keys().copied().collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "iteration set after removals");
+    }
+
+    /// The same equality requirement through the real `BufferTable` surface
+    /// (insert / get / write_raw_le / read_raw_le / remove / rekey): the
+    /// swapped table must still find exactly the buffers it owns.
+    #[test]
+    fn buffer_table_probes_are_exact_after_hasher_swap() {
+        let mut t = BufferTable::new();
+        for id in [0usize, 1, 7, 1024, 65535, usize::MAX / 3] {
+            t.insert(id, vec![0u8; 16], None);
+        }
+        for id in [0usize, 1, 7, 1024, 65535, usize::MAX / 3] {
+            assert!(t.get(id).is_some(), "inserted id {id} must be found");
+            assert!(t.write_raw_le(id, 8, 8, 0x0102_0304_0506_0708), "write {id}");
+            assert_eq!(t.read_raw_le(id, 8, 8), Some(0x0102_0304_0506_0708), "read {id}");
+        }
+        // A never-inserted id is a clean miss, never a neighbour's buffer.
+        for id in [2usize, 8, 1025, 65536] {
+            assert!(t.get(id).is_none(), "id {id} must miss");
+            assert_eq!(t.read_raw_le(id, 0, 1), None, "read miss {id}");
+            assert!(!t.write_raw_le(id, 0, 1, 0xff), "write miss {id}");
+        }
+        // Removal + rekey keep the surviving ids addressable.
+        t.remove(7);
+        assert!(t.get(7).is_none());
+        assert!(t.get(1024).is_some());
+        t.rekey(1024, 1025);
+        assert!(t.get(1024).is_none());
+        assert_eq!(t.read_raw_le(1025, 8, 8), Some(0x0102_0304_0506_0708));
+    }
+
+    /// Timing A/B for the swapped component: `get` on a 16-entry id-keyed map
+    /// (the live-buffer count of a real program) through SipHash vs FxHash.
+    /// Not an assertion — prints min-of-N ns/probe for both, interleaved.
+    #[test]
+    fn fx_vs_siphash_usize_probe_ab() {
+        use std::time::Instant;
+        const IDS: usize = 16;
+        const PROBES: usize = 200_000;
+        let mut sip: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+        let mut fx: FxHashMap<usize, u64> = FxHashMap::default();
+        for i in 0..IDS {
+            sip.insert(i, i as u64);
+            fx.insert(i, i as u64);
+        }
+        let order: Vec<usize> = (0..IDS).cycle().take(PROBES).collect();
+        let mut sink = 0u64;
+        // Interleave, 5 rounds each, keep the minimum.
+        let (mut sip_min, mut fx_min) = (f64::MAX, f64::MAX);
+        for _ in 0..5 {
+            let t = Instant::now();
+            for &k in &order {
+                sink = sink.wrapping_add(*sip.get(&k).unwrap_or(&0));
+            }
+            sip_min = sip_min.min(t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            for &k in &order {
+                sink = sink.wrapping_add(*fx.get(&k).unwrap_or(&0));
+            }
+            fx_min = fx_min.min(t.elapsed().as_secs_f64());
+        }
+        // Same answers on both maps, so the timing compares equal work.
+        for &k in &order {
+            assert_eq!(sip.get(&k), fx.get(&k));
+        }
+        eprintln!(
+            "AB usize map get min-of-5 ({} probes): siphash={:.2}ns fx={:.2}ns speedup={:.2}x (sink={sink})",
+            PROBES,
+            sip_min * 1e9 / PROBES as f64,
+            fx_min * 1e9 / PROBES as f64,
+            sip_min / fx_min,
+        );
+        assert!(sink > 0, "probe sink must be live so the loop is not elided");
     }
 }
