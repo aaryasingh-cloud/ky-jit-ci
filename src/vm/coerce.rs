@@ -349,6 +349,22 @@ fn coerce_finish(
     }
     let v = match kind {
         CoerceKind::Add => {
+            // ES §13.15.3 step 7-8: once both operands are primitives and
+            // either is a String, the result is `ToString(l) + ToString(r)` —
+            // and ToString(Symbol) throws (only `String(sym)` and
+            // `sym.toString()` are allowed to spell a symbol). The other
+            // branch is numeric addition, whose ToNumber(Symbol) throws with
+            // the number message. Rendering the symbol instead (`Symbol(3)`)
+            // reported engine identity AND swallowed an abrupt completion.
+            let concat = matches!(a, Value::String(_) | Value::Utf16String(_))
+                || matches!(b, Value::String(_) | Value::Utf16String(_));
+            if matches!(a, Value::Symbol(_)) || matches!(b, Value::Symbol(_)) {
+                return Err(if concat {
+                    "TypeError: Cannot convert a Symbol value to a string".into()
+                } else {
+                    "TypeError: Cannot convert a Symbol value to a number".into()
+                });
+            }
             // `+`: string concat when either coerced operand is a string
             // (node: `1n + "a" === "1a"`), else numeric addition, with the
             // exact BigInt path when both sides are BigInt.

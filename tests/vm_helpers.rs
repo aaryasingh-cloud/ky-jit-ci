@@ -40,7 +40,13 @@ fn render_all_value_kinds() {
     assert_eq!(render(&s("hi")), "hi");
     assert_eq!(render(&Value::Symbol(3)), "Symbol(3)");
     assert_eq!(render(&Value::Object(ObjectRef(0))), "[object Object]");
-    assert_eq!(render(&Value::Closure { func: 2, env: 0 }), "function () { [code] }");
+    // A callable with no interpreter in reach answers the ECMAScript
+    // §20.2.4.6 NativeFunction form (`function name() { [native code] }`),
+    // never a "[code]" placeholder no engine prints and no parser accepts.
+    assert_eq!(
+        render(&Value::Closure { func: 2, env: 0 }),
+        "function () { [native code] }"
+    );
     // Internal TDZ sentinel — never a normal JS value, but render must not panic.
     assert_eq!(render(&Value::TdzSentinel), "<tdz-sentinel>");
 }
@@ -351,7 +357,7 @@ fn prop_key_conversion_matrix() {
     assert_eq!(prop_key(&Value::Object(ObjectRef(0))).unwrap(), PropKey::Name("[object Object]".into()));
     assert_eq!(
         prop_key(&Value::Closure { func: 0, env: 0 }).unwrap(),
-        PropKey::Name("function () { [code] }".into())
+        PropKey::Name("function () { [native code] }".into())
     );
 }
 
