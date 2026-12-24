@@ -228,13 +228,103 @@ pub const INITIAL_SCAN_RATE: f64 = 64.0 * 1024.0 * 1024.0;
 pub const MIN_SCAN_RATE: f64 = 1024.0 * 1024.0;
 pub const MAX_SCAN_RATE: f64 = 8.0 * 1024.0 * 1024.0 * 1024.0;
 
+/// The pre-C1 nursery trigger: one minor collection per megabyte of nursery
+/// allocation, whatever the semispace size. Kept as a named constant because
+/// it is both `GcConfig`'s default and the "unfixed" arm of the A/B
+/// (`JX_GC_NURSERY_THRESHOLD=legacy`).
+pub const LEGACY_ALLOCATION_THRESHOLD: usize = 1024 * 1024;
+
+/// Smallest trigger the derivation will produce. A semispace small enough that
+/// half of it is under this bound would otherwise collect every few kilobytes,
+/// and every collection pays a fixed, live-set-sized cost (root census,
+/// remembered-set drain, weak/ephemeron resolution) that does not shrink with
+/// the semispace. The floor is itself capped at the semispace size below, so it
+/// can never name a trigger past the hard limit.
+pub const MIN_NURSERY_TRIGGER: usize = 64 * 1024;
+
+/// Environment gate for the nursery trigger, read once per process:
+///
+/// * `JX_GC_NURSERY_THRESHOLD=<bytes>` — use exactly that many bytes (clamped to
+///   the semispace); `0` disables the soft trigger entirely, leaving collection
+///   to the semispace's hard limit.
+/// * `JX_GC_NURSERY_THRESHOLD=legacy` — restore the pre-C1 1 MB constant, i.e.
+///   the control arm of an A/B.
+/// * unset, or unparsable — derive the trigger from the semispace (see
+///   [`nursery_trigger_for`]).
+pub const NURSERY_TRIGGER_ENV: &str = "JX_GC_NURSERY_THRESHOLD";
+
+/// The process-wide `JX_GC_NURSERY_THRESHOLD` override, parsed once. `None`
+/// means "no override", which is the derived path.
+fn nursery_trigger_override() -> Option<usize> {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var_os(NURSERY_TRIGGER_ENV)?;
+        let text = raw.to_string_lossy();
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("legacy") {
+            return Some(LEGACY_ALLOCATION_THRESHOLD);
+        }
+        if text.eq_ignore_ascii_case("off") {
+            return Some(0);
+        }
+        text.parse::<usize>().ok()
+    })
+}
+
+/// Bytes of nursery allocation after which the allocator runs a minor
+/// collection.
+///
+/// C1 (2026-12-24): the trigger is derived from the semispace instead of being
+/// a fixed 1 MB. A 1 MB trigger against a 16 MB semispace ran sixteen times
+/// more minors than the semispace requires, and a minor's *fixed* cost — the
+/// O(all-handles) root census, the remembered-set drain, weak and ephemeron
+/// resolution — does not shrink with the trigger, so the cadence rather than the
+/// copying decided the collection bill (measured: 122 minors for 17 semantic
+/// collections, 28 % of wall).
+///
+/// Half the semispace is the largest trigger that keeps the soft trigger
+/// strictly ahead of the hard limit: a minor therefore starts with at most half
+/// a semispace of live young data, so the to-space (one semispace) always has
+/// room for the copy and the Cheney scan can never run off the end.
+///
+/// `configured` is `GcConfig::allocation_threshold`. Anything other than the
+/// legacy default is the caller's explicit decision — `0` disables the soft
+/// trigger, and the tests use small explicit values — so it is passed through
+/// unchanged.
+pub fn nursery_trigger_for(nursery_size: usize, configured: usize) -> usize {
+    if nursery_size == 0 {
+        return 0;
+    }
+    if let Some(over) = nursery_trigger_override() {
+        // Clamped to the semispace: a trigger above it can never fire before the
+        // hard limit, and one equal to it is equivalent to disabling the soft
+        // trigger. Both are safe — the hard limit in `allocate` is the
+        // authoritative bound and `copy_into_nursery` promotes rather than
+        // overflowing — they are just not useful.
+        return over.min(nursery_size);
+    }
+    if configured != LEGACY_ALLOCATION_THRESHOLD {
+        return configured;
+    }
+    let half = nursery_size / 2;
+    let floor = MIN_NURSERY_TRIGGER.min(nursery_size);
+    half.max(floor).min(nursery_size)
+}
+
 /// Generational GC Configuration
 #[derive(Debug, Clone)]
 pub struct GcConfig {
     pub nursery_size: usize,      // Default: 16 MB
     pub old_gen_size: usize,      // Default: 256 MB
     pub promotion_threshold: u32, // Survive N collections → promote
-    pub allocation_threshold: usize, // Trigger a minor collection after N bytes
+    /// Trigger a minor collection after N bytes of nursery allocation.
+    ///
+    /// The default is [`LEGACY_ALLOCATION_THRESHOLD`], which `GcHeap::new`
+    /// treats as "derive the trigger from the semispace" — see
+    /// [`nursery_trigger_for`]. `0` disables the soft trigger (collections then
+    /// happen only at the semispace's hard limit) and any other value is used
+    /// as given.
+    pub allocation_threshold: usize,
     /// Bytes allocated between major (old-gen) cycles. Zero disables the
     /// allocation-driven major cycle entirely, leaving it to be started by hand.
     pub major_threshold: usize,
@@ -762,6 +852,16 @@ pub struct GcHeap {
     /// allocation-driven triggers count.
     pub bytes_since_minor: usize,
     pub bytes_since_major: usize,
+    /// The effective minor-collection trigger in bytes, resolved once at
+    /// construction by [`nursery_trigger_for`] (semispace-derived unless the
+    /// caller or `JX_GC_NURSERY_THRESHOLD` says otherwise). `0` disables the
+    /// soft trigger.
+    minor_trigger: usize,
+    /// Scratch buffer for the root census, kept across collections. A fresh
+    /// `Vec` per minor is a semispace-sized allocation plus one first-touch
+    /// fault per live root, and the census runs on every collection's critical
+    /// path, so the buffer is reused instead (see `take_root_scratch`).
+    root_scratch: Vec<*mut ObjectHeader>,
     /// True while a collection is running, so an allocation that cannot be
     /// satisfied does not recurse into another one.
     pub collecting: bool,
@@ -805,11 +905,16 @@ pub struct GcHeap {
     // Module reference for shape info during marking
     pub module: Option<*const Module>,
     /// `shape_id → shape`, built once from the module so a trace does not
-    /// linear-scan the shape table per object.
-    pub shape_index: HashMap<u16, &'static Shape>,
+    /// linear-scan the shape table per object. Shape ids are dense small
+    /// integers, so this is a direct-indexed table rather than a hash map:
+    /// an index past the end means "not in the module", which is exactly what
+    /// a missing map entry meant. No hashing on the trace path.
+    pub shape_index: Vec<Option<&'static Shape>>,
     /// Precise pointer-slot descriptors for native runtime shapes not in an
     /// IR Module. Registered before allocation and immutable afterwards.
-    native_shape_masks: HashMap<u16, Vec<bool>>,
+    /// Indexed directly by id, like `native_shape_payloads`: an id the table
+    /// has not grown to cover is "not registered".
+    native_shape_masks: Vec<Option<Vec<bool>>>,
     /// Slot count per native shape id, indexed directly by the id. This is
     /// the allocation fast path's copy of `native_shape_masks`' lengths: the
     /// nursery bump path asks for a shape's payload on EVERY allocation, and
@@ -1065,6 +1170,10 @@ impl GcHeap {
         GC_HEAPS_CREATED.fetch_add(1, Ordering::Relaxed);
         let nursery_size = config.nursery_size;
         let old_gen_size = config.old_gen_size;
+        // Resolved before `config` is moved into the struct: the effective
+        // trigger is derived from the semispace unless the caller (or
+        // `JX_GC_NURSERY_THRESHOLD`) named one.
+        let minor_trigger = nursery_trigger_for(nursery_size, config.allocation_threshold);
         let nursery_from = Self::allocate_space(nursery_size);
         let nursery_to = Self::allocate_space(nursery_size);
         let old_gen_base = Self::allocate_space(old_gen_size);
@@ -1102,6 +1211,8 @@ impl GcHeap {
             collections: AtomicU64::new(0),
             bytes_since_minor: 0,
             bytes_since_major: 0,
+            minor_trigger,
+            root_scratch: Vec::new(),
             collecting: false,
             pauses: PauseStats::default(),
             marker: Marker::new(),
@@ -1120,8 +1231,8 @@ impl GcHeap {
             handle_heap_id,
             recent_allocation: std::ptr::null_mut(),
             module: None,
-            shape_index: HashMap::new(),
-            native_shape_masks: HashMap::new(),
+            shape_index: Vec::new(),
+            native_shape_masks: Vec::new(),
             native_shape_payloads: Vec::new(),
             peaks: GcPeaks::default(),
         }
@@ -1132,6 +1243,12 @@ impl GcHeap {
     /// is measured against it.
     pub fn nursery_used(&self) -> usize {
         (self.nursery.current as usize).saturating_sub(self.nursery.to as usize)
+    }
+
+    /// The effective minor-collection trigger in bytes (0 = the soft trigger is
+    /// disabled and only the semispace's hard limit collects).
+    pub fn minor_trigger(&self) -> usize {
+        self.minor_trigger
     }
 
     /// Bytes in use in the old gen right now.
@@ -1205,7 +1322,7 @@ impl GcHeap {
                     seen_ids.insert(id),
                     "compiled module contains a reserved or duplicate GC shape ID"
                 );
-                if let Some(mask) = self.native_shape_masks.get(&id) {
+                if let Some(mask) = self.native_mask(id) {
                     assert_eq!(mask.len(), shape.field_types.len(),
                         "compiled/native GC shape field count mismatch");
                     assert!(shape.field_types.iter().enumerate().all(|(i, ty)|
@@ -1222,15 +1339,29 @@ impl GcHeap {
         self.shape_index.clear();
         if !module.is_null() {
             for shape in &unsafe { &*module }.shapes {
-                self.shape_index.insert(shape.id.0, shape);
+                // Dense id → direct slot; grow on demand like the payload table.
+                let slot = shape.id.0 as usize;
+                if self.shape_index.len() <= slot {
+                    self.shape_index.resize(slot + 1, None);
+                }
+                self.shape_index[slot] = Some(shape);
             }
         }
         self.release_park();
     }
 
+    /// Pointer-slot mask for shape `id`, or `None` when unregistered.
+    /// Dense-id fast path: one bounds-checked load, no hashing.
+    #[inline]
+    fn native_mask(&self, id: u16) -> Option<&[bool]> {
+        self.native_shape_masks
+            .get(id as usize)
+            .and_then(|mask| mask.as_deref())
+    }
+
     /// Inspect the immutable native pointer mask used by the collector.
     pub fn native_shape_mask(&self, id: u16) -> Option<&[bool]> {
-        self.native_shape_masks.get(&id).map(Vec::as_slice)
+        self.native_mask(id)
     }
 
     /// Register pointer slots for a shape created by the canonical runtime
@@ -1240,8 +1371,8 @@ impl GcHeap {
     pub fn register_native_shape(&mut self, id: u16, mask: &[bool]) {
         assert!(id != 0 && id < INTERNAL_WEAKMAP_SHAPE_ID,
             "native GC shape ID reserved for internal layouts");
-        if let Some(existing) = self.native_shape_masks.get(&id) {
-            assert_eq!(existing.as_slice(), mask, "native GC shape mask changed");
+        if let Some(existing) = self.native_mask(id) {
+            assert_eq!(existing, mask, "native GC shape mask changed");
             return;
         }
         if let Some(compiled) = self.shape(id) {
@@ -1254,10 +1385,13 @@ impl GcHeap {
         // Mutator is the only writer; park the concurrent marker before
         // inserting into the map it consults during traversal.
         self.park_marker();
-        self.native_shape_masks.insert(id, mask.to_vec());
+        let slot = id as usize;
+        if self.native_shape_masks.len() <= slot {
+            self.native_shape_masks.resize(slot + 1, None);
+        }
+        self.native_shape_masks[slot] = Some(mask.to_vec());
         // Publish the dense slot-count copy at the same time as the mask it
         // mirrors, so no allocation can observe one without the other.
-        let slot = id as usize;
         if self.native_shape_payloads.len() <= slot {
             self.native_shape_payloads.resize(slot + 1, 0);
         }
@@ -1380,12 +1514,14 @@ impl GcHeap {
         if total > self.nursery.size / 2 {
             return self.allocate_old(size, shape_id, flags);
         }
-        // A soft trigger: collecting at the allocation threshold rather than at
-        // the semispace's end keeps a minor collection's work proportional to what
-        // the threshold admits, not to the whole nursery.
-        if self.config.allocation_threshold > 0
-            && self.bytes_since_minor >= self.config.allocation_threshold
-        {
+        // A soft trigger: collecting at the minor trigger rather than at the
+        // semispace's end keeps a minor collection's work proportional to what
+        // the trigger admits, not to the whole nursery. The trigger is derived
+        // from the semispace (see `nursery_trigger_for`), so the number of
+        // fixed-cost minors is proportional to bytes allocated and not to
+        // semispace_size / 1 MB. The bump-pointer check below stays the
+        // authoritative bound: this trigger is only an earlier, softer one.
+        if self.minor_trigger > 0 && self.bytes_since_minor >= self.minor_trigger {
             self.collect_nursery();
         }
         let top = self.nursery.current as usize;
@@ -1516,7 +1652,7 @@ impl GcHeap {
                     .copied()
                     .filter(|&n| n != 0)
                     .map(|n| n as usize)
-                    .or_else(|| self.native_shape_masks.get(&shape_id).map(Vec::len))
+                    .or_else(|| self.native_mask(shape_id).map(|mask| mask.len()))
             })?;
         Some(count.checked_mul(FIELD_SLOT_SIZE)
             .expect("native GC shape payload overflow"))
@@ -1533,7 +1669,9 @@ impl GcHeap {
         if shape_id == 0 {
             return None;
         }
-        self.shape_index.get(&shape_id).copied()
+        // Dense-id fast path: one bounds-checked load, no hashing. An id the
+        // table has not grown to cover answers like a missing map entry.
+        self.shape_index.get(shape_id as usize).copied().flatten()
     }
 
     /// The number of 8-byte slots that follow an instance's header.
@@ -1547,7 +1685,7 @@ impl GcHeap {
             let shape_id = (*obj).shape_id;
             let logical = if !is_array_shape_id(ShapeId(shape_id)) {
                 self.shape(shape_id).map(|s| s.field_types.len())
-                    .or_else(|| self.native_shape_masks.get(&shape_id).map(Vec::len))
+                    .or_else(|| self.native_mask(shape_id).map(|mask| mask.len()))
                     .unwrap_or((*obj).aux as usize)
             } else {
                 (*obj).aux as usize
@@ -1584,7 +1722,7 @@ impl GcHeap {
                 };
             }
             let count = self.shape(shape_id).map(|s| s.field_types.len())
-                .or_else(|| self.native_shape_masks.get(&shape_id).map(Vec::len))
+                .or_else(|| self.native_mask(shape_id).map(|mask| mask.len()))
                 // Unknown shapes retain the older conservative fallback.
                 .unwrap_or((*obj).aux as usize);
             SlotLayout::Fields { count }
@@ -1631,7 +1769,7 @@ impl GcHeap {
         if let Some(shape) = self.shape(shape_id) {
             return is_reference(&shape.field_types[index]);
         }
-        self.native_shape_masks.get(&shape_id).map_or(true, |mask| mask[index])
+        self.native_mask(shape_id).map_or(true, |mask| mask[index])
     }
 
     // ------------------------------------------------------------- slot access
@@ -1844,23 +1982,60 @@ impl GcHeap {
         let mut roots =
             Vec::with_capacity(self.roots.len() + self.handle_roots.len()
                 + self.symbol_registry.symbols.len());
+        self.fill_roots_into(&mut roots);
+        roots
+    }
+
+    /// Append every root the collector must treat as live to `out`, which is
+    /// cleared first.
+    ///
+    /// Split out of [`Self::gather_roots`] so the collection paths can hand in a
+    /// buffer they already own: the census is O(all handle slots) and runs on
+    /// every collection, so allocating a fresh semispace-sized vector (and
+    /// faulting in every one of its pages) per minor was pure overhead.
+    fn fill_roots_into(&self, out: &mut Vec<*mut ObjectHeader>) {
+        out.clear();
+        out.reserve(self.roots.len() + self.handle_roots.len()
+            + self.symbol_registry.symbols.len());
         for &r in &self.roots {
             if !r.is_null() {
-                roots.push(r);
+                out.push(r);
             }
         }
         for slot in &self.handle_roots {
             if !slot.ptr.is_null() {
-                roots.push(slot.ptr);
+                out.push(slot.ptr);
             }
         }
         // Symbol registry
         for entry in &self.symbol_registry.symbols {
             if !entry.obj.is_null() {
-                roots.push(entry.obj);
+                out.push(entry.obj);
             }
         }
-        roots
+    }
+
+    /// The census buffer, filled with this cycle's roots. Taken out of the heap
+    /// (rather than borrowed) so the caller can walk it while mutating the heap:
+    /// every root the walk visits is copied, promoted or marked, and all three
+    /// take `&mut self`.
+    fn take_root_scratch(&mut self) -> Vec<*mut ObjectHeader> {
+        let mut buf = std::mem::take(&mut self.root_scratch);
+        self.fill_roots_into(&mut buf);
+        buf
+    }
+
+    /// Return a census buffer for the next cycle. An oversized buffer is
+    /// released rather than retained: after a peak the root set can collapse by
+    /// orders of magnitude, and holding a semispace-sized vector for the life of
+    /// the heap would defeat the point of the collection that shrank it.
+    fn put_root_scratch(&mut self, mut buf: Vec<*mut ObjectHeader>) {
+        let used = buf.len();
+        buf.clear();
+        if buf.capacity() > 4 * used.saturating_add(4096) {
+            buf.shrink_to(used.next_power_of_two().max(4096));
+        }
+        self.root_scratch = buf;
     }
 
     // ----------------------------------------------------------- minor (nursery)
@@ -1892,12 +2067,13 @@ impl GcHeap {
         // Roots first, then the remembered slots — the old objects that hold young
         // pointers. Both feed the same Cheney scan.
         let __t_roots = crate::runtime::value::gc_phase_enabled().then(std::time::Instant::now);
-        let roots = self.gather_roots();
-        for root in roots {
+        let roots = self.take_root_scratch();
+        for &root in &roots {
             if self.is_heap_object(root) {
                 self.copy_object(root);
             }
         }
+        self.put_root_scratch(roots);
         let __t_rem = crate::runtime::value::gc_phase_enabled().then(std::time::Instant::now);
         let slots: Vec<RememberedSlot> = self.remembered_set.drain().collect();
         for slot in slots {
@@ -2274,10 +2450,11 @@ impl GcHeap {
         for e in self.ephemerons.iter_mut() {
             e.resolved = false;
         }
-        let roots = self.gather_roots();
-        for root in roots {
+        let roots = self.take_root_scratch();
+        for &root in &roots {
             self.mark_gray(root);
         }
+        self.put_root_scratch(roots);
         // The remembered set's slots are old→young, and a major cycle traces the
         // young objects too, so those slots are roots of this cycle as well.
         let slots: Vec<RememberedSlot> = self.remembered_set.iter().copied().collect();
@@ -3490,6 +3667,131 @@ mod tests {
         assert_eq!(heap.config.nursery_size, 16 * 1024 * 1024);
     }
 
+    // ------------------------------------------------------------------- C1
+
+    /// The derivation itself, as a pure function: half the semispace, floored at
+    /// `MIN_NURSERY_TRIGGER`, capped at the semispace, and only applied to the
+    /// legacy default (an explicit threshold is the caller's decision).
+    #[test]
+    fn the_minor_trigger_is_derived_from_the_semispace() {
+        if nursery_trigger_override().is_some() {
+            return; // the A/B arm pins the trigger through the environment
+        }
+        // The default 16 MB semispace: 8 MB, i.e. eight times less often than
+        // the pre-C1 1 MB constant.
+        assert_eq!(nursery_trigger_for(16 << 20, LEGACY_ALLOCATION_THRESHOLD), 8 << 20);
+        assert_eq!(nursery_trigger_for(1 << 20, LEGACY_ALLOCATION_THRESHOLD), 512 << 10);
+        // A tiny semispace is floored, and never past the semispace itself.
+        assert_eq!(nursery_trigger_for(64 << 10, LEGACY_ALLOCATION_THRESHOLD), 64 << 10);
+        assert_eq!(nursery_trigger_for(32 << 10, LEGACY_ALLOCATION_THRESHOLD), 32 << 10);
+        assert_eq!(nursery_trigger_for(256 << 10, LEGACY_ALLOCATION_THRESHOLD), 128 << 10);
+        // Explicit configuration is passed through untouched: 0 disables the
+        // soft trigger, anything else is honoured.
+        assert_eq!(nursery_trigger_for(16 << 20, 0), 0);
+        assert_eq!(nursery_trigger_for(16 << 20, 8 << 10), 8 << 10);
+        assert_eq!(nursery_trigger_for(0, LEGACY_ALLOCATION_THRESHOLD), 0);
+    }
+
+    /// The heap resolves the trigger once, at construction.
+    #[test]
+    fn the_heap_resolves_its_trigger_at_construction() {
+        if nursery_trigger_override().is_some() {
+            return;
+        }
+        assert_eq!(GcHeap::new(GcConfig::default()).minor_trigger(), 8 << 20);
+        assert_eq!(heap_with(1 << 20, 1 << 22).minor_trigger(), 512 << 10);
+        let explicit = GcHeap::new(GcConfig {
+            nursery_size: 16 << 20,
+            allocation_threshold: 8 << 10,
+            ..Default::default()
+        });
+        assert_eq!(explicit.minor_trigger(), 8 << 10);
+        let disabled = GcHeap::new(GcConfig {
+            nursery_size: 16 << 20,
+            allocation_threshold: 0,
+            ..Default::default()
+        });
+        assert_eq!(disabled.minor_trigger(), 0);
+    }
+
+    /// The soft trigger now fires where it is derived to, not at 1 MB: half a
+    /// default semispace of allocation must pass without a single minor, and the
+    /// first allocation past the trigger must collect exactly once.
+    #[test]
+    fn the_soft_trigger_fires_at_the_derived_point_not_at_one_megabyte() {
+        if nursery_trigger_override().is_some() {
+            return;
+        }
+        // The major cycle is disabled: this test is about the nursery trigger
+        // and nothing else.
+        let mut heap = GcHeap::new(GcConfig { major_threshold: 0, ..Default::default() });
+        let trigger = heap.minor_trigger();
+        assert_eq!(trigger, 8 << 20);
+        // Everything here is garbage, so a minor before the trigger would be a
+        // collection the semispace did not need — the defect C1 removes.
+        while heap.bytes_since_minor < 4 << 20 {
+            heap.allocate(FIELD_SLOT_SIZE, 1, 0);
+        }
+        assert_eq!(heap.stats().collections, 0, "no minor before the derived trigger");
+        while heap.bytes_since_minor < trigger {
+            heap.allocate(FIELD_SLOT_SIZE, 1, 0);
+        }
+        assert_eq!(heap.stats().collections, 0, "still no minor at the trigger");
+        heap.allocate(FIELD_SLOT_SIZE, 1, 0);
+        assert_eq!(heap.stats().collections, 1, "the next allocation collects once");
+        assert!(heap.bytes_since_minor < trigger, "the trigger restarts from zero");
+    }
+
+    /// Fail-closed: a nursery whose entire contents are live still cannot run
+    /// past the semispace. The bump-pointer check collects at the hard limit and
+    /// `copy_into_nursery` promotes rather than overflowing when the live young
+    /// set does not fit, so every root stays a live, well-formed object.
+    #[test]
+    fn a_fully_live_nursery_never_overflows_the_semispace() {
+        let mut heap = heap_with(1 << 16, 1 << 20);
+        // 4000 * 32 B = 128 KiB through a 64 KiB semispace, every byte rooted.
+        for _ in 0..4000 {
+            let obj = heap.allocate(FIELD_SLOT_SIZE, 1, 0);
+            heap.add_root(obj);
+        }
+        assert!(heap.stats().collections > 0, "the semispace must have collected");
+        assert!(heap.stats().nursery_used <= heap.nursery.size);
+        let roots = heap.roots().to_vec();
+        assert_eq!(roots.len(), 4000);
+        for r in roots {
+            assert!(!r.is_null(), "a rooted object was lost");
+            assert!(heap.is_heap_object(r), "a rooted object was freed or corrupted");
+        }
+    }
+
+    /// The root census reuses its buffer across collections instead of
+    /// allocating a semispace-sized vector per minor, and releases it when the
+    /// root set collapses.
+    #[test]
+    fn the_root_census_buffer_is_reused_across_collections() {
+        let mut heap = heap_with(1 << 16, 1 << 22);
+        // More roots than the retention policy's slack (4 * (used + 4096) bytes
+        // of capacity is what `put_root_scratch` is willing to keep), so the
+        // release branch is reachable once they are dropped.
+        for _ in 0..20000 {
+            let obj = heap.allocate(FIELD_SLOT_SIZE, 1, 0);
+            heap.add_root(obj);
+        }
+        heap.collect_nursery();
+        let cap = heap.root_scratch.capacity();
+        assert!(cap >= 20000, "the census buffer holds the whole root set, got {cap}");
+        heap.collect_nursery();
+        assert_eq!(heap.root_scratch.capacity(), cap, "the buffer must be reused, not reallocated");
+        for r in heap.roots().to_vec() {
+            assert!(heap.is_heap_object(r), "a root must survive the census");
+        }
+        // Root set collapses → the oversized buffer is released.
+        heap.clear_roots();
+        heap.collect_nursery();
+        let after = heap.root_scratch.capacity();
+        assert!(after < cap, "an oversized census buffer must be released: {cap} -> {after}");
+    }
+
     #[test]
     fn test_allocation() {
         let config = GcConfig { nursery_size: 1024 * 1024, ..Default::default() };
@@ -3565,6 +3867,72 @@ mod tests {
         // The old implementation answered `header + 64` whatever the shape said.
         assert_ne!(heap.object_size(a), GC_HEADER_SIZE + 64);
         assert_ne!(heap.object_size(b), GC_HEADER_SIZE + 64);
+    }
+
+    /// The shape table is a dense direct-indexed vector: a lookup by id must
+    /// name exactly that shape (or nothing), never a neighbouring one, and an
+    /// absent, reserved or retired id must answer `None`.
+    #[test]
+    fn shape_index_is_dense_and_exact_per_id() {
+        let mut region = Region::new();
+        let module = module_with(
+            &mut region,
+            &[
+                ("A", &[Type::I32 { range: None }]),
+                ("B", &[Type::I32 { range: None }, Type::F64]),
+                ("C", &[Type::F64, Type::F64, Type::ShapeObject(1)]),
+            ],
+        );
+        let mut heap = heap_with(1 << 18, 1 << 20);
+        heap.set_module(&module as *const Module);
+        // `module_with` numbers the shapes 1..=3 in table order.
+        assert_eq!(heap.shape(1).map(|s| s.name.as_str()), Some("A"));
+        assert_eq!(heap.shape(2).map(|s| s.name.as_str()), Some("B"));
+        assert_eq!(heap.shape(3).map(|s| s.name.as_str()), Some("C"));
+        assert_eq!(heap.shape(1).map(|s| s.field_types.len()), Some(1));
+        assert_eq!(heap.shape(3).map(|s| s.field_types.len()), Some(3));
+        // Absent, reserved and out-of-table ids are all "not in the module".
+        assert!(heap.shape(0).is_none());
+        assert!(heap.shape(4).is_none());
+        assert!(heap.shape(1000).is_none());
+        assert!(heap.shape(FREE_SHAPE_ID).is_none());
+        assert!(heap.shape(INTERNAL_WEAKMAP_SHAPE_ID).is_none());
+        // Retiring the module retires every entry with it.
+        heap.set_module(std::ptr::null());
+        assert!(heap.shape(1).is_none());
+        assert!(heap.shape(2).is_none());
+        assert!(heap.shape(3).is_none());
+        // Re-installing the same module repopulates exactly, not shifted.
+        heap.set_module(&module as *const Module);
+        assert_eq!(heap.shape(2).map(|s| s.name.as_str()), Some("B"));
+        assert_eq!(heap.shape(3).map(|s| s.field_types.len()), Some(3));
+        assert!(heap.shape(4).is_none());
+    }
+
+    /// Native masks are indexed by id too: a sparse registration must answer
+    /// for its own id only, and a repeated registration must be idempotent.
+    #[test]
+    fn native_shape_masks_are_dense_and_exact_per_id() {
+        let mut heap = heap_with(1 << 16, 1 << 20);
+        heap.register_native_shape(3, &[true]);
+        heap.register_native_shape(7, &[false, true, false]);
+        heap.register_native_shape(400, &[false, true]);
+        assert_eq!(heap.native_shape_mask(3), Some(&[true][..]));
+        assert_eq!(heap.native_shape_mask(7), Some(&[false, true, false][..]));
+        assert_eq!(heap.native_shape_mask(400), Some(&[false, true][..]));
+        assert!(heap.native_shape_mask(0).is_none());
+        assert!(heap.native_shape_mask(2).is_none());
+        assert!(heap.native_shape_mask(399).is_none());
+        assert!(heap.native_shape_mask(401).is_none());
+        assert!(heap.native_shape_mask(INTERNAL_WEAKMAP_SHAPE_ID - 1).is_none());
+        // Idempotent re-registration of an identical mask.
+        heap.register_native_shape(7, &[false, true, false]);
+        assert_eq!(heap.native_shape_mask(7), Some(&[false, true, false][..]));
+        // A later registration for a smaller id does not disturb a larger one.
+        heap.register_native_shape(4, &[true, true]);
+        assert_eq!(heap.native_shape_mask(4), Some(&[true, true][..]));
+        assert!(heap.native_shape_mask(5).is_none());
+        assert_eq!(heap.native_shape_mask(400), Some(&[false, true][..]));
     }
 
     #[test]
