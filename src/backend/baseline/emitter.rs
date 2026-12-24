@@ -29,7 +29,7 @@ use super::frame::{pack_pc, CTX_OFF_REGS, CTX_OFF_UNWIND_TARGET, ST_THROWN};
 use super::{
     bump, C_DIRECT_ENV, C_DIRECT_MISS, C_DIRECT_STRICT, C_HELPER_CALLS, C_LEX_FALLBACK,
     C_LEX_FALLBACK_STRICT, C_LEX_HIT, C_LEX_NATIVE_ENV, C_LEX_NATIVE_HIT, C_LEX_NATIVE_STRICT,
-    C_LEX_READ,
+    C_LEX_READ, C_TA_ELEM_HITS,
 };
 use crate::runtime::value::Value;
 use crate::vm::exceptions::Completion;
@@ -110,6 +110,10 @@ pub struct HelperAddrs {
     pub ret: usize,
     /// `jx_bl_prop_load` — the guarded own-data load lane (IC first).
     pub prop_load: usize,
+    /// `jx_bl_str_length` — the primitive-String `length` load lane (a
+    /// `Value::String` receiver with the constant key `"length"`), tried in a
+    /// property-load site's slow path before the per-operation park.
+    pub str_length: usize,
     /// Dedicated lexical read entry (full chain walk), absent for the generic control build.
     pub lexical_read: Option<usize>,
     /// `jx_bl_lex_read` — the guarded direct native lexical slot read, with
@@ -149,6 +153,50 @@ pub struct HelperAddrs {
 /// descriptor, the field count) is re-checked on every probe, and every
 /// (shape, name) fact (ordinary shape, own data field, no accessor pair, no
 /// private/marker key) was proven when the entry was learned.
+///
+/// # The negative-descriptor proof (`neg_*`)
+///
+/// The guarded store lane must know whether the live object carries a
+/// property-attribute row for this key, because a non-writable descriptor
+/// makes the store a silently-ignored `false` (and an accessor row means the
+/// write is not an own-field write at all). Probing `Interpreter::property_attrs`
+/// costs a hashbrown lookup on the hot path even when the answer is "no row",
+/// which is the overwhelmingly common case.
+///
+/// The `neg_*` fields memorize exactly that answer:
+///
+/// > at attribute-table state `(neg_table_id, neg_epoch)`, object `neg_obj`
+/// > had **no** attribute row for the site's key.
+///
+/// ## Why this is an *object* key and never a shape key
+///
+/// A shape id proves facts about the shape, never about one object carrying
+/// it: two objects with the same immutable shape are exactly the case where
+/// one has a descriptor (`Object.defineProperty(o, "n", {writable: false})`)
+/// and the other does not. A shape-keyed negative bit would therefore answer
+/// "no descriptor" for the second object by looking at the first one, which is
+/// a **wrong answer**, not a slow one. The key is consequently
+///
+/// ```text
+/// (neg_obj, neg_key_src, neg_table_id, neg_epoch)
+/// ```
+///
+/// — the exact object index, the site's compile-time key, and the identity and
+/// mutation epoch of the attribute table the answer was observed on. Every
+/// component is re-checked against live state on every hit, and any doubt
+/// (a different object, a different table instance, any mutation at all) is a
+/// miss that re-probes the table — fail-closed.
+///
+/// ## Why `(table_id, epoch)` makes it exact
+///
+/// `AttrTable::table_id` is drawn from a process-wide monotone counter and is
+/// never reused, and `epoch` is bumped by every mutation of that table (all
+/// mutators, including the instrumented `insert`/`remove`/`clear`) and by a
+/// moving collection's `rekey`. Two states with the same `(id, epoch)` are
+/// therefore the *same* state, so a memorized absence cannot survive a write
+/// that could have created the row. The one mutator that does not bump — the
+/// sweep-only `retain_live` — can only *remove* rows, which cannot falsify an
+/// absence.
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct IcEntry {
@@ -158,7 +206,33 @@ pub struct IcEntry {
     pub shape_id: u32,
     /// Own-field slot of the site's key inside that shape.
     pub slot: u32,
+    /// The site's packed key source the negative proof was recorded for
+    /// (`pack_key_src(KEY_REG_NONE, k)`). A site that learns is a constant-key
+    /// site, and the lane additionally re-checks the `KEY_REG_NONE` half, so a
+    /// dynamic-key site can never be answered from a memorized absence.
+    pub neg_key_src: u64,
+    /// `ObjectRef` index of the object the absence was proven for. Object
+    /// indices are recycled by the collector, which is why the proof is also
+    /// tagged with the attribute table's state: a compaction re-keys that
+    /// table and advances its epoch, so the entry misses instead of naming a
+    /// different object.
+    pub neg_obj: u64,
+    /// `AttrTable::table_id` in force when the absence was observed.
+    pub neg_table_id: u64,
+    /// `AttrTable::epoch` in force when the absence was observed.
+    pub neg_epoch: u64,
 }
+
+/// Ways per guarded property site.
+///
+/// One entry per site thrashes on a site that sees more than one receiver
+/// shape: every execution of a second shape evicts the first, so *both* shapes
+/// pay the full re-learn (shape lookup, key name, lane-cache probe) on every
+/// operation and the inline cache never answers. Four ways cover the
+/// polymorphic sites real programs have (a method reading a field of two or
+/// three receiver shapes, a loop over a small array of mixed objects) while
+/// keeping a site's table a fixed-size record.
+pub const IC_WAYS: usize = 4;
 
 /// Longest scope chain a learned lexical entry re-proves on every hit.
 ///
@@ -305,11 +379,16 @@ pub struct CompiledFunction {
     /// Register-file size this code was lowered against.
     pub register_count: u32,
     /// Inline-cache slots for this function's guarded property sites,
-    /// indexed by the site number the lowering baked into the code. A unit
-    /// can be run against more than one interpreter, so an entry is only
-    /// ever used when its `(heap owner, shape id)` key matches (see
-    /// [`IcEntry`]).
-    pub ics: Vec<IcEntry>,
+    /// `IC_WAYS` per site, indexed by the site number the lowering baked into
+    /// the code. A unit can be run against more than one interpreter, so an
+    /// entry is only ever used when its `(heap owner, shape id)` key matches
+    /// (see [`IcEntry`]).
+    ///
+    /// Each slot is a `Cell` so the lanes can reach it through a shared
+    /// borrow of the owning unit (`Cell::as_ptr` is the one way to hold a
+    /// write pointer into the table for the whole probe, which is what lets
+    /// the site table's base address be cached in the native context).
+    pub ics: Vec<std::cell::Cell<IcEntry>>,
     /// Learned lexical sites, indexed exactly like `ics`: one slot per
     /// `GetEnvStrict`/`GetEnv` instruction whose guarded direct read the
     /// lowering emitted. Never resized after compilation.
@@ -1076,7 +1155,7 @@ pub fn compile_function(
     // register-level divergence between the emitted body and the interpreter
     // can be read off directly (`JX_BL_DEBUG=1`).
     if func.register_count <= 64 && super::baseline_debug_enabled() {
-        eprintln!(
+        bl_trace!(
             "DBG bytecode func={} regs={} blocks={} handlers={}",
             func.name,
             func.register_count,
@@ -1085,7 +1164,7 @@ pub fn compile_function(
         );
         for (bi, b) in func.blocks.iter().enumerate() {
             for (oi, i) in b.instrs.iter().enumerate() {
-                eprintln!("DBG   [{bi}:{oi}] {i:?}");
+                bl_trace!("DBG   [{bi}:{oi}] {i:?}");
             }
         }
     }
@@ -1174,7 +1253,7 @@ pub fn compile_function(
             );
             let __dt = __t0.elapsed();
             if __dt.as_millis() >= 5 {
-                eprintln!(
+                bl_trace!(
                     "DBG slow-instr func={} pc={pc:?} {:?} {}ms",
                     func.name,
                     instr,
@@ -1262,7 +1341,10 @@ pub fn compile_function(
         consts,
         pc_map,
         register_count: func.register_count,
-        ics: vec![IcEntry::default(); next_site as usize],
+        // `IC_WAYS` entries per site, laid out contiguously: site `s` owns
+        // `ics[s * IC_WAYS .. (s + 1) * IC_WAYS]`. The base pointer and the
+        // site count are what the lanes cache in `NativeCtx`.
+        ics: vec![std::cell::Cell::new(IcEntry::default()); next_site as usize * IC_WAYS],
         lex: vec![LexEntry::default(); next_lex as usize],
     })
 }
@@ -1564,6 +1646,7 @@ fn lower_instr(
                 *dst,
                 pack_key_src(*key, 0),
                 SITE_NONE,
+                false,
             );
             asm.label(done);
         }
@@ -1594,6 +1677,12 @@ fn lower_instr(
                 *dst,
                 key_reg_const(*key),
                 site,
+                // The primitive-String `length` lane is emitted only for the
+                // site whose key IS the constant `"length"`: every other site
+                // keeps byte-identical code, and a dynamic key
+                // (`Instr::GetProp`) never takes it.
+                matches!(func.constants.get(*key as usize), Some(Constant::Str(s)) if s.as_str() == "length")
+                    && super::str_length_lane_enabled(),
             )
         }
         Instr::SetProp { dst, obj, key, val } => emit_prop_store(
@@ -2010,7 +2099,17 @@ fn emit_prop_load(
     dst: Reg,
     key_src: u64,
     site: u32,
+    str_length: bool,
 ) {
+    // A site that can learn is a CONSTANT-key site (the lowering allocates a
+    // site id only for a `Constant::Str` key), which is what lets the store
+    // lane's negative-descriptor proof compare `key_src` alone and treat the
+    // site's key as fixed. Pin that invariant here instead of assuming it
+    // silently: a dynamic-key site must keep `SITE_NONE`.
+    debug_assert!(
+        site == SITE_NONE || (key_src >> 32) == KEY_REG_NONE as u64,
+        "a learned site must carry a constant key"
+    );
     asm.load_r_mem(r::RAX, r::R12, tag_off(obj));
     asm.mov_r_imm64(r::RCX, layout.tag_object);
     asm.cmp_rr(r::RAX, r::RCX);
@@ -2027,6 +2126,22 @@ fn emit_prop_load(
     // ST_OK is 0: the destination register already holds the value.
     asm.jcc_label(cc::E, done);
     asm.label(slow);
+    if str_length {
+        // `s.length` on a primitive String: the guarded own-data lane needs a
+        // `Value::Object` receiver, so a primitive one reaches only the park.
+        // The answer is a pure function of the string (the String exotic own
+        // `length` is the code-unit count and shadows the prototype), so the
+        // site whose key is the constant `"length"` answers it here, with the
+        // unchanged park as its decline.
+        asm.mov_r_r(r::RDI, r::RBX);
+        asm.mov_r_imm32(r::RSI, obj);
+        asm.mov_r_imm32(r::RDX, dst);
+        asm.mov_r_imm64(r::RCX, key_src);
+        asm.call_abs(helpers.str_length);
+        asm.test_rr(r::RAX, r::RAX);
+        // ST_OK is 0: the destination register already holds the length.
+        asm.jcc_label(cc::E, done);
+    }
     emit_gc_poll(asm, helpers);
     emit_helper_op_nolane(asm, helpers, pc, epi);
     asm.label(done);
@@ -2049,6 +2164,15 @@ fn emit_prop_store(
     key_src: u64,
     site: u32,
 ) {
+    // A site that can learn is a CONSTANT-key site (the lowering allocates a
+    // site id only for a `Constant::Str` key), which is what lets the store
+    // lane's negative-descriptor proof compare `key_src` alone and treat the
+    // site's key as fixed. Pin that invariant here instead of assuming it
+    // silently: a dynamic-key site must keep `SITE_NONE`.
+    debug_assert!(
+        site == SITE_NONE || (key_src >> 32) == KEY_REG_NONE as u64,
+        "a learned site must carry a constant key"
+    );
     asm.load_r_mem(r::RAX, r::R12, tag_off(obj));
     asm.mov_r_imm64(r::RCX, layout.tag_object);
     asm.cmp_rr(r::RAX, r::RCX);
@@ -2922,6 +3046,33 @@ unsafe fn lex_learn(
 }
 
 /// Zero means a side-effect-free miss. Never retain references across set_reg.
+///
+/// Two lanes, in this order:
+///
+///  1. **plain dense `Array`** — [`own_element`], unchanged: an own element
+///     that is not a hole reads as its stored value and never consults the
+///     prototype chain.
+///  2. **typed-array view** — `ta[i]` on a canonical `%TypedArray%` view is
+///     answered by the VM's own Tier-0 element reader
+///     (`Interpreter::ta_fast_get`), i.e. the *same* body the JX-VM's element
+///     dispatch runs, so the answer is the VM's answer by construction: the
+///     element for a valid integer index, and `undefined` for an out-of-range
+///     index, a detached buffer, a missing backing store or an invalid index.
+///     Before this lane existed the operation parked the whole frame on the
+///     JX-VM once per element (~9–19 µs), which made an in-function
+///     typed-array loop 14–24× slower than the same loop in the VM.
+///
+/// The typed lane is entered **only after** `own_element` missed, so the
+/// dense-array read path is untouched. Its admission is exactly the VM's
+/// own (`vm_get_elem`'s `(Value::Object(_), Value::Int(_))` arm): an object
+/// receiver and an integer key. The receiver guard (`ta_fast_elem_eligible`:
+/// a `%TypedArray%` shape name plus the canonical «buffer»/«off»/«len»
+/// triple) is the same one the VM applies before routing here, and the body
+/// re-proves it per access, so a receiver the VM would have handled
+/// differently can never be answered by this lane. Any miss — a non-view
+/// receiver, a non-integer key, a key that is not a canonical numeric index,
+/// or an undecodable backing — returns 0 with nothing observed, and the
+/// unchanged property lane (and its park) owns the answer.
 unsafe extern "C" fn load_element(
     raw: *mut super::frame::NativeCtx,
     key: u32,
@@ -2932,10 +3083,40 @@ unsafe extern "C" fn load_element(
     let (Some(base), Some(k)) = (ctx.reg_ref(obj), ctx.reg_ref(key)) else {
         return 0;
     };
-    let Some(v) = own_element(&(*ctx.interp).heap, base, k) else {
+    // Copied out of `ctx` so the interpreter borrow below is independent of
+    // the register borrows (a raw pointer field: the deref is unbounded).
+    let interp = ctx.interp;
+    if let Some(v) = own_element(&(*interp).heap, base, k) {
+        return ctx.set_reg(dst, v) as i64;
+    }
+    // ---- typed-array element lane --------------------------------------
+    let Value::Object(oref) = base else {
         return 0;
     };
-    ctx.set_reg(dst, v) as i64
+    let oref = *oref;
+    // The VM's own typed-array admission is a non-negative integer key
+    // (`vm_get_elem`'s typed route requires `i >= 0`); a negative, `Float` or
+    // `String` key is `vm_get_prop`'s route and stays a park (fail-closed,
+    // exact).
+    let Value::Int(i) = k else {
+        return 0;
+    };
+    if *i < 0 {
+        return 0;
+    }
+    // `Ok(None)` = not a canonical typed-array view (nothing observed): the
+    // unchanged property lane, and its park, own the answer.
+    match (*interp).ta_fast_get_index(oref, k) {
+        // Total for an eligible receiver: `undefined` for an out-of-range
+        // index or a detached/missing backing.
+        Ok(Some(v)) => {
+            bump(&C_TA_ELEM_HITS);
+            ctx.set_reg(dst, v) as i64
+        }
+        // An undecodable backing is the VM's own `TypeError`, which the park
+        // raises verbatim; nothing has been observed here.
+        _ => 0,
+    }
 }
 
 /// Dispatch integer keys only. Preserve the existing string IC and the
