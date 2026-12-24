@@ -1352,6 +1352,16 @@ pub struct NativeRuntimeScope {
     tokens: Vec<u64>,
     // Internal reusable slot indices, never external root tokens.
     free: Vec<u64>,
+    /// Zero-initialisation scratch for `alloc_object`, reused across objects.
+    ///
+    /// The initial field image is a pure function of the shape's pointer mask,
+    /// so it does not need a fresh `Vec` per allocation: the compiled
+    /// allocation helper used to build one `Vec<NativeField>` for every object
+    /// it created, i.e. one heap allocation per object on the native tier.
+    /// The buffer is cleared (not shrunk) so its capacity is retained, and it
+    /// is never a GC root — it holds `Bits(0)`/`NullReference` only, both of
+    /// which are barrier-free non-references.
+    init_scratch: Vec<NativeField>,
     stats: NativeScopeStats,
 }
 
@@ -1362,6 +1372,7 @@ impl NativeRuntimeScope {
             roots: vec![None],
             tokens: vec![0],
             free: Vec::new(),
+            init_scratch: Vec::new(),
             stats: NativeScopeStats::ZERO,
         }
     }
@@ -1448,21 +1459,22 @@ impl NativeRuntimeScope {
         if mask.len() != count {
             return None;
         }
-        let fields: Vec<NativeField> = mask
-            .iter()
-            .map(|&is_ref| {
-                if is_ref {
-                    NativeField::NullReference
-                } else {
-                    NativeField::Bits(0)
-                }
-            })
-            .collect();
+        // Reuse the scope's scratch image instead of allocating one `Vec` per
+        // object. `clear()` keeps the capacity, and every element is
+        // overwritten below, so no stale field value can survive.
+        self.init_scratch.clear();
+        self.init_scratch.extend(mask.iter().map(|&is_ref| {
+            if is_ref {
+                NativeField::NullReference
+            } else {
+                NativeField::Bits(0)
+            }
+        }));
         // `allocate_rooted` validates shape, layout and mask, allocates, and
         // pins the new object before returning: the root exists before any
         // caller-visible safepoint can run.
         let root = NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .allocate_rooted(shape, &fields)
+            .allocate_rooted(shape, &self.init_scratch)
             .ok()?;
         let token = self.issue(root);
         if token.is_none() {
@@ -1514,40 +1526,24 @@ impl NativeRuntimeScope {
         Some(same)
     }
 
-    /// Resolve slot `index` of `root` to its registered field name and GC
-    /// classification, through the collector's own descriptors.
-    ///
-    /// Returns `None` for a released/foreign handle, an out-of-range index, a
-    /// non-ordinary object, an out-of-line field, or a layout/mask
-    /// disagreement. Nothing here is guessed from the caller's word.
-    fn field_of(&self, root: GcHandle, index: usize) -> Option<(String, bool)> {
-        let object = unsafe { &*self.heap }.resolve_native_handle(root)?;
-        // The header's shape id is the collector's own record of what this
-        // object is; the layout and mask are then read back for that exact id.
-        let id = u32::from(unsafe { (*object.as_ptr()).shape_id });
-        let heap = unsafe { &*self.heap };
-        let layout = heap.get_layout(LayoutShapeId(id))?;
-        let field = layout.fields.get(index)?;
-        if !field.is_fixed_offset || field.size != 8 {
-            return None;
-        }
-        let mask = heap.gc().native_shape_mask(u16::try_from(id).ok()?)?;
-        if mask.len() != layout.fields.len() || mask.get(index) != Some(&field.is_gc_ref) {
-            return None;
-        }
-        Some((field.name.clone(), field.is_gc_ref))
-    }
-
     /// Raw own-data slot read. NOT JavaScript `[[Get]]`.
+    ///
+    /// The compiled helper ABI already carries the certified slot *index*, so
+    /// no field name is materialised: the previous shape of this call cloned
+    /// the layout's `String` and handed it to a name-addressed load that
+    /// searched the layout for the position it had just come from — one heap
+    /// allocation and one name scan per slot operation, on every object field
+    /// the native tier touches. `NativeOrdinaryContext::load_own_data_at`
+    /// validates the index directly (and fails closed on an ambiguous or
+    /// out-of-line field, exactly as the name-addressed path did).
     ///
     /// A reference result is issued as a FRESH scope-owned strong root before
     /// returning, so it is released exactly once at scope end even when the
     /// caller declines to take it.
     fn read_slot(&mut self, handle: u64, index: usize) -> Option<NativeSlotRead> {
         let root = self.root_of(handle)?;
-        let (name, _) = self.field_of(root, index)?;
         let field = NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .load_own_data(root, &name)
+            .load_own_data_at(root, index)
             .ok()?;
         self.stats.slot_reads += 1;
         match field {
@@ -1569,12 +1565,8 @@ impl NativeRuntimeScope {
     /// reference value here; those go through `store_reference`.
     fn store_scalar(&mut self, handle: u64, index: usize, bits: u64) -> Option<()> {
         let root = self.root_of(handle)?;
-        let (name, is_ref) = self.field_of(root, index)?;
-        if is_ref {
-            return None;
-        }
         NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .store_own_data(root, &name, NativeField::Bits(bits))
+            .store_own_data_at(root, index, NativeField::Bits(bits))
             .ok()?;
         self.stats.scalar_stores += 1;
         Some(())
@@ -1586,12 +1578,8 @@ impl NativeRuntimeScope {
     /// reached so the obligation is auditable rather than assumed.
     fn store_reference(&mut self, owner: u64, index: usize, child: u64) -> Option<()> {
         let (owner_root, child_root) = (self.root_of(owner)?, self.root_of(child)?);
-        let (name, is_ref) = self.field_of(owner_root, index)?;
-        if !is_ref {
-            return None;
-        }
         NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .store_own_data(owner_root, &name, NativeField::Reference(child_root))
+            .store_own_data_at(owner_root, index, NativeField::Reference(child_root))
             .ok()?;
         self.stats.reference_stores += 1;
         Some(())
@@ -3045,6 +3033,11 @@ fn decline() -> i32 {
 /// anything can move, and released once the VM's own frame roots it. A record
 /// that breaks any of those rules is refused before a single word is
 /// interpreted, and the VM is never touched.
+///
+/// A transfer whose published receiver is a *synthetic aligned receiver*
+/// ([`crate::lower::bytecode_to_pcssa::is_aligned_receiver_module`]) is
+/// refused outright (SEV-1, 2026-12-23) — see the gate in `receive_transfer`
+/// for why that corridor is not a resumable continuation.
 #[cfg(feature = "llvm-backend")]
 fn receive_transfer(
     rec: &transfer_wire::JxTransferRecord,
@@ -3076,6 +3069,50 @@ fn receive_transfer(
         let Some(receiver) = borrow.as_ref() else {
             return Err("no native exit receiver is published on this thread".to_string());
         };
+
+        // ---- 0a. A synthetic corridor is not a resumable continuation -----
+        //
+        // SEV-1 (2026-12-23): `var t = (a*b)|0` with `a*b` past i32 answered
+        // `a*b` (10000000000) where the program answers ToInt32(a*b)
+        // (1410065408). The aligned receiver's corridor re-executes the
+        // admitted view's operations in JS, and that view has *lost* the
+        // ToInt32 a source `| 0` applies: `I32Wrap` of an int-typed value
+        // lowers to the identity (`bin/jx/llvm_entry.rs`, `Op::I32Wrap`) —
+        // sound on the success path, where the machine word already *is* the
+        // i32, and a guard exit is raised exactly when that stopped being
+        // true. Both programs produce byte-identical views (they differ only
+        // by a dead `const 0` value), so no receiver built from the view can
+        // decide which one it is looking at: `var t = a*b` needs the
+        // un-truncated product and `var t = (a*b)|0` needs its ToInt32, and
+        // the guard only ever fires for values where the two differ.
+        //
+        // So a corridor PC is published for *admission*, never as an answer:
+        // refusing here is fail-closed. `jx_deopt_transfer` then reports
+        // `Declined`, and the driver answers from the JX-VM, which executes
+        // the program's own bytecode — the artifact with the `| 0` in it —
+        // and is byte-identical to `--tier=vm-only`. A guard that never fires
+        // is untouched by this: the unit still runs natively, which is the
+        // whole reason a guarded admission exists.
+        //
+        // The test is the receiver's *identity*, not its PCs: a program's own
+        // bytecode uses the same PC encoding (`Pc { block, offset }` packs as
+        // `block << 32 | offset`), so no PC range distinguishes a corridor
+        // from a real instruction in block 1. The JX-Metal v2 dispatcher
+        // publishes the program's own module, so its records keep resuming.
+        // Remove this gate when the bridge carries the truncation into the
+        // view (an explicit `Convert{I64 -> I32}` where the `I32Wrap` is
+        // dropped today): the corridor's re-execution is faithful from that
+        // point on, and `lower::bytecode_to_pcssa::lower_op` lowers that
+        // conversion to the VM's own `| 0`.
+        if crate::lower::bytecode_to_pcssa::is_aligned_receiver_module(&receiver.module) {
+            return Err(format!(
+                "record PC {:#x} resumes a synthetic aligned-receiver corridor, not the \
+                 program's own bytecode: the view cannot express the source `| 0` \
+                 (`ToInt32`) the bridge folded away, so this exit declines to the JX-VM \
+                 instead of answering from a lossy reconstruction",
+                rec.bytecode_pc
+            ));
+        }
 
         // ---- 0. The wire vocabulary, before a single word is read --------
         //
@@ -6170,13 +6207,34 @@ mod tests {
         let selector = ProfileGuidedSelector::new();
         let mut dispatcher = MetalDispatcher::new(cache, selector);
 
-        // A unit built for a machine with a feature this host lacks.
+        // A unit built for a machine with a feature this host lacks — and the
+        // absence is *checked*, not assumed.
+        //
+        // The premise is the whole test, and naming one feature unconditionally
+        // turns the test into a description of the machine rather than of the
+        // refusal: on an AVX-512 host `avx512f` is present, so a unit requiring
+        // it is a unit this host *can* run, and installing it is the correct
+        // behaviour — the assertion below would then be demanding a refusal of
+        // something runnable. That is exactly how this test went red on an
+        // AVX-512 CI runner while passing on an AVX2 one, with no code change
+        // in between. Ask the host instead, and keep a name no host reports as
+        // the last candidate, so the premise holds on every machine.
+        let absent = ["avx512vbmi2", "avx512bitalg", "jx-absent-feature"]
+            .into_iter()
+            .find(|f| {
+                dispatcher
+                    .host_capabilities()
+                    .supports(&[(*f).to_string()])
+                    .is_err()
+            })
+            .expect("no candidate feature is absent, so no unit can be shown unrunnable")
+            .to_string();
         let mut fancy = dispatcher.host_capabilities().clone();
         fancy.cpu_features = fancy
             .cpu_features
             .iter()
             .cloned()
-            .chain(["avx512f".to_string()])
+            .chain([absent.clone()])
             .collect();
         {
             let mut cache = dispatcher.artifact_cache.lock().unwrap();
@@ -6189,7 +6247,10 @@ mod tests {
             .get_or_compile(8)
             .expect_err("an unrunnable unit must not be installed");
         assert!(err.contains("func_id 8"), "{err}");
-        assert!(err.contains("avx512f"), "the refusal must name the missing feature: {err}");
+        assert!(
+            err.contains(&absent),
+            "the refusal must name the missing feature `{absent}`: {err}"
+        );
         assert!(err.contains("JX-VM bytecode"), "the fallback must be named: {err}");
         assert!(!dispatcher.has_native_variant(8));
     }
