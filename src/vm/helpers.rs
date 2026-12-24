@@ -397,7 +397,10 @@ pub fn push_render(out: &mut String, v: &Value) {
             out.push(')');
         }
         Value::Object(_) => out.push_str("[object Object]"),
-        Value::Closure { .. } => out.push_str("function () { [code] }"),
+        // A callable with no interpreter in reach (host-side rendering of a
+        // synthesized `Function` parameter list) answers the ECMAScript
+        // NativeFunction form, never an invented or truncated source text.
+        Value::Closure { .. } => out.push_str("function () { [native code] }"),
         Value::BuiltinMethod { method, .. } => out.push_str(&builtin_method_source(method)),
         // Internal TDZ sentinel — never a normal JS value (erratum E: it must
         // never be exposed); `CheckTDZ` throws before any observable use.
@@ -510,12 +513,12 @@ pub fn builtin_method_source(method: &str) -> String {
 }
 
 /// ID_Start for the IdentifierName test in `builtin_method_source`.
-fn is_id_start(c: char) -> bool {
+pub(crate) fn is_id_start(c: char) -> bool {
     c == '_' || c == '$' || c.is_ascii_alphabetic() || (!c.is_ascii() && c.is_alphabetic())
 }
 
 /// ID_Continue for the IdentifierName test in `builtin_method_source`.
-fn is_id_continue(c: char) -> bool {
+pub(crate) fn is_id_continue(c: char) -> bool {
     is_id_start(c) || c.is_ascii_digit() || c == '\u{200C}' || c == '\u{200D}'
 }
 
@@ -1307,8 +1310,12 @@ pub fn add(a: Value, b: Value) -> Result<Value, String> {
         return Ok(concat_units(&a, &b, render));
     }
     if matches!(a, Value::String(_)) || matches!(b, Value::String(_)) {
-        // ONE allocation for the result: reserve the exact rendered length and
-        // push both operands into it (no per-operand `render` temporaries).
+        // Both well-formed strings: lazy rope, O(1) and flatten-on-read, so a
+        // chained `s = s + a + b` is O(n) instead of re-copying the prefix.
+        // A non-string operand falls back to the one-allocation eager render.
+        if let Some(v) = crate::vm::ops_strings::concat_string_values(&a, &b) {
+            return Ok(v);
+        }
         return Ok(Value::String(concat_text(&a, &b, render).into()));
     }
     num_binop(NumOp::Add, a, b)
@@ -1776,20 +1783,13 @@ fn install_compacted(interp: &mut Interpreter, fresh: Heap, remap: &[usize]) {
     }
 
     // Per-object metadata keyed by heap index moves with its object; an entry
-    // whose object died describes nothing and is dropped. `reserve` sizes the
-    // destination once instead of letting the reinsertion grow and rehash it
-    // several times — this table can hold several entries per live object.
-    let attrs = std::mem::take(&mut interp.property_attrs);
-    if !attrs.is_empty() {
-        interp.property_attrs.reserve(attrs.len());
-        for ((idx, key), v) in attrs {
-            if let Some(t) = remap.get(idx).copied() {
-                if t != usize::MAX {
-                    interp.property_attrs.insert((t, key), v);
-                }
-            }
-        }
-    }
+    // whose object died describes nothing and is dropped. `AttrTable::rekey`
+    // does the same rewrite for `property_attrs` **and** carries its negative
+    // memo across the same remap under a single epoch step, so the memo
+    // survives the collection instead of being flushed by it. It reserves the
+    // destination once internally, so this table (which can hold several
+    // entries per live object) does not grow and rehash on the way in.
+    interp.property_attrs.rekey(remap);
     let deleted = std::mem::take(&mut interp.deleted_builtin_props);
     if !deleted.is_empty() {
         interp.deleted_builtin_props.reserve(deleted.len());
@@ -1846,21 +1846,23 @@ fn install_compacted(interp: &mut Interpreter, fresh: Heap, remap: &[usize]) {
 const GC_COMPACT_DEAD_NUM: usize = 1;
 const GC_COMPACT_DEAD_DEN: usize = 2;
 /// Never compact a heap smaller than this: the copy costs more than the sweep.
-const GC_COMPACT_MIN_OBJECTS: usize = 256;
-/// Never compact to reclaim fewer than this many dead arena slots.
 ///
-/// A compaction and a plain sweep do the same reclamation of the *payload*:
-/// both hand the dead objects' field buffers to the recycle pool and both
-/// release their native handles, so neither saves that work. What compaction
-/// adds is moving the live objects, relocating every index-keyed side table
-/// and rebuilding the interpreter's maps (`install_compacted`) — and what it
-/// buys is the arena slots themselves, `SLOT_BYTES` each. Below this many
-/// reclaimable slots that trade loses, so a small heap sweeps and carries its
-/// dead slots until the next batch is worth relocating. `GC_BUDGET` sizing
-/// (`Heap::reset_collection_budget`) admits a whole batch between cycles, so
-/// the arena cannot grow past one batch plus this floor without a compaction
-/// becoming worthwhile.
-const GC_COMPACT_MIN_DEAD_OBJECTS: usize = 1 << 13;
+/// This is the "small heap" half of the compaction decision; `GC_COMPACT_DEAD_*`
+/// is the fragmentation half. Both are needed, because a compaction and a plain
+/// sweep do the same reclamation of the *payload* — both hand the dead objects'
+/// field buffers to the recycle pool and both release their native handles, so
+/// neither saves that work. What compaction adds is moving the live objects,
+/// relocating every index-keyed side table and rebuilding the interpreter's
+/// maps (`install_compacted`), and what it buys is the arena slots themselves.
+/// A small arena cannot repay that, and a mostly-live arena has nothing to
+/// reclaim, so those cycles sweep and leave the dead slots for a later cycle
+/// (see `prune_dead_side_tables` for the side-table obligations of that path).
+///
+/// The floor is deliberately left where the pinned compaction contracts put it:
+/// `semantic_compaction_keeps_vm_ordinary_family_physically_native` requires a
+/// 330-object heap to compact, so a higher floor would be a contract change,
+/// not a tuning change.
+const GC_COMPACT_MIN_OBJECTS: usize = 256;
 
 /// Collect the VM heap.
 ///
@@ -2056,7 +2058,6 @@ fn collect_vm_heap_inner(interp: &mut Interpreter, hidden: &[Value]) -> VmGcStat
     };
 
     let worth_compacting = objects_before >= GC_COMPACT_MIN_OBJECTS
-        && dead >= GC_COMPACT_MIN_DEAD_OBJECTS
         && dead * GC_COMPACT_DEAD_DEN >= objects_before * GC_COMPACT_DEAD_NUM;
     if worth_compacting {
         if let Some((fresh, remap)) = interp.heap.compact_live(&live, &roots) {
@@ -2097,7 +2098,11 @@ fn prune_dead_side_tables(interp: &mut Interpreter, live: &[bool]) {
     fn alive(live: &[bool], idx: usize) -> bool {
         live.get(idx).copied().unwrap_or(false)
     }
-    interp.property_attrs.retain(|(idx, _), _| alive(live, *idx));
+    // `retain_live`, not `retain`: only removals happen here, and a negative
+    // memo claim can only be falsified by an insertion, so this collection
+    // does not have to invalidate the memo. `retain` would go through
+    // `DerefMut` and flush it on every sweep-only cycle.
+    interp.property_attrs.retain_live(|idx| alive(live, idx));
     interp.deleted_builtin_props.retain(|(idx, _)| alive(live, *idx));
     interp.regexp_slots.retain(|idx, _| alive(live, *idx));
     interp.temporal_epoch_slots.retain(|idx, _| alive(live, *idx));
@@ -2516,6 +2521,39 @@ mod vm_gc_tests {
         assert!(!stats.compacted, "an unaccounted root must refuse compaction");
         assert_eq!(stats.live, 1);
         assert_eq!(vm.heap.get(keep).fields[0], Value::Int(11));
+    }
+
+    /// A heap below `GC_COMPACT_MIN_OBJECTS` sweeps instead of relocating, and
+    /// that path must still do the collector's full job: release the dead
+    /// objects' native handles and drop their index-keyed side-table entries
+    /// instead of keeping them (with their key `String`s) until a later
+    /// compaction that may never come.
+    #[test]
+    fn small_heap_sweeps_and_still_releases_handles_and_side_tables() {
+        let mut vm = Interpreter::new();
+        let shape = vm.object_shape();
+        let keep = vm.heap.allocate(shape, 1);
+        vm.heap.get_mut(keep).fields[0] = Value::Int(41);
+        let dead = vm.heap.allocate(shape, 1);
+        vm.heap.get_mut(dead).fields[0] = Value::Int(42);
+        // A per-object side-table entry for the object that is about to die,
+        // and one for the object that must survive.
+        vm.property_attrs.insert((dead.0, "gone".to_string()), (true, false, false));
+        vm.property_attrs.insert((keep.0, "kept".to_string()), (true, false, false));
+
+        let mut f = frame_with_regs(vec![Value::Object(keep)]);
+        f.args = vec![Value::Object(keep)];
+        vm.frames.push(f);
+        let stats = collect(&mut vm);
+
+        assert!(!stats.compacted,
+            "a heap this small must sweep, not pay for a relocation");
+        assert_eq!(vm.heap.get(keep).fields[0], Value::Int(41),
+            "the live object must be untouched by a sweep");
+        assert!(vm.property_attrs.contains_key(&(keep.0, "kept".to_string())),
+            "a live object keeps its own side-table entries");
+        assert!(!vm.property_attrs.contains_key(&(dead.0, "gone".to_string())),
+            "a swept cycle must drop the dead object's side-table entries");
     }
 
     #[test]
