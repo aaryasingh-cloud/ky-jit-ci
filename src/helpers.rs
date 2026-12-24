@@ -328,7 +328,9 @@ pub fn render(v: &Value) -> String {
         Value::Utf16String(u)=>String::from_utf16_lossy(u),
         Value::Symbol(id) => format!("Symbol({id})"),
         Value::Object(_) => "[object Object]".into(),
-        Value::Closure { .. } => "function () { [code] }".into(),
+        // See `vm::helpers`: the NativeFunction form is the only honest
+        // answer for a callable whose [[SourceText]] is not in reach here.
+        Value::Closure { .. } => "function () { [native code] }".into(),
         Value::BuiltinMethod { method, .. } => builtin_method_source(method),
         // Internal TDZ sentinel — never a normal JS value (erratum E: it must
         // never be exposed); `CheckTDZ` throws before any observable use.
@@ -466,11 +468,16 @@ pub fn abstract_eq(a: &Value, b: &Value) -> bool {
     strict_eq(&ua, &ub)
 }
 
-/// ToNumber for primitives (objects would go through ToPrimitive — Phase 2
-/// objects route there via `to_primitive` in ops_objects). Strings parse per
-/// ES §7.1.4 StringToNumber (same grammar as the reference interpreter's
-/// `string_to_number`): trim, empty → 0, 0x/0o/0b prefixes, ±Infinity, else
-/// the f64 parser, else NaN.
+/// ToNumber for primitives (objects would go through ToPrimitive — objects
+/// route there via `vm::coerce`, which parks a guest `@@toPrimitive` /
+/// `valueOf` / `toString` call). Strings parse per ES §7.1.4 StringToNumber
+/// (same grammar as the reference interpreter's `string_to_number`): trim,
+/// empty → 0, 0x/0o/0b prefixes, ±Infinity, else the f64 parser, else NaN.
+///
+/// Every `Err` is a GUEST-VISIBLE abrupt completion (a JS error-kind prefix),
+/// so the interpreter raises it as a catchable error object; no arm may carry
+/// an internal message, because an internal `Err` terminates the process.
+/// See `vm::helpers::as_f64`, which is the copy this crate actually compiles.
 pub fn as_f64(v: &Value) -> Result<f64, String> {
     if let Some(p) = wrapper_prim(None, v) {
         return as_f64(&p);
@@ -488,11 +495,21 @@ pub fn as_f64(v: &Value) -> Result<f64, String> {
         // not a guess. (test262 switch/S12.11_A1_T4.js: `isNaN(parseInt)`
         // and `isNaN(isNaN)` must be `true`.)
         Value::BuiltinMethod { .. } | Value::Closure { .. } => Ok(f64::NAN),
-        // `Value::Object` needs ToPrimitive (a user `valueOf`/`toString`/
-        // `@@toPrimitive` is observable), which callers with VM access run
-        // first via `to_primitive`; anything reaching here is a clean
-        // refusal rather than a wrong number.
-        other => Err(format!("ToNumber of {other:?} unsupported in Phase 2 skeleton")),
+        // OrdinaryToPrimitive exhausted (ES §7.1.1 step 5), node's text.
+        Value::Object(_) => Err("TypeError: Cannot convert object to primitive value".into()),
+        Value::TdzSentinel => {
+            Err("ReferenceError: Cannot access uninitialized variable".into())
+        }
+        // `primitive_to_number` above answers every remaining variant.
+        Value::Undefined
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::Utf16String(_)
+        | Value::Symbol(_) => Err("TypeError: Cannot convert value to a number".into()),
     }
 }
 
