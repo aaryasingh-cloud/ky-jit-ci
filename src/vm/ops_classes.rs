@@ -91,10 +91,28 @@ fn typed_array_name_candidate(name: &str) -> bool {
 
 /// Immutable shape metadata for prefixed methods/getters/setters.
 #[derive(Clone, Copy, Default)]
-struct CachedSpecialSlots {
+pub(crate) struct CachedSpecialSlots {
     method: Option<usize>,
     getter: Option<usize>,
     setter: bool,
+    /// Slot of the FIRST `«set»<name>` field, for the write walk, which has to
+    /// read the setter value (and detect the `ThrowTypeError` poison) rather
+    /// than only knowing that one exists.
+    setter_slot: Option<usize>,
+}
+
+impl CachedSpecialSlots {
+    /// Does this shape carry ANY engine marker for the key?
+    ///
+    /// `«set»<n>` would have to run (or fail) the setter, `«get»<n>` makes the
+    /// write a silent no-op / TypeError, and `«m»<n>` is an engine method slot
+    /// that the generic write walk treats as an own data row. The CleanAdd
+    /// lane can prove none of them is present, and anything else must keep the
+    /// generic walk, which knows the exact rule for each.
+    #[inline]
+    pub(crate) fn blocks_clean_add(&self) -> bool {
+        self.method.is_some() || self.getter.is_some() || self.setter_slot.is_some()
+    }
 }
 
 /// Largest guest key stored inline in [`SPECIAL_SLOT_CACHE`]. A longer key is
@@ -140,7 +158,7 @@ thread_local! {
         const { [const { std::cell::Cell::new(None) }; SPECIAL_SLOT_BUCKETS] };
 }
 
-/// Compute the three special slots of `shape` for `name` in one pass.
+/// Compute the special slots of `shape` for `name` in one pass.
 #[inline]
 fn compute_special_slots(
     shape: &crate::runtime::value::Shape,
@@ -154,7 +172,11 @@ fn compute_special_slots(
         if slots.getter.is_none() && slot_matches(field, GETTER_PREFIX, name) {
             slots.getter = Some(idx);
         }
-        if !slots.setter && slot_matches(field, SETTER_PREFIX, name) {
+        // The first `«set»<name>` field, which is what a linear
+        // `position(...)` scan would find. `setter` stays the "one exists"
+        // answer the read-side guards ask for.
+        if slots.setter_slot.is_none() && slot_matches(field, SETTER_PREFIX, name) {
+            slots.setter_slot = Some(idx);
             slots.setter = true;
         }
     }
@@ -165,7 +187,7 @@ fn compute_special_slots(
 /// miss with one guarded cache probe. A miss computes *all three* slots in a
 /// single loop and the next repeated prototype lookup reuses them.
 #[inline]
-fn cached_special_slots(
+pub(crate) fn cached_special_slots(
     heap: &crate::reference::interpreter::Heap,
     shape: &crate::runtime::value::Shape,
     name: &str,
@@ -383,6 +405,152 @@ fn compute_shape_class(shape: &crate::runtime::value::Shape) -> ShapeClass {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Inherited-load verdict cache
+// ---------------------------------------------------------------------------
+//
+// A repeated inherited read used to re-walk the whole prototype chain on every
+// execution: per hop it resolved the header, the shape descriptor, the
+// shape class, the own-data slot cache, the special-slot cache and the
+// synthesized-builtin table. On a 4-hop `o.x` loop that walk is ~20% of the
+// whole VM profile.
+//
+// This cache stores the *verdict* of a completed walk, never a JS value, a
+// heap handle or a native address:
+//
+//   (heap owner, receiver index, exact key bytes)
+//     -> the exact sequence of shape ids the walk passed through, plus the
+//        holder's own-data slot (or "the chain ended with no holder").
+//
+// Every entry is re-verified against the LIVE heap before it is used: the
+// receiver is resolved again, each hop's shape id must still match the
+// recorded one and each hop's OBJECT header word must still be 0, and the
+// prototype links are followed live. Only then is the holder's field read —
+// at that moment, from the live holder. There is therefore nothing to
+// invalidate:
+//
+//  * a prototype mutation (`[[SetPrototypeOf]]`, `__proto__`) changes a link
+//    that this probe follows live, so the next hop's object — and hence its
+//    shape id — must still match or the entry is discarded;
+//  * adding, deleting or redefining a property on any hop interning a new
+//    shape id for that hop, so the recorded id no longer matches;
+//  * `Object.freeze` (or any descriptor change) either keeps the shape (a
+//    data slot stays a data slot; this cache never stores attributes) or
+//    transitions it;
+//  * a Proxy anywhere in the chain carries `PROXY_INSTANCE` in its object
+//    header word, so the entry could never have been recorded and cannot be
+//    revalidated for one;
+//  * a value written through the holder after the fact is read LIVE, so a
+//    changed value is simply observed.
+//
+// Recording is fail-closed. A verdict is stored only when EVERY hop of the
+// walk was a plain ordinary object (`Object` / `shape+*`, object header word
+// 0, no shape flags, not the `Class` shape, no accessor/`«m»`-method slot, no
+// synthesized builtin — a hop whose builtin synthesis was suppressed by a
+// deletion or an upper own field is refused, because that answer is not a
+// pure shape fact). Anything exotic (array, typed array, DataView,
+// ArrayBuffer sidecar, string exotic, module namespace, arguments, class,
+// proxy, environment record) leaves the accumulator off and simply walks as
+// before. A chain deeper than `INHERIT_MAX_HOPS` is not recorded at all.
+//
+// The plain-shape requirement is also what makes the `BufferTable` sidecar
+// irrelevant here: a table entry is only ever created for an object whose
+// shape name is `ArrayBuffer`/`SharedArrayBuffer` (the sole writer is
+// `vm_alloc_buffer_max`), which is not a recorded shape family.
+
+/// Longest chain (receiver + prototype hops) a verdict may record.
+const INHERIT_MAX_HOPS: usize = 10;
+/// Direct-mapped bucket count (a power of two so the index is a mask).
+const INHERIT_CACHE_BUCKETS: usize = 128;
+/// Ways per bucket: a monomorphic site keeps its entry across a second shape.
+const INHERIT_CACHE_WAYS: usize = 2;
+const INHERIT_CACHE_ENTRIES: usize = INHERIT_CACHE_BUCKETS * INHERIT_CACHE_WAYS;
+/// Largest guest key stored inline; a longer key is simply never cached.
+const INHERIT_KEY_INLINE: usize = 24;
+/// `slot` value meaning "the walk proved this chain has no holder".
+const INHERIT_SLOT_ABSENT: u16 = u16::MAX;
+
+#[derive(Clone, Copy)]
+struct InheritEntry {
+    heap_id: u64,
+    /// Receiver `ObjectRef` index. Part of the probe key only — a recycled
+    /// index still has to pass the live shape-chain verification below, and
+    /// the verdict is a function of the (verified) shape chain, so reuse can
+    /// only ever cost a re-walk, never a wrong answer.
+    recv: usize,
+    key_len: u8,
+    hops: u8,
+    slot: u16,
+    chain: [u32; INHERIT_MAX_HOPS],
+    key: [u8; INHERIT_KEY_INLINE],
+}
+
+impl InheritEntry {
+    #[inline]
+    fn key_bytes(&self) -> &[u8] {
+        &self.key[..self.key_len as usize]
+    }
+    #[inline]
+    fn matches(&self, heap_id: u64, recv: usize, key: &[u8]) -> bool {
+        self.heap_id == heap_id
+            && self.recv == recv
+            && self.key_len as usize == key.len()
+            && crate::vm::ops_objects::inline_bytes_eq(self.key_bytes(), key)
+    }
+}
+
+thread_local! {
+    /// Verdicts of completed inherited walks. `const`-initialised `Cell`s
+    /// (no lazy-init, no borrow flag) because the probe runs once per
+    /// inherited property read.
+    static INHERIT_CACHE: [std::cell::Cell<Option<InheritEntry>>; INHERIT_CACHE_ENTRIES] =
+        const { [const { std::cell::Cell::new(None) }; INHERIT_CACHE_ENTRIES] };
+}
+
+/// `JX_INHERIT_IC=0` turns the verdict cache off (it is on by default), so a
+/// single binary measures both arms. Read once: the hot path only touches a
+/// cached `bool`.
+#[inline]
+fn inherit_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("JX_INHERIT_IC").ok().as_deref(),
+            Some("0" | "off" | "OFF" | "false" | "no")
+        )
+    })
+}
+
+#[inline]
+fn inherit_bucket(heap_id: u64, recv: usize, key: &[u8]) -> usize {
+    let mut h = (heap_id as usize).wrapping_mul(0x9e3779b1)
+        ^ recv.wrapping_mul(0x85ebca6b)
+        ^ key.len().wrapping_mul(0xc2b2ae35)
+        ^ (key.first().copied().unwrap_or(0) as usize).wrapping_mul(0x27d4eb2f)
+        ^ (key.last().copied().unwrap_or(0) as usize).wrapping_mul(0x165667b1);
+    h ^= h >> 15;
+    h & (INHERIT_CACHE_BUCKETS - 1)
+}
+
+/// Is `shape` (with object header word `hflags`) a hop this cache may record?
+/// Exactly the families the baseline lane calls plain-ordinary: no header
+/// word, no shape flags, name `Object` or `shape+*`, and no leading `«`
+/// marker field (which excludes string-exotic `«prim»` records, `«idx:»`
+/// dense objects, environment records and the `«m»`/`«get»`/`«set»` slots).
+#[inline]
+fn inherit_plain_hop(shape: &crate::runtime::value::Shape, hflags: u16) -> bool {
+    if hflags != 0 || shape.flags != 0 {
+        return false;
+    }
+    let name = shape.name.as_bytes();
+    let plain = match name.first() {
+        Some(b'O') => name == b"Object",
+        Some(b's') => name.starts_with(b"shape+"),
+        _ => false,
+    };
+    plain && !shape.field_names.first().is_some_and(|f| f.starts_with('«'))
+}
+
 #[derive(Clone)]
 struct CtorEntry {
     name: String,
@@ -573,6 +741,266 @@ pub(crate) fn is_constructor_value(heap:&crate::reference::interpreter::Heap,v:&
         target=next.clone();
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Map / Set key index — O(1) expected SameValueZero membership
+// ---------------------------------------------------------------------------
+//
+// `Map.prototype.get/set/has/delete` and `Set.prototype.add/has/delete` used
+// to answer every membership question with a linear SameValueZero scan of the
+// `«entries»` array, so building an n-entry collection was O(n^2) (`map_find`
+// measured 83% of a 20k-entry build). The index below answers the same
+// question in O(1) expected time for hashable keys.
+//
+// What makes the acceleration observationally invisible:
+//
+//   * The index stores POSITIONS into the entries array — never a `Value`,
+//     handle or address — so it needs no GC roots, holds nothing across a
+//     safepoint and stays valid across allocation and moving compaction
+//     (positions are array slots, not object identities).
+//   * The entries array remains the single source of truth for insertion
+//     order: `size`, iteration, `forEach`, `keys`/`values`/`entries` and the
+//     iterators never consult the index.
+//   * The index is consulted only when it is PROVEN complete for the entries
+//     array being searched. The collection carries a unique `«indexId»` slot
+//     and the cached index records the entries length it covers. Any append
+//     the index did not observe changes that length and invalidates it; any
+//     other collection carries a different id, and ids are never reused, so a
+//     stale entry can never answer for a different Map.
+//   * Keys that cannot be hashed exactly (`key_hash` → `None`: object
+//     identity, BigInt digits, bound builtin methods) and every WeakMap /
+//     WeakSet receiver keep the linear SameValueZero scan — fail-closed.
+//     Object keys additionally get an identity HINT bucket (see below) whose
+//     miss is never authoritative, so the scan above stays the floor for
+//     them.
+//   * Every index hit is re-confirmed with full SameValueZero against the key
+//     actually stored at that position, so a bucket collision can cost time
+//     but can never change an answer.
+
+/// Below this many entries a linear scan beats a cache probe plus hashing.
+const MAP_INDEX_MIN_ENTRIES: usize = 16;
+/// Ceiling on the total entries covered by all cached indexes (a memory
+/// bound). Reaching it clears the cache; every index then rebuilds lazily, so
+/// this can only cost time. Sized so an index costs at most a quarter of the
+/// collection it accelerates (an entry is a pair array of two fields).
+const MAP_INDEX_MAX_SLOTS: usize = 1 << 21;
+
+/// `JX_MAP_INDEX=0` turns the acceleration off. The linear SameValueZero scan
+/// is the correctness floor, so the switch can only change speed; it exists so
+/// an A/B can be run inside one binary (no cross-binary tree drift) and so a
+/// pathological workload has a fallback that needs no rebuild. Resolved once
+/// per process: the hot path pays one relaxed load.
+static MAP_INDEX_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+#[inline]
+fn map_index_enabled() -> bool {
+    use std::sync::atomic::Ordering;
+    match MAP_INDEX_ENABLED.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var_os("JX_MAP_INDEX").map_or(true, |v| v != "0");
+            MAP_INDEX_ENABLED.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object-key identity acceleration (Map/Set `get`/`has`/`set`/`delete`)
+// ---------------------------------------------------------------------------
+//
+// `key_hash` deliberately answers `None` for object keys, so an object-keyed
+// Map/Set fell back to the linear SameValueZero scan for BOTH tiers: a
+// `Map<object, V>` cache with 4 000 keys paid a full 4 000-entry scan per
+// lookup (`m.get(k)` grew linearly with the key count while the same loop with
+// string keys stayed flat).
+//
+// Two observations make that recoverable without touching the semantics:
+//
+//   * SameValueZero is *identity* for `Value::Object` handles: `same_value`
+//     compares `ObjectRef`s, so an entry whose stored key is the very same
+//     handle as the probe key matches — no heap resolution needed. Only two
+//     DISTINCT handles can still be equal (BigInt wrappers compare digits),
+//     and those keep the full heap-aware comparison.
+//   * An object's handle is a usable bucket *hint*: equal handles always hash
+//     equal. A hint can therefore accelerate the search but must never decide
+//     absence — `same_value_heap` also equates distinct BigInt wrappers, and a
+//     handle may be recycled after the object dies. So an identity bucket MISS
+//     always falls through to the SameValueZero scan, while a HIT is
+//     re-confirmed against the key actually stored at that position.
+//
+// Both arms are pure speed: the entries array stays the source of truth for
+// order and size, every hit is verified, and every identity miss is still
+// answered by the exact linear relation. `JX_MAP_IDX` selects the arm inside
+// one binary (`0` = off, `1` = identity compare in the scan, `2` = also the
+// identity hint index; default `2`).
+static MAP_IDENTITY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// `0` = do not use object-handle identity at all, `1` = identity compare in
+/// the linear scan, `2` = also bucket object keys in the key index.
+#[inline]
+fn map_identity_mode() -> u8 {
+    use std::sync::atomic::Ordering;
+    match MAP_IDENTITY_MODE.load(Ordering::Relaxed) {
+        u8::MAX => {
+            let m = match std::env::var("JX_MAP_IDX").ok().as_deref() {
+                Some("0" | "off" | "OFF" | "false" | "no") => 0,
+                Some("1") => 1,
+                _ => 2,
+            };
+            MAP_IDENTITY_MODE.store(m, Ordering::Relaxed);
+            m
+        }
+        m => m,
+    }
+}
+
+/// Bucket hint for an object key: the handle's identity. `None` for every
+/// non-object value (those are covered by `key_hash`).
+#[inline]
+fn object_key_hash(v: &Value) -> Option<u64> {
+    match v {
+        Value::Object(o) => Some(crate::vm::ops_set_algebra::coll_mix(
+            (o.0 as u64) ^ 0x9e37_79b9_7f4a_7c15,
+        )),
+        _ => None,
+    }
+}
+
+/// Open-chain bucket table of entries-array positions keyed by the mixed
+/// `key_hash`. Flat (bucket heads plus one slot array) rather than a `Vec` per
+/// bucket, so a large Map does not pay an allocation per bucket.
+#[derive(Debug, Default)]
+struct MapKeyIndex {
+    /// Bucket heads: slot index + 1; 0 means empty. Length is a power of two.
+    heads: Vec<u32>,
+    /// `(hash, entries position, next slot + 1)`.
+    slots: Vec<(u64, u32, u32)>,
+}
+
+impl MapKeyIndex {
+    fn with_capacity(n: usize) -> Self {
+        let buckets = n.saturating_mul(2).max(8).next_power_of_two();
+        Self { heads: vec![0; buckets], slots: Vec::with_capacity(n) }
+    }
+
+    /// First slot of `h`'s bucket (0 = empty).
+    #[inline]
+    fn bucket(&self, h: u64) -> u32 {
+        if self.heads.is_empty() {
+            return 0;
+        }
+        self.heads[(h as usize) & (self.heads.len() - 1)]
+    }
+
+    /// `(hash, position, next)` of a slot cursor; `None` ends the chain.
+    #[inline]
+    fn slot(&self, cursor: u32) -> Option<(u64, u32, u32)> {
+        if cursor == 0 {
+            return None;
+        }
+        self.slots.get((cursor - 1) as usize).copied()
+    }
+
+    /// Record that `pos` holds a key with hash `h`. The caller must have
+    /// established that no SameValueZero-equal key is already present, so the
+    /// bucket never needs to be searched before an insert.
+    fn insert(&mut self, h: u64, pos: u32) {
+        if self.heads.is_empty() {
+            self.heads = vec![0; 8];
+        }
+        let slot = self.slots.len() as u32;
+        let b = (h as usize) & (self.heads.len() - 1);
+        let head = self.heads[b];
+        self.slots.push((h, pos, head));
+        self.heads[b] = slot + 1;
+        // Keep the average chain short (load factor 2) without moving slots.
+        if self.slots.len() > self.heads.len().saturating_mul(2) {
+            self.regrow();
+        }
+    }
+
+    /// Widen the bucket array and relink every slot; positions are untouched.
+    fn regrow(&mut self) {
+        let want = self.slots.len().saturating_mul(2).max(8).next_power_of_two();
+        self.heads = vec![0; want];
+        let mask = want - 1;
+        for i in 0..self.slots.len() {
+            let b = (self.slots[i].0 as usize) & mask;
+            self.slots[i].2 = self.heads[b];
+            self.heads[b] = i as u32 + 1;
+        }
+    }
+}
+
+/// One cached index plus the state that proves it is still complete.
+struct MapIndexEntry {
+    /// Entries-array length this index covers. Any other length means the
+    /// entries array changed in a way the index did not observe: rebuild.
+    len: usize,
+    /// Tombstones recorded since the build. A rebuild bounds the dead-slot
+    /// growth that delete/re-add cycles would otherwise leak.
+    dead: usize,
+    idx: MapKeyIndex,
+}
+
+/// All live indexes, bounded by the number of entries they cover.
+#[derive(Default)]
+struct MapIndexCache {
+    map: crate::vm::fast_hash::FxHashMap<u64, MapIndexEntry>,
+    /// Sum of `len` over `map`. Bounding this instead of the number of
+    /// collections keeps a program with many small Maps from thrashing while
+    /// still capping the memory a long-dead Map's index can hold.
+    slots: usize,
+}
+
+impl MapIndexCache {
+    /// Install a freshly built index, first clearing the cache if this index
+    /// would take it past [`MAP_INDEX_MAX_SLOTS`]. Dropping every index is
+    /// always sound: each one is rebuilt from its entries array on demand.
+    fn install(&mut self, id: u64, len: usize, idx: MapKeyIndex) {
+        if self.slots.saturating_add(len) > MAP_INDEX_MAX_SLOTS {
+            self.map.clear();
+            self.slots = 0;
+        }
+        self.slots = self.slots.saturating_add(len);
+        self.map.insert(id, MapIndexEntry { len, dead: 0, idx });
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(entry) = self.map.remove(&id) {
+            self.slots = self.slots.saturating_sub(entry.len);
+        }
+    }
+}
+
+thread_local! {
+    /// Indexes keyed by the collection's unique `«indexId»`. Holds positions
+    /// only — no `Value`, handle or address — so a moving collection cannot
+    /// stale one and it is not a GC root.
+    static MAP_INDEXES: std::cell::RefCell<MapIndexCache> =
+        std::cell::RefCell::new(MapIndexCache::default());
+    /// Monotonic `«indexId»` source. Never reused, so an id read from a live
+    /// collection always names exactly the index built for that collection.
+    static MAP_INDEX_NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Outcome of one index probe.
+enum MapProbe {
+    /// The key is stored at this entries position. Always re-confirmed with
+    /// SameValueZero against the key actually stored there.
+    Hit(usize),
+    /// No entry in `h`'s bucket is SameValueZero-equal to the key. For an
+    /// **exact** hash (`coll_hash`) this proves absence, because an equal key
+    /// always hashes equal and therefore always shares the bucket. For the
+    /// object **identity hint** it proves nothing: distinct BigInt wrappers
+    /// are equal, and a handle can be recycled — the caller must treat it as
+    /// "not found here" and fall back to the SameValueZero scan.
+    Miss,
+    /// No trustworthy index: build one, or fall back to the linear scan.
+    NoIndex,
 }
 
 impl Interpreter {
@@ -1642,6 +2070,12 @@ impl Interpreter {
         if crate::vm::helpers::shape_name_ref(&self.heap, o) == Some("Class")
             || is_closure(&self.heap, o)
             || self.vm_is_proxy(&Value::Object(o))
+            // A bound function object (`Function.prototype.bind`) carries the
+            // callable triple in its own slots and is callable per ES §10.4.1
+            // — the shape-name test above cannot see it, so before this it was
+            // rejected as a right-hand side ("is not callable") even though
+            // node answers `new C() instanceof C.bind(null)` with `true`.
+            || crate::vm::helpers::is_bound_function_object(&self.heap, o)
         {
             return true;
         }
@@ -1673,7 +2107,7 @@ impl Interpreter {
     /// (true). Bounded by the heap's object count so a corrupted cycle cannot
     /// spin forever.
     pub(crate) fn vm_instanceof_walk(&self, inst: ObjectRef, target: ObjectRef) -> Result<bool, String> {
-        let mut cur = proto_of(heap_get(&self.heap, inst)?);
+        let mut cur = self.instanceof_proto_of(inst)?;
         let mut hops = 0usize;
         while let Some(p) = cur {
             hops += 1;
@@ -1683,9 +2117,80 @@ impl Interpreter {
             if p == target {
                 return Ok(true);
             }
-            cur = proto_of(heap_get(&self.heap, p)?);
+            cur = self.instanceof_proto_of(p)?;
         }
         Ok(false)
+    }
+
+    /// One `[[GetPrototypeOf]]` hop of [`Self::vm_instanceof_walk`].
+    ///
+    /// For an ordinary object this is the raw heap link. A Proxy owns no such
+    /// link (`vm_make_proxy` stores only `«proxyTarget»/«proxyHandler»`), and ES
+    /// §7.3.19 walks the object's *observable* prototype: a Proxy without a
+    /// `getPrototypeOf` trap forwards to its target. Without this the walk
+    /// stopped dead at every Proxy, so `new Proxy({}, {}) instanceof Object`
+    /// (node: `true`) and `new Proxy(fn, {}) instanceof Function` were wrong.
+    ///
+    /// The trap itself cannot run from this synchronous walk, so a handler that
+    /// MAY carry one is a clean, catchable refusal instead of a guessed answer.
+    fn instanceof_proto_of(&self, o: ObjectRef) -> Result<Option<ObjectRef>, String> {
+        let h = heap_get(&self.heap, o)?;
+        if h.flags & crate::runtime::object::PROXY_INSTANCE == 0 {
+            return Ok(proto_of(h));
+        }
+        let target = h.fields.first().cloned().unwrap_or(Value::Undefined);
+        let handler = h.fields.get(1).cloned().unwrap_or(Value::Undefined);
+        if self.instanceof_may_have_trap(&handler, "getPrototypeOf") {
+            return Err(
+                "TypeError: Proxy getPrototypeOf requires a suspended VM continuation".to_string(),
+            );
+        }
+        match target {
+            // A trap-free forward: the observable prototype IS the target's.
+            Value::Object(t) => self.instanceof_proto_of(t),
+            _ => Err("TypeError: Proxy getPrototypeOf requires a suspended VM continuation"
+                .to_string()),
+        }
+    }
+
+    /// May `GetMethod(handler, name)` answer a callable this synchronous walk is
+    /// not allowed to run? The same conservative chain scan `ops_objects`
+    /// applies to Proxy forwards: an own field, an own `«get»`/`«set»` accessor
+    /// slot, a named sidecar entry or a Proxy anywhere on the chain all answer
+    /// `true`; a chain ending in `null` with none of them answers `false`.
+    fn instanceof_may_have_trap(&self, handler: &Value, name: &str) -> bool {
+        let mut cur = match handler {
+            Value::Object(o) => Some(*o),
+            // A non-object handler is a revoked Proxy: never guess.
+            _ => return true,
+        };
+        for _ in 0..256 {
+            let Some(o) = cur else { return false };
+            let Ok(h) = heap_get(&self.heap, o) else { return true };
+            if h.flags & crate::runtime::object::PROXY_INSTANCE != 0 {
+                return true;
+            }
+            if let Some(shape) = self.heap.get_shape(h.shape_id) {
+                // Borrowed prefix compares: no `«get»…/«set»…` String is
+                // materialised per hop on the `instanceof` path.
+                if shape.field_names.iter().any(|f| {
+                    f == name
+                        || f.strip_prefix("«get»") == Some(name)
+                        || f.strip_prefix("«set»") == Some(name)
+                }) {
+                    return true;
+                }
+            }
+            if self
+                .heap
+                .array_named(o)
+                .is_some_and(|entries| entries.iter().any(|(k, _)| k == name))
+            {
+                return true;
+            }
+            cur = proto_of(h);
+        }
+        true
     }
 
     /// ES §7.3.19 OrdinaryHasInstance step 4: `Get(C, "prototype")` **fires
@@ -1734,9 +2239,17 @@ impl Interpreter {
                     self.pending_iop.push((depth, dst, l.clone(), r.clone()));
                 }
                 match self.call_function_value(module, getter, recv, Vec::new())? {
-                    BuiltinOutcome::Direct(v) => v,
+                    BuiltinOutcome::Direct(v) => {
+                        // Answered without suspending: the parked walk entry is
+                        // not consumed by any resume, so drop it here — a stale
+                        // entry would be mistaken for the next `instanceof`'s
+                        // prototype walk in this same frame.
+                        self.pending_iop.pop();
+                        v
+                    }
                     BuiltinOutcome::Pushed => return Ok(true),
                     BuiltinOutcome::Raise(reason) => {
+                        self.pending_iop.pop();
                         self.unwind(module, reason)?;
                         return Ok(true);
                     }
@@ -1751,12 +2264,12 @@ impl Interpreter {
             // OrdinaryHasInstance step 3: a non-Object left operand is
             // never an instance, and `prototype` is never even read.
             _ => {
-                self.set_reg(dst, Value::Bool(false))?;
+                self.instance_of_answer(dst, false)?;
                 return Ok(true);
             }
         };
         let answer = self.vm_instanceof_walk(inst, target)?;
-        self.set_reg(dst, Value::Bool(answer))?;
+        self.instance_of_answer(dst, answer)?;
         Ok(true)
     }
 
@@ -1780,18 +2293,51 @@ impl Interpreter {
         }
     }
 
-    /// ES §13.5.2 `InstanceofOperator`, steps 2–4: `GetMethod(R, @@hasInstance)`
-    /// runs **before** `IsCallable(R)`, so a plain object carrying
-    /// `[Symbol.hasInstance]` is a valid right-hand side, and the handler's
-    /// return value — not the prototype walk — is the answer (test262
-    /// `instanceof/symbol-hasinstance-*`).
+    /// Write the operator's boolean answer to `dst` **and advance the executing
+    /// instruction**.
     ///
-    /// Returns `Ok(false)` when `r` carries no handler (or cannot carry one),
-    /// so the caller falls through to the ordinary `[[HasInstance]]` path in
-    /// `vm_instance_of`. Returns `Ok(true)` when the answer was written to
-    /// `dst`, or when a callee frame was pushed for the handler — in which
-    /// case `finish_call`'s `InstanceOf` arm converts the handler's return
-    /// value into the boolean answer.
+    /// `exec_rest`'s `InstanceOf` arm hands the whole operator to
+    /// `vm_instance_of_handler` and returns without stepping when it answers
+    /// `Ok(true)`, so a body that writes `dst` itself must advance the PC too —
+    /// otherwise the same `instanceof` re-executes forever. Two such spins were
+    /// live before this helper: a native `@@hasInstance` handler
+    /// (`Object.defineProperty(o, Symbol.hasInstance, {value: Array.isArray});
+    /// 1 instanceof o`) and an installed `Function.prototype.prototype`
+    /// (`Function.prototype.prototype = {}; ({}) instanceof Function.prototype`).
+    /// Both now answer node's value once instead of hanging.
+    fn instance_of_answer(&mut self, dst: Reg, answer: bool) -> Result<(), String> {
+        let pc = self.frames.last().ok_or("empty frame stack")?.pc;
+        self.set_reg(dst, Value::Bool(answer))?;
+        self.step(pc);
+        Ok(())
+    }
+
+    /// ES §13.10.2 `InstanceofOperator(V, target)` — the complete operator:
+    ///
+    /// 1. a non-object right-hand side is a `TypeError` (node words this one
+    ///    "is not an object", and the non-callable *object* case below "is not
+    ///    callable"; both spellings are preserved verbatim);
+    /// 2. `GetMethod(R, @@hasInstance)` runs **before** `IsCallable(R)`, so a
+    ///    plain object carrying `[Symbol.hasInstance]` is a valid right-hand
+    ///    side, its return value — not the prototype walk — is the answer
+    ///    (test262 `instanceof/symbol-hasinstance-*`), and a *primitive* left
+    ///    operand still runs the handler (node: `1 instanceof
+    ///    {[Symbol.hasInstance]: () => true}` is `true`). For a Proxy
+    ///    right-hand side the lookup is `[[Get]]`, so its `get` trap decides
+    ///    the handler and must run;
+    /// 3. the handler is called with `this` = R, `ToBoolean` of its result is
+    ///    the answer (ES step 4a);
+    /// 4. otherwise `IsCallable(R)` then `OrdinaryHasInstance`, whose step 2
+    ///    recurses through a bound function's `[[BoundTargetFunction]]` with
+    ///    the *public* operator, so the bound target's own `@@hasInstance` is
+    ///    consulted (node runs `B`'s static handler for `1 instanceof
+    ///    B.bind(null)`).
+    ///
+    /// Returns `Ok(false)` only when the remainder is `OrdinaryHasInstance` on
+    /// a plain (non-Proxy, non-bound) callable, which `vm_instance_of` answers
+    /// with its realm/brand fast paths. `Ok(true)` means the answer was written
+    /// to `dst` — or parked, in which case `finish_call`'s `InstanceOf` arm
+    /// completes it.
     pub fn vm_instance_of_handler(
         &mut self,
         module: &BytecodeModule,
@@ -1799,20 +2345,156 @@ impl Interpreter {
         l: &Value,
         r: &Value,
     ) -> Result<bool, String> {
+        self.vm_instance_of_operator(module, dst, l, r, 0)
+    }
+
+    /// The operator body behind [`Self::vm_instance_of_handler`]; `depth` counts
+    /// bound-function links so ES §7.3.19 step 2's recursion (which re-runs the
+    /// public operator on `[[BoundTargetFunction]]`) cannot outgrow the stack.
+    fn vm_instance_of_operator(
+        &mut self,
+        module: &BytecodeModule,
+        dst: Reg,
+        l: &Value,
+        r: &Value,
+        depth: u32,
+    ) -> Result<bool, String> {
         use crate::vm::ops_async::BuiltinOutcome;
-        // GetV on a primitive consults the wrapper prototype, which never
-        // defines @@hasInstance — so only these values can carry one. A
-        // builtin method cannot: the VM's natives have no [[Set]] path
-        // (`Array.foo = 1` leaves `Array.foo` undefined) and inherit no
-        // `Function.prototype[@@hasInstance]`, so the lookup could only
-        // answer `undefined` — and it is the hottest `instanceof` RHS.
-        if !matches!(r, Value::Object(_) | Value::Closure { .. }) {
+        if depth > 64 {
+            // Fail closed: a chain this deep is not a shape real code produces.
+            return Err("TypeError: bound function chain too deep for instanceof".to_string());
+        }
+        // ES §13.10.2 step 1. Closures and bound-function objects are objects.
+        if !matches!(
+            r,
+            Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. }
+        ) {
+            return Err(
+                "TypeError: Right-hand side of 'instanceof' is not an object".to_string(),
+            );
+        }
+        // A native builtin cannot carry @@hasInstance: the VM's natives have no
+        // [[Set]] path (`Array.foo = 1` leaves `Array.foo` undefined) and
+        // inherit no `Function.prototype[@@hasInstance]`, so the lookup could
+        // only answer `undefined` — and it is the hottest `instanceof` RHS. Its
+        // realm and brand handling lives in `vm_instance_of`.
+        if matches!(r, Value::BuiltinMethod { .. }) {
             return Ok(false);
         }
+        let Some(handler) = self.vm_instanceof_has_instance(module, dst, l, r)? else {
+            // Parked for the `get` trap / `@@hasInstance` getter, or the lookup
+            // raised and has already been unwound: handled either way.
+            return Ok(true);
+        };
+        if matches!(handler, Value::Undefined | Value::Null) {
+            return self.vm_instance_of_ordinary(module, dst, l, r, depth);
+        }
+        // GetMethod (ES §7.3.9) rejects a non-callable, non-nullish answer
+        // before OrdinaryHasInstance is reached.
+        if !self.vm_value_is_callable(&handler) {
+            return Err("TypeError: @@hasInstance is not callable".to_string());
+        }
+        // The inherited Function.prototype[@@hasInstance] IS
+        // OrdinaryHasInstance — short-circuit the builtin frame for the hottest
+        // right-hand side in the language. `vm_instance_of_ordinary` still
+        // applies the bound-target recursion, so a bound function's target is
+        // asked for its own `@@hasInstance`.
+        if let Value::BuiltinMethod { method, .. } = &handler {
+            if method == "FunctionProto.hasInstance" {
+                return self.vm_instance_of_ordinary(module, dst, l, r, depth);
+            }
+        }
+        match self.call_function_value(module, handler, r.clone(), vec![l.clone()])? {
+            BuiltinOutcome::Direct(v) => {
+                // ES §13.10.2 step 4a: ToBoolean of the handler's result.
+                let b = crate::vm::helpers::to_boolean_heap(&self.heap, &v);
+                self.instance_of_answer(dst, b)?;
+                Ok(true)
+            }
+            BuiltinOutcome::Pushed => Ok(true),
+            BuiltinOutcome::Raise(reason) => {
+                self.unwind(module, reason)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// `GetMethod(R, @@hasInstance)` (ES §7.3.9) for `instanceof`.
+    ///
+    /// `Ok(None)` means the answer is already in flight: either a frame was
+    /// pushed for the `get` trap / getter — the parked `pending_mcall` makes
+    /// `finish_call`'s `InstanceOf` arm call the resulting handler with
+    /// `this` = R and `args` = [LHS], which is exactly ES §13.10.2 step 4a —
+    /// or the lookup raised and has been unwound. `Ok(Some(v))` is the handler
+    /// value (`undefined` when the right-hand side carries none).
+    fn vm_instanceof_has_instance(
+        &mut self,
+        module: &BytecodeModule,
+        dst: Reg,
+        l: &Value,
+        r: &Value,
+    ) -> Result<Option<Value>, String> {
+        use crate::vm::ops_async::BuiltinOutcome;
         let sym = crate::runtime::symbol::well_known_symbol("hasInstance")
             .ok_or("internal: missing @@hasInstance symbol")?;
-        let handler = match self.vm_get_prop_or_accessor(r.clone(), Value::Symbol(sym))? {
-            crate::vm::ops_classes::PropOutcome::Value(v) => v,
+        // A Proxy's [[Get]] is trap-observable, so the trap-free walk is not
+        // the lookup: the `get` trap decides the handler. A handler that
+        // provably carries no `get` trap forwards to the target synchronously
+        // (the exact spec answer, and the common `new Proxy(fn, {})` case); any
+        // other handler needs the trap, which `Reflect.get` runs and which may
+        // suspend on a guest callable.
+        if self.vm_is_proxy(r) {
+            if let Value::Object(p) = r {
+                let revoked = match heap_get(&self.heap, *p) {
+                    Ok(h) => !h
+                        .fields
+                        .get(1)
+                        .is_some_and(|hv| self.reflect_object(hv)),
+                    Err(_) => true,
+                };
+                if revoked {
+                    // node's wording for a revoked Proxy right-hand side.
+                    return Err(
+                        "TypeError: Cannot perform 'get' on a proxy that has been revoked"
+                            .to_string(),
+                    );
+                }
+            }
+            // The trap-free forward declines (with a TypeError) for every case
+            // that needs guest code; parking below then runs the real trap.
+            if let Ok(v) = self.vm_get_prop_proxy_aware(r.clone(), Value::Symbol(sym)) {
+                return Ok(Some(v));
+            }
+            {
+                let f = self.frames.last_mut().ok_or("empty frame stack")?;
+                f.pending_mcall = Some((dst, r.clone(), vec![l.clone()]));
+            }
+            return match self.vm_proxy_opcode(
+                module,
+                "Reflect.get",
+                vec![r.clone(), Value::Symbol(sym)],
+                false,
+            )? {
+                BuiltinOutcome::Direct(v) => {
+                    // Answered without suspending: drop the parked dispatch and
+                    // let the operator decide what the handler is.
+                    if let Some(f) = self.frames.last_mut() {
+                        f.pending_mcall = None;
+                    }
+                    Ok(Some(v))
+                }
+                BuiltinOutcome::Pushed => Ok(None),
+                BuiltinOutcome::Raise(reason) => {
+                    if let Some(f) = self.frames.last_mut() {
+                        f.pending_mcall = None;
+                    }
+                    self.unwind(module, reason)?;
+                    Ok(None)
+                }
+            };
+        }
+        match self.vm_get_prop_or_accessor(r.clone(), Value::Symbol(sym))? {
+            crate::vm::ops_classes::PropOutcome::Value(v) => Ok(Some(v)),
             // An accessor @@hasInstance: run the getter with `this` = r first
             // and dispatch whatever it produces — the same parked-call shape
             // `CallMethod` uses for `obj.m(...)`.
@@ -1822,42 +2504,126 @@ impl Interpreter {
                     f.pending_mcall = Some((dst, r.clone(), vec![l.clone()]));
                 }
                 match self.call_function_value(module, getter, recv, Vec::new())? {
-                    BuiltinOutcome::Direct(v) => v,
-                    BuiltinOutcome::Pushed => return Ok(true),
+                    BuiltinOutcome::Direct(v) => {
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pending_mcall = None;
+                        }
+                        Ok(Some(v))
+                    }
+                    BuiltinOutcome::Pushed => Ok(None),
                     BuiltinOutcome::Raise(reason) => {
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pending_mcall = None;
+                        }
                         self.unwind(module, reason)?;
-                        return Ok(true);
+                        Ok(None)
                     }
                 }
             }
-        };
-        if matches!(handler, Value::Undefined | Value::Null) {
-            return Ok(false);
         }
-        // The inherited Function.prototype[@@hasInstance] IS
-        // OrdinaryHasInstance, which `vm_instance_of` already implements —
-        // short-circuit instead of dispatching a builtin frame for the
-        // hottest right-hand side in the language.
-        if let Value::BuiltinMethod { method, .. } = &handler {
-            if method == "FunctionProto.hasInstance" {
-                return Ok(false);
+    }
+
+    /// `R.[[BoundTargetFunction]]` when `r` is a bound function object.
+    /// `Function.prototype.bind` installs the `«target»/«this»/«args»` triple
+    /// in the object's own slots, so this is one shape probe plus one slot
+    /// read and no guest code.
+    fn vm_instanceof_bound_target(&self, r: &Value) -> Option<Value> {
+        let Value::Object(o) = r else { return None };
+        if !crate::vm::helpers::is_bound_function_object(&self.heap, *o) {
+            return None;
+        }
+        heap_get(&self.heap, *o).ok()?.fields.first().cloned()
+    }
+
+    /// `OrdinaryHasInstance(C, O)` (ES §7.3.19) for the cases that need the
+    /// operator's own machinery: step 2 (bound function → recurse through the
+    /// public `InstanceofOperator`) and steps 4–5 for a Proxy, whose
+    /// `prototype` is read through a trap-observable `[[Get]]`. Every other
+    /// right-hand side falls through to `vm_instance_of`.
+    fn vm_instance_of_ordinary(
+        &mut self,
+        module: &BytecodeModule,
+        dst: Reg,
+        l: &Value,
+        r: &Value,
+        depth: u32,
+    ) -> Result<bool, String> {
+        use crate::vm::ops_async::BuiltinOutcome;
+        // ES §7.3.19 step 1 (also ES §13.10.2 step 5).
+        if !self.vm_value_is_callable(r) {
+            return Err(
+                "TypeError: Right-hand side of 'instanceof' is not callable".to_string(),
+            );
+        }
+        // ES §7.3.19 step 2: `InstanceofOperator(O, C.[[BoundTargetFunction]])`
+        // — the @@hasInstance lookup is re-run on the bound target, so a bound
+        // function RHS is neither "not callable" nor an ordinary prototype
+        // source. Recursion (one level per bound link) is what makes a
+        // single- and double-bound RHS answer node-identically.
+        //
+        // The nested call may end in the canonical `[[HasInstance]]`
+        // fall-through (`Ok(false)`), and that answer MUST NOT be handed back to
+        // the caller: the interpreter would replay `vm_instance_of` with the
+        // BOUND FUNCTION as the right-hand side, read its (absent) `prototype`
+        // and throw `Function has non-object prototype in instanceof check` —
+        // exactly the regression `new C() instanceof C.bind(null)` reported on
+        // artifact e07a5d5f. Complete the target's path here instead.
+        if let Some(target) = self.vm_instanceof_bound_target(r) {
+            if self.vm_instance_of_operator(module, dst, l, &target, depth + 1)? {
+                return Ok(true);
             }
-        }
-        if !self.vm_value_is_callable(&handler) {
-            return Err("TypeError: @@hasInstance is not callable".to_string());
-        }
-        match self.call_function_value(module, handler, r.clone(), vec![l.clone()])? {
-            BuiltinOutcome::Direct(v) => {
-                let b = crate::vm::helpers::to_boolean_heap(&self.heap, &v);
-                self.set_reg(dst, Value::Bool(b))?;
-                Ok(true)
+            if self.vm_instanceof_proto_getter(module, dst, l, &target)? {
+                return Ok(true);
             }
-            BuiltinOutcome::Pushed => Ok(true),
-            BuiltinOutcome::Raise(reason) => {
-                self.unwind(module, reason)?;
-                Ok(true)
-            }
+            let answer = self.vm_instance_of(l.clone(), target)?;
+            self.instance_of_answer(dst, answer)?;
+            return Ok(true);
         }
+        // ES §7.3.19 step 3: a non-object left operand is never an instance,
+        // and `prototype` is never read — so a throwing `prototype` getter
+        // must not fire for `0 instanceof F` (test262
+        // `instanceof/prototype-getter-with-primitive`).
+        if !matches!(
+            l,
+            Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. }
+        ) {
+            self.instance_of_answer(dst, false)?;
+            return Ok(true);
+        }
+        // ES §7.3.19 steps 4–5 for a Proxy: `Get(C, "prototype")` runs the
+        // `get` trap. The walk that follows is parked in `pending_iop`, the
+        // same resume shape `vm_instanceof_proto_getter` uses for an accessor.
+        if self.vm_is_proxy(r) {
+            let depth = self.frames.len();
+            self.pending_iop.push((depth, dst, l.clone(), r.clone()));
+            return match self.vm_proxy_opcode(
+                module,
+                "Reflect.get",
+                vec![r.clone(), Value::String("prototype".into())],
+                false,
+            )? {
+                BuiltinOutcome::Direct(v) => {
+                    self.pending_iop.pop();
+                    let target = self.vm_instanceof_prototype_value(v)?;
+                    let answer = match l {
+                        Value::Object(inst) => self.vm_instanceof_walk(*inst, target)?,
+                        _ => false,
+                    };
+                    self.instance_of_answer(dst, answer)?;
+                    Ok(true)
+                }
+                BuiltinOutcome::Pushed => Ok(true),
+                BuiltinOutcome::Raise(reason) => {
+                    self.pending_iop.pop();
+                    self.unwind(module, reason)?;
+                    Ok(true)
+                }
+            };
+        }
+        // Plain callable RHS: the canonical `[[HasInstance]]` in
+        // `vm_instance_of` (realm split, class prototype, chain walks for
+        // %Object.prototype% / %Function.prototype%, accessor `prototype`).
+        Ok(false)
     }
 
     /// `instance_of rd, rl, rr` — HasInstance, mirroring the reference binop.
@@ -1885,9 +2651,17 @@ impl Interpreter {
         let r_callable = matches!(&r, Value::Closure { .. } | Value::BuiltinMethod { .. })
             || matches!(&r, Value::Object(o) if self.vm_is_callable_object(*o));
         if !r_callable {
-            return Err(format!(
-                "TypeError: Right-hand side of 'instanceof' is not callable ({r:?})"
-            ));
+            // ES §13.10.2 steps 1/4: a primitive right-hand side is "not an
+            // object", an object one that is not callable is "not callable"
+            // (node's two distinct wordings).
+            return Err(if matches!(
+                &r,
+                Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. }
+            ) {
+                "TypeError: Right-hand side of 'instanceof' is not callable".to_string()
+            } else {
+                "TypeError: Right-hand side of 'instanceof' is not an object".to_string()
+            });
         }
         if !matches!(
             &l,
@@ -1925,7 +2699,20 @@ impl Interpreter {
                     let target = self.vm_instanceof_prototype(&r)?;
                     return self.vm_instanceof_walk(*inst, target);
                 }
-                Ok(true)
+                // Any other callable-object RHS — a Proxy of a function, a
+                // bound function reached through the builtin `@@hasInstance`,
+                // an exotic callable — is still OrdinaryHasInstance: read its
+                // `prototype` and walk for it. The old unconditional `true`
+                // made `({}) instanceof new Proxy(function(){}, {})` answer
+                // `true` where node answers `false`. The read goes through the
+                // Proxy-aware `[[Get]]`, which forwards when the handler
+                // provably has no `get` trap and otherwise declines with a
+                // catchable TypeError rather than inventing a value (this
+                // bool-returning entry point cannot suspend; the operator
+                // entry point `vm_instance_of_handler` runs the real trap).
+                let proto_v = self.vm_get_prop_proxy_aware(r.clone(), Value::String("prototype".into()))?;
+                let target = self.vm_instanceof_prototype_value(proto_v)?;
+                self.vm_instanceof_walk(*inst, target)
             }
             (Value::Object(inst), Value::Closure { .. }) => {
                 let target = self.vm_instanceof_prototype(&r)?;
@@ -1933,86 +2720,72 @@ impl Interpreter {
             }
             (Value::Object(o), Value::BuiltinMethod { method, .. }) => {
                 let sn = shape_name_of(&self.heap, *o);
-                if method == "Array" {
-                    // The internal Array brand is realm-independent, but
-                    // OrdinaryHasInstance is NOT. For foreign arrays the
-                    // actual prototype chain determines instanceof, while
-                    // Array.isArray still reads FLAG_ARRAY.
-                    if !self.realms.is_empty(){
-                        return self.vm_home_instanceof(Value::Object(*o),0,"Array");
-                    }
-                    return Ok(obj_flags(&self.heap, *o)? & FLAG_ARRAY != 0);
+                // ES §7.3.19 OrdinaryHasInstance is *structural*: the answer is
+                // the left operand's prototype chain intersected with
+                // %<ctor>.prototype%, never an internal brand. `new Map()` is
+                // not an instance of `WeakMap` (the old brand arms lumped the
+                // two answer sets), `Object.create(Array.prototype)` IS an
+                // instance of `Array` for `instanceof` even though it carries
+                // no [[ArrayData]], and a subclass instance is an instance of
+                // its builtin base. None of the constructors below has an
+                // exotic [[HasInstance]], so a chain walk is the exact
+                // spec answer for all of them.
+                if sn.as_deref() == Some("ModuleNamespace") {
+                    return Ok(false);
                 }
-                if method == "Promise" {
-                    return Ok(sn.as_deref() == Some("Promise"));
-                }
-                if method == "Map" || method == "WeakMap" {
-                    return Ok(matches!(sn.as_deref(), Some("Map") | Some("WeakMap")));
-                }
-                if method == "Set" || method == "WeakSet" {
-                    return Ok(matches!(sn.as_deref(), Some("Set") | Some("WeakSet")));
-                }
-                if method == "Date" {
-                    return Ok(sn.as_deref() == Some("Date"));
-                }
-                if method == "RegExp" {
-                    // Preserve the original zero-allocation single-realm
-                    // brand fast path until a genuine foreign realm exists.
-                    if self.realms.is_empty(){return Ok(sn.as_deref()==Some("RegExp"));}
-                    // OrdinaryHasInstance must compare the actual home-realm
-                    // prototype. A foreign RegExp has the same exotic brand
-                    // but is NOT an instance of this realm's RegExp ctor.
-                    let target=self.builtin_proto_for("RegExp");
-                    let mut cur=proto_of(heap_get(&self.heap,*o)?);
-                    for _ in 0..=self.heap.object_count(){
-                        match cur{
-                            Some(p) if p==target=>return Ok(true),
-                            Some(p)=>cur=proto_of(heap_get(&self.heap,p)?),
-                            None=>return Ok(false),
-                        }
-                    }
-                    return Err("TypeError: RegExp prototype cycle".into());
-                }
-                if method == "BigInt" {
-                    return Ok(sn.as_deref() == Some("BigInt"));
-                }
-                if is_typed_array_name(method) {
-                    return Ok(sn.as_deref() == Some(method));
-                }
-                // Error constructors: OrdinaryHasInstance walks the instance's real
-                // prototype chain, so a user SUBCLASS of Error (test262's
-                // own `Test262Error`, whose prototype is
-                // `Object.create(Error.prototype)`) is an instance of Error
-                // even though its shape name is not an error-constructor
-                // name. The shape-name fast path only ever answered for
-                // VM-created errors; the walk answers for both, and a
-                // subclass instance's chain is a handful of hops.
                 if crate::vm::helpers::is_error_ctor(method) {
+                    // Walk the real chain so a user SUBCLASS of Error
+                    // (test262's own `Test262Error`, whose prototype is
+                    // `Object.create(Error.prototype)`) is an instance of Error
+                    // even though its shape name is not an error-constructor
+                    // name.
                     let target = self.builtin_proto_for(method);
                     return self.vm_instanceof_walk(*o, target);
                 }
-                if sn.as_deref()==Some("ModuleNamespace"){return Ok(false);}
                 if method == "Function" {
                     // OrdinaryHasInstance: walk the LHS chain for this realm's
                     // %Function.prototype%. Only callables reach it, so a
                     // plain instance (`new MyFunct`) is NOT an instance of
                     // Function (test262 instanceof/S11.8.6_A6_T4 CHECK#2).
-                    if self.realms.is_empty(){
-                        let target=self.builtin_proto_for("Function");
-                        let mut cur=proto_of(heap_get(&self.heap,*o)?);
-                        for _ in 0..=self.heap.object_count(){
-                            match cur{
-                                Some(p) if p==target=>return Ok(true),
-                                Some(p)=>cur=proto_of(heap_get(&self.heap,p)?),
-                                None=>return Ok(false),
-                            }
-                        }
-                        return Err("TypeError: Function prototype cycle".into());
+                    if self.realms.is_empty() {
+                        let target = self.builtin_proto_for("Function");
+                        return self.vm_instanceof_walk(*o, target);
                     }
-                    return self.vm_home_instanceof(Value::Object(*o),0,"Function");
+                    return self.vm_home_instanceof(Value::Object(*o), 0, "Function");
                 }
                 if method == "Object" {
-                    return Ok(true);
+                    // ES OrdinaryHasInstance: `%Object.prototype%` must be found
+                    // in the LHS chain. A null-prototype object has none
+                    // (`Object.create(null) instanceof Object` is FALSE in
+                    // node), so answering `true` by constructor name — what
+                    // this arm used to do — was wrong.
+                    //
+                    // The target is the CANONICAL intrinsic, `object_prototype()`,
+                    // which is cached as `builtin_protos["ObjectPrototype"]`.
+                    // `builtin_proto_for("Object")` must NOT be used here: its
+                    // lookup key is `"Object"`, which is not the canonical
+                    // entry, so it materialises a *different* object and every
+                    // ordinary object would then answer `false`
+                    // (`{} instanceof Object`). Regression fixed 2026-12-24.
+                    let target = self.object_prototype();
+                    return self.vm_instanceof_walk(*o, target);
+                }
+                if matches!(
+                    method.as_str(),
+                    "Array"
+                        | "Promise"
+                        | "Map"
+                        | "WeakMap"
+                        | "Set"
+                        | "WeakSet"
+                        | "Date"
+                        | "RegExp"
+                        | "BigInt"
+                        | "Symbol"
+                ) || is_typed_array_name(method)
+                {
+                    let target = self.builtin_proto_for(method);
+                    return self.vm_instanceof_walk(*o, target);
                 }
                 // OrdinaryHasInstance: walk the LHS chain for RHS.prototype.
                 let proto_v = self.vm_get_prop(r.clone(), Value::String("prototype".into()))?;
@@ -2469,6 +3242,138 @@ impl Interpreter {
         }
     }
 
+    /// Is `f` the intrinsic `%Ctor%[@@species]` accessor? Every one of them
+    /// answers its receiver and performs no observable side effect, so a
+    /// non-dispatching caller may substitute the receiver for its result.
+    pub(crate) fn is_intrinsic_species_getter(f: &Value) -> bool {
+        matches!(f,Value::BuiltinMethod{method,..} if method.ends_with("get [Symbol.species]"))
+    }
+
+    /// The constructor whose canonical own-property owner carries the
+    /// `@@species` accessor reached through `ctor`, or `None` when `ctor` has
+    /// no native `@@species` at all.
+    ///
+    /// `%Map%`, `%Set%`, `%Array%`, `%ArrayBuffer%`, `%RegExp%`, `%Promise%`
+    /// and the abstract `%TypedArray%` own the accessor themselves. Every
+    /// concrete typed-array constructor *inherits* it from `%TypedArray%`
+    /// (ES 23.2.3.3), so the property owner for `Uint8Array` is the abstract
+    /// intrinsic, not the constructor.
+    ///
+    /// A REALM-TAGGED constructor is deliberately excluded (`None`): its
+    /// property reads belong to `realms::vm_realm_builtin_get`, whose documented
+    /// contract answers `C[@@species]` with the untagged intrinsic ("the realm
+    /// tag is provenance, not identity" — a foreign realm's intrinsic Array
+    /// must not run the guest getter installed on it, and must stay
+    /// constructible for ArraySpeciesCreate). Answering those here would run
+    /// guest code the realm adapter deliberately bypasses.
+    fn native_species_owner(ctor: &Value) -> Option<Value> {
+        let Value::BuiltinMethod{method,..}=ctor else{return None;};
+        match method.as_str(){
+            "Map"|"Set"|"Array"|"ArrayBuffer"|"RegExp"|"Promise"|"TypedArray"=>
+                Some(ctor.clone()),
+            other if is_typed_array_name(other)=>{
+                // Every concrete typed-array constructor inherits the accessor
+                // from the abstract `%TypedArray%` (ES 23.2.3.3).
+                Some(Value::BuiltinMethod{receiver:Box::new(Value::Null),method:"TypedArray".into()})
+            }
+            _=>None,
+        }
+    }
+
+    /// `Get(C, @@species)` for a NATIVE constructor value, with real accessor
+    /// dispatch.
+    ///
+    /// The intrinsic `%Ctor%[@@species]` accessor answers its **receiver**, so
+    /// this lookup must arrive as `PropOutcome::Getter` and be invoked with
+    /// `recv`: `class A extends Array {}` reads the accessor inherited from
+    /// `%Array%` with `this = A` and therefore answers `A` (node), never the
+    /// constructor the accessor sits on. The same walk answers a property the
+    /// guest installed on that constructor instead — a replaced getter (run
+    /// with `this = recv`) or a data value (never a getter call) — because it
+    /// reads the constructor's ONE canonical heap descriptor.
+    ///
+    /// `intrinsic_as_value` is for a DIRECT read only (`recv` IS `ctor`): the
+    /// pristine intrinsic accessor is engine code with no side effects, so its
+    /// result is exactly `ctor` and the historical plain-value answer is kept
+    /// for consumers that do not handle accessor outcomes.
+    ///
+    /// `Ok(None)` means "not a native `@@species` read": the caller keeps its
+    /// ordinary path.
+    pub(crate) fn native_species_get(
+        &mut self,
+        ctor: &Value,
+        lookup_key: &PropKey,
+        recv: Value,
+        intrinsic_as_value: bool,
+    ) -> Result<Option<PropOutcome>,String> {
+        // Cheapest rejection first: only a native constructor value can carry
+        // the accessor, and only a `@@symbol:` name can be `@@species`. Both
+        // tests are pointer/tag compares, so the ordinary property read pays
+        // two predictable branches and nothing else.
+        if !matches!(ctor,Value::BuiltinMethod{..}){return Ok(None);}
+        let PropKey::Name(name)=lookup_key else{return Ok(None)};
+        let Some(id)=name.strip_prefix("@@symbol:") else{return Ok(None)};
+        let Some(species)=crate::runtime::symbol::well_known_symbol("species") else{return Ok(None)};
+        if id.parse::<u64>().ok()!=Some(species){return Ok(None);}
+        let Some(owner)=Self::native_species_owner(ctor) else{return Ok(None)};
+        let key=PropKey::Name(name.clone());
+        let Some(storage)=self.native_static_storage(&owner,&key)? else{return Ok(None)};
+        let out=self.get_prop_or_accessor_object(storage,&key,recv.clone())?;
+        if intrinsic_as_value {
+            if let PropOutcome::Getter(f,_)=&out {
+                if Self::is_intrinsic_species_getter(f){
+                    // The intrinsic accessor answers its RECEIVER and runs no
+                    // guest code, so a caller that cannot dispatch it may
+                    // substitute the receiver (`recv`) — which is the
+                    // constructor itself for a direct read.
+                    return Ok(Some(PropOutcome::Value(recv)));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The plain-VALUE answer for a native `@@species` read that a
+    /// non-dispatching caller (the `Value`-returning property walk) can
+    /// reproduce without running guest code: the receiver for the pristine
+    /// intrinsic accessor, and the stored value for a DATA species.
+    ///
+    /// `None` means "the caller keeps its ordinary path": the `@@species`
+    /// property was replaced by a guest getter (which only the
+    /// accessor-dispatching walk can invoke) or this is not a native
+    /// `@@species` read at all.
+    pub(crate) fn native_species_plain_value(&mut self,ctor:&Value,recv:Value,key:&PropKey)
+        -> Result<Option<Value>,String>
+    {
+        match self.native_species_get(ctor,key,recv,true)?{
+            // A terminal miss (`undefined`, e.g. after the guest deleted the
+            // accessor) keeps the ordinary path, so `%Function.prototype%` is
+            // still consulted exactly as before.
+            Some(PropOutcome::Value(v)) if !matches!(v,Value::Undefined)=>Ok(Some(v)),
+            Some(PropOutcome::Value(_))|Some(PropOutcome::Getter(..))|None=>Ok(None),
+        }
+    }
+
+    /// One inherited static read from a BUILTIN superclass constructor, with
+    /// the subclass constructor kept as the receiver.
+    ///
+    /// A class object's `[[Prototype]]` IS its superclass constructor, but a
+    /// builtin superclass is a callable `Value` the heap prototype link cannot
+    /// express, so the read is delegated here. The delegated lookup keeps
+    /// `recv` (the subclass constructor): an inherited accessor such as
+    /// `%Array%[@@species]` answers its `this`, so `A[@@species]` is `A`.
+    fn ctor_super_get(&mut self,sup:&Value,key:&PropKey,recv:Value)->Result<PropOutcome,String>{
+        if let Some(out)=self.native_species_get(sup,key,recv.clone(),false)?{return Ok(out);}
+        let key_val=key_value(key);
+        // The Annex-B legacy statics ($1..$9, lastMatch, input, …) are real
+        // configurable accessors on the canonical %RegExp% property owner, and
+        // they answer the current match state, not a stored value.
+        if matches!(sup,Value::BuiltinMethod{method,..} if method=="RegExp"){
+            return self.vm_get_with_receiver(sup.clone(),key_val,recv);
+        }
+        self.vm_get_prop_or_accessor(sup.clone(),key_val)
+    }
+
     /// Property lookup with accessor dispatch: walks the proto chain like
     /// `vm_get_prop`, but a `«get»<key>` slot yields `PropOutcome::Getter`
     /// (the caller — the GetProp instruction — performs the call).
@@ -2512,12 +3417,18 @@ impl Interpreter {
                 return self.get_prop_or_accessor_object(sidecar,key,obj.clone());
             }
         }
+        // A native `@@species` read is a real accessor on the constructor:
+        // `%Array%`, `%ArrayBuffer%`, `%Map%`, `%Set%` and the typed-array
+        // constructors are not in the sidecar list above, and the plain
+        // `vm_get_prop` answer would leak the accessor's owner instead of
+        // honouring a getter or data value the guest installed there.
+        if let Some(out)=self.native_species_get(&obj,key,obj.clone(),true)?{return Ok(out);}
         match &obj {
             Value::Object(o) => self.get_prop_or_accessor_object(*o, key, obj.clone()),
             other => {
                 // Native callable values inherit Function.prototype.constructor.
                 // Resolve it on the actual prototype, including guest accessors.
-                if matches!(other,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name(method).is_some())
+                if matches!(other,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name_is_some(method))
                     && matches!(key,PropKey::Name(n) if n=="constructor"){
                     let proto=self.builtin_proto_for("Function");
                     return self.get_prop_or_accessor_object(proto,key,other.clone());
@@ -2610,10 +3521,14 @@ impl Interpreter {
                 return self.get_prop_or_accessor_object(sidecar,&key,receiver);
             }
         }
+        // `Reflect.get(C, @@species, receiver)` is a real accessor read on a
+        // native constructor: it must run with `receiver` as `this`, never
+        // answer with the constructor the accessor sits on.
+        if let Some(out)=self.native_species_get(&target,&key,receiver.clone(),false)?{return Ok(out);}
         match target{
             Value::Object(o)=>self.get_prop_or_accessor_object(o,&key,receiver),
             v=>{
-                if matches!(&v,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name(method).is_some())
+                if matches!(&v,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name_is_some(method))
                     && matches!(&key,PropKey::Name(n) if n=="constructor"){
                     let proto=self.builtin_proto_for("Function");
                     return self.get_prop_or_accessor_object(proto,&key,receiver);
@@ -2621,6 +3536,114 @@ impl Interpreter {
                 Ok(PropOutcome::Value(self.vm_get_prop(v,key_value(&key))?))
             },
         }
+    }
+
+    /// Answer an inherited plain-data read from a recorded walk verdict, or
+    /// `None` when there is no usable entry (see `INHERIT_CACHE`).
+    ///
+    /// Nothing here executes guest code, allocates a key or mutates the heap,
+    /// so a hit is one TLS probe plus one live pointer chase. A miss is
+    /// discarded silently and the caller walks exactly as it always did.
+    fn inherit_cache_lookup(&self, recv: ObjectRef, key: &PropKey) -> Option<Value> {
+        let PropKey::Name(name) = key else { return None };
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.len() > INHERIT_KEY_INLINE {
+            return None;
+        }
+        let heap_id = self.heap.owner_id();
+        let bucket = inherit_bucket(heap_id, recv.0, bytes);
+        let entry = INHERIT_CACHE.with(|cache| {
+            for way in 0..INHERIT_CACHE_WAYS {
+                if let Some(entry) = cache[bucket * INHERIT_CACHE_WAYS + way].get() {
+                    if entry.matches(heap_id, recv.0, bytes) {
+                        return Some(entry);
+                    }
+                }
+            }
+            None
+        });
+        let entry = entry?;
+        // Re-walk the LIVE chain: every hop must still be the recorded plain
+        // object (same immutable shape id, clean object header word), and the
+        // links are followed on the live heap. Any mismatch discards the
+        // entry, so a prototype mutation or shape transition can only ever
+        // cost a walk.
+        let hops = entry.hops as usize;
+        if hops < 2 || hops > INHERIT_MAX_HOPS {
+            return None;
+        }
+        let mut cur = recv;
+        for i in 0..hops {
+            let hop = heap_get(&self.heap, cur).ok()?;
+            if hop.shape_id != entry.chain[i] || hop.flags != 0 {
+                return None;
+            }
+            if i + 1 == hops {
+                if entry.slot == INHERIT_SLOT_ABSENT {
+                    // The recorded verdict is "the chain ends here with no
+                    // holder", which is only still true if it still ends.
+                    return proto_of(hop).is_none().then_some(Value::Undefined);
+                }
+                let slot = entry.slot as usize;
+                return hop
+                    .fields
+                    .get(slot)
+                    .map(crate::vm::ops_objects::clone_value);
+            }
+            cur = proto_of(hop)?;
+        }
+        None
+    }
+
+    /// Record the verdict of the walk that just completed for `recv`/`key`.
+    /// `chain` is the exact hop sequence that was walked (receiver first) and
+    /// `slot` is the holder's own-data slot, or `None` when the walk proved
+    /// the chain has no holder.
+    ///
+    /// Called only from the two terminal arms of the walk and only when every
+    /// hop was recorded as plain, so a recorded verdict is a pure function of
+    /// the shape chain plus the live field value.
+    fn inherit_cache_store(
+        &self,
+        recv: ObjectRef,
+        key: &PropKey,
+        chain: &[u32],
+        slot: Option<usize>,
+    ) {
+        let PropKey::Name(name) = key else { return };
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.len() > INHERIT_KEY_INLINE {
+            return;
+        }
+        if chain.len() < 2 || chain.len() > INHERIT_MAX_HOPS {
+            return;
+        }
+        if let Some(s) = slot {
+            if s >= INHERIT_SLOT_ABSENT as usize {
+                return;
+            }
+        }
+        let mut entry = InheritEntry {
+            heap_id: self.heap.owner_id(),
+            recv: recv.0,
+            key_len: bytes.len() as u8,
+            hops: chain.len() as u8,
+            slot: slot.map_or(INHERIT_SLOT_ABSENT, |s| s as u16),
+            chain: [0; INHERIT_MAX_HOPS],
+            key: [0; INHERIT_KEY_INLINE],
+        };
+        entry.chain[..chain.len()].copy_from_slice(chain);
+        entry.key[..bytes.len()].copy_from_slice(bytes);
+        let bucket = inherit_bucket(entry.heap_id, entry.recv, bytes);
+        INHERIT_CACHE.with(|cache| {
+            let base = bucket * INHERIT_CACHE_WAYS;
+            // Move-to-front inside the bucket: the most recent verdict stays
+            // in way 0 and the previous one is demoted, so a site that
+            // alternates between two receivers keeps both.
+            let previous = cache[base].get();
+            cache[base + 1].set(previous);
+            cache[base].set(Some(entry));
+        });
     }
 
     fn get_prop_or_accessor_object(
@@ -2698,6 +3721,27 @@ impl Interpreter {
         // VM installs private *methods* on the class prototype under the
         // non-enumerable `«m»` prefix.
         let private_key = matches!(key, PropKey::Name(n) if crate::vm::helpers::is_private_key(n));
+        // Inherited-verdict fast lane. A repeated inherited read that was
+        // already proved to be plain data one probe away is answered without
+        // touching the per-hop shape/own-slot/special-slot/builtin machinery;
+        // everything else (accessors, exotics, proxies, deep or mutated
+        // chains, terminal errors) misses and walks exactly as before.
+        let inherit_ic_on = inherit_cache_enabled();
+        let recv_ref = cur;
+        if inherit_ic_on && !private_key {
+            if let Some(v) = self.inherit_cache_lookup(recv_ref, key) {
+                return Ok(PropOutcome::Value(v));
+            }
+        }
+        // Recording accumulator: the exact hop sequence this walk visits,
+        // kept only while every hop is a plain ordinary object (see
+        // `INHERIT_CACHE`). `rec_chain[..rec_len]` always describes hops
+        // `0..rec_len` of the walk in progress.
+        let mut rec_chain = [0u32; INHERIT_MAX_HOPS];
+        let mut rec_len = 0usize;
+        let mut rec_on = inherit_ic_on
+            && !private_key
+            && matches!(key, PropKey::Name(_));
         loop {
             hops += 1;
             if hops > 256 {
@@ -2720,7 +3764,7 @@ impl Interpreter {
             // heap's slot table, so it stays valid even if a later hop's
             // exotic handler allocates. This removes one `heap_get` and one
             // `get_shape` per prototype hop of every inherited read.
-            let (shape_id, flags, hflags, nfields, class, next, is_class) = {
+            let (shape_id, flags, hflags, nfields, class, next, is_class, plain_hop) = {
                 let h = heap_get(&self.heap, cur)?;
                 if DISPATCH && !private_key
                     && h.flags & crate::runtime::object::PROXY_INSTANCE != 0 {
@@ -2749,6 +3793,7 @@ impl Interpreter {
                         compute_shape_class(shape),
                         next,
                         shape.name.as_bytes() == b"Class",
+                        inherit_plain_hop(shape, h.flags),
                     ),
                     None => (
                         h.shape_id,
@@ -2758,9 +3803,22 @@ impl Interpreter {
                         ShapeClass::NONE,
                         next,
                         false,
+                        false,
                     ),
                 }
             };
+            // Record this hop (or give up recording for the rest of the walk
+            // the moment a hop is not a plain ordinary object). Pushing at the
+            // hop head keeps `rec_chain[..rec_len]` equal to the hops walked
+            // when either terminal arm below stores the verdict.
+            if rec_on {
+                if !plain_hop || rec_len >= INHERIT_MAX_HOPS {
+                    rec_on = false;
+                } else {
+                    rec_chain[rec_len] = shape_id;
+                    rec_len += 1;
+                }
+            }
             if class.namespace {
                 return Ok(PropOutcome::Value(self.module_namespace_value(cur,key)?
                     .unwrap_or(Value::Undefined)));
@@ -2869,6 +3927,18 @@ impl Interpreter {
             // to look up a slot index, so the borrow is dropped before the
             // next hop.
             if let Some(shape) = self.heap.get_shape(shape_id) {
+                // ES §7.3.13/§7.3.14 `PrivateElementFind`: a private element is
+                // visible only on an object that carries the brand, and a Proxy
+                // NEVER exposes the target's private elements. `[[Get]]` on a
+                // Proxy forwards to the target with the Proxy as *Receiver*, so
+                // `proxy.#x` arrives here with `cur` = the target and `recv` =
+                // the Proxy; serving the target's private slot would leak the
+                // brand (node throws "Cannot read private member #x from an
+                // object whose class did not declare it"). Ordinary receivers
+                // — including the genuine one for a private *method* installed
+                // on the class prototype — are untouched.
+                let private_visible = !private_key || !self.vm_is_proxy(&recv);
+                if private_visible {
                 // An array-index key on an ordinary object is the canonical
                 // string key (`o[1]` reads the own property "1"), so the
                 // shape lookup is keyed by name (arrays consumed `Index`
@@ -2898,6 +3968,13 @@ impl Interpreter {
                 if let Some(idx) = crate::vm::ops_objects::cached_own_field_slot(&self.heap,shape,n) {
                     if shape.name == "Arguments" {
                         if let Some(v)=self.heap.mapped_argument_value(cur,n) {return Ok(PropOutcome::Value(v));}
+                    }
+                    // A plain ordinary holder one or more hops down the chain:
+                    // this is exactly the verdict `INHERIT_CACHE` records.
+                    // `Arguments` above can never reach here (its shape is not
+                    // a recorded family), so the value is the own field.
+                    if rec_on {
+                        self.inherit_cache_store(recv_ref, key, &rec_chain[..rec_len], Some(idx));
                     }
                     let v = h.fields[idx].clone();
                     return Ok(PropOutcome::Value(v));
@@ -2930,7 +4007,7 @@ impl Interpreter {
                         }
                         let callable = matches!(f, Value::Closure { .. })
                             || matches!(&f, Value::Object(o) if is_closure(&self.heap, *o))
-                            || matches!(&f,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name(method).is_some());
+                            || matches!(&f,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name_is_some(method));
                         if callable {
                             return Ok(PropOutcome::Getter(f, recv.clone()));
                         }
@@ -2958,16 +4035,32 @@ impl Interpreter {
                 // prototype override/deletion walk. Accessors and own data
                 // were already resolved above; other keys proceed through
                 // the unchanged live prototype chain.
-                if let Some(b) =
-                    crate::vm::ops_objects::builtin_method_for(&shape.name, n, &recv) {
+                //
+                // Resolve the name first and materialise only on the arm that
+                // returns it. The guards below are pure reads of the live
+                // chain, and every materialised builtin prototype owns its
+                // methods as real `«m»` slots, so the eager form built,
+                // dropped and freed a `Box<Value>` + `String` on EVERY such
+                // read (measured: 2 of the 4 allocations per `a.push` read).
+                if crate::vm::ops_objects::builtin_method_serves(&shape.name, n) {
                     let null_plain_object = shape.name=="Object"
                         && proto_of(h).is_none()
                         && self.builtin_protos.get("ObjectPrototype")!=Some(&cur);
                     if !null_plain_object
                         && !self.chain_has_own_field(cur,n)?
                         && !self.chain_has_deleted_prop(cur,n) {
-                        return Ok(PropOutcome::Value(b));
+                        if let Some(spec) =
+                            crate::vm::ops_objects::builtin_method_spec(&shape.name, n) {
+                            return Ok(PropOutcome::Value(spec.value(&recv)));
+                        }
                     }
+                    // The synthesized builtin was suppressed by an own field
+                    // further up the chain or by an explicit `delete`. That
+                    // answer is NOT a pure function of the shape chain (it
+                    // reads `deleted_builtin_props` and the live chain), so
+                    // this walk must not be recorded.
+                    rec_on = false;
+                }
                 }
             }
             // A class object's [[Prototype]] IS its superclass
@@ -3001,10 +4094,11 @@ impl Interpreter {
                             heap_get(&self.heap, cur)?.fields.get(2).cloned() {
                             // The inherited builtin may expose an accessor.
                             // `recv` is still the *subclass constructor*, not
-                            // the intrinsic in the superclass slot.
-                            let r=if matches!(&v,Value::BuiltinMethod{method,..} if method=="RegExp"){
-                                self.vm_get_with_receiver(v,key_value(key),recv.clone())?
-                            }else{self.vm_get_prop_or_accessor(v,key_value(key))?};
+                            // the intrinsic in the superclass slot, so the
+                            // accessor is dispatched with `this` = the
+                            // subclass (`class A extends Array {}` reads the
+                            // inherited `%Array%[@@species]` as `A`).
+                            let r=self.ctor_super_get(&v,key,recv.clone())?;
                             if !matches!(r,PropOutcome::Value(Value::Undefined)) {
                                 return Ok(r);
                             }
@@ -3029,10 +4123,15 @@ impl Interpreter {
                     if is_class {
                         if let Some(v@Value::BuiltinMethod{..})=
                             heap_get(&self.heap, cur)?.fields.get(2).cloned() {
-                            return if matches!(&v,Value::BuiltinMethod{method,..} if method=="RegExp"){
-                                self.vm_get_with_receiver(v,key_value(key),recv)
-                            }else{self.vm_get_prop_or_accessor(v,key_value(key))};
+                            return self.ctor_super_get(&v,key,recv);
                         }
+                    }
+                    // The chain ended with no holder. For a recorded plain
+                    // chain that fact is a pure function of the shape
+                    // sequence (the live walk above just re-proved each hop),
+                    // so it is cacheable as a terminal miss.
+                    if rec_on {
+                        self.inherit_cache_store(recv_ref, key, &rec_chain[..rec_len], None);
                     }
                     return Ok(PropOutcome::Value(Value::Undefined));
                 }
@@ -3105,6 +4204,85 @@ impl Interpreter {
         Some(slot)
     }
 
+    /// The `TypeError` a **strict** `[[Set]]` raises when the receiver is a
+    /// primitive, or `None` for every other receiver.
+    ///
+    /// ES §10.1.9: `OrdinarySet` on a primitive operates on the transient
+    /// wrapper, which has no such own property and is not extensible, so
+    /// `Set` fails. `PutValue` (§6.2.5.6) then throws `TypeError` in strict
+    /// code and is a silent no-op in sloppy code. The walker used to swallow
+    /// both, so `"use strict"; var s = "abc"; s.x = 1` returned normally —
+    /// a missing throw versus node.
+    ///
+    /// `String` is the only primitive with own properties: `length` and the
+    /// in-range indices are non-writable data properties of its wrapper, so
+    /// those report node's "Cannot assign to read only property" wording
+    /// instead of "Cannot create property". Both spellings are V8's exactly
+    /// (the key is the *property key*, so a `@@symbol:<id>` engine key renders
+    /// as the symbol's descriptive string, and the value is quoted with `'`
+    /// and left unescaped).
+    ///
+    /// Only reached on the failing strict path, so its allocations are off
+    /// every hot route.
+    fn primitive_set_type_error(&self, recv: &Value, key: &PropKey) -> Option<String> {
+        let (type_name, text) = match recv {
+            Value::String(s) => ("string", s.as_str().to_string()),
+            Value::Utf16String(u) => ("string", String::from_utf16_lossy(u)),
+            Value::Int(i) => ("number", i.to_string()),
+            Value::Float(f) | Value::Number(f) => {
+                ("number", crate::runtime::number::js_number_to_string(*f))
+            }
+            Value::Bool(b) => ("boolean", if *b { "true" } else { "false" }.to_string()),
+            Value::Symbol(id) => (
+                "symbol",
+                String::from_utf16_lossy(&self.symbol_registry.descriptive_string(*id)),
+            ),
+            // A BigInt PRIMITIVE is a heap `Object` in this VM — shape
+            // `BigInt` with a `«digits»` first field — but a primitive in ES
+            // (§6.1.6.2). node names it `bigint` and quotes the decimal text
+            // exactly as stored, sign included (`-5n` → `'-5'`).
+            Value::Object(_) => match crate::vm::helpers::bigint_digits(&self.heap, recv) {
+                Some(digits) => ("bigint", digits.to_string()),
+                // A BigInt WRAPPER (`Object(1n)`, shape `BigIntObj`) and
+                // every other heap object are ordinary `[[Set]]` receivers:
+                // their writes succeed, so they have no primitive wording.
+                None => return None,
+            },
+            // `null`/`undefined` throw earlier with their own message;
+            // closures and builtin function values are objects, so a write to
+            // them is ordinary `[[Set]]` (node does not throw for `f.x = 1`);
+            // the TDZ sentinel is not guest-observable.
+            _ => return None,
+        };
+        let key_text = match key {
+            PropKey::Name(n) => match n.strip_prefix("@@symbol:")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                Some(id) => String::from_utf16_lossy(
+                    &self.symbol_registry.descriptive_string(id),
+                ),
+                None => n.clone(),
+            },
+            PropKey::Index(i) => i.to_string(),
+        };
+        // A `String` wrapper's own properties (`length` and the in-range
+        // indices) are non-writable data properties, so node words those as a
+        // read-only assignment. Reuse the canonical string-exotic descriptor
+        // table instead of re-deriving the set here; it answers `None` for
+        // every other receiver and key.
+        let read_only = crate::runtime::string::string_exotic_descriptor(recv, &key_text)
+            .is_some();
+        if read_only {
+            Some(format!(
+                "TypeError: Cannot assign to read only property '{key_text}' of {type_name} '{text}'"
+            ))
+        } else {
+            Some(format!(
+                "TypeError: Cannot create property '{key_text}' on {type_name} '{text}'"
+            ))
+        }
+    }
+
     fn vm_set_prop_walk<const DISPATCH:bool>(&mut self,obj:Value,key:&Value,val:Value,proxy:&mut Option<ObjectRef>)->Result<SetOutcome,String>{
         // On a speculative String-key own-store, cheap reject first. Most
         // first writes have no own slot; do not query optional side tables
@@ -3118,6 +4296,22 @@ impl Interpreter {
                 return Ok(SetOutcome::Done(true));
             }
         }
+        // Constructor-pattern ADD (`this.x = v` on a fresh plain object). The
+        // lane proves — keyed on the receiver's shape and its LIVE prototype
+        // chain — that this write is a plain own-property addition with no
+        // descriptor row, no accessor and no non-writable row in the way, and
+        // then performs the byte-identical transition. Every case it cannot
+        // prove hands the value straight back (`Some(val)`, no clone) to the
+        // unchanged generic walk below.
+        let val = match (&obj, key) {
+            (Value::Object(o), Value::String(n)) => {
+                match self.vm_fast_ordinary_clean_add(*o, n, val)? {
+                    None => return Ok(SetOutcome::Done(true)),
+                    Some(given_back) => given_back,
+                }
+            }
+            _ => val,
+        };
         let key = prop_key(&key)?;
         // The register VM reaches this walker directly (not vm_set_prop).
         // Materialize a new private brand for every evaluated class object.
@@ -3258,14 +4452,27 @@ impl Interpreter {
                         *proxy=Some(c);
                         return Ok(SetOutcome::Done(false));
                     }
-                    if self.is_module_namespace(c){
+                    let shape_id=h.shape_id;
+                    // ONE shape resolution for the whole hop. The namespace
+                    // predicate, the typed-array name candidate and the
+                    // setter/data scans below all read this same immutable
+                    // descriptor; `is_module_namespace(c)` and a second
+                    // `get_shape` used to re-resolve the header and the shape,
+                    // so every hop paid three lookups for one answer. Both
+                    // predicates are unchanged reads of the shape name.
+                    let shape=self.heap.get_shape(shape_id);
+                    if shape.is_some_and(|s|s.name=="ModuleNamespace"){
                         // [[Set]] on a module namespace does not trigger deferred evaluation.
                         if self.cur_strict(){return Err("TypeError: module namespace is read-only".into());}
                         return Ok(SetOutcome::Done(false));
                     }
-                    let shape_id=h.shape_id;
-                    let typed=self.heap.get_shape(shape_id).is_some_and(|s|typed_array_name_candidate(&s.name));
-                    if obj_flags(&self.heap,c)? & FLAG_ARRAY!=0 || typed {
+                    let typed=shape.is_some_and(|s|typed_array_name_candidate(&s.name));
+                    // `obj_flags(c) & FLAG_ARRAY` is exactly `shape.flags &
+                    // FLAG_ARRAY` (the helper reads the SHAPE's flags, and
+                    // answers 0 when the shape is missing) — so answer it from
+                    // the borrow above instead of re-resolving the header and
+                    // the shape a third time.
+                    if shape.is_some_and(|s|s.flags&FLAG_ARRAY!=0) || typed {
                         if let Some(d)=self.heap.array_named_property(c,&crate::vm::helpers::prop_key_name(&key)){
                             if d.accessor(){
                                 let f=d.set.clone().unwrap_or(Value::Undefined);
@@ -3312,7 +4519,7 @@ impl Interpreter {
                             }
                         }
                     }
-                    if let Some(shape) = self.heap.get_shape(shape_id) {
+                    if let Some(shape) = shape {
                         // Ordinary numeric keys are canonical strings. Dense and
                         // typed element cases above keep their specialized paths.
                         let index_name;
@@ -3320,12 +4527,24 @@ impl Interpreter {
                             PropKey::Name(n) => n,
                             PropKey::Index(i) => { index_name = i.to_string(); &index_name }
                         };
-                        if let Some(si) = shape
-                            .field_names
-                            .iter()
-                            .position(|f| slot_matches(f, SETTER_PREFIX, n))
-                        {
-                            let f = heap_get(&self.heap, c)?.fields[si].clone();
+                        // ONE cached probe instead of two full field-list
+                        // scans per hop. `cached_special_slots` answers the
+                        // first `«set»<n>` slot and the `«get»<n>` presence in
+                        // a single pass, memoised per (heap, shape, key) with
+                        // the immutable shape as the guard — the same two
+                        // answers the `position`/`any` scans below computed.
+                        // On the hot inherited-write path (a constructor's
+                        // `this.x = v` walking to Object.prototype, whose shape
+                        // carries two `__proto__` accessor markers) this
+                        // replaces ~26 prefix comparisons per add with one TLS
+                        // probe.
+                        let specials = cached_special_slots(&self.heap, shape, n);
+                        if let Some(si) = specials.setter_slot {
+                            let f = heap_get(&self.heap, c)?
+                                .fields
+                                .get(si)
+                                .cloned()
+                                .unwrap_or(Value::Undefined);
                             if matches!(&f,Value::BuiltinMethod{method,..} if method=="ThrowTypeError") {
                                 // See the getter arm: the poison applies to
                                 // strict functions, strict `arguments` and
@@ -3338,7 +4557,7 @@ impl Interpreter {
                             }
                             let callable = matches!(f, Value::Closure { .. })
                                 || matches!(&f, Value::Object(o2) if is_closure(&self.heap, *o2))
-                                || matches!(&f,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name(method).is_some());
+                                || matches!(&f,Value::BuiltinMethod{method,..} if crate::vm::ops_objects::builtin_fn_name_is_some(method));
                             if callable {
                                 return Ok(SetOutcome::Setter(f, obj.clone(), val));
                             }
@@ -3347,10 +4566,7 @@ impl Interpreter {
                         // effect. In strict code that is a TypeError
                         // (ES §10.1.9 / OrdinarySet [[Set]] fails); in sloppy
                         // code it is a silent no-op.
-                        if shape
-                            .field_names
-                            .iter()
-                            .any(|f| slot_matches(f, GETTER_PREFIX, n))
+                        if specials.getter.is_some()
                         {
                             if self.cur_strict() {
                                 return Err(format!(
@@ -3372,7 +4588,7 @@ impl Interpreter {
                         // property on the receiver — unless that field is
                         // non-writable, in which case the write fails.
                         if crate::vm::ops_objects::cached_own_field_slot(&self.heap,shape,n).is_some()
-                            || shape.field_names.iter().any(|f|slot_matches(f,METHOD_PREFIX,n))
+                            || specials.method.is_some()
                         {
                             if c != o
                                 && matches!(
@@ -3401,7 +4617,44 @@ impl Interpreter {
                         }
                     }
                 }
-                let ok = self.vm_set_prop(obj, key_value(&key), val)?;
+                // A BigInt PRIMITIVE is a heap `Object` in this VM (shape
+                // `BigInt`, first field `«digits»`) but a primitive in ES
+                // (§6.1.6.2), so its `[[Set]]` runs against the transient,
+                // non-extensible `BigInt` wrapper (§10.1.9): the property is
+                // never created, sloppy `PutValue` is the silent no-op and
+                // strict `PutValue` throws node's
+                // "Cannot create property 'x' on bigint '1'". The walker used
+                // to hand the primitive to `set_prop_object`, which created a
+                // REAL own field on the primitive VALUE — `var b = 1n;
+                // b.x = 1; b.x` answered 1 (node: `undefined`) and
+                // `Object.keys(Object(b))` revealed `["x"]` (node: `[]`).
+                //
+                // This is the end of the chain walk above, so the primitive's
+                // own `«digits»` slot is never overwritten either
+                // (`b["«digits»"] = "9"` is node's no-op). A BigInt WRAPPER
+                // (`Object(1n)`, shape `BigIntObj`) is an ordinary object,
+                // never matches `bigint_digits`, and keeps the unchanged
+                // object path.
+                //
+                // Known realm gap, NOT widened here: this VM gives a BigInt
+                // primitive no heap prototype link — its `toString`/`valueOf`/
+                // `toLocaleString` are answered by NAME in the getter
+                // (`ops_objects.rs:1626`) — so a setter installed on
+                // `BigInt.prototype` cannot fire for a primitive receiver
+                // (node does call it). The same gap already makes a GETTER
+                // installed there invisible: `(1n).g` is `undefined` here and
+                // `5` in node, while `Object(1n).g` is `5` in both. Firing a
+                // setter the getter path cannot see would be a worse
+                // half-model, so the write keeps ES's no-op for a primitive.
+                if crate::vm::helpers::bigint_digits(&self.heap, &obj).is_some() {
+                    if self.cur_strict() {
+                        if let Some(e) = self.primitive_set_type_error(&obj, &key) {
+                            return Err(e);
+                        }
+                    }
+                    return Ok(SetOutcome::Done(true));
+                }
+                let ok = self.vm_set_prop_keyed(obj, &key, val)?;
                 Ok(SetOutcome::Done(ok))
             }
             Value::Null | Value::Undefined => Err(format!(
@@ -3409,9 +4662,25 @@ impl Interpreter {
             )),
             Value::BuiltinMethod{ref method,..} if method.starts_with("Reflect.")||method.starts_with("Object.")||method=="Object"
                 || matches!(&key,PropKey::Name(n) if Self::temporal_static_key(method,n))=>{
-                Ok(SetOutcome::Done(self.vm_set_prop(obj,key_value(&key),val)?))
+                Ok(SetOutcome::Done(self.vm_set_prop_keyed(obj,&key,val)?))
             }
-            _ => Ok(SetOutcome::Done(true)), // sloppy primitive write
+            _ => {
+                // ES §10.1.9 + §6.2.5.6 (`PutValue`): `[[Set]]` on a primitive
+                // base cannot find the property on the transient wrapper and
+                // cannot extend it, so a STRICT write throws `TypeError` while
+                // a sloppy one is the silent no-op node performs. The walker
+                // used to answer `Done(true)` for both, which swallowed the
+                // strict throw (`"use strict"; var s="abc"; s.x=1` returned
+                // normally). Every non-primitive receiver answers `None` here,
+                // so `f.x = 1` on a function/closure value and every sloppy
+                // write keep their previous behaviour exactly.
+                if self.cur_strict() {
+                    if let Some(e) = self.primitive_set_type_error(&obj, &key) {
+                        return Err(e);
+                    }
+                }
+                Ok(SetOutcome::Done(true)) // sloppy primitive write
+            }
         }
     }
 
@@ -4863,11 +6132,16 @@ impl Interpreter {
             "Promise" => {
                 let shape = self.promise_shape();
                 let proto = self.builtin_proto_for("Promise");
-                let obj = self.heap.allocate(shape, 2);
+                // Three slots: "state", "value" and the promise's internal
+                // "«reactions»" list (see `ops_async::promise_shape`). The
+                // shape names all three, so an added user property appends at
+                // index 3 and can never alias the reaction slot.
+                let obj = self.heap.allocate(shape, 3);
                 {
                     let h = heap_get_mut(&mut self.heap, obj)?;
                     h.fields[0] = Value::String("pending".into());
                     h.fields[1] = Value::Undefined;
+                    h.fields[2] = Value::Undefined;
                     set_proto_link(h, Some(proto));
                 }
                 Ok(Value::Object(obj))
@@ -5062,20 +6336,30 @@ impl Interpreter {
     /// array of `[key, value]` pair arrays; Set stores `[v, v]`), mirroring
     /// the reference interpreter. An iterable initializer is consumed when
     /// it is an array; anything else is a clean refusal.
+    ///
+    /// `«indexId»` is the key index's identity slot (0 = no index yet); see
+    /// `MapKeyIndex`. It is a hidden `«…»` field, so it is invisible to every
+    /// property operation and never changes iteration order.
     pub(crate) fn vm_construct_map_set(&mut self, name: &str, argv: &[Value]) -> Result<Value, String> {
         let entries = self.vm_new_array(0)?;
         let shape = self.heap.create_shape(
             name.to_string(),
-            vec!["«entries»".into(),"«size»".into(),"«collectionKind»".into()],
+            vec![
+                "«entries»".into(),
+                "«size»".into(),
+                "«collectionKind»".into(),
+                "«indexId»".into(),
+            ],
             vec![],
             0,
             crate::ir::types::ElemKind::PackedObject,
         );
         let proto = self.builtin_proto_for(name);
-        let obj = self.heap.allocate(shape, 3);
+        let obj = self.heap.allocate(shape, 4);
         heap_get_mut(&mut self.heap, obj)?.fields[0] = entries.clone();
         heap_get_mut(&mut self.heap, obj)?.fields[1] = Value::Int(0);
         heap_get_mut(&mut self.heap, obj)?.fields[2] = Value::String(name.into());
+        heap_get_mut(&mut self.heap, obj)?.fields[3] = Value::Int(0);
         set_proto_link(heap_get_mut(&mut self.heap, obj)?, Some(proto));
         if let Some(init) = argv.first() {
             if !matches!(init, Value::Null | Value::Undefined) {
@@ -5249,9 +6533,11 @@ impl Interpreter {
     // ------------------------------------------------------------------
     // Map / Set (ES §24.2 / §24.3). Entries live in the `«entries»` field
     // the constructor installed: an array of `[key, value]` pair arrays
-    // (Set stores `[v, v]`), in insertion order. Lookup is a linear
-    // SameValueZero scan — the reference interpreter does the same, so
-    // both tiers agree on key identity.
+    // (Set stores `[v, v]`), in insertion order — that array alone defines
+    // iteration order and `size`. Membership is answered from the `«indexId»`
+    // key index (see `MapKeyIndex`) when it is provably complete, and by a
+    // linear SameValueZero scan otherwise, so both tiers agree on key
+    // identity and the index can only ever change speed.
     // ------------------------------------------------------------------
 
     /// SameValueZero (ES §7.2.11): like `same_value` but `+0` and `-0` are
@@ -5260,6 +6546,26 @@ impl Interpreter {
     fn same_value_zero(&self, a: &Value, b: &Value) -> bool {
         crate::runtime::coercion::numeric_same_value(a,b,true)
             .unwrap_or_else(||crate::vm::helpers::same_value_heap(&self.heap,a,b))
+    }
+
+    /// SameValueZero with the object-identity arm resolved first.
+    ///
+    /// `same_value_heap` resolves both operands through the heap before it can
+    /// compare two handlers, so a scan over object keys paid two
+    /// `bigint_digits` shape lookups per entry. Two `Value::Object`s with the
+    /// SAME handle are the same object and therefore SameValueZero — decidably
+    /// so without touching the heap. Every other pair (including two distinct
+    /// BigInt wrappers, which compare by digits) keeps the exact relation.
+    #[inline]
+    fn key_matches(&self, stored: &Value, probe: &Value) -> bool {
+        if map_identity_mode() != 0 {
+            if let (Value::Object(a), Value::Object(b)) = (stored, probe) {
+                if a.0 == b.0 {
+                    return true;
+                }
+            }
+        }
+        self.same_value_zero(stored, probe)
     }
 
     /// The live `«entries»` array of a Map/Set receiver.
@@ -5288,19 +6594,239 @@ impl Interpreter {
     }
 
     /// Index of the entry whose key is SameValueZero-equal to `k`, if any.
-    fn map_find(&self, o: ObjectRef, k: &Value) -> Result<Option<usize>, String> {
+    ///
+    /// O(1) expected for a hashable key on a Map/Set whose index is complete;
+    /// object keys get an identity-hint bucket on top of that, and the linear
+    /// SameValueZero scan stays the correctness floor for keys whose equality
+    /// needs the heap (BigInt digits, bound methods), for weak collections,
+    /// and for any state where the index cannot be proven to describe the
+    /// current entries array.
+    fn map_find(&mut self, o: ObjectRef, k: &Value, weak: bool) -> Result<Option<usize>, String> {
         let e = self.map_entries(o)?;
+        if !weak && map_index_enabled() {
+            let len = heap_get(&self.heap, e)?.fields.len();
+            if len >= MAP_INDEX_MIN_ENTRIES && len <= u32::MAX as usize {
+                // Two key classes reach the index. `coll_hash` proves
+                // SameValueZero-consistency, so its MISS is authoritative:
+                // an equal entry always hashes the same and therefore sits in
+                // this bucket. The object-handle hint does NOT have that
+                // property (distinct BigInt wrappers equate, handles can be
+                // recycled), so an identity MISS falls through to the exact
+                // scan below; only its HITs are taken (and re-confirmed).
+                let exact = crate::vm::ops_set_algebra::coll_hash(k);
+                let hint = match exact {
+                    Some(h) => Some(h),
+                    None if map_identity_mode() >= 2 => object_key_hash(k),
+                    None => None,
+                };
+                if let Some(h) = hint {
+                    match self.map_index_probe(o, e, len, h, k)? {
+                        MapProbe::Hit(i) => return Ok(Some(i)),
+                        MapProbe::Miss if exact.is_some() => return Ok(None),
+                        MapProbe::Miss => {}
+                        MapProbe::NoIndex => {
+                            self.map_index_build(o, e, len)?;
+                            match self.map_index_probe(o, e, len, h, k)? {
+                                MapProbe::Hit(i) => return Ok(Some(i)),
+                                MapProbe::Miss if exact.is_some() => return Ok(None),
+                                MapProbe::Miss | MapProbe::NoIndex => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let fields = &heap_get(&self.heap, e)?.fields;
         for (i, item) in fields.iter().enumerate() {
             if let Value::Object(p) = item {
                 if let Some(ek) = heap_get(&self.heap, *p)?.fields.first() {
-                    if self.same_value_zero(ek, k) {
+                    if self.key_matches(ek, k) {
                         return Ok(Some(i));
                     }
                 }
             }
         }
         Ok(None)
+    }
+
+    /// `«indexId»` of a collection object: `0` when it carries no index.
+    #[inline]
+    fn collection_index_id(&self, o: ObjectRef) -> u64 {
+        let Ok(h) = heap_get(&self.heap, o) else { return 0 };
+        match h.fields.get(3) {
+            Some(Value::Float(f)) if *f > 0.0 => *f as u64,
+            Some(Value::Int(i)) if *i > 0 => *i as u64,
+            _ => 0,
+        }
+    }
+
+    /// Attach `id` to `o`'s `«indexId»` slot. A collection whose shape has no
+    /// such slot (never one built by the VM) simply keeps the linear path.
+    fn collection_set_index_id(&mut self, o: ObjectRef, id: u64) {
+        if let Ok(h) = heap_get_mut(&mut self.heap, o) {
+            if let Some(slot) = h.fields.get_mut(3) {
+                *slot = Value::Float(id as f64);
+            }
+        }
+    }
+
+    /// One index probe for `k` (hash `h`) against `e`'s first `len` entries.
+    ///
+    /// `Miss` is only ever returned for an index that is proven complete for
+    /// this exact entries array (same id, same length) *and* was built or
+    /// extended over every entry in it. Whether that proves the key absent
+    /// depends on how `h` was derived — `coll_hash` yes, the object identity
+    /// hint no; see [`MapProbe::Miss`].
+    fn map_index_probe(
+        &self,
+        o: ObjectRef,
+        e: ObjectRef,
+        len: usize,
+        h: u64,
+        k: &Value,
+    ) -> Result<MapProbe, String> {
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return Ok(MapProbe::NoIndex);
+        }
+        MAP_INDEXES.with(|cell| {
+            let cache = cell.borrow();
+            let Some(entry) = cache.map.get(&id) else { return Ok(MapProbe::NoIndex) };
+            if entry.len != len {
+                return Ok(MapProbe::NoIndex);
+            }
+            let mut cursor = entry.idx.bucket(h);
+            while let Some((eh, pos, next)) = entry.idx.slot(cursor) {
+                cursor = next;
+                // Bucket neighbours only share the low hash bits: confirm the
+                // full hash, then the full SameValueZero relation.
+                if eh != h {
+                    continue;
+                }
+                let pair = match heap_get(&self.heap, e)?.fields.get(pos as usize) {
+                    Some(Value::Object(p)) => *p,
+                    _ => continue,
+                };
+                let Some(ek) = heap_get(&self.heap, pair)?.fields.first() else { continue };
+                if self.key_matches(ek, k) {
+                    return Ok(MapProbe::Hit(pos as usize));
+                }
+            }
+            Ok(MapProbe::Miss)
+        })
+    }
+
+    /// Build the bucket index over `e`'s current entries and attach it to `o`
+    /// under a fresh id. A pure function of the entries array, so rebuilding
+    /// is always sound. Primitive keys are bucketed under their exact
+    /// `coll_hash`; object keys are bucketed under their handle identity as a
+    /// HINT whose misses are never authoritative (a key with neither hash is
+    /// simply left out and stays reachable through the linear scan).
+    fn map_index_build(&mut self, o: ObjectRef, e: ObjectRef, len: usize) -> Result<(), String> {
+        let mut idx = MapKeyIndex::with_capacity(len);
+        for pos in 0..len {
+            let pair = match heap_get(&self.heap, e)?.fields.get(pos) {
+                Some(Value::Object(p)) => *p,
+                _ => continue,
+            };
+            let Some(key) = heap_get(&self.heap, pair)?.fields.first() else { continue };
+            let hash = match crate::vm::ops_set_algebra::coll_hash(key) {
+                Some(h) => Some(h),
+                // Object keys bucket under their handle identity so a lookup
+                // can start from a bucket instead of scanning. Their misses
+                // are never authoritative (see `map_find`), so a recycled
+                // handle or a digits-equal BigInt pair can only cost time.
+                None if map_identity_mode() >= 2 => object_key_hash(key),
+                None => None,
+            };
+            if let Some(h) = hash {
+                idx.insert(h, pos as u32);
+            }
+        }
+        let id = MAP_INDEX_NEXT_ID.with(|c| {
+            let v = c.get();
+            c.set(v.wrapping_add(1).max(1));
+            v
+        });
+        MAP_INDEXES.with(|cell| {
+            cell.borrow_mut().install(id, len, idx);
+        });
+        self.collection_set_index_id(o, id);
+        Ok(())
+    }
+
+    /// Bucket hint to record for a key that is about to be appended: the exact
+    /// `coll_hash` when the key has one, else (mode ≥ 2) the object-handle
+    /// hint. Recording the hint keeps an incremental append indexed without a
+    /// rebuild; a key with neither hint simply leaves the index one entry
+    /// short, which the length check repairs on the next lookup.
+    #[inline]
+    fn map_insert_hint(&self, k: &Value) -> Option<u64> {
+        crate::vm::ops_set_algebra::coll_hash(k).or_else(|| {
+            if map_identity_mode() >= 2 {
+                object_key_hash(k)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Extend an already-trusted index after the append at `pos`. A miss (no
+    /// index, stale length, unhashable key) leaves it alone: the length check
+    /// on the next lookup rebuilds instead.
+    fn map_index_note_append(&self, o: ObjectRef, pos: usize, hash: Option<u64>) {
+        let Some(h) = hash else { return };
+        if pos > u32::MAX as usize {
+            return;
+        }
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return;
+        }
+        MAP_INDEXES.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let cache = &mut *guard;
+            let Some(entry) = cache.map.get_mut(&id) else { return };
+            if entry.len != pos {
+                return;
+            }
+            entry.idx.insert(h, pos as u32);
+            entry.len = pos + 1;
+            cache.slots = cache.slots.saturating_add(1);
+        });
+    }
+
+    /// Record a tombstone so an index that is mostly dead slots is rebuilt
+    /// rather than growing without bound across delete/re-add cycles.
+    fn map_index_note_delete(&self, o: ObjectRef) {
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return;
+        }
+        MAP_INDEXES.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let cache = &mut *guard;
+            let evict = match cache.map.get_mut(&id) {
+                Some(entry) => {
+                    entry.dead += 1;
+                    entry.dead > entry.len.max(8)
+                }
+                None => false,
+            };
+            if evict {
+                cache.remove(id);
+            }
+        });
+    }
+
+    /// Drop any index for `o`: its positions no longer describe the live entry
+    /// set (`clear`). The next lookup rebuilds under a fresh id.
+    fn map_index_drop(&self, o: ObjectRef) {
+        let id = self.collection_index_id(o);
+        if id == 0 {
+            return;
+        }
+        MAP_INDEXES.with(|cell| cell.borrow_mut().remove(id));
     }
 
     /// `Map.prototype.size` / `Set.prototype.size` (ES §24.2.3.7 /
@@ -5432,10 +6958,11 @@ impl Interpreter {
         use crate::vm::ops_async::BuiltinOutcome;
         let Value::Object(o)=receiver else{return Err("TypeError: incompatible Map receiver".into());};
         let key=crate::runtime::collections::normalize_key(key);
-        if self.collection_kind(o)==Some("WeakMap") && !self.can_be_held_weakly(&key){
+        let weak=self.collection_kind(o)==Some("WeakMap");
+        if weak && !self.can_be_held_weakly(&key){
             return Err("TypeError: Invalid value used in weak map".into());
         }
-        if let Some(i)=self.map_find(o,&key)?{
+        if let Some(i)=self.map_find(o,&key,weak)?{
             let e=self.map_entries(o)?;
             let Value::Object(pair)=heap_get(&self.heap,e)?.fields[i] else{return Err("invalid collection entry".into());};
             return Ok(BuiltinOutcome::Direct(heap_get(&self.heap,pair)?.fields[1].clone()));
@@ -5472,7 +6999,8 @@ impl Interpreter {
                     return Err("TypeError: Invalid value used in weak map".into());
                 }
                 let v = argv.get(1).cloned().unwrap_or(Value::Undefined);
-                if let Some(i) = self.map_find(o, &k)? {
+                let key_hash = self.map_insert_hint(&k);
+                if let Some(i) = self.map_find(o, &k, weak)? {
                     let e = self.map_entries(o)?;
                     let pair = match heap_get(&self.heap, e)?.fields[i].clone() {
                         Value::Object(p) => p,
@@ -5484,7 +7012,9 @@ impl Interpreter {
                 } else {
                     let pair = self.vm_construct_array(&[k, v])?;
                     let e = self.map_entries(o)?;
+                    let pos = heap_get(&self.heap, e)?.fields.len();
                     heap_get_mut(&mut self.heap,e)?.fields.push(pair);
+                    self.map_index_note_append(o, pos, key_hash);
                     self.collection_change_size(o,1)?;
                 }
                 Ok(receiver)
@@ -5492,7 +7022,7 @@ impl Interpreter {
             "getOrInsert" => {
                 let key=crate::runtime::collections::normalize_key(argv.first().cloned().unwrap_or(Value::Undefined));
                 if weak && !self.can_be_held_weakly(&key){return Err("TypeError: Invalid value used in weak map".into());}
-                if let Some(i)=self.map_find(o,&key)?{
+                if let Some(i)=self.map_find(o,&key,weak)?{
                     let e=self.map_entries(o)?;
                     let Value::Object(pair)=heap_get(&self.heap,e)?.fields[i] else{
                         return Err("TypeError: corrupt Map entry".into());
@@ -5505,7 +7035,7 @@ impl Interpreter {
             }
             "get" => {
                 let k = argv.first().cloned().unwrap_or(Value::Undefined);
-                match self.map_find(o, &k)? {
+                match self.map_find(o, &k, weak)? {
                     Some(i) => {
                         let e = self.map_entries(o)?;
                         let pair = match heap_get(&self.heap, e)?.fields[i].clone() {
@@ -5523,14 +7053,15 @@ impl Interpreter {
             }
             "has" => {
                 let k = argv.first().cloned().unwrap_or(Value::Undefined);
-                Ok(Value::Bool(self.map_find(o, &k)?.is_some()))
+                Ok(Value::Bool(self.map_find(o, &k, weak)?.is_some()))
             }
             "delete" => {
                 let k = argv.first().cloned().unwrap_or(Value::Undefined);
-                match self.map_find(o, &k)? {
+                match self.map_find(o, &k, weak)? {
                     Some(i) => {
                         let e = self.map_entries(o)?;
                         heap_get_mut(&mut self.heap,e)?.fields[i]=Value::TdzSentinel;
+                        self.map_index_note_delete(o);
                         self.collection_change_size(o,-1)?;
                         Ok(Value::Bool(true))
                     }
@@ -5544,6 +7075,7 @@ impl Interpreter {
                 let e = self.map_entries(o)?;
                 heap_get_mut(&mut self.heap,e)?.fields.fill(Value::TdzSentinel);
                 heap_get_mut(&mut self.heap,o)?.fields[1]=Value::Int(0);
+                self.map_index_drop(o);
                 Ok(Value::Undefined)
             }
             "keys" | "values" | "entries" => {
@@ -5588,24 +7120,28 @@ impl Interpreter {
                 if weak && !self.can_be_held_weakly(&v) {
                     return Err("TypeError: Invalid value used in weak set".into());
                 }
-                if self.map_find(o, &v)?.is_none() {
+                let key_hash = self.map_insert_hint(&v);
+                if self.map_find(o, &v, weak)?.is_none() {
                     let pair = self.vm_construct_array(&[v.clone(), v])?;
                     let e = self.map_entries(o)?;
+                    let pos = heap_get(&self.heap, e)?.fields.len();
                     heap_get_mut(&mut self.heap,e)?.fields.push(pair);
+                    self.map_index_note_append(o, pos, key_hash);
                     self.collection_change_size(o,1)?;
                 }
                 Ok(receiver)
             }
             "has" => {
                 let v = argv.first().cloned().unwrap_or(Value::Undefined);
-                Ok(Value::Bool(self.map_find(o, &v)?.is_some()))
+                Ok(Value::Bool(self.map_find(o, &v, weak)?.is_some()))
             }
             "delete" => {
                 let v = argv.first().cloned().unwrap_or(Value::Undefined);
-                match self.map_find(o, &v)? {
+                match self.map_find(o, &v, weak)? {
                     Some(i) => {
                         let e = self.map_entries(o)?;
                         heap_get_mut(&mut self.heap,e)?.fields[i]=Value::TdzSentinel;
+                        self.map_index_note_delete(o);
                         self.collection_change_size(o,-1)?;
                         Ok(Value::Bool(true))
                     }
@@ -5619,6 +7155,7 @@ impl Interpreter {
                 let e = self.map_entries(o)?;
                 heap_get_mut(&mut self.heap,e)?.fields.fill(Value::TdzSentinel);
                 heap_get_mut(&mut self.heap,o)?.fields[1]=Value::Int(0);
+                self.map_index_drop(o);
                 Ok(Value::Undefined)
             }
             "keys" | "values" => {
@@ -5808,17 +7345,26 @@ impl Interpreter {
         if shape_name_of(&self.heap,o).as_deref()!=Some("RegExp"){
             return Err("TypeError: RegExp.exec requires RegExp receiver".into());
         }
-        let (text,input_value)=match input{
-            Value::String(s)=>(s.encode_utf16().collect::<Vec<_>>(),Value::String(s)),
-            Value::Utf16String(u)=>(u.to_vec(),Value::Utf16String(u)),
+        // The subject's code units and the widened view the matcher consumes
+        // are hoisted out of the per-match loop: a global `replace` with a
+        // function replacer, `@@split` and a hand-written `while (re.exec(s))`
+        // all call this once per match on the same subject, and re-encoding it
+        // (plus rebuilding the whole `u32` view inside `find_utf16`) made every
+        // such loop quadratic in the subject length.
+        let (text,view,input_value)=match input{
+            Value::String(s)=>{let (u,v)=regexp_subject_units_str(&s);(u,v,Value::String(s))}
+            Value::Utf16String(u)=>{let (a,b)=regexp_subject_units_utf16(&u);(a,b,Value::Utf16String(u))}
             Value::Symbol(_)=>return Err("TypeError: Cannot convert Symbol to string".into()),
             v if crate::vm::helpers::bigint_digits(&self.heap,&v).is_some()=>{
                 let s=crate::vm::helpers::bigint_digits(&self.heap,&v).unwrap().to_owned();
-                (s.encode_utf16().collect(),Value::String(s.into()))
+                let (a,b)=regexp_subject_units_owned(s.encode_utf16().collect());
+                (a,b,Value::String(s.into()))
             }
             Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}=>
                 return Err("TypeError: RegExp.exec input requires string coercion continuation".into()),
-            v=>{let s=self.render_val(&v);(s.encode_utf16().collect(),Value::String(s.into()))}
+            v=>{let s=self.render_val(&v);
+                let (a,b)=regexp_subject_units_owned(s.encode_utf16().collect());
+                (a,b,Value::String(s.into()))}
         };
         let (pat,flags,last)={
             let h=heap_get(&self.heap,o)?;
@@ -5831,7 +7377,14 @@ impl Interpreter {
             let li=h.fields.get(2).cloned().unwrap_or(Value::Number(0.0));
             (pat,fl,li)
         };
-        let rx=crate::runtime::regexp::Regex::compile(&pat,&flags)?;
+        // Reuse the interned program when the object carries one (every
+        // RegExp built by the constructor/`compile` does). Falling back to
+        // compilation here is what made `split`, which calls `exec` once per
+        // input position, re-parse the pattern at every position.
+        let rx=match self.regexp_slots.get(&o.0).cloned(){
+            Some(rx)=>rx,
+            None=>crate::runtime::regexp::Regex::compile_shared(&pat,&flags)?,
+        };
         let advancing=flags.contains('g')||flags.contains('y');
         let start=if advancing{
             let n=crate::runtime::coercion::primitive_to_number(&last)
@@ -5842,14 +7395,26 @@ impl Interpreter {
             if advancing{heap_get_mut(&mut self.heap,o)?.fields[2]=Value::Number(0.0);}
             return Ok(Value::Null);
         }
-        let Some(m)=rx.find_utf16(&text,start,flags.contains('y'))? else{
+        let mut caps=Vec::new();
+        let Some(m)=rx.find_view_into(text.as_slice(),view.as_slice(),start,flags.contains('y'),&mut caps)? else{
             if advancing{heap_get_mut(&mut self.heap,o)?.fields[2]=Value::Number(0.0);}
             return Ok(Value::Null);
         };
         if advancing{heap_get_mut(&mut self.heap,o)?.fields[2]=Value::Number(m.end as f64);}
-        self.legacy_regexp_state.input=text.clone();
-        self.legacy_regexp_state.last=Some((text.clone(),m.start,m.end,m.groups.clone()));
-        let elems=m.groups.iter().map(|g|g.map(|(a,b)|Value::from_utf16_units(text[a..b].to_vec())).unwrap_or(Value::Undefined)).collect::<Vec<_>>();
+        // Annex B legacy statics (`$_`, `$&`, `` $` ``, `$'`) carry the subject
+        // and the last match. The subject is stored as an `Rc<Vec<u16>>` shared
+        // with the identity-keyed subject cache, so reuse is an O(1)
+        // allocation-identity test (`Rc::ptr_eq`) instead of an O(len) unit
+        // compare. `Rc` contents are immutable, so the same allocation is
+        // exactly these code units; a guest write to `RegExp.input` (or a match
+        // on a different subject) installs a different allocation, so a stale
+        // or guest-written state is never mistaken for this subject.
+        if self.legacy_regexp_state.holds(&text){
+            self.legacy_regexp_state.update_match(m.start,m.end,&m.groups);
+        }else{
+            self.legacy_regexp_state.install(&text,m.start,m.end,&m.groups);
+        }
+        let elems=m.groups.iter().map(|g|g.map(|(a,b)|Value::from_utf16_units(text.as_slice()[a..b].to_vec())).unwrap_or(Value::Undefined)).collect::<Vec<_>>();
         let out=self.vm_construct_array(&elems)?;
         self.vm_set_prop(out.clone(),Value::String("index".into()),Value::Number(m.start as f64))?;
         self.vm_set_prop(out.clone(),Value::String("input".into()),input_value)?;
@@ -5857,7 +7422,7 @@ impl Interpreter {
         let groups=if named.is_empty(){Value::Undefined}else{
             let g=self.vm_new_object()?;
             for (name,range) in named{
-                let v=range.map(|(a,b)|Value::from_utf16_units(text[a..b].to_vec())).unwrap_or(Value::Undefined);
+                let v=range.map(|(a,b)|Value::from_utf16_units(text.as_slice()[a..b].to_vec())).unwrap_or(Value::Undefined);
                 self.vm_set_prop(g.clone(),Value::String(name.into()),v)?;
             }
             g
@@ -5882,15 +7447,17 @@ impl Interpreter {
         if shape_name_of(&self.heap,o).as_deref()!=Some("RegExp"){
             return Err("TypeError: RegExp.test requires RegExp receiver".into());
         }
-        let text=match input{
-            Value::String(s)=>s.encode_utf16().collect::<Vec<_>>(),
-            Value::Utf16String(u)=>u.to_vec(),
+        // Same hoisted subject view as `exec` (see there).
+        let (text,view)=match input{
+            Value::String(s)=>regexp_subject_units_str(&s),
+            Value::Utf16String(u)=>regexp_subject_units_utf16(&u),
             Value::Symbol(_)=>return Err("TypeError: Cannot convert Symbol to string".into()),
             v if crate::vm::helpers::bigint_digits(&self.heap,&v).is_some()=>
-                crate::vm::helpers::bigint_digits(&self.heap,&v).unwrap().encode_utf16().collect(),
+                regexp_subject_units_owned(crate::vm::helpers::bigint_digits(&self.heap,&v)
+                    .unwrap().encode_utf16().collect()),
             Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}=>
                 return Err("TypeError: RegExp.test input requires string coercion continuation".into()),
-            v=>self.render_val(&v).encode_utf16().collect(),
+            v=>regexp_subject_units_owned(self.render_val(&v).encode_utf16().collect()),
         };
         let (pat,flags,last)={
             let h=heap_get(&self.heap,o)?;
@@ -5903,7 +7470,11 @@ impl Interpreter {
             let li=h.fields.get(2).cloned().unwrap_or(Value::Number(0.0));
             (pat,fl,li)
         };
-        let rx=crate::runtime::regexp::Regex::compile(&pat,&flags)?;
+        // Same program reuse as `exec` (see there).
+        let rx=match self.regexp_slots.get(&o.0).cloned(){
+            Some(rx)=>rx,
+            None=>crate::runtime::regexp::Regex::compile_shared(&pat,&flags)?,
+        };
         let advancing=flags.contains('g')||flags.contains('y');
         let start=if advancing{
             let n=crate::runtime::coercion::primitive_to_number(&last)
@@ -5914,11 +7485,16 @@ impl Interpreter {
             if advancing{heap_get_mut(&mut self.heap,o)?.fields[2]=Value::Number(0.0);}
             return Ok(Value::Bool(false));
         }
-        let matched=rx.find_utf16(&text,start,flags.contains('y'))?;
+        let mut caps=Vec::new();
+        let matched=rx.find_view_into(text.as_slice(),view.as_slice(),start,flags.contains('y'),&mut caps)?;
         if let Some(m)=matched{
             if advancing{heap_get_mut(&mut self.heap,o)?.fields[2]=Value::Number(m.end as f64);}
-            self.legacy_regexp_state.input=text.clone();
-            self.legacy_regexp_state.last=Some((text.clone(),m.start,m.end,m.groups.clone()));
+            // Same O(1) allocation-identity reuse rule as `exec` (see there).
+            if self.legacy_regexp_state.holds(&text){
+                self.legacy_regexp_state.update_match(m.start,m.end,&m.groups);
+            }else{
+                self.legacy_regexp_state.install(&text,m.start,m.end,&m.groups);
+            }
             Ok(Value::Bool(true))
         }else{
             if advancing{heap_get_mut(&mut self.heap,o)?.fields[2]=Value::Number(0.0);}
@@ -6006,10 +7582,8 @@ impl Interpreter {
         let raw_flags=ordinary_primitive_string(f)?;
         let flags=canonical_regexp_flags(&raw_flags)?;
         // Compile and validate before mutating the existing RegExp matcher.
-        let compiled=std::sync::Arc::new(
-            crate::runtime::regexp::Regex::compile(&pattern,&flags)
-                .map_err(|e|format!("SyntaxError: {e}"))?
-        );
+        let compiled=crate::runtime::regexp::Regex::compile_shared(&pattern,&flags)
+            .map_err(|e|format!("SyntaxError: {e}"))?;
         {
             let h=heap_get_mut(&mut self.heap,o)?;
             if h.fields.len()<3{return Err("invalid RegExp internal slots".into());}
@@ -6095,10 +7669,10 @@ impl Interpreter {
         }
         // Compile once and attach to the same canonical RegExp object.
         // Source/flag slots remain in their existing private field representation.
-        let compiled=std::sync::Arc::new(
-            crate::runtime::regexp::Regex::compile(&pattern,&flags)
-                .map_err(|e|format!("SyntaxError: {e}"))?
-        );
+        // The compiled program is shared with every other object that uses the
+        // same `(source, flags)`; the object's own `lastIndex` is not.
+        let compiled=crate::runtime::regexp::Regex::compile_shared(&pattern,&flags)
+            .map_err(|e|format!("SyntaxError: {e}"))?;
         let shape = self.heap.create_shape(
             "RegExp".into(),
             vec!["«reSource»".into(), "«reFlags»".into(), "lastIndex".into()],
@@ -6140,6 +7714,174 @@ pub fn _to_prop_key(v: Value) -> Result<Value, String> {
     to_prop_key(v)
 }
 
+// ---------------------------------------------------------------------------
+// RegExp subject view cache (`exec` / `test`)
+// ---------------------------------------------------------------------------
+
+/// Largest subject the cache will keep, in UTF-16 code units.
+///
+/// The entry holds the units (2 B/unit) and the widened `u32` view (4 B/unit)
+/// of *one* subject, so a pathological multi-megabyte subject would keep a
+/// second and third copy of itself alive for as long as the entry lives. Past
+/// this bound `exec`/`test` materialise the units and the view per call exactly
+/// as before: no extra retention, no behavioural change.
+const REGEXP_SUBJECT_CACHE_MAX_UNITS: usize = 1 << 21;
+
+/// One subject's UTF-16 code units plus the `u16 -> u32` view the matcher
+/// consumes.
+///
+/// `str_key`/`utf16_key` are clones of the *immutable* string storage the entry
+/// was built from. `SharedString`/`SharedUtf16` share their backing allocation
+/// when cloned, so a hit is a single identity compare — the code units are
+/// guaranteed to be the same sequence, never a guess from length or a hash.
+/// Keeping the clone also pins the allocation, so a cached view can never be
+/// left pointing at reused memory.
+struct RegexpSubjectEntry {
+    str_key: Option<crate::runtime::shared_string::SharedString>,
+    utf16_key: Option<crate::runtime::shared_string::SharedUtf16>,
+    units: std::rc::Rc<Vec<u16>>,
+    view: std::rc::Rc<Vec<u32>>,
+}
+
+thread_local! {
+    /// The most recent `exec`/`test` subject (see [`RegexpSubjectEntry`]).
+    /// Never a JS value or a heap handle — only immutable string storage, the
+    /// same class of data the other engine memos keep.
+    static REGEXP_SUBJECT: std::cell::RefCell<Option<RegexpSubjectEntry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `JX_REGEXP_SUBJECT_CACHE=0` turns the hoisted subject view off, so a single
+/// binary measures both arms (the `JX_INHERIT_IC` convention). Read once; the
+/// hot path only touches a cached `bool`.
+pub(crate) fn regexp_subject_cache_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("JX_REGEXP_SUBJECT_CACHE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// The `u16 -> u32` widening `find_utf16_into` performs per call, built once.
+fn regexp_widened_view(units: &[u16]) -> Vec<u32> {
+    units.iter().map(|u| *u as u32).collect()
+}
+
+/// Units and view for a subject that cannot be identified (a coerced
+/// primitive): built fresh, exactly as the uncached path did, and never stored
+/// because the next call would present a different allocation anyway.
+fn regexp_subject_units_owned(
+    units: Vec<u16>,
+) -> (std::rc::Rc<Vec<u16>>, std::rc::Rc<Vec<u32>>) {
+    let view = regexp_widened_view(&units);
+    (std::rc::Rc::new(units), std::rc::Rc::new(view))
+}
+
+/// Store `units` as the cached subject and hand back its units + view.
+fn regexp_subject_install(
+    str_key: Option<crate::runtime::shared_string::SharedString>,
+    utf16_key: Option<crate::runtime::shared_string::SharedUtf16>,
+    units: Vec<u16>,
+) -> (std::rc::Rc<Vec<u16>>, std::rc::Rc<Vec<u32>>) {
+    let view = regexp_widened_view(&units);
+    let units = std::rc::Rc::new(units);
+    let view = std::rc::Rc::new(view);
+    if regexp_subject_cache_enabled() && units.len() <= REGEXP_SUBJECT_CACHE_MAX_UNITS {
+        REGEXP_SUBJECT.with(|slot| {
+            *slot.borrow_mut() = Some(RegexpSubjectEntry {
+                str_key,
+                utf16_key,
+                units: units.clone(),
+                view: view.clone(),
+            })
+        });
+    }
+    (units, view)
+}
+
+/// The subject's code units and widened view for a canonical `String`.
+pub(crate) fn regexp_subject_units_str(
+    s: &crate::runtime::shared_string::SharedString,
+) -> (std::rc::Rc<Vec<u16>>, std::rc::Rc<Vec<u32>>) {
+    if regexp_subject_cache_enabled() {
+        let hit = REGEXP_SUBJECT.with(|slot| {
+            let slot = slot.borrow();
+            let entry = slot.as_ref()?;
+            match &entry.str_key {
+                Some(key) if key.is_shared_with(s) => Some((entry.units.clone(), entry.view.clone())),
+                _ => None,
+            }
+        });
+        if let Some(hit) = hit {
+            return hit;
+        }
+    }
+    // Same source of truth the uncached path used: the string's UTF-16 code
+    // units. A rope flattens through its cached buffer, so this is one pass —
+    // and `units()` walks the storage directly (2 B/unit) instead of
+    // `encode_utf16()`, which for a `SharedString` goes through `Deref` to
+    // `str` and therefore decodes UTF-8 before re-encoding. Identical sequence
+    // by construction (`Storage::{Ascii,Latin1,Utf16,Rope}::unit` is exactly
+    // the UTF-16 code unit; pinned by the `shared_string` tests).
+    regexp_subject_install(Some(s.clone()), None, s.units().collect())
+}
+
+/// The subject's code units and widened view for an ill-formed `Utf16String`.
+pub(crate) fn regexp_subject_units_utf16(
+    u: &crate::runtime::shared_string::SharedUtf16,
+) -> (std::rc::Rc<Vec<u16>>, std::rc::Rc<Vec<u32>>) {
+    if regexp_subject_cache_enabled() {
+        let hit = REGEXP_SUBJECT.with(|slot| {
+            let slot = slot.borrow();
+            let entry = slot.as_ref()?;
+            match &entry.utf16_key {
+                // Address *and* length: the entry holds the clone, so the
+                // allocation cannot be reused while the entry lives.
+                Some(key) if std::ptr::eq(key.as_slice(), u.as_slice()) => {
+                    Some((entry.units.clone(), entry.view.clone()))
+                }
+                _ => None,
+            }
+        });
+        if let Some(hit) = hit {
+            return hit;
+        }
+    }
+    regexp_subject_install(None, Some(u.clone()), u.as_slice().to_vec())
+}
+
+/// The subject's code units and widened view for an `exec`/`test`/replace-loop
+/// subject value — the single entry point a matcher loop needs.
+///
+/// Returns `None` for anything that is not a string value (the callers raise
+/// their own `InternalError`, exactly as before). For a `String`/`Utf16String`
+/// this is the identity-keyed cache: the units and the `u16 -> u32` view of one
+/// subject are built once and handed out as `Rc` clones for the whole loop, so
+/// a global `exec`/`replace` loop stops re-widening the subject per match (the
+/// quadratic-in-`len` term). The `Rc` keeps the buffers alive and the entry
+/// keeps a clone of the immutable string storage, so a cached view can never
+/// point at reused memory — no raw pointer is ever cached across a GC.
+///
+/// The view is safe to pass to
+/// `crate::runtime::regexp_protocol::plan_utf16_exec_view` because both
+/// buffers come from **the same** `units`: they are exactly the same length,
+/// which is the only thing that plan can check. A caller must hand that plan
+/// the `units` from *this* call (never a subject it re-derived itself).
+// `pub(crate)` entry point: the `exec`/`test`/replace caller lands separately
+// (`src/vm/ops_async.rs` is owned by another agent this wave).
+#[allow(dead_code)]
+pub(crate) fn regexp_subject_view(
+    v: &Value,
+) -> Option<(std::rc::Rc<Vec<u16>>, std::rc::Rc<Vec<u32>>)> {
+    match v {
+        Value::String(s) => Some(regexp_subject_units_str(s)),
+        Value::Utf16String(u) => Some(regexp_subject_units_utf16(u)),
+        _ => None,
+    }
+}
+
 /// ToIntegerOrInfinity clamped into `0..=len` (ArrayBuffer slice bounds):
 /// `undefined` takes the default, negatives count back from the end, and
 /// anything past the end saturates. NaN becomes 0 as ToIntegerOrInfinity says.
@@ -6156,3 +7898,362 @@ fn slice_bound(v:Option<&Value>,len:usize,default:usize)->Result<usize,String>{
 /// Silence unused-import warning for Pc when the file grows call sites.
 #[allow(unused)]
 fn _pc_marker(_p: Pc) {}
+
+#[cfg(test)]
+mod regexp_subject_cache_tests {
+    use super::*;
+    use crate::runtime::shared_string::{SharedString, SharedUtf16};
+
+    /// The cached view is the exact `u16 -> u32` widening of the subject's own
+    /// code units, and a second call on the same immutable string storage hits
+    /// the entry (same allocation) instead of rebuilding it.
+    #[test]
+    fn subject_view_matches_the_units_and_is_reused() {
+        let text = SharedString::from("a\u{1F600}b\u{00FF}");
+        let want: Vec<u16> = text.encode_utf16().collect();
+        let want_view: Vec<u32> = want.iter().map(|u| *u as u32).collect();
+        let (units, view) = regexp_subject_units_str(&text);
+        assert_eq!(units.as_slice(), want.as_slice());
+        assert_eq!(view.as_slice(), want_view.as_slice());
+        let (units2, view2) = regexp_subject_units_str(&text);
+        assert!(std::rc::Rc::ptr_eq(&units, &units2), "same storage must hit");
+        assert!(std::rc::Rc::ptr_eq(&view, &view2), "same storage must hit");
+        // A different subject replaces the entry and yields its own units.
+        let other = SharedString::from("zz");
+        let (units3, view3) = regexp_subject_units_str(&other);
+        assert_eq!(units3.as_slice(), vec![b'z' as u16, b'z' as u16].as_slice());
+        assert_eq!(view3.as_slice(), vec![b'z' as u32, b'z' as u32].as_slice());
+        assert!(!std::rc::Rc::ptr_eq(&units, &units3));
+    }
+
+    /// An ill-formed `Utf16String` keeps every original code unit (including a
+    /// lone surrogate) in both the units and the view.
+    #[test]
+    fn utf16_subject_view_keeps_lone_surrogates() {
+        let text = SharedUtf16::from(vec![0xd800u16, 0x41, 0xdc00]);
+        let want = vec![0xd800u16, 0x41, 0xdc00];
+        let (units, view) = regexp_subject_units_utf16(&text);
+        assert_eq!(units.as_slice(), want.as_slice());
+        assert_eq!(view.as_slice(), want.iter().map(|u| *u as u32).collect::<Vec<_>>().as_slice());
+        let (units2, _) = regexp_subject_units_utf16(&text);
+        assert!(std::rc::Rc::ptr_eq(&units, &units2), "same storage must hit");
+    }
+
+    /// An unidentifiable subject (a coerced primitive) is never cached, and its
+    /// view still is the exact widening.
+    #[test]
+    fn owned_subject_view_is_the_exact_widening() {
+        let raw = vec![0x41u16, 0xd83d, 0xde00];
+        let (units, view) = regexp_subject_units_owned(raw.clone());
+        assert_eq!(units.as_slice(), raw.as_slice());
+        assert_eq!(view.as_slice(), raw.iter().map(|u| *u as u32).collect::<Vec<_>>().as_slice());
+    }
+
+    /// The `Value` entry point a matcher loop uses: the units and the view are
+    /// the subject's own UTF-16 code units for a flat string, a **rope** (which
+    /// flattens through its cached buffer exactly once) and an ill-formed
+    /// `Utf16String`; a non-string subject is not identified (the caller keeps
+    /// its own `InternalError`), and the string forms hit the cache.
+    #[test]
+    fn subject_view_entry_point_handles_flat_rope_and_utf16() {
+        // Flat (Latin-1 + astral: the storage promotes, the units must not).
+        let flat = SharedString::from("a\u{00FF}\u{1F600}z");
+        let want: Vec<u16> = flat.encode_utf16().collect();
+        let (units, view) = regexp_subject_view(&Value::String(flat.clone())).expect("flat");
+        assert_eq!(units.as_slice(), want.as_slice());
+        assert_eq!(view.as_slice(), want.iter().map(|u| *u as u32).collect::<Vec<_>>().as_slice());
+        let (units2, view2) = regexp_subject_view(&Value::String(flat)).expect("flat again");
+        assert!(std::rc::Rc::ptr_eq(&units, &units2), "flat subject must hit the cache");
+        assert!(std::rc::Rc::ptr_eq(&view, &view2));
+
+        // Rope: a chain of concatenations stays lazy, and the view is still the
+        // exact widening of the flattened units.
+        let mut rope = SharedString::from("");
+        let mut oracle = String::new();
+        for i in 0..400 {
+            let part = format!("{i:x}X,");
+            rope = rope.concat(&SharedString::from(&part));
+            oracle.push_str(&part);
+        }
+        let want: Vec<u16> = oracle.encode_utf16().collect();
+        let (units, view) = regexp_subject_view(&Value::String(rope.clone())).expect("rope");
+        assert_eq!(units.as_slice(), want.as_slice(), "rope units must be the flattened text");
+        assert_eq!(view.as_slice(), want.iter().map(|u| *u as u32).collect::<Vec<_>>().as_slice());
+        let (units2, _) = regexp_subject_view(&Value::String(rope)).expect("rope again");
+        assert!(std::rc::Rc::ptr_eq(&units, &units2), "same rope storage must hit");
+
+        // A well-formed `String` stored as real UTF-16 (not Latin-1): the cold
+        // path's `units()` must be `encode_utf16()` item for item.
+        let wide = SharedString::from_units(vec![0xd83d, 0xde00, 0x61, 0x00e9])
+            .expect("well-formed UTF-16 storage");
+        let want: Vec<u16> = wide.encode_utf16().collect();
+        let (units, view) = regexp_subject_view(&Value::String(wide)).expect("wide");
+        assert_eq!(units.as_slice(), want.as_slice(), "units() must equal encode_utf16()");
+        assert_eq!(view.as_slice(), want.iter().map(|u| *u as u32).collect::<Vec<_>>().as_slice());
+
+        // Ill-formed: lone surrogates survive verbatim in units and view.
+        let raw = vec![0xd800u16, 0x58, 0xdc00, 0x58];
+        let utf16 = SharedUtf16::from(raw.clone());
+        let (units, view) = regexp_subject_view(&Value::Utf16String(utf16)).expect("utf16");
+        assert_eq!(units.as_slice(), raw.as_slice());
+        assert_eq!(view.as_slice(), raw.iter().map(|u| *u as u32).collect::<Vec<_>>().as_slice());
+
+        // Not a string: never identified, never cached.
+        for v in [Value::Int(1), Value::Number(1.5), Value::Undefined] {
+            assert!(regexp_subject_view(&v).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod bigint_primitive_set_tests {
+    use super::*;
+
+    /// A BigInt PRIMITIVE is a heap `Object` in this VM (shape `BigInt` with a
+    /// `«digits»` first field) but a primitive in ES, so `[[Set]]` on it must
+    /// never create an own property: sloppy `PutValue` is the silent no-op.
+    /// The walker used to hand it to `set_prop_object`, so `var b = 1n;
+    /// b.x = 1; b.x` answered 1 (node: `undefined`) and
+    /// `Object.keys(Object(b))` revealed `["x"]` (node: `[]`).
+    #[test]
+    fn bigint_primitive_write_creates_no_own_property() {
+        let mut vm = Interpreter::new();
+        let big = vm.vm_make_bigint("1".into());
+        assert_eq!(
+            crate::vm::helpers::bigint_digits(&vm.heap, &big),
+            Some("1"),
+            "the fixture must be the primitive representation"
+        );
+        // No frame is pushed, so `cur_strict()` answers false: sloppy.
+        let outcome = vm
+            .vm_set_prop_or_accessor(
+                big.clone(),
+                Value::String("x".into()),
+                Value::Int(1),
+            )
+            .expect("a sloppy primitive write must not throw");
+        assert!(matches!(outcome, SetOutcome::Done(true)));
+        assert_eq!(
+            vm.vm_get_prop(big.clone(), Value::String("x".into())).unwrap(),
+            Value::Undefined,
+            "a BigInt primitive must not gain an own property"
+        );
+        // An integer key takes the same route (`b[0] = 1`).
+        vm.vm_set_prop_or_accessor(big.clone(), Value::Int(0), Value::Int(1))
+            .expect("a sloppy primitive element write must not throw");
+        assert_eq!(
+            vm.vm_get_prop(big.clone(), Value::Int(0)).unwrap(),
+            Value::Undefined
+        );
+        // The primitive's own engine field is never overwritten either.
+        vm.vm_set_prop_or_accessor(
+            big.clone(),
+            Value::String("«digits»".into()),
+            Value::String("9".into()),
+        )
+        .expect("a sloppy engine-key write must not throw");
+        assert_eq!(crate::vm::helpers::bigint_digits(&vm.heap, &big), Some("1"));
+    }
+
+    /// The strict wording comes from the shared helper: node names a BigInt
+    /// `bigint` and quotes the stored decimal text (sign included), while
+    /// every other primitive keeps its previous spelling and a heap object
+    /// (which includes a `BigInt` WRAPPER, shape `BigIntObj`) still answers
+    /// `None` — its writes are ordinary `[[Set]]`.
+    #[test]
+    fn strict_primitive_wording_includes_bigint() {
+        let mut vm = Interpreter::new();
+        let key = PropKey::Name("x".into());
+        let big = vm.vm_make_bigint("-5".into());
+        assert_eq!(
+            vm.primitive_set_type_error(&big, &key).as_deref(),
+            Some("TypeError: Cannot create property 'x' on bigint '-5'")
+        );
+        // An index key renders as its decimal text, like the other primitives.
+        assert_eq!(
+            vm.primitive_set_type_error(&big, &PropKey::Index(0)).as_deref(),
+            Some("TypeError: Cannot create property '0' on bigint '-5'")
+        );
+        assert_eq!(
+            vm.primitive_set_type_error(&Value::Int(5), &key).as_deref(),
+            Some("TypeError: Cannot create property 'x' on number '5'")
+        );
+        assert_eq!(
+            vm.primitive_set_type_error(&Value::Bool(true), &key).as_deref(),
+            Some("TypeError: Cannot create property 'x' on boolean 'true'")
+        );
+        assert!(vm
+            .primitive_set_type_error(&Value::String("abc".into()), &key)
+            .is_some_and(|e| e.starts_with("TypeError: Cannot create property 'x' on string 'abc'")));
+        assert!(vm
+            .primitive_set_type_error(&Value::Symbol(1), &key)
+            .is_some_and(|e| e.starts_with("TypeError: Cannot create property 'x' on symbol '")));
+        // A heap object — the wrapper included — has no primitive wording.
+        let plain = vm.vm_new_object().unwrap();
+        assert!(vm.primitive_set_type_error(&plain, &key).is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_species_lookup_tests {
+    use super::{Interpreter, PropOutcome, PropKey, Value};
+
+    fn ctor(name: &str) -> Value {
+        Value::BuiltinMethod {
+            receiver: Box::new(Value::Null),
+            method: name.to_string(),
+        }
+    }
+    fn species_symbol() -> Value {
+        Value::Symbol(
+            crate::runtime::symbol::well_known_symbol("species").expect("known @@species"),
+        )
+    }
+    fn species_key() -> PropKey {
+        PropKey::Name(format!(
+            "@@symbol:{}",
+            crate::runtime::symbol::well_known_symbol("species").unwrap()
+        ))
+    }
+
+    /// A DIRECT `X[@@species]` read answers the constructor itself, exactly as
+    /// the intrinsic accessor's receiver would, and stays a plain value so no
+    /// consumer that only matches `PropOutcome::Value` regresses.
+    #[test]
+    fn direct_native_species_read_answers_the_constructor() {
+        let mut vm = Interpreter::new();
+        for name in [
+            "Array", "Map", "Set", "ArrayBuffer", "RegExp", "Promise", "TypedArray",
+            "Uint8Array", "Int8Array", "Float64Array", "BigInt64Array",
+        ] {
+            let c = ctor(name);
+            match vm
+                .vm_get_prop_or_accessor(c.clone(), species_symbol())
+                .expect("species read")
+            {
+                PropOutcome::Value(v) => assert_eq!(v, c, "{name} must answer itself"),
+                PropOutcome::Getter(..) => {
+                    panic!("{name}: a direct read must stay a plain value")
+                }
+            }
+        }
+        // A native METHOD value is not a constructor that owns `@@species`:
+        // the guard rejects it from the key/method text alone.
+        assert!(matches!(
+            vm.vm_get_prop_or_accessor(ctor("Array.from"), species_symbol())
+                .expect("method species read"),
+            PropOutcome::Value(Value::Undefined)
+        ));
+    }
+
+    /// `class A extends Array {}` reads the accessor INHERITED from `%Array%`
+    /// and must dispatch it with `this = A` (node: `A[@@species] === A`).
+    /// Every constructor family that owns a native `@@species` answers the
+    /// same way, including a concrete typed-array constructor, which inherits
+    /// the accessor from the abstract `%TypedArray%`.
+    #[test]
+    fn subclass_species_dispatches_the_inherited_accessor_with_this_subclass() {
+        let mut vm = Interpreter::new();
+        for (sup, getter) in [
+            ("Array", "Array.get [Symbol.species]"),
+            ("Map", "Map.get [Symbol.species]"),
+            ("Set", "Set.get [Symbol.species]"),
+            ("ArrayBuffer", "ArrayBuffer.get [Symbol.species]"),
+            ("RegExp", "RegExp.get [Symbol.species]"),
+            ("Promise", "Promise.get [Symbol.species]"),
+            ("Uint8Array", "TypedArray.get [Symbol.species]"),
+        ] {
+            let class = vm.vm_new_class(ctor(sup)).expect("class extends builtin");
+            match vm
+                .vm_get_prop_or_accessor(class.clone(), species_symbol())
+                .expect("subclass species")
+            {
+                PropOutcome::Getter(f, recv) => {
+                    assert_eq!(recv, class, "{sup}: `this` must be the subclass");
+                    assert!(
+                        matches!(&f, Value::BuiltinMethod{method,..} if method==getter),
+                        "{sup}: unexpected getter"
+                    );
+                }
+                PropOutcome::Value(_) => {
+                    panic!("{sup}: a subclass must dispatch the inherited accessor")
+                }
+            }
+            // Inherited twice: the leaf still answers itself.
+            let leaf = vm.vm_new_class(class).expect("nested class");
+            match vm
+                .vm_get_prop_or_accessor(leaf.clone(), species_symbol())
+                .expect("leaf species")
+            {
+                PropOutcome::Getter(_, recv) => assert_eq!(recv, leaf, "{sup}: leaf receiver"),
+                PropOutcome::Value(_) => panic!("{sup}: computed subclass must dispatch"),
+            }
+        }
+    }
+
+    /// A `@@species` the guest replaced with a DATA value is answered as that
+    /// value — no getter is fabricated, and a subclass sees the replacement.
+    #[test]
+    fn replaced_data_species_wins_and_runs_no_getter() {
+        use crate::runtime::object::PropertyDesc;
+        let mut vm = Interpreter::new();
+        let array = ctor("Array");
+        let key = species_key();
+        let storage = vm
+            .native_static_storage(&array, &key)
+            .expect("sidecar probe")
+            .expect("sidecar");
+        let d = PropertyDesc {
+            value: Some(Value::Int(42)),
+            writable: Some(false),
+            enumerable: Some(false),
+            configurable: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            vm.vm_apply_normalized_descriptor(
+                storage,
+                &crate::vm::helpers::prop_key_name(&key),
+                &d
+            )
+            .expect("define data species"),
+            Some(true)
+        );
+        match vm
+            .vm_get_prop_or_accessor(array.clone(), species_symbol())
+            .expect("species read")
+        {
+            PropOutcome::Value(v) => assert_eq!(v, Value::Int(42)),
+            PropOutcome::Getter(..) => panic!("a data species must not run a getter"),
+        }
+        let class = vm.vm_new_class(array).expect("class extends Array");
+        match vm
+            .vm_get_prop_or_accessor(class, species_symbol())
+            .expect("subclass species read")
+        {
+            PropOutcome::Value(v) => assert_eq!(v, Value::Int(42)),
+            PropOutcome::Getter(..) => panic!("a data species must not run a getter"),
+        }
+    }
+
+    /// The `in` operator must see the builtin superclass's own statics: a
+    /// class's `[[Prototype]]` IS the superclass constructor, which the heap
+    /// prototype link cannot express for a builtin.
+    #[test]
+    fn inherited_builtin_statics_are_reported_by_the_in_operator() {
+        let mut vm = Interpreter::new();
+        let class = vm.vm_new_class(ctor("Array")).expect("class extends Array");
+        assert!(vm.vm_has_prop(class.clone(), species_symbol()).expect("has @@species"));
+        assert!(vm
+            .vm_has_prop(class.clone(), Value::String("from".into()))
+            .expect("has from"));
+        // A key no constructor owns is still absent, and the class's own
+        // members are unaffected.
+        assert!(!vm
+            .vm_has_prop(class.clone(), Value::String("nope".into()))
+            .expect("has nope"));
+        assert!(!vm
+            .vm_has_prop(class, Value::String("push".into()))
+            .expect("has push"));
+    }
+}
