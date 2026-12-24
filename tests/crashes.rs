@@ -272,30 +272,37 @@ fn expect_no_crash(jx: &Path, name: &str, src: &str) {
 #[test]
 fn bug1_div_mod_by_zero_is_clean_error() {
     let Some(jx) = binary() else { return };
-    // Every one of these raised SIGFPE (exit 136) before the fix; now each is a
-    // clean non-zero exit. node prints Infinity/NaN, which this integer-only
-    // subset deliberately does not reproduce — a clean error is the contract.
-    expect_err(&jx, "div_lit_zero", "print(3/0);");
-    expect_err(&jx, "mod_lit_zero", "print(7 % 0);");
-    expect_err(&jx, "div_var_zero", "let z = 0; print(3/z);");
-    expect_err(&jx, "div_call_zero", "function d(a,b){return a/b;} print(d(3,0));");
-    expect_err(&jx, "div_in_array", "let a = [3/0]; print(a[0]);");
-    expect_err(&jx, "div_in_object", "let o = {v: 3/0}; print(o.v);");
+    // Every one of these raised SIGFPE (exit 136) before the fix; the invariant
+    // this test owns is "never a trap". It used to assert a clean non-zero exit
+    // because the integer-only subset did not reproduce node's Infinity/NaN;
+    // that subset semantic is gone (division is IEEE-754 double division in the
+    // VM floor, src/vm/helpers.rs, and in the native path — see the sibling
+    // `bug1_normal_division_unchanged`). So the same eight programs are pinned
+    // to node's exact answers instead, which is strictly stronger than "some
+    // clean error": it still forbids a signal, and it now forbids a wrong value.
+    expect_out(&jx, "div_lit_zero", "print(3/0);", "Infinity");
+    expect_out(&jx, "mod_lit_zero", "print(7 % 0);", "NaN");
+    expect_out(&jx, "div_var_zero", "let z = 0; print(3/z);", "Infinity");
+    expect_out(&jx, "div_call_zero", "function d(a,b){return a/b;} print(d(3,0));", "Infinity");
+    expect_out(&jx, "div_in_array", "let a = [3/0]; print(a[0]);", "Infinity");
+    expect_out(&jx, "div_in_object", "let o = {v: 3/0}; print(o.v);", "Infinity");
     // Modulo by zero through a call, and a variable divisor.
-    expect_err(&jx, "mod_call_zero", "function m(a,b){return a%b;} print(m(7,0));");
-    expect_err(&jx, "mod_var_zero", "let z = 0; print(7 % z);");
+    expect_out(&jx, "mod_call_zero", "function m(a,b){return a%b;} print(m(7,0));", "NaN");
+    expect_out(&jx, "mod_var_zero", "let z = 0; print(7 % z);", "NaN");
 }
 
 #[test]
 fn bug1_normal_division_unchanged() {
     let Some(jx) = binary() else { return };
-    // The zero check must not disturb ordinary division/modulo.
+    // Ordinary division/modulo is IEEE-754 double arithmetic — node's answers.
+    // (`/` used to truncate toward zero in the legacy integer subset; that
+    // semantic was dropped because it disagreed with node and with the VM
+    // floor, src/vm/helpers.rs: `NumOp::Div => Float(x / y)`.)
     expect_out(&jx, "div_6_2", "print(6/2); print(6/3);", "3 2");
-    expect_out(&jx, "div_vars", "let a=7; let b=2; print(a/b);", "3");
-    expect_out(&jx, "div_negative", "let a=0-7; let b=3; print(a/b);", "-2");
+    expect_out(&jx, "div_vars", "let a=7; let b=2; print(a/b);", "3.5");
+    expect_out(&jx, "div_negative", "let a=0-7; let b=3; print(a/b);", "-2.3333333333333335");
     expect_out(&jx, "mod_call", "function m(a,b){return a%b;} print(m(10,3));", "1");
-    // Truncation toward zero is the deliberate subset semantic.
-    expect_out(&jx, "div_trunc", "print(7/2);", "3");
+    expect_out(&jx, "div_trunc", "print(7/2);", "3.5");
     expect_out(&jx, "mod_sign", "print(0-7 % 2);", "-1");
 }
 

@@ -1418,12 +1418,14 @@ fn net2_clean_rejections() {
     expect_err(&jx, "ce_call_and_int", "print((1 && 5)());");
     expect_err(&jx, "ce_call_elem_int", "let a=[5]; print(a[0]());");
     expect_err(&jx, "ce_call_ret_int", "function r(){ return 5; } print(r()());");
-    // integer division by zero traps cleanly (EXPECTED: node prints Infinity)
-    expect_err(&jx, "ce_div0", "print(1/0);");
-    // EXPECTED: node prints NaN
-    expect_err(&jx, "ce_mod0", "print(1%0);");
-    expect_err(&jx, "ce_div0_var", "let z=0; print(5/z);");
-    expect_err(&jx, "ce_mod0_var", "let z=0; print(5%z);");
+    // Division/modulo by zero is IEEE-754, exactly as node prints it. These
+    // used to be pinned as clean traps; the integer-only subset that needed
+    // them is gone (division is double division in the VM floor), so the
+    // stronger node answer is asserted instead of "some error".
+    expect_out(&jx, "ce_div0", "print(1/0);", "Infinity");
+    expect_out(&jx, "ce_mod0", "print(1%0);", "NaN");
+    expect_out(&jx, "ce_div0_var", "let z=0; print(5/z);", "Infinity");
+    expect_out(&jx, "ce_mod0_var", "let z=0; print(5%z);", "NaN");
     // Arrays grow now (2026-10-22): a store at or past the end and `push`
     // reallocate, so what still rejects is a receiver that cannot be rebound —
     // an object field or an alias. The growth itself is pinned against node

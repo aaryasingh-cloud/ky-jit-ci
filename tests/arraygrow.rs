@@ -976,10 +976,12 @@ fn arraygrow_unrebindable_receivers_are_clean_rejections() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn arraygrow_other_array_methods_stay_rejections() {
+fn arraygrow_other_array_methods_answer_node() {
     let Some(jx) = binary() else { return };
     expect_out(&jx, "pop", "let a=[1,2,3]; a.pop(); print(a.length);", "2");
-    expect_err(&jx, "shift", "let a=[1,2,3]; a.shift(); print(a.length);");
+    // `shift` is implemented now (node: length 3 → 2). The old clean-error pin
+    // recorded a missing method, not a language rule.
+    expect_out(&jx, "shift", "let a=[1,2,3]; a.shift(); print(a.length);", "2");
     expect_out(&jx, "slice", "let a=[1,2,3]; a.slice(0,1); print(a.length);", "3");
     expect_out(&jx, "unknown_method", "let a=[1,2,3]; print(a.nope);", "undefined");
     // `push` grows one element at a time, so any other arity is a rejection.
