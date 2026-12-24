@@ -21,6 +21,10 @@ pub fn run_source(src: &str) -> Result<Value, String> {
     let prog = parse_src(src)?;
     let lowered = crate::lower::semantic_to_bytecode::BytecodeLowerer::lower_program(&prog)?;
     let mut vm = super::interpreter::Interpreter::new();
+    // `Function.prototype.toString` (ES §20.2.4.6 [[SourceText]]): the exact
+    // source text the front end recorded for each lowered function.
+    vm.eval_cache
+        .set_fn_sources(&lowered.fn_sources, &lowered.module.functions);
     #[cfg(feature="llvm-backend")]
     if (std::env::var("JX_SPP_NATIVE_FILL_PAIRS").ok().as_deref()==Some("1") ||
             std::env::var("JX_SPP_NATIVE_AFFINE").ok().as_deref()==Some("1")){
@@ -38,6 +42,9 @@ pub fn run_source_vm(src: &str) -> Result<(Value, super::interpreter::Interprete
     let prog = parse_src(src)?;
     let lowered = crate::lower::semantic_to_bytecode::BytecodeLowerer::lower_program(&prog)?;
     let mut vm = super::interpreter::Interpreter::new();
+    // Same table as `run_source`: exact [[SourceText]] per lowered function.
+    vm.eval_cache
+        .set_fn_sources(&lowered.fn_sources, &lowered.module.functions);
     #[cfg(feature="llvm-backend")]
     if (std::env::var("JX_SPP_NATIVE_FILL_PAIRS").ok().as_deref()==Some("1") ||
             std::env::var("JX_SPP_NATIVE_AFFINE").ok().as_deref()==Some("1")){

@@ -3045,6 +3045,11 @@ fn decline() -> i32 {
 /// anything can move, and released once the VM's own frame roots it. A record
 /// that breaks any of those rules is refused before a single word is
 /// interpreted, and the VM is never touched.
+///
+/// A transfer whose published receiver is a *synthetic aligned receiver*
+/// ([`crate::lower::bytecode_to_pcssa::is_aligned_receiver_module`]) is
+/// refused outright (SEV-1, 2026-12-23) — see the gate in `receive_transfer`
+/// for why that corridor is not a resumable continuation.
 #[cfg(feature = "llvm-backend")]
 fn receive_transfer(
     rec: &transfer_wire::JxTransferRecord,
@@ -3076,6 +3081,50 @@ fn receive_transfer(
         let Some(receiver) = borrow.as_ref() else {
             return Err("no native exit receiver is published on this thread".to_string());
         };
+
+        // ---- 0a. A synthetic corridor is not a resumable continuation -----
+        //
+        // SEV-1 (2026-12-23): `var t = (a*b)|0` with `a*b` past i32 answered
+        // `a*b` (10000000000) where the program answers ToInt32(a*b)
+        // (1410065408). The aligned receiver's corridor re-executes the
+        // admitted view's operations in JS, and that view has *lost* the
+        // ToInt32 a source `| 0` applies: `I32Wrap` of an int-typed value
+        // lowers to the identity (`bin/jx/llvm_entry.rs`, `Op::I32Wrap`) —
+        // sound on the success path, where the machine word already *is* the
+        // i32, and a guard exit is raised exactly when that stopped being
+        // true. Both programs produce byte-identical views (they differ only
+        // by a dead `const 0` value), so no receiver built from the view can
+        // decide which one it is looking at: `var t = a*b` needs the
+        // un-truncated product and `var t = (a*b)|0` needs its ToInt32, and
+        // the guard only ever fires for values where the two differ.
+        //
+        // So a corridor PC is published for *admission*, never as an answer:
+        // refusing here is fail-closed. `jx_deopt_transfer` then reports
+        // `Declined`, and the driver answers from the JX-VM, which executes
+        // the program's own bytecode — the artifact with the `| 0` in it —
+        // and is byte-identical to `--tier=vm-only`. A guard that never fires
+        // is untouched by this: the unit still runs natively, which is the
+        // whole reason a guarded admission exists.
+        //
+        // The test is the receiver's *identity*, not its PCs: a program's own
+        // bytecode uses the same PC encoding (`Pc { block, offset }` packs as
+        // `block << 32 | offset`), so no PC range distinguishes a corridor
+        // from a real instruction in block 1. The JX-Metal v2 dispatcher
+        // publishes the program's own module, so its records keep resuming.
+        // Remove this gate when the bridge carries the truncation into the
+        // view (an explicit `Convert{I64 -> I32}` where the `I32Wrap` is
+        // dropped today): the corridor's re-execution is faithful from that
+        // point on, and `lower::bytecode_to_pcssa::lower_op` lowers that
+        // conversion to the VM's own `| 0`.
+        if crate::lower::bytecode_to_pcssa::is_aligned_receiver_module(&receiver.module) {
+            return Err(format!(
+                "record PC {:#x} resumes a synthetic aligned-receiver corridor, not the \
+                 program's own bytecode: the view cannot express the source `| 0` \
+                 (`ToInt32`) the bridge folded away, so this exit declines to the JX-VM \
+                 instead of answering from a lossy reconstruction",
+                rec.bytecode_pc
+            ));
+        }
 
         // ---- 0. The wire vocabulary, before a single word is read --------
         //
@@ -6170,13 +6219,34 @@ mod tests {
         let selector = ProfileGuidedSelector::new();
         let mut dispatcher = MetalDispatcher::new(cache, selector);
 
-        // A unit built for a machine with a feature this host lacks.
+        // A unit built for a machine with a feature this host lacks — and the
+        // absence is *checked*, not assumed.
+        //
+        // The premise is the whole test, and naming one feature unconditionally
+        // turns the test into a description of the machine rather than of the
+        // refusal: on an AVX-512 host `avx512f` is present, so a unit requiring
+        // it is a unit this host *can* run, and installing it is the correct
+        // behaviour — the assertion below would then be demanding a refusal of
+        // something runnable. That is exactly how this test went red on an
+        // AVX-512 CI runner while passing on an AVX2 one, with no code change
+        // in between. Ask the host instead, and keep a name no host reports as
+        // the last candidate, so the premise holds on every machine.
+        let absent = ["avx512vbmi2", "avx512bitalg", "jx-absent-feature"]
+            .into_iter()
+            .find(|f| {
+                dispatcher
+                    .host_capabilities()
+                    .supports(&[(*f).to_string()])
+                    .is_err()
+            })
+            .expect("no candidate feature is absent, so no unit can be shown unrunnable")
+            .to_string();
         let mut fancy = dispatcher.host_capabilities().clone();
         fancy.cpu_features = fancy
             .cpu_features
             .iter()
             .cloned()
-            .chain(["avx512f".to_string()])
+            .chain([absent.clone()])
             .collect();
         {
             let mut cache = dispatcher.artifact_cache.lock().unwrap();
@@ -6189,7 +6259,10 @@ mod tests {
             .get_or_compile(8)
             .expect_err("an unrunnable unit must not be installed");
         assert!(err.contains("func_id 8"), "{err}");
-        assert!(err.contains("avx512f"), "the refusal must name the missing feature: {err}");
+        assert!(
+            err.contains(&absent),
+            "the refusal must name the missing feature `{absent}`: {err}"
+        );
         assert!(err.contains("JX-VM bytecode"), "the fallback must be named: {err}");
         assert!(!dispatcher.has_native_variant(8));
     }
