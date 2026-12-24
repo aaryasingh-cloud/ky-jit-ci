@@ -7840,11 +7840,24 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frontend::ast::SourceSpan;
     use crate::frontend::lexer::tokenize;
     use crate::frontend::{parse, parse_dynamic};
 
     fn prog(src: &str) -> Program {
         parse(src).unwrap_or_else(|e| panic!("parse failed for {:?}: {}", src, e))
+    }
+
+    /// The `source` span a whole-program single declaration parses with: the
+    /// entire source, `[0, len)`. `FunctionDecl::source` is load-bearing — it
+    /// is the text a deopt/diagnostic position re-parses — so these tests pin
+    /// it exactly instead of writing `None` and silently losing the source.
+    fn whole(src: &str) -> Option<SourceSpan> {
+        Some(SourceSpan {
+            text: std::sync::Arc::from(src),
+            start: 0,
+            end: src.len(),
+        })
     }
 
     fn expr(src: &str) -> Expr {
@@ -7956,9 +7969,10 @@ mod tests {
 
     #[test]
     fn test_function_declaration() {
+        let src = "function add(a, b) { return a + b; }";
         assert_eq!(
-            prog("function add(a, b) { return a + b; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(src).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(src),
                 name: "add".into(),
                 params: vec!["a".into(), "b".into()],
                 body: vec![Stmt::Return(Some(bin(BinOp::Add, v("a"), v("b"))))],
@@ -7968,9 +7982,10 @@ mod tests {
 
     #[test]
     fn test_function_with_trailing_comma_in_params() {
+        let src = "function f(a, b,) { return a; }";
         assert_eq!(
-            prog("function f(a, b,) { return a; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(src).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(src),
                 name: "f".into(),
                 params: vec!["a".into(), "b".into()],
                 body: vec![Stmt::Return(Some(v("a")))],
@@ -7980,17 +7995,19 @@ mod tests {
 
     #[test]
     fn test_return_with_and_without_value() {
+        let bare = "function f() { return; }";
         assert_eq!(
-            prog("function f() { return; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(bare).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(bare),
                 name: "f".into(),
                 params: vec![],
                 body: vec![Stmt::Return(None)],
             })]
         );
+        let valued = "function f() { return 42; }";
         assert_eq!(
-            prog("function f() { return 42; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(valued).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(valued),
                 name: "f".into(),
                 params: vec![],
                 body: vec![Stmt::Return(Some(i(42)))],
@@ -9447,9 +9464,10 @@ class_expr: None
 
     #[test]
     fn test_empty_function_body_and_empty_blocks() {
+        let src = "function f() {}";
         assert_eq!(
-            prog("function f() {}").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(src).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(src),
                 name: "f".into(),
                 params: vec![],
                 body: vec![],
@@ -9881,18 +9899,67 @@ kind: PropertyKind::Normal, func: None
     }
 
     #[test]
-    fn test_import_proposal_syntax_rejected() {
-        // node v22 (script goal) rejects all of these with a SyntaxError;
-        // jx must not accept and run them (false passes on test262).
-        perr("import.defer(function(){});");
-        perr("import.source('x');");
+    fn test_import_proposal_call_forms_are_parsed() {
+        // `import.defer(…)` (import-defer) and `import.source(…)`
+        // (import-source) are proposals that node v22 does not ship, so node
+        // is not the oracle for them. jx implements both end to end: the
+        // parser tags the callee `«import.defer»`/`«import.source»`
+        // (`parse_primary`), the lowering turns it into
+        // `«dynamic-import-source»` (`lower/semantic_to_bytecode.rs`), and the
+        // VM / reference interpreter dispatch through `Module.defer` and
+        // `Module.source` (`vm/ops_calls.rs`, `reference/interpreter.rs`);
+        // test262 carries the conformance suites
+        // (`language/expressions/dynamic-import/import-defer/**`,
+        // `.../import-source/**`). The old assertion that these must not
+        // parse predates that implementation — it was written when jx could
+        // only fail them at run time, and following it would now mean keeping
+        // 298 test262 parse gaps open.
+        for src in [
+            "import.defer(function(){});",
+            "import.source('x');",
+            "let f = () => import.defer('./empty_FIXTURE.js');",
+            "function f() { return import.source('<module source>'); }",
+            "import.defer('x').then(function(){});",
+        ] {
+            assert!(parse(src).is_ok(), "must parse: {src}");
+        }
+        // The callee keeps its proposal identity — it is not a plain
+        // `import` call, or the runtime could not tell the phases apart.
+        assert!(matches!(
+            expr("import.defer('x')"),
+            Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Var(n) if n == "«import.defer»")
+        ));
+        assert!(matches!(
+            expr("import.source('x')"),
+            Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Var(n) if n == "«import.source»")
+        ));
+    }
+
+    #[test]
+    fn test_import_proposal_bare_forms_are_early_errors() {
+        // The half of the old `test_import_proposal_syntax_rejected` that is
+        // still true, and the half that actually prevents false passes:
+        // `import` is a reserved word, so a bare `import` used as a value, an
+        // unknown `import.<name>`, and a proposal *property* read without its
+        // call are SyntaxErrors. Those are the shapes that used to parse and
+        // then fail at run time (`ReferenceError: import is not defined`),
+        // which the test262 harness reports as a plain failure instead of the
+        // expected SyntaxError.
         perr("import.foo;");
         perr("x = import;");
         perr("function f(a = import.defer) {}");
-        perr("let f = () => import.defer('./empty_FIXTURE.js');");
-        perr("return import.source('<module source>');");
+        perr("function f(a = import.source) {}");
+        perr("let y = import.defer;");
+        perr("let y = import.source;");
+        perr("import.defer + 1;");
         eerr("import.defer");
         eerr("import.source");
+    }
+
+    #[test]
+    fn test_import_meta_goal_symbol() {
         // `import.meta` is a module-only meta property. node v22.23.5's
         // automatic module detection reparses a file that contains it as a
         // module — verified with `node file.js`: a file whose only
@@ -10236,9 +10303,21 @@ kind: PropertyKind::Normal, func: None
     }
 
     #[test]
-    fn test_lone_surrogate_escape_maps_to_replacement_char() {
-        assert_eq!(expr("\"\\uD800\""), s("\u{FFFD}"));
-        assert_eq!(expr("\"\\u{DC00}\""), s("\u{FFFD}"));
+    fn test_lone_surrogate_escape_is_preserved_as_a_code_unit() {
+        // A JS string is a sequence of UTF-16 code units, so `"\uD800"` is a
+        // *valid* string literal of length 1 whose only unit is the lone
+        // surrogate 0xD800: node v22.23.5 answers
+        // `"\uD800".length === 1` and `"\uD800".charCodeAt(0) === 55296`.
+        // Mapping it to U+FFFD (the old expectation) is only correct when the
+        // units are transcoded to UTF-8/scalar values — doing it in the
+        // literal itself loses information the program can observe, and made
+        // `charCodeAt`/`codePointAt`/`length` disagree with node. The literal
+        // therefore keeps the exact units; transcoding stays a runtime
+        // display/encoding concern.
+        assert_eq!(expr("\"\\uD800\""), Expr::Lit(Literal::Utf16(vec![0xD800])));
+        assert_eq!(expr("\"\\u{DC00}\""), Expr::Lit(Literal::Utf16(vec![0xDC00])));
+        // Paired surrogates are a single scalar and keep their own form.
+        assert_eq!(expr("\"\\uD83D\\uDE00\""), s("\u{1F600}"));
     }
 
     #[test]
@@ -10445,10 +10524,23 @@ kind: PropertyKind::Normal, func: None
         let Expr::Object(props) = target.as_ref() else {
             panic!("expected object target, got {:?}", target)
         };
+        // `{ x = yield }` is a `CoverInitializedName`: the property value keeps
+        // the key and its default apart as `x = <default>` (see
+        // `parse_property` — "Keep CoverInitializedName explicit"), so the
+        // `Yield` operator is the *default* of property `x`, never the whole
+        // property value. Asserting on `props[0].value` alone would have
+        // accepted a parser that dropped the key.
+        let Expr::Assign { target: bind, value: default, .. } = &props[0].value else {
+            panic!(
+                "expected a cover-initialized-name property `x = <default>`, got {:?}",
+                props[0].value
+            )
+        };
+        assert!(matches!(bind.as_ref(), Expr::Var(n) if n == "x"), "got {:?}", bind);
         assert!(
-            matches!(&props[0].value, Expr::Unary { op: UnOp::Yield, .. }),
+            matches!(default.as_ref(), Expr::Unary { op: UnOp::Yield, .. }),
             "got {:?}",
-            props[0].value
+            default
         );
     }
 
@@ -10468,10 +10560,20 @@ kind: PropertyKind::Normal, func: None
         let Expr::Object(props) = target.as_ref() else {
             panic!("expected object target, got {:?}", target)
         };
+        // Same cover-initialized-name shape as the generator test above: the
+        // default is the *value* of the `x = <default>` property, and outside
+        // a generator `yield` there is the identifier, not the operator.
+        let Expr::Assign { target: bind, value: default, .. } = &props[0].value else {
+            panic!(
+                "expected a cover-initialized-name property `x = <default>`, got {:?}",
+                props[0].value
+            )
+        };
+        assert!(matches!(bind.as_ref(), Expr::Var(n) if n == "x"), "got {:?}", bind);
         assert!(
-            matches!(&props[0].value, Expr::Var(n) if n == "yield"),
+            matches!(default.as_ref(), Expr::Var(n) if n == "yield"),
             "got {:?}",
-            props[0].value
+            default
         );
     }
 
