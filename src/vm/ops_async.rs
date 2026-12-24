@@ -43,6 +43,34 @@ use std::rc::Rc;
 #[path = "temporal_round57.rs"] mod round57_temporal;
 use round57_temporal::TemporalPrepareState;
 
+/// Promise field holding the promise's own pending reactions. The `«…»`
+/// marker keeps it out of own-key enumeration (see `promise_shape`).
+const PROMISE_REACTIONS_SLOT: &str = "«reactions»";
+/// Reaction records are flat inside that Array: `REACTION_STRIDE` Values per
+/// reaction — `[target, fulfill, reject, flags, restore]`.
+const REACTION_STRIDE: usize = 5;
+/// Reaction flag: the reaction is a `finally` continuation.
+const REACTION_FINALLY: f64 = 1.0;
+/// Reaction flag: the reaction settles `target` (an adoption).
+const REACTION_ADOPT: f64 = 2.0;
+/// Reaction flag: this registration's job lives in the interpreter's flat
+/// waiter list, so a settle must collect it from there. Two cases need it:
+/// a suspended-`await` waiter (its Rust frame cannot be stored on the heap)
+/// and an `Atomics.waitAsync` wait Promise (whose reactions stay flat so
+/// `vm_atomics_async_is_observed` keeps its exact meaning). The record marks
+/// the job's position so registration order survives.
+const REACTION_FLAT: f64 = 4.0;
+
+/// Does this reaction record carry `flag`? Flags are powers of two, so a
+/// record may carry several.
+#[inline]
+fn reaction_flag(rec: &[Value], flag: f64) -> bool {
+    match rec.get(3) {
+        Some(Value::Number(n)) => (*n as u32) & (flag as u32) != 0,
+        _ => false,
+    }
+}
+
 /// Outcome of a builtin-method dispatch: either a direct result value, or a
 /// callee frame was pushed (`Pushed`) and the caller must NOT advance its own
 /// PC (the result arrives via the normal return path). `Raise` asks the
@@ -100,9 +128,39 @@ pub(crate) fn top_frame_is_async_generator(
 }
 
 /// Shape name of a heap object ("Generator", "Promise", …), if any.
-fn shape_name(vm: &Interpreter, o: crate::reference::interpreter::ObjectRef) -> Option<String> {
+///
+/// Borrowed, allocation-free: every caller only compares the name, so the
+/// old `Option<String>` (one `String` clone per call — twice per
+/// `ArrayIterator.next`) is now the `shape_name` owned fallback below.
+fn shape_name_ref(
+    vm: &Interpreter,
+    o: crate::reference::interpreter::ObjectRef,
+) -> Option<&str> {
     let h = heap_get(&vm.heap, o).ok()?;
-    vm.heap.get_shape(h.shape_id).map(|s| s.name.clone())
+    vm.heap.get_shape(h.shape_id).map(|s| s.name.as_str())
+}
+
+/// Owned fallback for a caller that has to keep the name past the borrow.
+fn shape_name(
+    vm: &Interpreter,
+    o: crate::reference::interpreter::ObjectRef,
+) -> Option<String> {
+    shape_name_ref(vm, o).map(str::to_owned)
+}
+
+/// The four built-in `next` methods a synchronous `for-of` reaches once per
+/// step — array (and `%TypedArray%`, which shares the array iterator
+/// prototype), string, Map and Set.
+///
+/// Every other `*.next` (`Generator.next`, `AsyncGenerator.next`,
+/// `IteratorHelper.next`, `RegExpStringIterator.next`, …) keeps the generic
+/// match, so this predicate only ever narrows *where* the four are dispatched.
+#[inline]
+fn iterator_next_method(method: &str) -> bool {
+    matches!(
+        method,
+        "ArrayIterator.next" | "StringIterator.next" | "MapIterator.next" | "SetIterator.next"
+    )
 }
 
 /// Allocation-free shape-name test: compares the shape's name directly
@@ -115,6 +173,139 @@ fn shape_name_is(vm: &Interpreter, o: crate::reference::interpreter::ObjectRef, 
         .ok()
         .and_then(|h| vm.heap.get_shape(h.shape_id))
         .is_some_and(|s| s.name == name)
+}
+
+/// `JX_ASYNC2_SLICE_ATTR_SCAN=1` restores the old whole-table
+/// `property_attrs` scan in `Array.prototype.slice`'s dense fast-path
+/// predicate, so a single binary can A/B both arms (see
+/// [`Interpreter::slice_receiver_has_no_attr_rows`]).
+fn slice_attr_scan_legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var_os("JX_ASYNC2_SLICE_ATTR_SCAN").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// `JX_ASYNC3_COMBINATOR_LEGACY=1` restores the previous combinator
+/// settlement shape — the whole 14/16-slot state vector cloned per settled
+/// element, and the `"Promise.any"` state compared through a freshly
+/// allocated `Value::String` — so a single binary can A/B both arms (see
+/// [`Interpreter::vm_combinator_element`] / [`Interpreter::vm_combinator_countdown`]).
+///
+/// The optimized arm reads the two slots it needs (`target`, the result
+/// object) and classifies the kind through a borrowed `&str`. Neither arm
+/// changes what is stored, settled, or notified: the settlement decision is
+/// the same predicate over the same string, the item write targets the same
+/// object, and the countdown is the same decrement followed by the same
+/// `n == 1` completion.
+fn combinator_trim_legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var_os("JX_ASYNC3_COMBINATOR_LEGACY").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+thread_local! {
+    /// Interned combinator cell shapes, keyed by `(shape name, slot count)`.
+    /// Every combinator cell name is a fixed `«slotN»` list, so the *descriptor*
+    /// `Heap::create_shape` interns was always the same one; what the
+    /// per-allocation path paid was formatting `N` names into `N` `String`s,
+    /// building the `Vec<Type>`, and a full descriptor comparison on every
+    /// `Promise.all`/`allSettled`/`race`/`any` call **and every element cell**
+    /// of one. Caching the returned shape id removes all of that.
+    ///
+    /// Shape ids are stable for the life of a heap and survive compaction
+    /// (`shape_interner_preserves_descriptor_identity_after_compaction`), but
+    /// an id is only *used* after [`Interpreter::vm_combinator_shape`] has
+    /// re-validated it against the live heap's descriptor (same name, same
+    /// slot count). A stale or foreign id therefore rebuilds instead of
+    /// silently applying a different layout.
+    static COMBINATOR_SHAPES: std::cell::RefCell<Vec<(&'static str, usize, u32)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// `JX_ASYNC6_COMBINATOR_LEGACY_COST=1` re-introduces the pre-fix *cost* of the
+/// two paths this combinator trim removed, without changing one observable
+/// result: the drive loop clones the whole 14/16-slot state vector at the top
+/// of every stage, and every combinator/element cell builds its shape from
+/// freshly formatted `«slotN»` names instead of reusing the interned one. It
+/// exists so a single binary can A/B the clone/alloc traffic on the same
+/// workload. The semantics are identical by construction: the vector is
+/// cloned and dropped, and the rebuilt shape is the same descriptor the cache
+/// holds (same name, same slot count, same `JxValue` field types).
+fn combinator_legacy_cost() -> bool {
+    static COST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COST.get_or_init(|| {
+        std::env::var_os("JX_ASYNC6_COMBINATOR_LEGACY_COST").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Interned `Value::String` property-key handles for the combinator drive loop.
+///
+/// `SharedString::from(&str)` only answers a singleton for a one-byte name, so
+/// every `Value::String("value".into())` / `("then".into())` the element loop
+/// built was a fresh `Arc<Storage>` allocation (and its free). A JS string has
+/// no observable identity, so a reused handle is indistinguishable from a
+/// fresh one; `Value::String` holds an `Arc<Storage>`, not a heap object, so
+/// nothing here is a GC root.
+fn combinator_key(name: &'static str) -> Value {
+    thread_local! {
+        static KEY_VALUES: std::cell::RefCell<Vec<(&'static str, Value)>> =
+            std::cell::RefCell::new(Vec::new());
+    }
+    KEY_VALUES.with(|c| {
+        if let Some((_, v)) = c.borrow().iter().find(|(n, _)| *n == name) {
+            return v.clone();
+        }
+        let v = Value::String(name.into());
+        c.borrow_mut().push((name, v.clone()));
+        v
+    })
+}
+
+/// The combinator state kinds. Classifying the interned kind string once, from
+/// a borrowed `&str`, keeps the drive loop's settlement predicates allocation
+/// free (the legacy path formatted a fresh `Value::String` per comparison).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CombineKind { All, AllSettled, Race, Any, AllKeyed, AllSettledKeyed, Other }
+
+impl CombineKind {
+    /// The settlement predicate of `vm_combinator_element`, unchanged: race
+    /// settles on the first completion, `all`/`allKeyed` on the first
+    /// rejection, `any` on the first fulfillment, `allSettled`/`allSettledKeyed`
+    /// never abort early.
+    #[inline]
+    fn aborts(self, rejected: bool) -> bool {
+        match self {
+            CombineKind::Race => true,
+            CombineKind::All | CombineKind::AllKeyed => rejected,
+            CombineKind::Any => !rejected,
+            CombineKind::AllSettled | CombineKind::AllSettledKeyed | CombineKind::Other => false,
+        }
+    }
+    #[inline]
+    fn settled(self) -> bool {
+        matches!(self, CombineKind::AllSettled | CombineKind::AllSettledKeyed)
+    }
+    #[inline]
+    fn keyed(self) -> bool {
+        matches!(self, CombineKind::AllKeyed | CombineKind::AllSettledKeyed)
+    }
+    #[inline]
+    fn from_name(name: &str) -> CombineKind {
+        match name {
+            "Promise.all" => CombineKind::All,
+            "Promise.allSettled" => CombineKind::AllSettled,
+            "Promise.race" => CombineKind::Race,
+            "Promise.any" => CombineKind::Any,
+            "Promise.allKeyed" => CombineKind::AllKeyed,
+            "Promise.allSettledKeyed" => CombineKind::AllSettledKeyed,
+            _ => CombineKind::Other,
+        }
+    }
 }
 
 impl Interpreter {
@@ -182,6 +373,25 @@ impl Interpreter {
         // generator function is linked like an ordinary one — its instances
         // then have no `next` (ES 25.2.1.1).
         self.module = Some(std::rc::Rc::new(merged));
+        // `Function.prototype.toString` answers a dynamic function's
+        // [[SourceText]], which ES §19.2.1.1 defines as the synthesized
+        // `function anonymous(<params>\n) {\n<body>\n}` text built above — so
+        // it is exact by construction, not reconstructed. `fid` is the
+        // `anonymous` declaration; the body may itself declare nested
+        // functions, whose text is not retained (they fall back).
+        let appended = self
+            .module
+            .as_ref()
+            .map(|m| m.functions.len())
+            .unwrap_or(0)
+            .saturating_sub(offset);
+        let mut texts = vec![None; appended];
+        if let Some(slot) = texts.first_mut() {
+            *slot = Some(std::rc::Rc::from(src.as_str()));
+        }
+        if let Some(m) = self.module.as_ref() {
+            self.eval_cache.extend_fn_sources(offset, &texts, &m.functions);
+        }
         let clo = self.vm_closure_env(fid, env)?;
         Ok(clo)
     }
@@ -227,15 +437,25 @@ impl Interpreter {
         id
     }
 
-    /// The shared Promise-object shape (fields ["state", "value"]).
+    /// The shared Promise-object shape (fields ["state", "value",
+    /// "«reactions»"]).
+    ///
+    /// `«reactions»` is the promise's own pending-reaction list (an internal
+    /// Array, `Undefined` while empty) — the spec's
+    /// `[[PromiseFulfillReactions]]`/`[[PromiseRejectReactions]]` living where
+    /// they belong: on the promise. Keeping them here makes settling a promise
+    /// cost O(its own reactions) instead of a scan of every pending promise in
+    /// the interpreter. The `«…»` marker keeps the slot out of every own-key
+    /// enumeration, exactly like the AsyncGenerator slots, so `Object.keys`,
+    /// `for`-`in`, `JSON.stringify` and `getOwnPropertyNames` are unchanged.
     pub fn promise_shape(&mut self) -> u32 {
         if let Some(id) = self.promise_shape_id {
             return id;
         }
         let id = self.heap.create_shape(
             "Promise".into(),
-            vec!["state".into(), "value".into()],
-            vec![crate::vm::helpers::dynamic_field_type(); 2],
+            vec!["state".into(), "value".into(), PROMISE_REACTIONS_SLOT.into()],
+            vec![crate::vm::helpers::dynamic_field_type(); 3],
             0,
             crate::vm::helpers::object_elem_kind(),
         );
@@ -383,11 +603,12 @@ impl Interpreter {
     pub(crate) fn make_promise_with_state(&mut self, state: &str, v: Value) -> Result<Value, String> {
         let shape = self.promise_shape();
         let proto = self.builtin_proto_for("Promise");
-        let obj = self.heap.allocate(shape, 2);
+        let obj = self.heap.allocate(shape, 3);
         {
             let h = heap_get_mut(&mut self.heap, obj)?;
             h.fields[0] = Value::String(state.into());
             h.fields[1] = v;
+            h.fields[2] = Value::Undefined;
             set_proto_link(h, Some(proto));
         }
         Ok(Value::Object(obj))
@@ -455,20 +676,111 @@ impl Interpreter {
         Ok(p)
     }
 
+    /// Slot index holding a promise's reaction Array, or `None` when this
+    /// object is Promise-shaped but has no internal reaction slot (a promise
+    /// whose shape was extended by user fields past the slot, or a foreign
+    /// Promise-named object). Never allocates and never mutates.
+    fn promise_reactions_slot(&self, o: ObjectRef) -> Option<usize> {
+        let h = heap_get(&self.heap, o).ok()?;
+        if h.fields.len() < 3 { return None; }
+        if self.promise_shape_id == Some(h.shape_id) { return Some(2); }
+        let sh = self.heap.get_shape(h.shape_id)?;
+        if sh.field_names.get(2).is_some_and(|n| n == PROMISE_REACTIONS_SLOT) { Some(2) } else { None }
+    }
+
+    /// Append one reaction record to `source`'s own reaction list. Returns
+    /// `false` when the promise has no internal slot, so the caller keeps the
+    /// legacy flat-queue path for it.
+    fn promise_push_reaction(&mut self, source: &Value, record: [Value; REACTION_STRIDE]) -> Result<bool, String> {
+        let Value::Object(o) = source else { return Ok(false) };
+        let Some(slot) = self.promise_reactions_slot(*o) else { return Ok(false) };
+        let existing = match &heap_get(&self.heap, *o)?.fields[slot] {
+            Value::Object(a) => Some(*a),
+            _ => None,
+        };
+        match existing {
+            Some(a) => { heap_get_mut(&mut self.heap, a)?.fields.extend_from_slice(&record); }
+            None => {
+                let arr = self.make_array_value(record.to_vec());
+                let Value::Object(a) = arr else { return Err("reaction list allocation failed".into()) };
+                heap_get_mut(&mut self.heap, *o)?.fields[slot] = Value::Object(a);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Remove and return `target`'s reaction records in registration order.
+    /// `None` means the promise has no internal slot (legacy flat-queue path).
+    fn promise_take_reactions(&mut self, target: &Value) -> Result<Option<Vec<Value>>, String> {
+        let Value::Object(o) = target else { return Ok(None) };
+        let Some(slot) = self.promise_reactions_slot(*o) else { return Ok(None) };
+        let taken = std::mem::replace(&mut heap_get_mut(&mut self.heap, *o)?.fields[slot], Value::Undefined);
+        match taken {
+            Value::Object(a) => Ok(Some(std::mem::take(&mut heap_get_mut(&mut self.heap, a)?.fields))),
+            _ => Ok(Some(Vec::new())),
+        }
+    }
+
+    /// Take this promise's flat waiters (suspended `await` resumes and
+    /// `Atomics.waitAsync` reactions) out of the flat waiter list, preserving
+    /// registration order. Only called when the promise's own reaction list
+    /// says such a waiter exists, so a settle with none never touches the flat
+    /// list.
+    fn promise_take_flat_waiters(&mut self, target: &Value) -> Vec<crate::vm::interpreter::PromiseJob> {
+        let mut taken = Vec::new();
+        let mut remaining = Vec::new();
+        for job in std::mem::take(&mut self.promise_waiters) {
+            if job.source == *target { taken.push(job); } else { remaining.push(job); }
+        }
+        self.promise_waiters = remaining;
+        taken
+    }
+
+    /// Is `source` an `Atomics.waitAsync` wait Promise? Those keep the legacy
+    /// flat reaction list so `vm_atomics_async_is_observed` — which looks for a
+    /// registered reaction there — keeps its exact meaning.
+    fn vm_is_atomics_wait_promise(&self, source: &Value) -> bool {
+        !self.atomics_async_waiters.is_empty()
+            && self.atomics_async_waiters.iter().any(|w| &w.promise == source)
+    }
+
+    /// How many reactions are parked on still-pending promises: the flat
+    /// waiter list plus every promise's own reaction list (position markers for
+    /// flat waiters are not counted — the flat job is already in the first
+    /// term). Diagnostic only (`async_audit_snapshot`), so the heap walk is
+    /// acceptable: reactions on settled promises are released at settle, which
+    /// is why a settled promise contributes nothing.
+    pub(crate) fn vm_pending_reaction_count(&self) -> usize {
+        let mut n = self.promise_waiters.len();
+        for i in 0..self.heap.object_count() {
+            let Ok(h) = heap_get(&self.heap, ObjectRef(i)) else { continue };
+            if !self.vm_is_promise_shape(h.shape_id) || h.fields.len() < 3 { continue; }
+            let Value::Object(a) = &h.fields[2] else { continue };
+            let Ok(arr) = heap_get(&self.heap, *a) else { continue };
+            for rec in arr.fields.chunks_exact(REACTION_STRIDE) {
+                if !reaction_flag(rec, REACTION_FLAT) { n += 1; }
+            }
+        }
+        n
+    }
+
     /// Async return and normal reaction completion use Promise resolution,
     /// not a fulfilled promise containing a second native promise.
-    /// Pending/foreign thenable scheduling is not implemented by this step.
+    ///
+    /// An async function's return value goes through `Promise Resolve
+    /// Functions` (§27.2.1.3.2): returning a thenable (a native Promise
+    /// included) never copies its state — it enqueues
+    /// `NewPromiseResolveThenableJob`, so the returned promise settles TWO
+    /// microtasks later (`thenable job` → `reaction`). Copying a settled
+    /// source's state here settled it with ZERO jobs, and adopting a pending
+    /// one in ONE job; both were a microtask (or two) early versus node.
     pub(crate) fn vm_adopt_promise_result(&mut self, value: Value) -> Result<Value, String> {
         match self.vm_promise_completion(&value)? {
-            Some((state, _)) if state == "pending" => {
+            Some(_) => {
                 let target = self.vm_promise_from_state("pending", Value::Undefined)?;
                 self.vm_resolve_job_promise(target.clone(), value, None)?;
                 Ok(target)
             }
-            Some((state, result)) => {
-                self.audit_promise_handled(&value);
-                self.vm_promise_from_state(&state, result)
-            },
             None => self.make_promise(value),
         }
     }
@@ -772,7 +1084,9 @@ impl Interpreter {
         {
             let h=heap_get_mut(&mut self.heap,io)?;
             h.shape_id=shape;
-            h.fields=vec![Value::String("pending".into()),Value::Undefined];
+            // Same three slots as `make_promise_with_state`: "state", "value"
+            // and the internal "«reactions»" list.
+            h.fields=vec![Value::String("pending".into()),Value::Undefined,Value::Undefined];
         }
         let (cell,resolve,reject)=self.vm_promise_resolver_pair(instance.clone())?;
         match self.call_function_value(module,executor,Value::Undefined,
@@ -855,15 +1169,52 @@ impl Interpreter {
             None => return Err("non-Promise job source".into()),
         };
         self.audit_promise_handled(&job.source);
-        if pending {
-            self.promise_waiters.push(job);
-        } else {
+        if !pending {
             self.promise_jobs.push_back(job);
+            return Ok(());
         }
+        // A reaction on a PENDING promise is stored ON that promise, so a
+        // later settle releases exactly its own reactions instead of scanning
+        // every pending promise in the interpreter.
+        //
+        // Two kinds of registration still need the flat list: a suspended
+        // `await` (its Rust frame is not a heap Value) and an
+        // `Atomics.waitAsync` wait Promise (`vm_atomics_async_is_observed`
+        // looks for a registered reaction there). Both leave a position marker
+        // in the promise's own list, so a settle releases the flat jobs at the
+        // exact place they were registered — order is never reordered.
+        let flat = job.await_frame.is_some() || self.vm_is_atomics_wait_promise(&job.source);
+        if flat {
+            let source = job.source.clone();
+            self.promise_waiters.push(job);
+            self.promise_push_reaction(&source, [Value::Undefined, Value::Undefined, Value::Undefined, Value::Number(REACTION_FLAT), Value::Undefined])?;
+            return Ok(());
+        }
+        let flags = (if job.finally { REACTION_FINALLY } else { 0.0 })
+            + (if job.adopt { REACTION_ADOPT } else { 0.0 });
+        let record = [
+            job.target.clone(),
+            job.fulfill.clone(),
+            job.reject.clone(),
+            Value::Number(flags),
+            job.restore.clone().unwrap_or(Value::Undefined),
+        ];
+        if self.promise_push_reaction(&job.source, record)? {
+            return Ok(());
+        }
+        // Promise-shaped object without the internal slot (shape extended past
+        // it): keep the legacy flat-list behaviour for it.
+        self.promise_waiters.push(job);
         Ok(())
     }
 
-    /// Settle once, then append registered reactions in registration order.
+    /// Settle once, then release the reactions registered on THIS promise in
+    /// registration order.
+    ///
+    /// Cost is O(this promise's own reactions): a settle never inspects an
+    /// unrelated pending promise. The flat waiter list is touched only for a
+    /// promise that actually has a suspended-`await` waiter (its Rust frame
+    /// cannot live on the heap) or for a promise without the internal slot.
     pub(crate) fn vm_settle_job_promise(&mut self, target: Value, rejected: bool, value: Value) -> Result<(), String> {
         match self.vm_promise_state(&target) {
             None => return Err("non-Promise job target".into()),
@@ -871,19 +1222,60 @@ impl Interpreter {
             Some(_) => {}
         }
         let Value::Object(o) = target else { unreachable!() };
-        let h = heap_get_mut(&mut self.heap, o)?;
-        h.fields[0] = Value::String(if rejected { "rejected" } else { "fulfilled" }.into());
-        h.fields[1] = value;
-        if rejected {self.audit_promise_rejected(&target);}
-        let mut remaining = Vec::new();
-        for job in std::mem::take(&mut self.promise_waiters) {
-            if job.source == target {
-                self.promise_jobs.push_back(job);
-            } else {
-                remaining.push(job);
-            }
+        {
+            let h = heap_get_mut(&mut self.heap, o)?;
+            h.fields[0] = Value::String(if rejected { "rejected" } else { "fulfilled" }.into());
+            h.fields[1] = value;
         }
-        self.promise_waiters = remaining;
+        if rejected {self.audit_promise_rejected(&target);}
+        let Some(records) = self.promise_take_reactions(&target)? else {
+            // Legacy: a Promise-shaped object with no internal reaction slot.
+            if self.promise_waiters.is_empty() { return Ok(()); }
+            let mut remaining = Vec::new();
+            for job in std::mem::take(&mut self.promise_waiters) {
+                if job.source == target {
+                    self.promise_jobs.push_back(job);
+                } else {
+                    remaining.push(job);
+                }
+            }
+            self.promise_waiters = remaining;
+            return Ok(());
+        };
+        if records.is_empty() { return Ok(()); }
+        if records.len() % REACTION_STRIDE != 0 {
+            return Err("corrupt Promise reaction list".into());
+        }
+        let has_flat = records
+            .chunks_exact(REACTION_STRIDE)
+            .any(|r| reaction_flag(r, REACTION_FLAT));
+        let mut flat_jobs = if has_flat {
+            std::collections::VecDeque::from(self.promise_take_flat_waiters(&target))
+        } else {
+            std::collections::VecDeque::new()
+        };
+        // Registration order is the array order: the spec runs the reactions
+        // of a promise in the order they were registered, and a flat waiter
+        // (await resume, Atomics.waitAsync reaction) keeps its place among
+        // them.
+        for rec in records.chunks_exact(REACTION_STRIDE) {
+            if reaction_flag(rec, REACTION_FLAT) {
+                let job = flat_jobs.pop_front().ok_or("flat Promise waiter missing from the waiter list")?;
+                self.promise_jobs.push_back(job);
+                continue;
+            }
+            self.promise_jobs.push_back(crate::vm::interpreter::PromiseJob {
+                source: target.clone(),
+                target: rec[0].clone(),
+                fulfill: rec[1].clone(),
+                reject: rec[2].clone(),
+                finally: reaction_flag(rec, REACTION_FINALLY),
+                adopt: reaction_flag(rec, REACTION_ADOPT),
+                thenable: false,
+                restore: match &rec[4] { Value::Undefined => None, v => Some(v.clone()) },
+                await_frame: None,
+            });
+        }
         Ok(())
     }
 
@@ -894,12 +1286,20 @@ impl Interpreter {
             return self.vm_settle_job_promise(target, true, e);
         }
         if self.vm_promise_completion(&value)?.is_some() {
-            // Promise adoption itself is queued, so even an already
-            // settled source does not jump ahead of previously queued jobs.
-            self.vm_queue_promise_job(PromiseJob {
+            // Resolving with a thenable enqueues `NewPromiseResolveThenableJob`
+            // (§27.2.1.3.2 step 15) — it is enqueued NOW, never parked on the
+            // source, and the job it runs performs `PerformPromiseThen`, whose
+            // reaction is a SECOND job. The `finally: true` marker on an adopt
+            // job means exactly that (see `vm_run_promise_job`); settling here
+            // would collapse the spec's two jobs into one and settle `target` a
+            // microtask early (`k1 plain k2 outer-then k3`, not
+            // `k1 plain outer-then k2 k3`).
+            self.audit_promise_handled(&value);
+            self.promise_jobs.push_back(PromiseJob {
                 source: value, target, fulfill: Value::Undefined, reject: Value::Undefined,
-                finally: false, adopt: true, thenable: false, restore, await_frame: None,
-            })
+                finally: true, adopt: true, thenable: false, restore, await_frame: None,
+            });
+            Ok(())
         } else if let Some(original) = restore {
             let (state, result) = self.vm_promise_completion(&original)?.ok_or("finally lost original Promise")?;
             self.vm_settle_job_promise(target, state == "rejected", result)
@@ -1111,28 +1511,110 @@ impl Interpreter {
 
     // Shared Promise combinator state lives on the ordinary heap so queued
     // jobs and pending sources keep the result capability and values alive.
-    fn vm_combinator_cell(&mut self, name: &str, fields: Vec<Value>) -> Result<Value,String> {
-        let n = fields.len();
-        let shape = self.heap.create_shape(name.into(),
-            (0..n).map(|i| format!("«slot{i}»")).collect(),
+    /// Interned shape for a combinator cell of `name` with `n` traced fields.
+    /// See [`COMBINATOR_SHAPES`]: the shape *descriptor* is identical for every
+    /// cell of a given width, so it is built once per thread and then reused.
+    fn vm_combinator_shape(&mut self, name: &'static str, n: usize) -> u32 {
+        if combinator_legacy_cost() {
+            // A/B: rebuild the descriptor from formatted names every time.
+            let mut field_names = Vec::with_capacity(n);
+            for i in 0..n { field_names.push(format!("«slot{i}»")); }
+            return self.heap.create_shape(name.into(), field_names,
+                vec![crate::vm::helpers::dynamic_field_type(); n], 0,
+                crate::vm::helpers::object_elem_kind());
+        }
+        let cached = COMBINATOR_SHAPES.with(|c| {
+            c.borrow().iter().find(|(nm, k, _)| *nm == name && *k == n).map(|(_, _, id)| *id)
+        });
+        if let Some(id) = cached {
+            // Fail-closed: an id is only reused when the live heap still
+            // describes exactly this layout.
+            let valid = self.heap.get_shape(id).is_some_and(|s| {
+                s.name == name && s.field_names.len() == n
+            });
+            if valid { return id; }
+        }
+        let mut field_names = Vec::with_capacity(n);
+        for i in 0..n { field_names.push(format!("«slot{i}»")); }
+        let id = self.heap.create_shape(name.into(), field_names,
             vec![crate::vm::helpers::dynamic_field_type(); n], 0,
             crate::vm::helpers::object_elem_kind());
+        COMBINATOR_SHAPES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.retain(|(nm, k, _)| !(*nm == name && *k == n));
+            c.push((name, n, id));
+        });
+        id
+    }
+
+    fn vm_combinator_cell(&mut self, name: &'static str, fields: Vec<Value>) -> Result<Value,String> {
+        let n = fields.len();
+        let shape = self.vm_combinator_shape(name, n);
         let o = self.heap.allocate(shape, n);
         heap_get_mut(&mut self.heap,o)?.fields = fields;
         Ok(Value::Object(o))
     }
 
+    /// Read ONE slot of a combinator state/element cell.
+    ///
+    /// The drive loop used to clone the whole 14/16-slot vector at the top of
+    /// every stage — 14 refcount bumps, a `Vec` allocation and its `free` per
+    /// stage, six stages per element of `Promise.all(allSettled)`/`race`/`any`.
+    /// Each stage only observes two or three slots, so they are read on demand
+    /// and the borrow ends with the call. Every read below keeps the legacy
+    /// read-before-write order, so no stage can observe a value it wrote.
+    #[inline]
+    fn vm_combine_slot(&self, o: ObjectRef, index: usize) -> Result<Value,String> {
+        Ok(heap_get(&self.heap,o)?.fields.get(index).cloned().unwrap_or(Value::Undefined))
+    }
+
+    /// Classify slot 0 (the interned kind string) without cloning it.
+    #[inline]
+    fn vm_combine_kind(&self, o: ObjectRef) -> Result<CombineKind,String> {
+        match heap_get(&self.heap,o)?.fields.first() {
+            Some(Value::String(s)) => Ok(CombineKind::from_name(s)),
+            _ => Err("invalid combinator kind".into()),
+        }
+    }
+
+    /// Slot 15 is the guest-capability bridge; only custom-constructor
+    /// combinators carry it. Any non-`undefined` slot 15 is returned verbatim
+    /// — exactly the legacy `state.get(15).is_some_and(|b| !matches!(b,
+    /// Value::Undefined))` test — so the bridge is passed through unchanged.
+    #[inline]
+    fn vm_combine_bridge(&self, o: ObjectRef) -> Result<Option<Value>,String> {
+        Ok(match heap_get(&self.heap,o)?.fields.get(15) {
+            Some(v) if !matches!(v,Value::Undefined) => Some(v.clone()),
+            _ => None,
+        })
+    }
+
     fn vm_combinator_countdown(&mut self, cell: Value) -> Result<(),String> {
         let Value::Object(o) = cell else { return Err("missing combinator state".into()); };
+        // Classify the combinator kind by BORROWING the state string. The
+        // legacy arm cloned it into `kind` and then allocated a second
+        // `Value::String("Promise.any")` purely for the comparison; the
+        // default arm reads the same `&str` and allocates nothing. Reading
+        // before the mutable borrow cannot observe a different value: the
+        // countdown only ever writes slot 2.
+        let any_kind = if combinator_trim_legacy() {
+            false // decided below, from the legacy `kind` clone
+        } else {
+            matches!(heap_get(&self.heap,o)?.fields.first(),Some(Value::String(s)) if s=="Promise.any")
+        };
         let h = heap_get_mut(&mut self.heap,o)?;
         let Value::Int(n) = h.fields[2] else { return Err("invalid combinator count".into()); };
         if n <= 0 { return Err("invalid combinator countdown".into()); }
         h.fields[2] = Value::Int(n-1);
         if n != 1 { return Ok(()); }
-        let kind = h.fields[0].clone();
+        let is_any = if combinator_trim_legacy() {
+            h.fields[0] == Value::String("Promise.any".into())
+        } else {
+            any_kind
+        };
         let target = h.fields[1].clone();
         let values = h.fields[3].clone();
-        if kind == Value::String("Promise.any".into()) {
+        if is_any {
             let error = self.vm_make_error("AggregateError","All promises were rejected")?;
             self.vm_set_prop(error.clone(),Value::String("errors".into()),values)?;
             if let Value::Object(e)=error {
@@ -1152,30 +1634,73 @@ impl Interpreter {
         let cell = h.fields[0].clone();
         let key = h.fields[1].clone();
         let Value::Object(o) = cell else { return Err("missing combinator state".into()); };
-        let state = heap_get(&self.heap,o)?.fields.clone();
-        let Value::String(kind) = &state[0] else { return Err("invalid combinator kind".into()); };
-        let target = state[1].clone();
-        if kind == "Promise.race" || ((kind == "Promise.all" || kind=="Promise.allKeyed") && rejected)
-            || (kind == "Promise.any" && !rejected) {
+        // A/B arm: `JX_ASYNC3_COMBINATOR_LEGACY=1` restores the original
+        // whole-state clone verbatim.
+        if combinator_trim_legacy() {
+            let state = heap_get(&self.heap,o)?.fields.clone();
+            let Value::String(kind) = &state[0] else { return Err("invalid combinator kind".into()); };
+            let target = state[1].clone();
+            if kind == "Promise.race" || ((kind == "Promise.all" || kind=="Promise.allKeyed") && rejected)
+                || (kind == "Promise.any" && !rejected) {
+                return self.vm_settle_job_promise(target,rejected,value);
+            }
+            let item = if matches!(kind.as_str(),"Promise.allSettled"|"Promise.allSettledKeyed") {
+                let obj = self.vm_new_object()?;
+                self.vm_set_prop(obj.clone(),Value::String("status".into()),
+                    Value::String(if rejected {"rejected"} else {"fulfilled"}.into()))?;
+                self.vm_set_prop(obj.clone(),Value::String(if rejected {"reason"} else {"value"}.into()),value)?;
+                obj
+            } else { value };
+            if matches!(kind.as_str(),"Promise.allKeyed"|"Promise.allSettledKeyed"){
+                if !self.vm_set_prop(state[3].clone(),key,item)?{
+                    return Err("TypeError: cannot write keyed Promise result".into());
+                }
+            }else{
+                let Value::Int(index)=key else{return Err("invalid combinator array index".into())};
+                let Value::Object(array)=state[3] else{return Err("missing combinator array".into())};
+                let h=heap_get_mut(&mut self.heap,array)?;
+                *h.fields.get_mut(index as usize).ok_or("invalid combinator result index")?=item;
+            }
+            return self.vm_combinator_countdown(cell);
+        }
+        // Default arm. The settlement predicate, the item written and the
+        // countdown sequence are the legacy arm's, but the state vector is
+        // BORROWED to classify the kind and only the two slots this call
+        // observes (`target`, the result object) are cloned. Every effect is
+        // unchanged: the same kind string selects the same branch, the same
+        // `index`/`key` writes the same `item` into the same object, and the
+        // single `vm_combinator_countdown` still runs once at the end.
+        let (kind, target, result_obj) = {
+            let st = heap_get(&self.heap,o)?;
+            let Some(Value::String(name)) = st.fields.first() else {
+                return Err("invalid combinator kind".into());
+            };
+            (
+                CombineKind::from_name(name),
+                st.fields.get(1).cloned().unwrap_or(Value::Undefined),
+                st.fields.get(3).cloned().unwrap_or(Value::Undefined),
+            )
+        };
+        if kind.aborts(rejected) {
             return self.vm_settle_job_promise(target,rejected,value);
         }
-        let item = if matches!(kind.as_str(),"Promise.allSettled"|"Promise.allSettledKeyed") {
+        let item = if kind.settled() {
             let obj = self.vm_new_object()?;
-            self.vm_set_prop(obj.clone(),Value::String("status".into()),
-                Value::String(if rejected {"rejected"} else {"fulfilled"}.into()))?;
-            self.vm_set_prop(obj.clone(),Value::String(if rejected {"reason"} else {"value"}.into()),value)?;
+            self.vm_set_prop(obj.clone(),combinator_key("status"),
+                combinator_key(if rejected {"rejected"} else {"fulfilled"}))?;
+            self.vm_set_prop(obj.clone(),combinator_key(if rejected {"reason"} else {"value"}),value)?;
             obj
         } else { value };
-        if matches!(kind.as_str(),"Promise.allKeyed"|"Promise.allSettledKeyed"){
+        if kind.keyed() {
             // Preserve the result object's enumerated key order. Values are
             // written only after their real Promise job settles; keys were
             // reserved earlier in PerformPromiseAllKeyed.
-            if !self.vm_set_prop(state[3].clone(),key,item)?{
+            if !self.vm_set_prop(result_obj,key,item)?{
                 return Err("TypeError: cannot write keyed Promise result".into());
             }
         }else{
             let Value::Int(index)=key else{return Err("invalid combinator array index".into())};
-            let Value::Object(array)=state[3] else{return Err("missing combinator array".into())};
+            let Value::Object(array)=result_obj else{return Err("missing combinator array".into())};
             let h=heap_get_mut(&mut self.heap,array)?;
             *h.fields.get_mut(index as usize).ok_or("invalid combinator result index")?=item;
         }
@@ -1194,7 +1719,7 @@ impl Interpreter {
         let Value::Object(o)=bridge else{
             return Err("TypeError: invalid Promise combinator bridge".into());
         };
-        if shape_name(self,o).as_deref()!=Some("PromiseCapabilityBridge"){
+        if shape_name_ref(self,o)!=Some("PromiseCapabilityBridge"){
             return Err("TypeError: malformed Promise combinator bridge".into());
         }
         let h=heap_get_mut(&mut self.heap,o)?;
@@ -1334,28 +1859,48 @@ impl Interpreter {
     fn vm_combine_drive(&mut self,module:&BytecodeModule,cell:Value,mut stage:CombineStage,mut value:Value)->Result<BuiltinOutcome,String>{
         use CombineStage::*;
         use crate::vm::interpreter::{PromiseJob,RetPromise};
+        // The combinator cell is read by INDEX for the rest of this drive. The
+        // legacy loop snapshotted all 14/16 slots at the top of every stage;
+        // each stage observes at most four, so the slots are read on demand
+        // (see `vm_combine_slot`). `state_o` is the traced cell itself — the
+        // values stay reachable through it, so no Rust-stack snapshot was ever
+        // a GC root.
+        let state_o = match &cell {
+            Value::Object(o) => *o,
+            _ => return Err("missing combinator state".into()),
+        };
+        let legacy_snapshot = combinator_legacy_cost();
         loop{
-            let state=self.vm_combine_slots(&cell)?;
+            if legacy_snapshot {
+                // A/B: the pre-fix per-stage whole-state clone, replayed for
+                // its cost only. Same values, same order — it is cloned and
+                // dropped before the arm reads the live slot.
+                let _snapshot = self.vm_combine_slots(&cell)?;
+            }
             let object_like=|v:&Value|matches!(v,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..});
             let (next_stage,outcome)=match stage{
                 // Spec GetPromiseResolve(C) is observable, is called once,
                 // and happens before GetIterator or iterating any elements.
-                Start => (GetResolve,self.vm_combine_get(module,state[10].clone(),
-                    Value::String("resolve".into()))),
+                Start => {
+                    let constructor=self.vm_combine_slot(state_o,10)?;
+                    (GetResolve,self.vm_combine_get(module,constructor,
+                        combinator_key("resolve")))
+                },
                 GetResolve=>{
                     if !self.vm_promise_callable(&value){
                         return Err("TypeError: Promise.resolve is not callable".into());
                     }
                     self.vm_combine_store(&cell,11,value)?;
-                    if matches!(&state[0],Value::String(s) if matches!(s.as_str(),
-                        "Promise.allKeyed"|"Promise.allSettledKeyed")){
-                        if !object_like(&state[4]){
+                    let kind=self.vm_combine_kind(state_o)?;
+                    let input=self.vm_combine_slot(state_o,4)?;
+                    if kind.keyed(){
+                        if !object_like(&input){
                             return Err("TypeError: keyed Promise input must be an object".into());
                         }
                         (KeyedOwnKeys,self.vm_reflect_call(module,"Reflect.ownKeys",
-                            &[state[4].clone()]))
+                            &[input]))
                     }else{
-                        (IteratorMethod,self.vm_combine_get(module,state[4].clone(),
+                        (IteratorMethod,self.vm_combine_get(module,input,
                             Value::Symbol(crate::vm::ops_iter::SYMBOL_ITERATOR)))
                     }
                 },
@@ -1372,68 +1917,80 @@ impl Interpreter {
                     stage=KeyedNext;value=Value::Undefined;continue;
                 }
                 KeyedNext=>{
-                    let Value::Object(keys)=&state[12] else{
+                    let keys=self.vm_combine_slot(state_o,12)?;
+                    let Value::Object(keys)=keys else{
                         return Err("missing Promise keyed ownKeys record".into())
                     };
-                    let pos=match state[13]{Value::Int(i) if i>=0=>i as usize,_=>
+                    let pos=match self.vm_combine_slot(state_o,13)?{Value::Int(i) if i>=0=>i as usize,_=>
                         return Err("invalid Promise keyed cursor".into())};
                     let (length,key)={
-                        let h=heap_get(&self.heap,*keys)?;
+                        let h=heap_get(&self.heap,keys)?;
                         (h.fields.len(),h.fields.get(pos).cloned())
                     };
                     if pos>=length{
-                        let empty=state[2]==Value::Int(1);
+                        let empty=self.vm_combine_slot(state_o,2)?==Value::Int(1);
                         self.vm_combinator_countdown(cell.clone())?;
-                        if empty&&state.get(15).is_some_and(|bridge|!matches!(bridge,Value::Undefined)){
-                            let (status,result)=self.vm_promise_completion(&state[1])?
+                        let bridge=if empty{self.vm_combine_bridge(state_o)?}else{None};
+                        if let Some(bridge)=bridge{
+                            let target=self.vm_combine_slot(state_o,1)?;
+                            let (status,result)=self.vm_promise_completion(&target)?
                                 .ok_or("missing native Promise combinator bridge")?;
                             (GuestCapabilitySettled,
                                 self.vm_combine_bridge_callback(module,
-                                    state.get(15).cloned().unwrap_or(Value::Undefined),status=="rejected",result))
-                        }else{return Ok(BuiltinOutcome::Direct(Self::vm_combine_visible_result(&state)));}
+                                    bridge,status=="rejected",result))
+                        }else{
+                            let visible=Self::vm_combine_visible_result(&self.vm_combine_slots(&cell)?);
+                            return Ok(BuiltinOutcome::Direct(visible));
+                        }
                     }else{
                         let key=key.ok_or("Promise keyed own key missing")?;
                         if !matches!(key,Value::String(_)|Value::Utf16String(_)|Value::Symbol(_)){
                             return Err("TypeError: invalid Promise keyed property key".into());
                         }
                         self.vm_combine_store(&cell,7,key.clone())?;
+                        let input=self.vm_combine_slot(state_o,4)?;
                         (KeyedDescriptor,self.vm_reflect_call(module,"Reflect.getOwnPropertyDescriptor",
-                            &[state[4].clone(),key]))
+                            &[input,key]))
                     }
                 }
                 KeyedDescriptor=>{
                     if matches!(value,Value::Undefined){
-                        let Value::Int(pos)=state[13] else{return Err("invalid keyed cursor".into())};
+                        let Value::Int(pos)=self.vm_combine_slot(state_o,13)? else{return Err("invalid keyed cursor".into())};
                         self.vm_combine_store(&cell,13,Value::Int(pos+1))?;
                         stage=KeyedNext;value=Value::Undefined;continue;
                     }
                     if !object_like(&value){
                         return Err("TypeError: invalid keyed property descriptor".into());
                     }
-                    let enumerable=self.vm_get_prop(value,Value::String("enumerable".into()))?;
+                    let enumerable=self.vm_get_prop(value,combinator_key("enumerable"))?;
                     if !crate::vm::helpers::to_boolean(&enumerable){
-                        let Value::Int(pos)=state[13] else{return Err("invalid keyed cursor".into())};
+                        let Value::Int(pos)=self.vm_combine_slot(state_o,13)? else{return Err("invalid keyed cursor".into())};
                         self.vm_combine_store(&cell,13,Value::Int(pos+1))?;
                         stage=KeyedNext;value=Value::Undefined;continue;
                     }
                     // Reserve result key BEFORE observable [[Get]] and
                     // PromiseResolve; later completions only update values.
-                    if !self.vm_set_prop(state[3].clone(),state[7].clone(),Value::Undefined)?{
+                    let result_obj=self.vm_combine_slot(state_o,3)?;
+                    let current_key=self.vm_combine_slot(state_o,7)?;
+                    if !self.vm_set_prop(result_obj,current_key.clone(),Value::Undefined)?{
                         return Err("TypeError: cannot reserve keyed Promise result".into());
                     }
-                    (KeyedValue,self.vm_combine_get(module,state[4].clone(),state[7].clone()))
+                    let input=self.vm_combine_slot(state_o,4)?;
+                    (KeyedValue,self.vm_combine_get(module,input,current_key))
                 }
                 KeyedValue=>{
                     self.vm_combine_store(&cell,8,value.clone())?;
-                    (KeyedResolved,self.call_function_value(module,state[11].clone(),
-                        state[10].clone(),vec![value]))
+                    let resolve=self.vm_combine_slot(state_o,11)?;
+                    let constructor=self.vm_combine_slot(state_o,10)?;
+                    (KeyedResolved,self.call_function_value(module,resolve,
+                        constructor,vec![value]))
                 }
                 KeyedResolved=>{
                     if !object_like(&value){
                         return Err("TypeError: Promise.resolve returned non-object".into());
                     }
                     self.vm_combine_store(&cell,9,value.clone())?;
-                    (KeyedThen,self.vm_combine_get(module,value,Value::String("then".into())))
+                    (KeyedThen,self.vm_combine_get(module,value,combinator_key("then")))
                 }
                 KeyedThen=>{
                     // Invoke the returned then exactly once with a genuine
@@ -1444,14 +2001,17 @@ impl Interpreter {
                     if !self.vm_promise_callable(&value){
                         return Err("TypeError: keyed Promise then is not callable".into());
                     }
-                    let Value::Int(count)=state[2] else{return Err("invalid combinator count".into())};
+                    let Value::Int(count)=self.vm_combine_slot(state_o,2)? else{return Err("invalid combinator count".into())};
                     if count>=1_000_000{return Err("RangeError: Promise keyed element limit".into())}
                     self.vm_combine_store(&cell,2,Value::Int(count+1))?;
+                    let current_key=self.vm_combine_slot(state_o,7)?;
                     let element=self.vm_combinator_cell("PromiseElement",
-                        vec![cell.clone(),state[7].clone(),Value::Bool(false)])?;
+                        vec![cell.clone(),current_key,Value::Bool(false)])?;
+                    let source=self.vm_combine_slot(state_o,9)?;
+                    let target=self.vm_combine_slot(state_o,1)?;
                     if matches!(&value,Value::BuiltinMethod{method,..} if method=="Promise.then"){
                         self.vm_queue_promise_job(PromiseJob{
-                            source:state[9].clone(),target:state[1].clone(),
+                            source,target,
                             fulfill:Value::BuiltinMethod{receiver:Box::new(element),
                                 method:"PromiseInternal.combineElement".into()},
                             reject:Value::Undefined,finally:false,adopt:false,thenable:false,
@@ -1461,15 +2021,16 @@ impl Interpreter {
                     }
                     let fulfilled=Value::BuiltinMethod{receiver:Box::new(element.clone()),
                         method:"PromiseInternal.combineElementFulfill".into()};
-                    let rejected=if state[0]==Value::String("Promise.allSettledKeyed".into()){
+                    let kind=self.vm_combine_kind(state_o)?;
+                    let rejected=if kind==CombineKind::AllSettledKeyed{
                         Value::BuiltinMethod{receiver:Box::new(element),
                             method:"PromiseInternal.combineElementReject".into()}
                     }else{
-                        Value::BuiltinMethod{receiver:Box::new(state[1].clone()),
+                        Value::BuiltinMethod{receiver:Box::new(target),
                             method:"PromiseInternal.combineRejectCapability".into()}
                     };
                     (KeyedAfterThen,self.call_function_value(module,value,
-                        state[9].clone(),vec![fulfilled,rejected]))
+                        source,vec![fulfilled,rejected]))
                 }
                 KeyedAfterThen=>{
                     // Callback settlement may have happened synchronously or
@@ -1477,57 +2038,71 @@ impl Interpreter {
                     // result/remaining-count on the traced combinator cell;
                     // release only the per-element temporary root slots.
                     for i in 7..=9{self.vm_combine_store(&cell,i,Value::Undefined)?;}
-                    let Value::Int(pos)=state[13] else{return Err("invalid keyed cursor".into())};
+                    let Value::Int(pos)=self.vm_combine_slot(state_o,13)? else{return Err("invalid keyed cursor".into())};
                     self.vm_combine_store(&cell,13,Value::Int(pos+1))?;
                     stage=KeyedNext;value=Value::Undefined;continue;
                 }
                 IteratorMethod=>{
                     if !self.vm_promise_callable(&value){return Err("TypeError: Promise combinator input is not iterable".into());}
-                    (Iterator,self.call_function_value(module,value,state[4].clone(),Vec::new()))
+                    let input=self.vm_combine_slot(state_o,4)?;
+                    (Iterator,self.call_function_value(module,value,input,Vec::new()))
                 }
                 Iterator=>{
                     if !object_like(&value){return Err("TypeError: iterator is not an object".into());}
                     self.vm_combine_store(&cell,5,value.clone())?;
-                    (NextMethod,self.vm_combine_get(module,value,Value::String("next".into())))
+                    (NextMethod,self.vm_combine_get(module,value,combinator_key("next")))
                 }
                 NextMethod=>{
                     if !self.vm_promise_callable(&value){return Err("TypeError: iterator next is not callable".into());}
                     self.vm_combine_store(&cell,6,value.clone())?;
-                    (Step,self.call_function_value(module,value,state[5].clone(),Vec::new()))
+                    let iterator=self.vm_combine_slot(state_o,5)?;
+                    (Step,self.call_function_value(module,value,iterator,Vec::new()))
                 }
                 Step=>{
                     if !object_like(&value){return Err("TypeError: iterator result is not an object".into());}
                     self.vm_combine_store(&cell,7,value.clone())?;
-                    (Done,self.vm_combine_get(module,value,Value::String("done".into())))
+                    (Done,self.vm_combine_get(module,value,combinator_key("done")))
                 }
                 Done=>{
                     if crate::vm::helpers::to_boolean(&value){
-                        if state[0]==Value::String("Promise.race".into()){
-                            return Ok(BuiltinOutcome::Direct(Self::vm_combine_visible_result(&state)));
+                        if self.vm_combine_kind(state_o)?==CombineKind::Race{
+                            let visible=Self::vm_combine_visible_result(&self.vm_combine_slots(&cell)?);
+                            return Ok(BuiltinOutcome::Direct(visible));
                         }
-                        let empty=state[2]==Value::Int(1);
+                        let empty=self.vm_combine_slot(state_o,2)?==Value::Int(1);
                         self.vm_combinator_countdown(cell.clone())?;
-                        if empty&&state.get(15).is_some_and(|bridge|!matches!(bridge,Value::Undefined)){
-                            let (status,result)=self.vm_promise_completion(&state[1])?
+                        let bridge=if empty{self.vm_combine_bridge(state_o)?}else{None};
+                        if let Some(bridge)=bridge{
+                            let target=self.vm_combine_slot(state_o,1)?;
+                            let (status,result)=self.vm_promise_completion(&target)?
                                 .ok_or("missing native Promise combinator bridge")?;
                             (GuestCapabilitySettled,
                                 self.vm_combine_bridge_callback(module,
-                                    state.get(15).cloned().unwrap_or(Value::Undefined),
-                                    status=="rejected",result))
-                        }else{return Ok(BuiltinOutcome::Direct(Self::vm_combine_visible_result(&state)));}
+                                    bridge,status=="rejected",result))
+                        }else{
+                            let visible=Self::vm_combine_visible_result(&self.vm_combine_slots(&cell)?);
+                            return Ok(BuiltinOutcome::Direct(visible));
+                        }
                     }else{
-                        (ElementValue,self.vm_combine_get(module,state[7].clone(),Value::String("value".into())))
+                        let step=self.vm_combine_slot(state_o,7)?;
+                        (ElementValue,self.vm_combine_get(module,step,combinator_key("value")))
                     }
                 }
                 CloseGet=>{
                     if !self.vm_promise_callable(&value){
-                        return self.vm_combine_fail(module,cell,state[8].clone());
+                        let reason=self.vm_combine_slot(state_o,8)?;
+                        return self.vm_combine_fail(module,cell,reason);
                     }
-                    (CloseCall,self.call_function_value(module,value,state[5].clone(),vec![]))
+                    let iterator=self.vm_combine_slot(state_o,5)?;
+                    (CloseCall,self.call_function_value(module,value,iterator,vec![]))
                 }
-                CloseCall=>return self.vm_combine_fail(module,cell,state[8].clone()),
+                CloseCall=>{
+                    let reason=self.vm_combine_slot(state_o,8)?;
+                    return self.vm_combine_fail(module,cell,reason);
+                }
                 RejectSettled|GuestCapabilitySettled=>{
-                    return Ok(BuiltinOutcome::Direct(Self::vm_combine_visible_result(&state)));
+                    let visible=Self::vm_combine_visible_result(&self.vm_combine_slots(&cell)?);
+                    return Ok(BuiltinOutcome::Direct(visible));
                 }
                 ElementValue=>{
                     self.vm_combine_store(&cell,8,value.clone())?;
@@ -1535,18 +2110,22 @@ impl Interpreter {
                     // element. Even intrinsic Promise.resolve has observable
                     // call ordering. Its Pushed guest-frame completion is
                     // handled by the existing RetPromise::Combinator root.
-                    (ResolveValue,self.call_function_value(module,state[11].clone(),
-                        state[10].clone(),vec![value]))
+                    let resolve=self.vm_combine_slot(state_o,11)?;
+                    let constructor=self.vm_combine_slot(state_o,10)?;
+                    (ResolveValue,self.call_function_value(module,resolve,
+                        constructor,vec![value]))
                 }
                 ResolveValue=>{
                     if !object_like(&value){
                         return Err("TypeError: Promise.resolve returned non-object".into());
                     }
                     self.vm_combine_store(&cell,9,value.clone())?;
-                    (NativeThen,self.vm_combine_get(module,value,Value::String("then".into())))
+                    (NativeThen,self.vm_combine_get(module,value,combinator_key("then")))
                 }
                 ResolveThen=>{
-                    self.vm_finish_then_get(state[9].clone(),state[8].clone(),None,value)?;
+                    let element_value=self.vm_combine_slot(state_o,8)?;
+                    let source=self.vm_combine_slot(state_o,9)?;
+                    self.vm_finish_then_get(source,element_value,None,value)?;
                     stage=Enqueue;
                     value=Value::Undefined;
                     continue;
@@ -1563,55 +2142,67 @@ impl Interpreter {
                     if matches!(&value,Value::BuiltinMethod{method,..} if method=="Promise.then"){
                         stage=Enqueue;value=Value::Undefined;continue;
                     }
-                    let Value::Object(array)=state[3] else{return Err("missing combinator values".into());};
+                    let values=self.vm_combine_slot(state_o,3)?;
+                    let Value::Object(array)=values else{return Err("missing combinator values".into());};
                     let index=heap_get(&self.heap,array)?.fields.len();
                     if index>=1_000_000{return Err("RangeError: Promise combinator limit exceeded".into());}
-                    let race=state[0]==Value::String("Promise.race".into());
-                    if !race{
+                    let kind=self.vm_combine_kind(state_o)?;
+                    if kind!=CombineKind::Race{
                         heap_get_mut(&mut self.heap,array)?.fields.push(Value::Undefined);
-                        let Value::Int(count)=state[2] else{return Err("invalid combinator count".into());};
+                        let Value::Int(count)=self.vm_combine_slot(state_o,2)? else{return Err("invalid combinator count".into());};
                         self.vm_combine_store(&cell,2,Value::Int(count+1))?;
                     }
                     let element=self.vm_combinator_cell("PromiseElement",
                         vec![cell.clone(),Value::Int(index as i32),Value::Bool(false)])?;
-                    let bridge=if let Some(Value::Object(o))=state.get(15){Some(heap_get(&self.heap,*o)?.fields.clone())}else{None};
-                    let on_fulfilled=if matches!(&state[0],Value::String(k) if k=="Promise.race"||k=="Promise.any") && bridge.is_some(){
+                    let bridge=if let Some(b)=self.vm_combine_bridge(state_o)?{
+                        match b{Value::Object(o)=>Some(heap_get(&self.heap,o)?.fields.clone()),_=>None}
+                    }else{None};
+                    let on_fulfilled=if matches!(kind,CombineKind::Race|CombineKind::Any) && bridge.is_some(){
                         bridge.as_ref().unwrap()[0].clone()
                     }else{Value::BuiltinMethod{
                         receiver:Box::new(element.clone()),
                         method:"PromiseInternal.combineElementFulfill".into()}};
-                    let on_rejected=if matches!(&state[0],Value::String(s) if s=="Promise.any"||s=="Promise.allSettled"){
+                    let on_rejected=if matches!(kind,CombineKind::Any|CombineKind::AllSettled){
                         Value::BuiltinMethod{receiver:Box::new(element),
                             method:"PromiseInternal.combineElementReject".into()}
                     }else if let Some(b)=bridge.as_ref(){b[1].clone()}
                     else{
-                        Value::BuiltinMethod{receiver:Box::new(state[1].clone()),
+                        let target=self.vm_combine_slot(state_o,1)?;
+                        Value::BuiltinMethod{receiver:Box::new(target),
                             method:"PromiseInternal.combineRejectCapability".into()}
                     };
+                    let source=self.vm_combine_slot(state_o,9)?;
                     (GuestThenReturn,self.call_function_value(module,value,
-                        state[9].clone(),vec![on_fulfilled,on_rejected]))
+                        source,vec![on_fulfilled,on_rejected]))
                 }
                 GuestThenReturn=>{
                     for i in 7..=9 {self.vm_combine_store(&cell,i,Value::Undefined)?;}
-                    (Step,self.call_function_value(module,state[6].clone(),state[5].clone(),Vec::new()))
+                    let iterator=self.vm_combine_slot(state_o,5)?;
+                    let next_method=self.vm_combine_slot(state_o,6)?;
+                    (Step,self.call_function_value(module,next_method,iterator,Vec::new()))
                 }
                 Enqueue=>{
-                    let Value::Object(array)=state[3] else{return Err("missing combinator values".into());};
+                    let values=self.vm_combine_slot(state_o,3)?;
+                    let Value::Object(array)=values else{return Err("missing combinator values".into());};
                     let index=heap_get(&self.heap,array)?.fields.len();
                     if index>=1_000_000{return Err("RangeError: Promise combinator limit exceeded".into());}
                     heap_get_mut(&mut self.heap,array)?.fields.push(Value::Undefined);
-                    let Value::Int(count)=state[2] else{return Err("invalid combinator count".into());};
+                    let Value::Int(count)=self.vm_combine_slot(state_o,2)? else{return Err("invalid combinator count".into())};
                     self.vm_combine_store(&cell,2,Value::Int(count+1))?;
                     let element=self.vm_combinator_cell("PromiseElement",vec![cell.clone(),Value::Int(index as i32),Value::Bool(false)])?;
+                    let source=self.vm_combine_slot(state_o,9)?;
+                    let target=self.vm_combine_slot(state_o,1)?;
                     self.vm_queue_promise_job(PromiseJob{
-                        source:state[9].clone(),target:state[1].clone(),
+                        source,target,
                         fulfill:Value::BuiltinMethod{receiver:Box::new(element),method:"PromiseInternal.combineElement".into()},
                         reject:Value::Undefined,finally:false,adopt:false,thenable:false,restore:None,await_frame:None,
                     })?;
                     // Once an element is queued, its job owns the required
                     // source and the shared capability; drop temporary slots.
                     for i in 7..=9 {self.vm_combine_store(&cell,i,Value::Undefined)?;}
-                    (Step,self.call_function_value(module,state[6].clone(),state[5].clone(),Vec::new()))
+                    let iterator=self.vm_combine_slot(state_o,5)?;
+                    let next_method=self.vm_combine_slot(state_o,6)?;
+                    (Step,self.call_function_value(module,next_method,iterator,Vec::new()))
                 }
             };
             match outcome{
@@ -1676,6 +2267,25 @@ impl Interpreter {
     }
 
     pub(crate) fn vm_run_promise_job(&mut self, module: &BytecodeModule, mut job: crate::vm::interpreter::PromiseJob) -> Result<(), String> {
+        if job.adopt && job.finally {
+            // `NewPromiseResolveThenableJob` — phase 1 of an adoption. It must
+            // run BEFORE the source's state is read: the thenable job is
+            // enqueued at resolve time (spec `EnqueueJob`), so its source can
+            // still be PENDING — that is exactly the `new Promise(r=>r(p))`
+            // case, where the job's whole content is `PerformPromiseThen`,
+            // i.e. "register the adoption reaction on the source" (or queue it
+            // when the source is already settled). The reaction that actually
+            // settles `target` is a SECOND job (§27.2.1.3.2 step 15 +
+            // PerformPromiseThen §27.2.1.5); settling in this one would
+            // collapse the spec's two jobs and settle `target` a microtask
+            // early.
+            return self.vm_queue_promise_job(crate::vm::interpreter::PromiseJob {
+                source: job.source, target: job.target,
+                fulfill: Value::Undefined, reject: Value::Undefined,
+                finally: false, adopt: true, thenable: false,
+                restore: job.restore, await_frame: None,
+            });
+        }
         if let Some(frame) = job.await_frame.take() {
             let (state, value) = self.vm_promise_completion(&job.source)?.ok_or("non-Promise await source")?;
             if state == "pending" { return Err("pending await reached runnable queue".into()); }
@@ -1820,7 +2430,7 @@ impl Interpreter {
         &mut self,
         o: crate::reference::interpreter::ObjectRef,
     ) -> Result<(Value, bool), String> {
-        let is_sync = shape_name(self, o).as_deref() == Some("Generator");
+        let is_sync = shape_name_ref(self, o) == Some("Generator");
         let (q, ret, pos) = {
             let h = heap_get(&self.heap, o)?;
             let q = match h.fields.first() { Some(Value::Object(q)) => *q, _ => return Err("invalid generator queue".into()) };
@@ -3048,7 +3658,7 @@ impl Interpreter {
         let mut settings = DifferenceSettings::default();
         let Some(value) = option else {return Ok(settings)};
         if matches!(value,Value::Undefined) {return Ok(settings)}
-        if !matches!(value,Value::Object(_)) || matches!(value,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")) {
+        if !matches!(value,Value::Object(_)) || matches!(value,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")) {
             return Err("TypeError: Temporal options must be an object".into());
         }
         for (key,is_largest) in [("largestUnit",true),("smallestUnit",false)] {
@@ -3081,7 +3691,7 @@ impl Interpreter {
         let first = || args.first().cloned().ok_or("TypeError: missing Temporal argument".to_string());
         // Validate ECMAScript options BEFORE calling the native library.
         // Native temporal_rs intentionally expects already-validated arguments.
-        if matches!(op,"until" | "since") && args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+        if matches!(op,"until" | "since") && args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")))) {
             return Err("TypeError: Temporal difference options must be an object".into());
         }
         if name=="ZonedDateTime" && matches!(op,"add" | "subtract") &&
@@ -3089,7 +3699,7 @@ impl Interpreter {
             return Err("TypeError: ZonedDateTime arithmetic options must be an object".into());
         }
         if name=="PlainYearMonth" && matches!(op,"add" | "subtract") {
-            if args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")))) {
+            if args.get(1).is_some_and(|v| (!matches!(v,Value::Undefined | Value::Object(_)) || matches!(v,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")))) {
                 return Err("TypeError: arithmetic options must be an object".into());
             }
             if let Some(Value::Object(_)) = args.first() {
@@ -3168,7 +3778,7 @@ impl Interpreter {
                             if !matches!(value,Value::Undefined) {
                                 let target=match &value {
                                     Value::String(s)=>if s.contains('[') {"ZonedDateTime"}else{"PlainDate"},
-                                    Value::Object(o)=>if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
+                                    Value::Object(o)=>if shape_name_ref(self,*o)==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
                                     _=>return Err("TypeError: invalid relativeTo".into()),
                                 };
                                 relative=Some(match self.temporal_ext_value(target,value,true)? {
@@ -3210,7 +3820,7 @@ impl Interpreter {
                 return Err("TypeError: Duration receiver required".into());
             };
             let options=first()?;
-            if matches!(&options,Value::Object(o) if shape_name(self,*o).as_deref()==Some("BigInt")) {
+            if matches!(&options,Value::Object(o) if shape_name_ref(self,*o)==Some("BigInt")) {
                 return Err("TypeError: Duration options cannot be BigInt".into());
             }
             let mut rounding=RoundingOptions::default();
@@ -3269,15 +3879,15 @@ impl Interpreter {
             }else{
                 let name=match &relative_value {
                     Value::String(s)=>if s.contains('[') {"ZonedDateTime"} else {"PlainDate"},
-                    Value::Object(o)=>if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
+                    Value::Object(o)=>if shape_name_ref(self,*o)==Some("Temporal.ZonedDateTime") {"ZonedDateTime"}else{"PlainDate"},
                     _=>return Err("TypeError: invalid relativeTo".into()),
                 };
                 // Calendar in a relativeTo property bag is an identifier,
                 // not an arbitrary JS primitive or object. Validate before
                 // passing the bag to the native Temporal date bridge.
                 if let Value::Object(o)=&relative_value {
-                    let shape_name=shape_name(self,*o);
-                    if !matches!(shape_name.as_deref(),Some("Temporal.PlainDate" | "Temporal.ZonedDateTime")) {
+                    let shape_name=shape_name_ref(self,*o);
+                    if !matches!(shape_name,Some("Temporal.PlainDate" | "Temporal.ZonedDateTime")) {
                         let calendar=self.vm_get_prop(relative_value.clone(),Value::String("calendar".into()))?;
                         if !matches!(calendar,Value::Undefined | Value::String(_)) {
                             return Err("TypeError: relativeTo calendar must be a string".into());
@@ -3768,8 +4378,8 @@ impl Interpreter {
             if !matches!(bag,Value::Object(_)) || self.temporal_ext_invalid_option(&bag) {
                 return Err("TypeError: ZonedDateTime.with requires object fields".into());
             }
-            if matches!(&bag,Value::Object(o) if shape_name(self,*o)
-                .as_deref().is_some_and(|s|s.starts_with("Temporal."))) {
+            if matches!(&bag,Value::Object(o) if shape_name_ref(self,*o)
+                .is_some_and(|s|s.starts_with("Temporal."))) {
                 return Err("TypeError: ZonedDateTime.with rejects Temporal objects".into());
             }
             for forbidden in ["calendar","timeZone"] {
@@ -4019,7 +4629,7 @@ impl Interpreter {
                     let s=String::from_utf16(&units).map_err(|_|"RangeError: invalid time zone string")?;
                     temporal_time_zone_identifier(&s)?
                 },
-                value @ Value::Object(o) if shape_name(self,o).as_deref()==Some("Temporal.ZonedDateTime")=>{
+                value @ Value::Object(o) if shape_name_ref(self,o)==Some("Temporal.ZonedDateTime")=>{
                     let NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",value,false)? else{
                         return Err("TypeError: timeZone requires a ZonedDateTime or string".into());
                     };
@@ -4470,6 +5080,105 @@ impl Interpreter {
         Ok(self.ta_length(*view))
     }
 
+    /// Licence for `Array.prototype.slice`'s dense fast path: **no attribute
+    /// row can change what that path produces** for this receiver.
+    ///
+    /// The old form walked the whole descriptor side table
+    /// (`self.property_attrs.keys().all(|(id,_)|*id!=o.0)`), i.e. every
+    /// attribute row of every live *and dead* object: arena indices are only
+    /// reused by a compacting collection, so a closure created in a loop keeps
+    /// its `name`/`prototype` rows until the next sweep-only GC. `slice` in a
+    /// loop that also creates a closure was therefore **O(rows)** per call —
+    /// measured 58–61 % of a builtin-heavy VM profile (a 20k-iteration
+    /// `map`+`filter`+`reduce` loop made 5k later `slice` calls take 1.57 s
+    /// instead of 0.02 s).
+    ///
+    /// The question is answered in O(1) here, and the proof is structural:
+    ///
+    /// * the dense fast path copies `h.fields[range]` and reads `length` as
+    ///   `h.fields.len()` (`ops_arrays::vm_array_slice`); it observes nothing
+    ///   else on the receiver, so only a row that could make the element
+    ///   vector or the length wrong could matter;
+    /// * the call site already proves, before this check, that the receiver
+    ///   has no length override, no indexed descriptor, no indexed accessor,
+    ///   no hole in the dense vector, no named-property side table and an
+    ///   empty shape `field_names` — an *accessor* index (the only row kind
+    ///   that changes the read value) is exactly what those two descriptor
+    ///   bits exclude;
+    /// * `length` cannot be an accessor: `Object.defineProperty(arr,
+    ///   "length", {get(){}})` is a `TypeError` (jx and V8 both throw), and a
+    ///   data descriptor for it either keeps the value (an attribute row with
+    ///   no semantic effect on a *new* result array) or is caught by
+    ///   `array_length_override`;
+    /// * a data-descriptor row for the receiver's own property describes a
+    ///   value the dense copy reproduces verbatim into a fresh array with
+    ///   default attributes, and a stale row (property already deleted) has no
+    ///   property left to describe. Named rows cannot exist at all — the
+    ///   shape/`array_named` tests above would have declined.
+    ///
+    /// `JX_ASYNC2_SLICE_ATTR_SCAN=1` restores the whole-table scan for A/B.
+    #[inline]
+    fn slice_receiver_has_no_attr_rows(&self) -> bool {
+        !slice_attr_scan_legacy()
+    }
+
+    /// The `next` methods of the four built-in iterator prototypes.
+    ///
+    /// A synchronous `for-of` over an array, a string, a Map or a Set reaches
+    /// exactly one of these names once per step, and the step is otherwise as
+    /// cheap as the lanes make it (the array/string/collection records are
+    /// loop-private and recycle their iterator-result object), so the call is
+    /// dominated by *how* the builtin is reached. This is the shared body of
+    /// the fast lane at the top of `call_builtin` and of the match arms there,
+    /// so the two cannot drift: the receiver brand test, the landing step and
+    /// the `TypeError` text are byte-identical to the arms this replaced.
+    fn iterator_next_builtin(
+        &mut self,
+        method: &str,
+        receiver: &Value,
+    ) -> Result<BuiltinOutcome, String> {
+        match method {
+            "ArrayIterator.next" => {
+                // A %TypedArray% iterator is an ARRAY iterator (its
+                // [[Prototype]] is %ArrayIteratorPrototype%, see
+                // `make_ta_iterator_array_proto`), so `next` resolves here
+                // instead of on a TypedArray-specific prototype. The
+                // detached/resize-aware TAIterator stepping keeps driving it.
+                let o = match receiver {
+                    Value::Object(o) if matches!(shape_name_ref(self,*o),
+                        Some("ArrayIterator")|Some("TAIterator")) => *o,
+                    _=>return Err("TypeError: ArrayIterator.next requires Array Iterator internal slots".into()),
+                };
+                if shape_name_ref(self,o)==Some("TAIterator"){
+                    return Ok(BuiltinOutcome::Direct(self.vm_ta_iterator_next(o)?));
+                }
+                Ok(BuiltinOutcome::Direct(self.vm_array_iterator_next(o)?))
+            }
+            "StringIterator.next" => {
+                let o = match receiver {
+                    Value::Object(o) if shape_name_ref(self,*o)==Some("StringIterator") => *o,
+                    _=>return Err("TypeError: StringIterator.next requires String Iterator internal slots".into()),
+                };
+                Ok(BuiltinOutcome::Direct(self.vm_string_iterator_next(o)?))
+            }
+            "MapIterator.next" | "SetIterator.next" => {
+                let brand=method.strip_suffix(".next").ok_or("invalid iterator method")?;
+                match receiver{
+                    // ONE pass over the iterator record answers the brand test
+                    // and performs the step (see `vm_collection_iterator_next`):
+                    // no per-step `field_names` scan, no «kind» String clone,
+                    // and a loop-private record recycles its result object.
+                    Value::Object(o) => match self.vm_collection_iterator_next(*o,brand) {
+                        Some(step)=>Ok(BuiltinOutcome::Direct(step?)),
+                        None=>Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError","incompatible collection iterator receiver")?)),
+                    },
+                    _=>Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError","incompatible collection iterator receiver")?)),
+                }
+            }
+            _ => Err("internal: not an iterator next method".into()),
+        }
+    }
+
     pub(crate) fn call_builtin(
         &mut self,
         module: &BytecodeModule,
@@ -4477,6 +5186,23 @@ impl Interpreter {
         receiver: Value,
         argv: Vec<Value>,
     ) -> Result<BuiltinOutcome, String> {
+        // Iterator `next` fast lane, hoisted above the general preamble.
+        //
+        // Everything between here and the `match` below is a pure function of
+        // `method` — the numeric-count classification, the `$262.agent.` /
+        // `Atomics.` / `RegExpLegacy.` / realm-prefix splits and the two Intl
+        // tests — and every one of them answers "not mine" for these four
+        // names, so resolving them first changes no answer, only the cost of
+        // the most frequently called builtins in the VM.
+        //
+        // `JX_ITER_FAST=0` keeps the names on the arms (which share the same
+        // body), so one binary can be A/B'd against itself.
+        if method.ends_with(".next")
+            && iterator_next_method(method)
+            && crate::vm::ops_iter::iter_fast_on()
+        {
+            return self.iterator_next_builtin(method, &receiver);
+        }
         // Shared observable ToNumber for numeric builtins. Primitive-only
         // invocations retain the existing direct path.
         let numeric_count=match method{
@@ -4512,18 +5238,23 @@ impl Interpreter {
                 if matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
                     return Err("TypeError: RegExp.input needs observable String coercion".into());
                 }
-                self.legacy_regexp_state.input=match value {
+                // A fresh allocation: the O(1) identity reuse in
+                // `regexp_finish_match` can never mistake this guest write for
+                // the subject, so a subsequent match re-installs the subject
+                // (Annex B: a match overwrites `RegExp.input`).
+                self.legacy_regexp_state.input=std::rc::Rc::new(match value {
                     Value::String(s)=>s.encode_utf16().collect(),
                     Value::Utf16String(u)=>u.to_vec(),
                     other=>self.render_val(&other).encode_utf16().collect(),
-                };
+                });
                 return Ok(BuiltinOutcome::Direct(Value::Undefined));
             }
             if operation!="get" {return Err("TypeError: invalid RegExp legacy accessor".into());}
             let state=&self.legacy_regexp_state;
-            let units=if matches!(name,"input"|"$_") {
-                state.input.clone()
+            let units:Vec<u16>=if matches!(name,"input"|"$_") {
+                state.input.as_slice().to_vec()
             } else if let Some((text,start,end,groups))=&state.last {
+                let text=text.as_slice();
                 match name {
                     "lastMatch"|"$&" => text[*start..*end].to_vec(),
                     "leftContext"|"$`"=>text[..*start].to_vec(),
@@ -4717,6 +5448,36 @@ impl Interpreter {
             return Err(format!("TypeError: unavailable Temporal getter {typ}.{key}"));
         }
 
+        if method=="«R57StringPrimitive»"{
+            let v=argv.first().cloned().unwrap_or(Value::Undefined);
+            if self.reflect_object(&v){return self.reflect_key_lookup(module,"R57StringPrimitive".into(),vec![Value::Undefined,v],0);}
+            return Ok(BuiltinOutcome::Direct(v));
+        }
+        if method=="«InstantPrimitive»" || method=="«InstantRoundNumber»"{
+            let value=argv.first().cloned().unwrap_or(Value::Undefined);
+            let marker=if method=="«InstantPrimitive»"{"InstantPrimitive"}else{"TemporalEpoch:RoundNumber"};
+            if self.reflect_object(&value){
+                return self.reflect_key_lookup(module,marker.into(),vec![Value::Undefined,value],0);
+            }
+            return Ok(BuiltinOutcome::Direct(value));
+        }
+        // Everything below in this section is reachable only for
+        // `Temporal.*` methods. The resumable starts take ownership of the
+        // receiver and argument vector, so they must not be called (or
+        // cloned for) ordinary builtin calls: each of them already returns
+        // `None` for a method that does not start with `Temporal.`, so this
+        // guard is exactly equivalent and removes seven clone pairs from
+        // every non-Temporal builtin invocation.
+        if method.starts_with("Temporal.") {
+        // Property/option bags that need guest code (Proxy `get` traps,
+        // accessors) are read first, with the generic resumable [[Get]] that
+        // runs them. Declines with no clone and no continuation for every
+        // ordinary data bag, so the frozen synchronous fast paths stay
+        // unchanged. Running before the option starts below makes a Proxy bag
+        // answer exactly like a data bag holding the same values.
+        if let Some(result)=self.r57_temporal_bag_start(module,method,&receiver,&argv)?{
+            return Ok(result);
+        }
         // Agent 4's verified, resumable Instant and Duration algorithms.
         if let Some(result)=self.temporal_misc_option_start(module,method,receiver.clone(),argv.clone())?{
             return Ok(result);
@@ -4751,19 +5512,6 @@ impl Interpreter {
                 _=>DurationAction::Arithmetic{left:self.temporal_ext_value("Duration",receiver,false)?,subtract:method.ends_with("subtract")},
             };
             return self.duration_read_start(module,action,argv.first().cloned().unwrap_or(Value::Undefined));
-        }
-        if method=="«R57StringPrimitive»"{
-            let v=argv.first().cloned().unwrap_or(Value::Undefined);
-            if self.reflect_object(&v){return self.reflect_key_lookup(module,"R57StringPrimitive".into(),vec![Value::Undefined,v],0);}
-            return Ok(BuiltinOutcome::Direct(v));
-        }
-        if method=="«InstantPrimitive»" || method=="«InstantRoundNumber»"{
-            let value=argv.first().cloned().unwrap_or(Value::Undefined);
-            let marker=if method=="«InstantPrimitive»"{"InstantPrimitive"}else{"TemporalEpoch:RoundNumber"};
-            if self.reflect_object(&value){
-                return self.reflect_key_lookup(module,marker.into(),vec![Value::Undefined,value],0);
-            }
-            return Ok(BuiltinOutcome::Direct(value));
         }
         if let Some(op)=method.strip_prefix("Temporal.Instant."){
             if matches!(op,"from"|"compare"|"equals"|"until"|"since"){
@@ -4926,6 +5674,7 @@ impl Interpreter {
                 return Ok(BuiltinOutcome::Direct(self.temporal_ext_method(t,op,receiver,&argv)?));
             }
         }
+        }
 
         if method.starts_with("DisposableStackProto.") {
             return self.vm_disposable_builtin(module,method,receiver,argv);
@@ -4960,7 +5709,7 @@ impl Interpreter {
                 let Value::Object(o)=receiver else{
                     return Err("TypeError: invalid Promise capability executor".into());
                 };
-                if shape_name(self,o).as_deref()!=Some("PromiseCapability"){
+                if shape_name_ref(self,o)!=Some("PromiseCapability"){
                     return Err("TypeError: invalid Promise capability executor".into());
                 }
                 let h=heap_get_mut(&mut self.heap,o)?;
@@ -5208,30 +5957,11 @@ impl Interpreter {
             m if m.starts_with("IteratorProto.") => self.vm_iterator_proto_call(module,receiver,&m["IteratorProto.".len()..],argv),
             m if m.starts_with("IteratorHelper.") => self.vm_iterator_helper_call(module,receiver,&m["IteratorHelper.".len()..]),
             m if m.starts_with("IteratorWrapper.") => self.vm_iterator_wrapper_call(module,receiver,&m["IteratorWrapper.".len()..]),
-            "ArrayIterator.next" => {
-                // A %TypedArray% iterator is an ARRAY iterator (its
-                // [[Prototype]] is %ArrayIteratorPrototype%, see
-                // `make_ta_iterator_array_proto`), so `next` resolves here
-                // instead of on a TypedArray-specific prototype. The
-                // detached/resize-aware TAIterator stepping keeps driving it.
-                let o = match &receiver {
-                    Value::Object(o) if matches!(shape_name(self,*o).as_deref(),
-                        Some("ArrayIterator")|Some("TAIterator")) => *o,
-                    _=>return Err("TypeError: ArrayIterator.next requires Array Iterator internal slots".into()),
-                };
-                if shape_name(self,o).as_deref()==Some("TAIterator"){
-                    return Ok(BuiltinOutcome::Direct(self.vm_ta_iterator_next(o)?));
-                }
-                Ok(BuiltinOutcome::Direct(self.vm_array_iterator_next(o)?))
-            }
-            "MapIterator.next" | "SetIterator.next" => {
-                let brand=method.strip_suffix(".next").expect("iterator method");
-                match receiver{
-                    Value::Object(o) if self.collection_iterator_brand(o)==Some(brand)=>
-                        Ok(BuiltinOutcome::Direct(self.vm_map_iterator_next(o)?)),
-                    _=>Ok(BuiltinOutcome::Raise(self.vm_make_error("TypeError","incompatible collection iterator receiver")?)),
-                }
-            }
+            "ArrayIterator.next" | "StringIterator.next" | "MapIterator.next" |
+            "SetIterator.next" =>
+                // Reached only if the hoisted lane at the top of this method
+                // is ever narrowed; both call the one shared body.
+                self.iterator_next_builtin(method, &receiver),
             m if ["MapProto.","SetProto.","WeakMapProto.","WeakSetProto."].iter().any(|p|m.starts_with(p)) => {
                 let (prefix,meth)=m.split_once('.').expect("collection method prefix");
                 let kind=prefix.strip_suffix("Proto").expect("collection prefix");
@@ -5744,7 +6474,15 @@ impl Interpreter {
                     Value::Object(o) if self.vm_is_function_prototype(*o)) {
                     return Err("TypeError: Function.prototype.toString requires callable this".into());
                 }
-                Ok(BuiltinOutcome::Direct(Value::String("function () { [native code] }".to_string().into())))
+                // ES §20.2.4.6: the callable's own [[SourceText]]. A guest
+                // function answers its exact source when the front end's span
+                // is retained (`vm::fn_source`); builtins, bound functions,
+                // proxies and `%Function.prototype%` answer the
+                // implementation-defined NativeFunction form node prints.
+                // Never reconstructed, never guessed: an unavailable source
+                // is the NativeFunction form, not invented text.
+                let text = self.vm_function_source_text(&receiver)?;
+                Ok(BuiltinOutcome::Direct(Value::String(text.into())))
             }
             // Object.hasOwn(ToObject(O), ToPropertyKey(P)). For objects, the
             // suspended Reflect machinery preserves Proxy [[GetOwnProperty]],
@@ -6073,13 +6811,7 @@ impl Interpreter {
             m if crate::vm::helpers::is_typed_array_name(m) => {
                 Err(format!("TypeError: {m} constructor requires new"))
             }
-            "StringIterator.next" => {
-                let o = match &receiver {
-                    Value::Object(o) if shape_name(self,*o).as_deref()==Some("StringIterator") => *o,
-                    _=>return Err("TypeError: StringIterator.next requires String Iterator internal slots".into()),
-                };
-                Ok(BuiltinOutcome::Direct(self.vm_string_iterator_next(o)?))
-            }
+            "StringIterator.next" => self.iterator_next_builtin(method, &receiver),
             "«super-get»" => self.vm_reflect_call(module,"Reflect.get",&argv),
             "«super-set»" => {
                 let strict=matches!(argv.get(4),Some(Value::Bool(true)));
@@ -6116,7 +6848,7 @@ impl Interpreter {
                 Ok(BuiltinOutcome::Direct(Value::Undefined))
             }
             "AsyncGenerator.next" | "AsyncGenerator.throw" | "AsyncGenerator.return" => {
-                if !matches!(&receiver,Value::Object(o) if shape_name(self,*o).as_deref()==Some("AsyncGenerator")) {
+                if !matches!(&receiver,Value::Object(o) if shape_name_ref(self,*o)==Some("AsyncGenerator")) {
                     let error=self.vm_make_error("TypeError","incompatible async generator receiver")?;
                     return Ok(BuiltinOutcome::Direct(self.make_rejected_promise(error)?));
                 }
@@ -6141,7 +6873,7 @@ impl Interpreter {
             "Generator.throw" => {
                 let e = argv.first().cloned().unwrap_or(Value::Undefined);
                 if let Value::Object(o) = &receiver {
-                    if shape_name(self, *o).as_deref() == Some("AsyncGenerator") {
+                    if shape_name_ref(self, *o) == Some("AsyncGenerator") {
                         return Ok(BuiltinOutcome::Direct(self.async_gen_request(receiver,"throw",e)?));
                     }
                 }
@@ -6153,7 +6885,7 @@ impl Interpreter {
                 let id = crate::vm::ops_async::generator_object_id(&receiver).ok();
                 if let Some(id) = id {
                     if self.generator_is_running(id) { return Err("TypeError: Generator is already running".into()); }
-                    if shape_name(self, crate::reference::interpreter::ObjectRef(id)).as_deref() != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
+                    if shape_name_ref(self, crate::reference::interpreter::ObjectRef(id)) != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
                 } else { return Err("TypeError: incompatible generator receiver".into()); }
                 let suspended = id
                     .map(|i| self.suspended_gens.contains_key(&i))
@@ -6179,7 +6911,7 @@ impl Interpreter {
             "Generator.return" => {
                 let v = argv.first().cloned().unwrap_or(Value::Undefined);
                 let is_async_gen = match &receiver {
-                    Value::Object(o) => shape_name(self, *o).as_deref() == Some("AsyncGenerator"),
+                    Value::Object(o) => shape_name_ref(self, *o) == Some("AsyncGenerator"),
                     _ => false,
                 };
                 if is_async_gen {
@@ -6188,7 +6920,7 @@ impl Interpreter {
                 let id = crate::vm::ops_async::generator_object_id(&receiver).ok();
                 if let Some(id) = id {
                     if self.generator_is_running(id) { return Err("TypeError: Generator is already running".into()); }
-                    if shape_name(self, crate::reference::interpreter::ObjectRef(id)).as_deref() != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
+                    if shape_name_ref(self, crate::reference::interpreter::ObjectRef(id)) != Some("Generator") { return Err("TypeError: incompatible generator receiver".into()); }
                 } else { return Err("TypeError: incompatible generator receiver".into()); }
                 let suspended = id
                     .map(|i| self.suspended_gens.contains_key(&i))
@@ -6337,7 +7069,7 @@ impl Interpreter {
             "print" => {
                 let text = argv
                     .iter()
-                    .map(|a| self.render_val(a))
+                    .map(|a| self.vm_render_print_arg(a))
                     .collect::<Vec<_>>()
                     .join(" ");
                 self.printed=true;
@@ -6812,6 +7544,10 @@ impl Interpreter {
                 let simple=|v:&Value|matches!(v,
                     Value::Int(_)|Value::Number(_)|Value::Float(_)|Value::Bool(_)
                     |Value::Null|Value::Undefined|Value::String(_)|Value::Utf16String(_));
+                // Whole-table scan only under `JX_ASYNC2_SLICE_ATTR_SCAN=1`
+                // (the A/B arm); the O(1) licence is exact — see
+                // `slice_receiver_has_no_attr_rows`.
+                let attr_scan_legacy=slice_attr_scan_legacy();
                 let fast=if let Value::Object(o)=&receiver{
                     if let Ok(h)=crate::vm::helpers::heap_get(&self.heap,*o){
                         crate::vm::helpers::is_array(&self.heap,*o)
@@ -6821,7 +7557,11 @@ impl Interpreter {
                         &&h.fields.iter().all(|v|!matches!(v,Value::TdzSentinel))
                         &&self.heap.array_named(*o).is_none()
                         &&self.heap.get_shape(h.shape_id).is_some_and(|s|s.field_names.is_empty())
-                        &&self.property_attrs.keys().all(|(id,_)|*id!=o.0)
+                        &&if attr_scan_legacy{
+                            self.property_attrs.keys().all(|(id,_)|*id!=o.0)
+                        }else{
+                            self.slice_receiver_has_no_attr_rows()
+                        }
                         &&argv.iter().all(simple)
                     }else{false}
                 }else{false};
@@ -6838,6 +7578,29 @@ impl Interpreter {
             "String.localeCompare"=>{
                 if matches!(receiver,Value::Null|Value::Undefined){
                     return Err("TypeError: String.localeCompare requires object-coercible receiver".into());
+                }
+                // ToString of an already-string primitive is the identity: it
+                // runs no guest code, reads no property and cannot throw. When
+                // the receiver AND the argument are primitive strings of the
+                // same variant (`String` = well-formed, or `Utf16String`) the
+                // two ToStrings the spec sequences are therefore unobservable,
+                // so run the ready body directly instead of round-tripping
+                // through two `TemplateToString` continuations.
+                //
+                // Fail closed: everything that can run guest code or throw
+                // keeps the reflect path — objects (`new String`, Proxy, boxed
+                // primitives), Symbol (`ToString(Symbol)` must throw),
+                // BigInt/numbers, a missing argument (ToString(undefined)), and
+                // mixed String/Utf16String operands. Admission is a closed
+                // allow-list, so a future `Value` variant also falls through.
+                let both_strings=matches!(
+                    (&receiver,argv.first()),
+                    (Value::String(_),Some(Value::String(_)))
+                    |(Value::Utf16String(_),Some(Value::Utf16String(_)))
+                );
+                if both_strings{
+                    let compared=argv[0].clone();
+                    return self.string_locale_compare_ready(receiver,compared,argv);
                 }
                 self.reflect_callback(module,
                     ReflectContinuation::StringLocaleCompare{
@@ -7168,7 +7931,7 @@ impl Interpreter {
                             .ok_or_else(||"RangeError: invalid BigInt number conversion".to_string())?.to_string()
                     },
                     Value::Bool(b) => if b {"1"}else{"0"}.to_string(),
-                    Value::Object(o) if shape_name(self,o).as_deref()==Some("BigInt") => {
+                    Value::Object(o) if shape_name_ref(self,o)==Some("BigInt") => {
                         match heap_get(&self.heap,o)?.fields.first() {
                             Some(Value::String(s)) => s.clone(),
                             _=>return Err("TypeError: invalid BigInt object".into())
@@ -7914,6 +8677,12 @@ pub(crate) struct RegExpReplaceGuestState {
     global:bool,unicode:bool,results:Vec<Value>,processed:usize,
     output:Vec<u16>,cursor:usize,
     named_groups:Value,named_index:usize,named_output:Vec<u16>,
+    /// The subject's UTF-16 units, materialised once for the whole
+    /// replace loop. Every per-match step below needs them (cursor advance,
+    /// `$`` substitution, the position clamp), and re-deriving them from
+    /// `input` costs a full flatten of a rope subject per match. `Arc` so
+    /// cloning the resumable state stays O(1). Never mutated after creation.
+    units:Option<std::sync::Arc<Vec<u16>>>,
 }
 #[derive(Debug,Clone,Copy)]
 pub(crate) enum RegExpReplaceGuestPhase {
@@ -8587,7 +9356,13 @@ pub(crate) enum ReflectContinuation {
     RegExpExecLookup{receiver:Value,input:Value},
     RegExpCustomResult,
     RegExpIndex{receiver:Value,input:Value,test:bool,converted:bool},
-    RegExpWrite{input:Vec<u16>,matched:Option<crate::runtime::regexp::Match>,indices:bool,test:bool},
+    /// The observable `lastIndex` write is resumable, so the already-planned
+    /// match is parked across it. `input` is the subject's cached code units
+    /// (an `Rc` clone of the subject-view entry — never a per-match copy) and
+    /// `input_value` is the exact subject `S` string value, so materialising
+    /// the result array's `input` property reuses the subject instead of
+    /// rebuilding it from units once per match.
+    RegExpWrite{input:std::rc::Rc<Vec<u16>>,input_value:Value,matched:Option<crate::runtime::regexp::Match>,indices:bool,test:bool},
     SetDone,
     StringTrim{leading:bool,trailing:bool},
     /// Retain guest arguments and already converted left string across two
@@ -8891,7 +9666,8 @@ impl ReflectContinuation {
                 f(receiver);f(pattern);f(flags);
             },
             Self::RegExpExecLookup{receiver,input}|Self::RegExpIndex{receiver,input,..}=>{f(receiver);f(input);},
-            Self::RegExpCustomResult|Self::RegExpWrite{..}|Self::PortedStringRegExpReplaceCoerced|Self::StringConstruct=>{},
+            Self::RegExpWrite{input_value,..}=>f(input_value),
+            Self::RegExpCustomResult|Self::PortedStringRegExpReplaceCoerced|Self::StringConstruct=>{},
             Self::JsonParseText{reviver}=>f(reviver),
             Self::StringSubstr{start,length}=>{f(start);f(length);},
             Self::SuppressedMessage{args,new_target}=>{
@@ -9102,7 +9878,8 @@ impl ReflectContinuation {
                 f(receiver);f(pattern);f(flags);
             },
             Self::RegExpExecLookup{receiver,input}|Self::RegExpIndex{receiver,input,..}=>{f(receiver);f(input);},
-            Self::RegExpCustomResult|Self::RegExpWrite{..}|Self::PortedStringRegExpReplaceCoerced|Self::StringConstruct=>{},
+            Self::RegExpWrite{input_value,..}=>f(input_value),
+            Self::RegExpCustomResult|Self::PortedStringRegExpReplaceCoerced|Self::StringConstruct=>{},
             Self::JsonParseText{reviver}=>f(reviver),
             Self::StringSubstr{start,length}=>{f(start);f(length);},
             Self::SuppressedMessage{args,new_target}=>{
@@ -9267,6 +10044,22 @@ impl Interpreter {
 
 
 
+    /// The subject's UTF-16 units for the whole replace loop.
+    ///
+    /// Materialised once: every per-match step (cursor advance, `$``
+    /// substitution, the position clamp) needs them, and re-deriving them
+    /// from `input` flattens a rope subject on every match, which makes a
+    /// global replace quadratic in the subject length.
+    fn replace_guest_units(
+        state:&mut RegExpReplaceGuestState
+    )->Result<std::sync::Arc<Vec<u16>>,String>{
+        if let Some(units)=&state.units{return Ok(units.clone());}
+        let units=std::sync::Arc::new(state.input.string_units().ok_or(
+            "InternalError: missing RegExp replacement input")?);
+        state.units=Some(units.clone());
+        Ok(units)
+    }
+
     fn vm_regexp_replace_guest_start(
         &mut self,module:&BytecodeModule,rx:Value,input:Value,replacement:Value
     )->Result<BuiltinOutcome,String>{
@@ -9277,6 +10070,7 @@ impl Interpreter {
             global:false,unicode:false,results:Vec::new(),processed:0,
             output:Vec::new(),cursor:0,
             named_groups:Value::Undefined,named_index:0,named_output:Vec::new(),
+            units:None,
         };
         self.reflect_suboperation(module,ReflectContinuation::RegExpReplaceGuest{
             state,phase:RegExpReplaceGuestPhase::Flags
@@ -9337,8 +10131,7 @@ impl Interpreter {
         &mut self,module:&BytecodeModule,mut state:RegExpReplaceGuestState
     )->Result<BuiltinOutcome,String>{
         if state.processed>=state.results.len(){
-            let source=state.input.string_units().ok_or(
-                "InternalError: missing RegExp replacement input")?;
+            let source=Self::replace_guest_units(&mut state)?;
             if state.cursor>source.len(){
                 return Err("InternalError: RegExp replacement cursor out of bounds".into());
             }
@@ -9363,8 +10156,7 @@ impl Interpreter {
         &mut self,module:&BytecodeModule,mut state:RegExpReplaceGuestState,
         replacement:Vec<u16>
     )->Result<BuiltinOutcome,String>{
-        let source=state.input.string_units().ok_or(
-            "InternalError: missing guest RegExp replacement input")?;
+        let source=Self::replace_guest_units(&mut state)?;
         if state.position>=state.cursor{
             let size=state.output.len().saturating_add(
                 state.position-state.cursor).saturating_add(replacement.len());
@@ -9400,8 +10192,7 @@ impl Interpreter {
         &mut self,module:&BytecodeModule,mut state:RegExpReplaceGuestState
     )->Result<BuiltinOutcome,String>{
         use RegExpReplaceGuestPhase as P;
-        let source=state.input.string_units().ok_or(
-            "InternalError: missing RegExp named source")?;
+        let source=Self::replace_guest_units(&mut state)?;
         let pattern=state.replacement.string_units().ok_or(
             "InternalError: missing RegExp named template")?;
         let end=state.position.saturating_add(state.matched.len()).min(source.len());
@@ -9550,10 +10341,9 @@ impl Interpreter {
                 let index=if n.is_nan()||n<=0.0{0}else{
                     n.trunc().min(9_007_199_254_740_991.0) as u64
                 };
-                let text=state.input.string_units().ok_or(
-                    "InternalError: missing RegExp global input")?;
+                let text=Self::replace_guest_units(&mut state)?;
                 let next=crate::runtime::regexp_protocol::advance_string_index(
-                    &text,index,state.unicode)?;
+                    &text[..],index,state.unicode)?;
                 self.vm_regexp_replace_guest_set_index(
                     module,state,P::GlobalAdvanceSet,next)
             }
@@ -9584,8 +10374,7 @@ impl Interpreter {
                 }
                 let n=crate::runtime::coercion::primitive_to_number(&v)
                     .ok_or("VM continuation required for RegExp match index ToNumber")??;
-                let len=state.input.string_units().ok_or(
-                    "InternalError: RegExp input UTF16 missing")?.len();
+                let len=Self::replace_guest_units(&mut state)?.len();
                 state.position=if n.is_nan()||n<=0.0{0}else{
                     n.trunc().min(len as f64) as usize
                 };
@@ -9631,8 +10420,7 @@ impl Interpreter {
                     return Ok(BuiltinOutcome::Raise(self.vm_make_error(
                         "TypeError","Cannot convert null to object")?));
                 }
-                let source=state.input.string_units().ok_or(
-                    "InternalError: RegExp guest input not string")?;
+                let source=Self::replace_guest_units(&mut state)?;
                 let template=state.replacement.string_units().ok_or(
                     "InternalError: RegExp guest replacement not string")?;
                 if !matches!(v,Value::Undefined) &&
@@ -9647,7 +10435,7 @@ impl Interpreter {
                     return self.vm_regexp_replace_guest_named_step(module,state);
                 }
                 let expanded=Self::vm_regexp_replace_substitution(
-                    &template,&state.matched,&source,state.position,
+                    &template,&state.matched,&source[..],state.position,
                     &state.captures,&[])?;
                 self.vm_regexp_replace_guest_append(module,state,expanded)
             }
@@ -9824,9 +10612,24 @@ impl Interpreter {
                 n.trunc().min(9_007_199_254_740_991.0) as usize
             };
         }
+        // Hoist the `u16 -> u32` view the matcher consumes out of the match
+        // loop. `find_utf16` rebuilds that view (one `u32` per subject code
+        // unit) on every call, so calling it once per match made a global
+        // replace quadratic in the subject length: a 35 KB subject with 3500
+        // matches spent ~190 ms re-widening the same units. The view is a pure
+        // cache of the widening — `find_view_into` answers exactly what
+        // `find_utf16` answers for the same text/start/sticky.
+        let mut view=Vec::new();
+        let mut caps=Vec::new();
+        let hoisted=crate::vm::ops_classes::regexp_subject_cache_enabled();
+        if hoisted{
+            view.extend(text.iter().map(|u|*u as u32));
+        }
         let mut matches=Vec::new();
         loop{
-            let m=if start>text.len(){None}else{
+            let m=if start>text.len(){None}else if hoisted{
+                regex.find_view_into(&text,&view,start,sticky,&mut caps)?
+            }else{
                 regex.find_utf16(&text,start,sticky)?
             };
             let Some(m)=m else{
@@ -11208,6 +12011,13 @@ impl Interpreter {
     fn vm_regexp_split_guest_start(
         &mut self,module:&BytecodeModule,rx:Value,input:Value,limit:Value
     )->Result<BuiltinOutcome,String>{
+        // One guarded native loop answers the whole call when nothing the
+        // reference algorithm reads is observable; otherwise `Ok(None)` and
+        // the resumable machine below runs unchanged.
+        if let Some(v)=self.vm_regexp_split_fast(
+            rx.clone(),input.clone(),limit.clone())?{
+            return Ok(BuiltinOutcome::Direct(v));
+        }
         let units=input.string_units().ok_or("RegExp @@split missing coerced String")?;
         let size=units.len();
         let state=RegExpSplitState{
@@ -11481,125 +12291,247 @@ impl Interpreter {
         }
     }
 
-    /// Native sticky-splitter algorithm from the reference interpreter.
-    /// This fast path is deliberately limited to ordinary RegExp slots and
-    /// the intrinsic species constructor; guest species and exec callbacks
-    /// must use a dedicated continuation, not this native loop. Every match
-    /// uses UTF-16 code units and includes all captured subexpressions.
-    fn vm_regexp_split_native(
+    /// Guarded native `@@split` loop.
+    ///
+    /// `Ok(None)` means "the reference algorithm is observable here": the
+    /// resumable machine in `vm_regexp_split_accept` then owns the call and
+    /// produces the answer exactly as before. This path runs only when every
+    /// step the ES algorithm performs is unobservable — the receiver is an
+    /// ordinary internal RegExp slot, `constructor`/`@@species`/`flags`/`exec`
+    /// are the intrinsic data properties (no getters), the splitter the
+    /// species constructor builds is an internal RegExp too, and `limit` is
+    /// undefined or a primitive. Under those guards the result is a pure
+    /// function of the subject, the compiled program, the flags and the
+    /// limit, so the writes to the freshly built splitter's own `lastIndex`
+    /// cannot be observed by guest code and are skipped.
+    ///
+    /// The subject's UTF-16 units and the engine's code-unit view are
+    /// materialised **once**, before the loop. A per-position `RegExp.exec`
+    /// rebuilt both for every position (and descended a rope subject per
+    /// unit), which made `split` quadratic in the subject length.
+    fn vm_regexp_split_fast(
         &mut self,receiver:Value,input:Value,limit:Value
-    )->Result<Value,String>{
-        use crate::vm::ops_classes::{PropOutcome,SetOutcome};
-        let Value::Object(o)=receiver.clone() else{
-            return Err("TypeError: RegExp split receiver is not object".into());
-        };
-        if !self.regexp_slots.contains_key(&o.0){
-            return Err("VM continuation required for custom RegExp splitter receiver".into());
-        }
-        let get_plain=|vm:&mut Self,obj:Value,key:Value|->Result<Value,String>{
+    )->Result<Option<Value>,String>{
+        use crate::vm::ops_classes::PropOutcome;
+        let Value::Object(o)=receiver.clone() else{return Ok(None);};
+        // A guest object (or a wrapper) can hook every step: fall back.
+        if !self.regexp_slots.contains_key(&o.0){return Ok(None);}
+        let get_plain=|vm:&mut Self,obj:Value,key:Value|->Result<Option<Value>,String>{
             match vm.vm_get_prop_or_accessor(obj,key)?{
-                PropOutcome::Value(v)=>Ok(v),
-                PropOutcome::Getter(..)=>Err("VM continuation required for RegExp split getter".into())
+                PropOutcome::Value(v)=>Ok(Some(v)),
+                // A getter runs guest code in the reference algorithm.
+                PropOutcome::Getter(..)=>Ok(None)
             }
         };
-        // SpeciesConstructor lookup happens before flags and limit.
-        let ctor=get_plain(self,receiver.clone(),Value::String("constructor".into()))?;
-        if !matches!(ctor,Value::Undefined){
-            if !self.reflect_object(&ctor){
-                return Err("TypeError: RegExp constructor property is not an object".into());
+        // SpeciesConstructor (constructor, then @@species).
+        //
+        // `%RegExp%.prototype.constructor` is an ordinary data slot holding
+        // the intrinsic constructor, so the only accepted `constructor` is
+        // that value (or `undefined`). Anything else — a guest constructor, a
+        // wrapper, a getter — belongs to the resumable machine: its
+        // `@@species` read may run guest code that the native loop would then
+        // have to honour for every position.
+        match get_plain(self,receiver.clone(),Value::String("constructor".into()))?{
+            None=>return Ok(None),
+            Some(Value::Undefined)=>{} // absent constructor: ctor is %RegExp%.
+            Some(Value::BuiltinMethod{ref method,..}) if method=="RegExp"=>{
+                let species=Value::Symbol(crate::runtime::symbol::well_known_symbol("species")
+                    .expect("known @@species"));
+                let species=match self.vm_get_prop_or_accessor(
+                    Value::BuiltinMethod{
+                        receiver:Box::new(Value::Null),method:"RegExp".into()},species
+                )?{
+                    PropOutcome::Value(v)=>v,
+                    // The intrinsic `%RegExp%[@@species]` getter answers its
+                    // receiver; evaluating it runs no guest code.
+                    PropOutcome::Getter(Value::BuiltinMethod{method,..},_)
+                        if method=="RegExp.get [Symbol.species]"=>
+                        Value::BuiltinMethod{
+                            receiver:Box::new(Value::Null),method:"RegExp".into()},
+                    PropOutcome::Getter(..)=>return Ok(None)
+                };
+                if !matches!(species,Value::Undefined|Value::Null)
+                    && !matches!(species,Value::BuiltinMethod{method,..} if method=="RegExp"){
+                    return Ok(None);
+                }
             }
-            let species=Value::Symbol(crate::runtime::symbol::well_known_symbol("species")
-                .expect("known @@species"));
-            let species=get_plain(self,ctor.clone(),species)?;
-            if !matches!(species,Value::Undefined|Value::Null)
-                && !matches!(species,Value::BuiltinMethod{method,..} if method=="RegExp"){
-                return Err("VM continuation required for custom RegExp species constructor".into());
+            Some(ctor)=>{
+                // A non-constructor `constructor` value is a TypeError in the
+                // reference algorithm (`SpeciesConstructor`).
+                if !self.reflect_object(&ctor){
+                    return Err("TypeError: RegExp split constructor is not an object".into());
+                }
+                return Ok(None);
             }
         }
+        // Flags: an ordinary string slot, or the intrinsic `flags` getter.
         let flags=match self.vm_get_prop_or_accessor(
             receiver.clone(),Value::String("flags".into())
         )?{
             PropOutcome::Value(v)=>v,
             PropOutcome::Getter(Value::BuiltinMethod{method,..},_)
                 if method=="RE.get flags"=>self.vm_regexp_getter(receiver.clone(),"flags")?,
-            PropOutcome::Getter(..)=>
-                return Err("VM continuation required for RegExp flags getter".into())
+            PropOutcome::Getter(..)=>return Ok(None)
         };
-        let flags=flags.string_units().ok_or(
-            "VM continuation required for RegExp flags ToString")?;
-        let unicode=flags.contains(&('u' as u16))||flags.contains(&('v' as u16));
-        let mut sticky=flags;
-        if !sticky.contains(&('y' as u16)){sticky.push('y' as u16);}
-        let sticky=Value::from_utf16_units(sticky);
-        let splitter=self.vm_construct_builtin("RegExp",&[receiver.clone(),sticky])?;
-        if self.reflect_object(&limit){
-            return Err("VM continuation required for RegExp split limit ToNumber".into());
+        let Some(flag_units)=flags.string_units() else{return Ok(None);};
+        let unicode=flag_units.contains(&('u' as u16))||flag_units.contains(&('v' as u16));
+        // The loop below calls the compiled program directly instead of the
+        // guest-visible `exec` once per position. That is unobservable only
+        // while `exec` is still the intrinsic data property, and the check has
+        // to happen BEFORE the species constructor runs: after it, bailing
+        // would construct a second splitter and double any observable effect
+        // of construction (`source` getter, and so on). The splitter inherits
+        // its `exec` from the same prototype chain as the receiver, so the
+        // receiver answers the same question.
+        match get_plain(self,receiver.clone(),Value::String("exec".into()))?{
+            Some(Value::BuiltinMethod{method,..}) if method=="RegExp.exec"=>{},
+            _=>return Ok(None)
         }
+        // A limit object needs the «InstantRoundNumber» continuation; testing
+        // that it is a primitive is unobservable and must precede
+        // construction, because its ToNumber happens after it in the spec.
+        if self.reflect_object(&limit){
+            return Ok(None);
+        }
+        let mut sticky=flag_units;
+        if !sticky.contains(&('y' as u16)){sticky.push('y' as u16);}
+        let splitter=self.vm_construct_builtin("RegExp",
+            &[receiver.clone(),Value::from_utf16_units(sticky)])?;
+        let Value::Object(so)=splitter.clone() else{return Ok(None);};
+        // The splitter's own program (its source may come from a guest
+        // `source` getter, so it is not necessarily the receiver's). Same
+        // fallback `vm_regexp_exec` uses for an unregistered RegExp object.
+        let prog=match self.regexp_slots.get(&so.0).cloned(){
+            Some(prog)=>prog,
+            None=>{
+                let (pat,fl)={
+                    let h=heap_get(&self.heap,so)?;
+                    let pat=match h.fields.first(){
+                        Some(Value::String(s))=>s.as_str().to_owned(),
+                        Some(Value::Utf16String(u))=>String::from_utf16_lossy(u),
+                        _=>String::new()
+                    };
+                    let fl=match h.fields.get(1){
+                        Some(Value::String(s))=>s.as_str().to_owned(),
+                        Some(Value::Utf16String(u))=>String::from_utf16_lossy(u),
+                        _=>String::new()
+                    };
+                    (pat,fl)
+                };
+                crate::runtime::regexp::Regex::compile_shared(&pat,&fl)?
+            }
+        };
         if crate::vm::helpers::bigint_digits(&self.heap,&limit).is_some(){
             return Err("TypeError: Cannot convert BigInt to number".into());
         }
         let lim=if matches!(limit,Value::Undefined){u32::MAX as usize}
             else{
                 let n=crate::runtime::coercion::primitive_to_number(&limit)
-                    .ok_or("VM continuation required for RegExp split limit ToNumber")??;
+                    .ok_or("InternalError: RegExp split limit primitive ToNumber unavailable")??;
                 crate::runtime::number::to_int32(n) as u32 as usize
             };
+        // One materialisation of the subject for the whole loop.
         let units=input.string_units().ok_or(
-            "InternalError: RegExp split converted input missing")?;
-        let size=units.len();
-        let mut out:Vec<Value>=Vec::new();
-        if lim==0{return self.vm_array_from_values(out);}
-        if size==0{
-            if !matches!(self.vm_regexp_exec(splitter,input.clone())?,Value::Null){
-                return self.vm_array_from_values(out);
-            }
-            return self.vm_array_from_values(vec![input]);
+            "InternalError: RegExp split subject is not a String")?;
+        let view:Vec<u32>=units.iter().map(|u|*u as u32).collect();
+        let mut caps:Vec<Option<(usize,usize)>>=Vec::new();
+        if lim==0{return Ok(Some(self.vm_array_from_values(Vec::new())?));}
+        if units.is_empty(){
+            // A fresh splitter's lastIndex is 0, so this is the reference
+            // algorithm's size-0 `exec` probe.
+            let Some(m)=prog.find_view_into(&units,&view,0,true,&mut caps)? else{
+                return Ok(Some(self.vm_array_from_values(vec![input])?));
+            };
+            self.publish_legacy_match(&units,m.start,m.end,m.groups);
+            return Ok(Some(self.vm_array_from_values(Vec::new())?));
         }
+        let (out,last)=Self::regexp_split_scan(
+            &prog,&units,&view,lim,unicode,&mut caps)?;
+        if let Some((start,end,groups))=last{
+            self.publish_legacy_match(&units,start,end,groups);
+        }
+        Ok(Some(self.vm_array_from_values(out)?))
+    }
+
+    /// Publish the final match of the fast `@@split` loop to the legacy
+    /// `RegExp` statics (`RegExp.lastMatch`, `$&`, `$1`, …).
+    ///
+    /// The reference algorithm calls `exec` once per position and every
+    /// successful `exec` overwrites this state, so the observable end state is
+    /// the LAST successful match. No guest code runs inside the native loop,
+    /// so publishing it once at the end is the same observation.
+    fn publish_legacy_match(
+        &mut self,units:&[u16],start:usize,end:usize,
+        groups:Vec<Option<(usize,usize)>>
+    ){
+        let subject=std::rc::Rc::new(units.to_vec());
+        self.legacy_regexp_state.install(&subject,start,end,&groups);
+    }
+
+    /// The `@@split` scan loop: one sticky attempt per position, captured
+    /// subexpressions included, `limit` honoured, surrogate pairs advanced as
+    /// one step under `u`/`v`.
+    ///
+    /// Returns the segments plus the last successful match (even one that was
+    /// skipped for being empty at the previous split point), because the
+    /// caller has to publish it to the legacy statics exactly as the last
+    /// successful `exec` would have.
+    fn regexp_split_scan(
+        prog:&crate::runtime::regexp::Regex,
+        units:&[u16],
+        view:&[u32],
+        lim:usize,
+        unicode:bool,
+        caps:&mut Vec<Option<(usize,usize)>>,
+    )->Result<(Vec<Value>,Option<(usize,usize,Vec<Option<(usize,usize)>>)>),String>{
+        let size=units.len();
         let advance=|i:usize|->usize{
             if unicode && i+1<size
                 && (0xd800..=0xdbff).contains(&units[i])
                 && (0xdc00..=0xdfff).contains(&units[i+1]){i+2}else{i+1}
         };
+        let mut out:Vec<Value>=Vec::new();
+        let mut last:Option<(usize,usize,Vec<Option<(usize,usize)>>)>=None;
         let mut p=0usize;
         let mut q=0usize;
+        let mut full=false;
         while q<size{
-            match self.vm_set_prop_or_accessor(splitter.clone(),
-                Value::String("lastIndex".into()),Value::Number(q as f64))?{
-                SetOutcome::Done(true)=>{},
-                SetOutcome::Done(false)=>return Err(
-                    "TypeError: cannot set RegExp split lastIndex".into()),
-                SetOutcome::Setter(..)=>return Err(
-                    "VM continuation required for RegExp split lastIndex setter".into())
-            }
-            let z=self.vm_regexp_exec(splitter.clone(),input.clone())?;
-            if matches!(z,Value::Null){q=advance(q);continue;}
-            let last=get_plain(self,splitter.clone(),Value::String("lastIndex".into()))?;
-            let n=crate::runtime::coercion::primitive_to_number(&last)
-                .ok_or("VM continuation required for RegExp splitter lastIndex ToNumber")??;
-            let e=if n.is_nan()||n<=0.0{0}else{
-                n.trunc().min(size as f64) as usize
+            let Some(m)=prog.find_view_into(units,view,q,true,caps)? else{
+                q=advance(q);
+                continue;
             };
+            // `e` is the splitter's `lastIndex` after the match: its end.
+            let e=m.end;
+            // Every successful attempt updates the legacy statics, including
+            // the empty ones skipped below.
+            last=Some((m.start,m.end,m.groups.clone()));
             if e==p{q=advance(q);continue;}
-            if out.len()>=100_000{return Err("RangeError: RegExp split output limit".into());}
-            out.push(Value::from_utf16_units(units[p..q].to_vec()));
-            if out.len()>=lim{return self.vm_array_from_values(out);}
-            p=e;
-            let result_length=get_plain(self,z.clone(),Value::String("length".into()))?;
-            let count=crate::runtime::coercion::primitive_to_number(&result_length)
-                .ok_or("VM continuation required for RegExp captures length ToNumber")??;
-            let count=if count.is_nan()||count<=1.0{0}else{
-                count.trunc().min(100_001.0) as usize-1
-            };
-            for i in 1..=count{
-                if out.len()>=100_000{return Err("RangeError: RegExp split output limit".into());}
-                out.push(get_plain(self,z.clone(),Value::String(i.to_string().into()))?);
-                if out.len()>=lim{return self.vm_array_from_values(out);}
+            if out.len()>=100_000{
+                return Err("RangeError: RegExp split result size limit".into());
             }
+            out.push(Value::from_utf16_units(units[p..q].to_vec()));
+            if out.len()>=lim{full=true;break;}
+            p=e;
+            for group in &m.groups[1..]{
+                if out.len()>=100_000{
+                    return Err("RangeError: RegExp split result size limit".into());
+                }
+                out.push(match group{
+                    Some((a,b))=>Value::from_utf16_units(units[*a..*b].to_vec()),
+                    None=>Value::Undefined
+                });
+                if out.len()>=lim{full=true;break;}
+            }
+            if full{break;}
             q=p;
         }
-        if out.len()>=100_000{return Err("RangeError: RegExp split output limit".into());}
-        out.push(Value::from_utf16_units(units[p..size].to_vec()));
-        self.vm_array_from_values(out)
+        if !full{
+            if out.len()>100_000{
+                return Err("RangeError: RegExp split result size limit".into());
+            }
+            out.push(Value::from_utf16_units(units[p..size].to_vec()));
+        }
+        Ok((out,last))
     }
 
     /// String.prototype.match/search are generic; GetMethod(@@match/search)
@@ -11951,30 +12883,52 @@ impl Interpreter {
         let index=if number.is_nan()||number<=0.0{0}else{number.floor().min(9007199254740991.0) as u64};
         let Value::Object(o)=receiver else{return Err("TypeError: incompatible RegExp receiver".into());};
         let rx=self.regexp_slots.get(&o.0).cloned().ok_or("TypeError: incompatible RegExp receiver")?;
-        let units=match input{
-            Value::String(s)=>s.encode_utf16().collect(),Value::Utf16String(u)=>u,
-            _=>return Err("InternalError: RegExp input string conversion".into()),
-        };
-        let plan=crate::runtime::regexp_protocol::plan_utf16_exec(&rx,&units,index,true,&mut Default::default())?;
+        // The subject's code units and the widened `u16 -> u32` view the
+        // matcher consumes come from the identity-keyed subject cache, so a
+        // global `exec`/`replace` loop (one call per match on the same subject)
+        // no longer re-encodes the subject and re-widens it per match — the
+        // quadratic-in-`len` term. Both buffers are `Rc` clones of the entry,
+        // which pins the immutable storage: no raw pointer is cached across a
+        // GC. The units are exactly `s.encode_utf16()` (see
+        // `SharedString::units`), so the match is bit-identical.
+        let (units,view)=crate::vm::ops_classes::regexp_subject_view(&input)
+            .ok_or("InternalError: RegExp input string conversion")?;
+        // Fail-closed: `plan_utf16_exec_view` re-widens the subject itself when
+        // the view length disagrees, so a stale view can never turn a match
+        // into a wrong "no match".
+        let plan=crate::runtime::regexp_protocol::plan_utf16_exec_cached(
+            &rx,units.as_slice(),view.as_slice(),index,true)?;
         let indices=rx.flags.has_indices;
         if let Some(next)=plan.last_index_write{
             return self.reflect_suboperation(module,
-                ReflectContinuation::RegExpWrite{input:units.to_vec(),matched:plan.matched,indices,test},
+                ReflectContinuation::RegExpWrite{input:units,input_value:input,matched:plan.matched,indices,test},
                 "Reflect.set",vec![Value::Object(o),Value::String("lastIndex".into()),Value::Number(next as f64)]);
         }
-        self.regexp_finish_match(units.to_vec(),plan.matched,indices,test)
+        self.regexp_finish_match(units,Some(input),plan.matched,indices,test)
     }
-    fn regexp_finish_match(&mut self,input:Vec<u16>,matched:Option<crate::runtime::regexp::Match>,indices:bool,test:bool)->Result<BuiltinOutcome,String>{
+    fn regexp_finish_match(&mut self,input:std::rc::Rc<Vec<u16>>,input_value:Option<Value>,matched:Option<crate::runtime::regexp::Match>,indices:bool,test:bool)->Result<BuiltinOutcome,String>{
         // The resumable RegExp protocol is the actual path for .exec/.test.
         // Record only successful matches, after observable lastIndex writes,
         // before producing the result; failed matches leave prior captures.
         if let Some(ref m)=matched{
-            self.legacy_regexp_state.input=input.clone();
-            self.legacy_regexp_state.last=Some((input.clone(),m.start,m.end,m.groups.clone()));
+            // Annex B legacy statics carry the whole subject. The state stores
+            // the subject as an `Rc<Vec<u16>>` shared with the identity-keyed
+            // subject cache, so "already holds exactly this subject" is an O(1)
+            // allocation-identity test instead of an O(len) unit compare — the
+            // residual per-match O(len) term of a global `exec`/`replace` loop.
+            // `Rc` contents are immutable, so the same allocation is exactly
+            // these code units; a guest write to `RegExp.input` (or a match on
+            // a different subject) stores a different allocation, so a stale or
+            // guest-written state can never be mistaken for this one.
+            if self.legacy_regexp_state.holds(&input){
+                self.legacy_regexp_state.update_match(m.start,m.end,&m.groups);
+            }else{
+                self.legacy_regexp_state.install(&input,m.start,m.end,&m.groups);
+            }
         }
         if test{return Ok(BuiltinOutcome::Direct(Value::Bool(matched.is_some())));}
         Ok(BuiltinOutcome::Direct(match matched{
-            Some(m)=>regexp_vm_materialize::materialize(self,&input,&m,indices)?,
+            Some(m)=>regexp_vm_materialize::materialize(self,&input,input_value.as_ref(),&m,indices)?,
             None=>Value::Null,
         }))
     }
@@ -12553,7 +13507,7 @@ impl Interpreter {
                 let tz=match &v{
                     Value::String(s)=>temporal_rs::TimeZone::try_from_str(s).map_err(|e|format!("RangeError: {e}"))?,
                     Value::Utf16String(u)=>{let s=String::from_utf16(u).map_err(|_|"RangeError: invalid time zone string")?;temporal_rs::TimeZone::try_from_str(&s).map_err(|e|format!("RangeError: {e}"))?},
-                    Value::Object(o) if shape_name(self,*o).as_deref()==Some("Temporal.ZonedDateTime")=>{
+                    Value::Object(o) if shape_name_ref(self,*o)==Some("Temporal.ZonedDateTime")=>{
                         let crate::runtime::temporal::NativeTemporal::ZonedDateTime(z)=self.temporal_ext_value("ZonedDateTime",v,false)? else{return Err("TypeError: invalid ZonedDateTime".into());};z.time_zone().clone()
                     },
                     _=>return Err("TypeError: timeZone must be a string or ZonedDateTime".into()),
@@ -15021,6 +15975,40 @@ impl Interpreter {
         let state=ReflectContinuation::ConstructPrototype{target,nt:nt.clone(),args:argv};
         self.reflect_suboperation(module,state,"Reflect.get",vec![nt,Value::String("prototype".into())])
     }
+    /// The ready body of `String.prototype.localeCompare` once both operands
+    /// are strings: `left` is the receiver's `ToString`, `v` is the
+    /// argument's `ToString`, and `argv[0]` is the compared argument while
+    /// `argv[1..]` are the `locales`/`options` arguments.
+    ///
+    /// Shared by `ReflectContinuation::StringLocaleCompare` phase 1 (where the
+    /// two `TemplateToString` callbacks produced `left`/`v`) and the fast path
+    /// in the `"String.localeCompare"` arm (where both operands were already
+    /// primitive strings, so those two ToStrings are the identity), so the two
+    /// cannot drift.
+    fn string_locale_compare_ready(&mut self,left:Value,v:Value,argv:Vec<Value>)
+        -> Result<BuiltinOutcome,String>
+    {
+        let collator_args:Vec<Value>=argv.into_iter().skip(1).collect();
+        // `s.localeCompare(o)` with NO locale and NO options is the default
+        // collator. Constructing it has no observable effect (options is
+        // `undefined`, so no guest property is read, and both ToStrings have
+        // already run), and it resolves to one fixed option tuple, so compare
+        // directly. `None` falls through to the unchanged path, which also
+        // owns UTF-16/ill-formed input — never a code-unit compare (a
+        // different ordering).
+        if collator_args.is_empty(){
+            if let Some(ord)=crate::vm::compat_strings::vm_locale_compare_default(&left,&v){
+                return Ok(BuiltinOutcome::Direct(Value::Number(match ord{
+                    std::cmp::Ordering::Less=>-1.0,
+                    std::cmp::Ordering::Equal=>0.0,
+                    std::cmp::Ordering::Greater=>1.0,
+                })));
+            }
+        }
+        let collator=self.intl_collator_construct(&collator_args)?;
+        Ok(BuiltinOutcome::Direct(self.intl_collator_method(
+            "Intl.Collator.boundCompare",collator,&[left,v])?))
+    }
     pub(crate) fn resume_reflect(&mut self,module:&BytecodeModule,state:ReflectContinuation,v:Value)->Result<BuiltinOutcome,String>{
         match state{
             ReflectContinuation::DefineMany{state,stage}=>self.vm_define_many_resume(module,state,stage,v),
@@ -15343,12 +16331,12 @@ impl Interpreter {
             }
             ReflectContinuation::RegExpIndex{receiver,input,test,converted}=>
                 self.regexp_index_ready(module,receiver,input,test,converted,v),
-            ReflectContinuation::RegExpWrite{input,matched,indices,test}=>{
+            ReflectContinuation::RegExpWrite{input,input_value,matched,indices,test}=>{
                 if v!=Value::Bool(true){
                     return Ok(BuiltinOutcome::Raise(self.vm_make_error(
                         "TypeError","cannot write RegExp lastIndex")?));
                 }
-                self.regexp_finish_match(input,matched,indices,test)
+                self.regexp_finish_match(input,Some(input_value),matched,indices,test)
             }
             ReflectContinuation::SetDone=>Ok(BuiltinOutcome::Direct(Value::Bool(true))),
             ReflectContinuation::TypedArrayNumericSet{target,key,receiver}=>{
@@ -15461,10 +16449,11 @@ impl Interpreter {
                         Value::Undefined,vec![compared])
                 },
                 1=>{
-                    let collator_args:Vec<Value>=args.into_iter().skip(1).collect();
-                    let collator=self.intl_collator_construct(&collator_args)?;
-                    Ok(BuiltinOutcome::Direct(self.intl_collator_method(
-                        "Intl.Collator.boundCompare",collator,&[left,v])?))
+                    // `left` is the receiver's ToString (phase 0) and `v` is the
+                    // argument's ToString (the `TemplateToString` callback that
+                    // re-entered here), so both observable conversions have
+                    // already run in spec order.
+                    self.string_locale_compare_ready(left,v,args)
                 },
                 _=>Err("InternalError: invalid String.localeCompare state".into()),
             },
@@ -16176,6 +17165,7 @@ fn put(vm: &mut Interpreter, o: &Value, key: &str, val: Value) -> Result<(), Str
 pub fn materialize(
     vm: &mut Interpreter,
     subject: &[u16],
+    input_value: Option<&Value>,
     m: &Match,
     indices: bool,
 ) -> Result<Value, String> {
@@ -16206,7 +17196,17 @@ pub fn materialize(
     )?;
     let arr = array(vm, captures)?;
     put(vm, &arr, "index", Value::Number(m.start as f64))?;
-    put(vm, &arr, "input", Value::from_utf16_units(subject.to_vec()))?;
+    // `input` is the subject `S` itself. When the caller still holds the exact
+    // subject string value, hand that over (an `Rc` clone of the immutable
+    // storage) instead of rebuilding the string from the code units once per
+    // match — the per-match O(len) term of a global exec/replace loop. The
+    // rebuilt form is the fallback and is unit-for-unit the same value.
+    let input = match input_value {
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(Value::Utf16String(u)) => Value::Utf16String(u.clone()),
+        _ => Value::from_utf16_units(subject.to_vec()),
+    };
+    put(vm, &arr, "input", input)?;
     put(vm, &arr, "groups", groups)?;
     if indices {
         let mut pairs = Vec::new();
