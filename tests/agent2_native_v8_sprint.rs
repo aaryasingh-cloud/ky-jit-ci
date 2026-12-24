@@ -21,6 +21,7 @@ fn eval(source: &str, tier: &str) -> (Output, Output) {
     let jx = Command::new(env!("CARGO_BIN_EXE_jx"))
         .arg(format!("--tier={tier}"))
         .arg(&path)
+        .env("JX_TRACE_TIER", "1")
         .env_remove("JX_BASELINE_NATIVE")
         .env_remove("JX_TIER2")
         .output()

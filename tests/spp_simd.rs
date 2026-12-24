@@ -61,6 +61,31 @@ use std::time::{Duration, Instant};
 
 use jx_ir::reference::interpreter::{Interpreter, Value};
 
+/// Parse a test program, tolerating a top-level `return` exactly as
+/// `vm::source::parse_src` / `e2e::parse_program` do. The parser is strict (a
+/// top-level `return` is an early SyntaxError in a Script; node rejects it
+/// too), so a snippet carrying one is parsed inside a throwaway function and
+/// the wrapper's body is spliced back to program level. Programs without a
+/// top-level `return` parse verbatim, so this is byte-identical for them. This
+/// is only for the compile/lower paths — the reference oracle keeps the strict
+/// parse so a shape it cannot carry is still reported as a refusal.
+fn parse_prog(src: &str) -> Result<jx_ir::frontend::Program, String> {
+    use jx_ir::frontend::Stmt;
+    match jx_ir::frontend::parse(src) {
+        Ok(p) => Ok(p),
+        Err(e) if e.contains("Illegal return statement") => {
+            let wrapped = format!("function __spp_simd_wrapper__() {{ {} }}", src);
+            let mut wp = jx_ir::frontend::parse(&wrapped)?;
+            let Some(Stmt::Function(f)) = wp.body.pop() else {
+                return Err("spp_simd: wrapper function vanished".into());
+            };
+            wp.body = f.body;
+            Ok(wp)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Distinct scratch-file names, per call.
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
@@ -890,7 +915,7 @@ fn a_non_idempotent_clone_body_runs_exactly_its_chunk() {
 
         // The shape must be refused by the vectorizer, or this would be
         // pinning the vector path instead of the clone.
-        let program = jx_ir::frontend::parse(&src).expect("parse");
+        let program = parse_prog(&src).expect("parse");
         let mut region = jx_ir::region::Region::new();
         let lowered = jx_ir::lower::AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -946,7 +971,7 @@ fn overlapping_chunks_would_double_apply_and_do_not() {
     let want = trips_want(n, |_| 1);
 
     // Refused by the vectorizer, so the clone is what runs.
-    let program = jx_ir::frontend::parse(&src).expect("parse");
+    let program = parse_prog(&src).expect("parse");
     let mut region = jx_ir::region::Region::new();
     let lowered = jx_ir::lower::AstLowerer::new(&mut region)
         .lower_program(&program)
@@ -1395,7 +1420,7 @@ fn the_vectorized_body_runs_exactly_its_chunk() {
         let want = trips_want(n, |i| i * 2 + 1);
         // The shape must be taken by the vectorizer, or this would be pinning
         // the clone instead.
-        let program = jx_ir::frontend::parse(&src).expect("parse");
+        let program = parse_prog(&src).expect("parse");
         let mut region = jx_ir::region::Region::new();
         let lowered = jx_ir::lower::AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -1425,7 +1450,7 @@ fn the_vectorized_body_runs_exactly_its_chunk() {
 /// Compile `src` in process and return the emitted bytes of every function, in
 /// the order the lowerer produced them.
 fn compile_bytes(src: &str, bridge_off: bool) -> Vec<(String, Vec<u8>)> {
-    let program = jx_ir::frontend::parse(src).expect("parse");
+    let program = parse_prog(src).expect("parse");
     let mut region = jx_ir::region::Region::new();
     let lowered = jx_ir::lower::AstLowerer::new(&mut region)
         .lower_program(&program)
@@ -1541,7 +1566,7 @@ fn an_eligible_loop_does_change_the_emitted_code() {
     );
 
     // And the vectorizer's own recognition agrees, in process.
-    let program = jx_ir::frontend::parse(src).expect("parse");
+    let program = parse_prog(src).expect("parse");
     let mut region = jx_ir::region::Region::new();
     let lowered = jx_ir::lower::AstLowerer::new(&mut region)
         .lower_program(&program)
@@ -1561,7 +1586,7 @@ fn the_probe_refuses_what_the_vectorizer_refuses() {
     let _serial = BRIDGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
 
     for (name, src) in refusals() {
-        let program = jx_ir::frontend::parse(src).expect("parse");
+        let program = parse_prog(src).expect("parse");
         let mut region = jx_ir::region::Region::new();
         let lowered = jx_ir::lower::AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -1578,7 +1603,7 @@ fn the_probe_refuses_what_the_vectorizer_refuses() {
 
     // With the bridge off there is nothing to recognize.
     let src = "let a=[1,2,3,4]; let b=[0,0,0,0]; for (let i=0;i<4;i=i+1) { b[i]=a[i]; } return b[3];";
-    let program = jx_ir::frontend::parse(src).expect("parse");
+    let program = parse_prog(src).expect("parse");
     let mut region = jx_ir::region::Region::new();
     let lowered = jx_ir::lower::AstLowerer::new(&mut region)
         .lower_program(&program)
@@ -1759,7 +1784,7 @@ fn the_measured_speedup() {
             // invocation re-allocates the arrays, so one compile cannot serve
             // five runs of `invocations` calls. The compile is outside the
             // timed region, which is the whole point of measuring this way.
-            let program = jx_ir::frontend::parse(src).expect("parse");
+            let program = parse_prog(src).expect("parse");
             let mut region = jx_ir::region::Region::new();
             let lowered = jx_ir::lower::AstLowerer::new(&mut region)
                 .lower_program(&program)
@@ -1810,7 +1835,7 @@ fn the_measured_speedup() {
 
     for (label, map_src, init_src) in &programs {
         // Does the vectorizer actually take this loop?
-        let program = jx_ir::frontend::parse(map_src).expect("parse");
+        let program = parse_prog(map_src).expect("parse");
         let mut region = jx_ir::region::Region::new();
         let lowered = jx_ir::lower::AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -2226,7 +2251,7 @@ fn a_depth2_nest_at_scale_takes_the_vector_path_and_agrees() {
     let want = nest_at_scale_answer(h, w);
 
     // The vectorizer's own recognition says yes for this function, in process.
-    let program = jx_ir::frontend::parse(&src).expect("parse");
+    let program = parse_prog(&src).expect("parse");
     let mut region = jx_ir::region::Region::new();
     let lowered = jx_ir::lower::AstLowerer::new(&mut region)
         .lower_program(&program)
@@ -2315,7 +2340,7 @@ fn the_depth2_vector_path_is_faster_once_there_is_work() {
         let mut best = f64::MAX;
         let mut last = 0i64;
         for _ in 0..reps {
-            let program = jx_ir::frontend::parse(src).expect("parse");
+            let program = parse_prog(src).expect("parse");
             let mut region = jx_ir::region::Region::new();
             let lowered = jx_ir::lower::AstLowerer::new(&mut region)
                 .lower_program(&program)

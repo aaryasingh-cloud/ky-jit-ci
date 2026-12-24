@@ -26,7 +26,7 @@ fn run(src: &str) -> Value {
 
 fn s(src: &str) -> String {
     match run(src) {
-        Value::String(s) => s,
+        Value::String(s) => s.to_string(),
         Value::Utf16String(u) => String::from_utf16_lossy(&u),
         other => format!("{other:?}"),
     }
