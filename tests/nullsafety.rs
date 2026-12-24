@@ -267,75 +267,94 @@ fn expect_err(jx: &Path, name: &str, src: &str) {
     );
 }
 
+/// A clean non-zero exit whose stderr names a `TypeError` — node's answer for a
+/// member read through a nullish receiver.
+fn expect_type_error(jx: &Path, name: &str, src: &str) {
+    let run = run_jx(jx, src);
+    assert!(
+        matches!(run.outcome, Outcome::Err(_)),
+        "{}: expected a clean TypeError, got {}",
+        name,
+        run.describe()
+    );
+    assert!(
+        run.stderr.contains("TypeError"),
+        "{}: expected the error to be a TypeError, stderr was {:?}",
+        name,
+        run.stderr
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ITEM 1 — member access on `null`/`undefined`.
 //
 // Every case below SIGSEGV'd before the fix: no `GuardNotNull` was emitted for
 // a `Null`/`Undefined`-typed receiver, so the raw sentinel was dereferenced as
-// a pointer. The reads now print `undefined` (node throws `TypeError` on the
-// same source — a deliberate divergence, pinned as measured); the stores are
-// clean errors (node throws `TypeError`; this subset has no exception path).
+// a pointer. The reads now throw the `TypeError` node throws (the old
+// "prints `undefined`" pin was a documented divergence that the exception path
+// removed — ECMA-262 13.3.3/13.3.4 `ToObject(null|undefined)` throws); the
+// stores stay clean errors.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn item1_null_undefined_reads_print_undefined() {
+fn item1_null_undefined_reads_throw_type_error() {
     let Some(jx) = binary() else { return };
     // ---- field load, from a literal ----
-    expect_out(&jx, "lit_null_fload", "let A=null; print(A.a);", "undefined");
-    expect_out(&jx, "lit_undef_fload", "let A=undefined; print(A.a);", "undefined");
+    expect_type_error(&jx, "lit_null_fload", "let A=null; print(A.a);");
+    expect_type_error(&jx, "lit_undef_fload", "let A=undefined; print(A.a);");
     // ---- field load, from a function return ----
-    expect_out(&jx, "ret_null_fload", "function f(){return null;} print(f().a);", "undefined");
-    expect_out(&jx, "ret_undef_fload", "function f(){return undefined;} print(f().a);", "undefined");
+    expect_type_error(&jx, "ret_null_fload", "function f(){return null;} print(f().a);");
+    expect_type_error(&jx, "ret_undef_fload", "function f(){return undefined;} print(f().a);");
     // ---- field load, from a field ----
-    expect_out(&jx, "field_null_fload", "let o={a:null}; print(o.a.b);", "undefined");
-    expect_out(&jx, "field_undef_fload", "let o={a:undefined}; print(o.a.b);", "undefined");
+    expect_type_error(&jx, "field_null_fload", "let o={a:null}; print(o.a.b);");
+    expect_type_error(&jx, "field_undef_fload", "let o={a:undefined}; print(o.a.b);");
     // ---- field load, from a ternary ----
-    expect_out(&jx, "tern_null_fload", "let x = 1 ? null : 1; print(x.a);", "undefined");
-    expect_out(&jx, "tern_undef_fload", "let x = 1 ? undefined : 1; print(x.a);", "undefined");
+    expect_type_error(&jx, "tern_null_fload", "let x = 1 ? null : 1; print(x.a);");
+    expect_type_error(&jx, "tern_undef_fload", "let x = 1 ? undefined : 1; print(x.a);");
     // ---- field load, from a merge ----
-    expect_out(&jx, "merge_null_fload", "let x; if(1){x=null;}else{x=1;} print(x.a);", "undefined");
-    expect_out(&jx, "merge_undef_fload", "let x; if(1){x=undefined;}else{x=1;} print(x.a);", "undefined");
+    expect_type_error(&jx, "merge_null_fload", "let x; if(1){x=null;}else{x=1;} print(x.a);");
+    expect_type_error(&jx, "merge_undef_fload", "let x; if(1){x=undefined;}else{x=1;} print(x.a);");
     // ---- field load, from a parameter ----
-    expect_out(&jx, "param_null_fload", "function f(x){return x.a;} print(f(null));", "undefined");
-    expect_out(&jx, "param_undef_fload", "function f(x){return x.a;} print(f(undefined));", "undefined");
+    expect_type_error(&jx, "param_null_fload", "function f(x){return x.a;} print(f(null));");
+    expect_type_error(&jx, "param_undef_fload", "function f(x){return x.a;} print(f(undefined));");
 
     // ---- element index, from a literal ----
-    expect_out(&jx, "lit_null_eidx", "let A=null; print(A[0]);", "undefined");
-    expect_out(&jx, "lit_undef_eidx", "let A=undefined; print(A[0]);", "undefined");
+    expect_type_error(&jx, "lit_null_eidx", "let A=null; print(A[0]);");
+    expect_type_error(&jx, "lit_undef_eidx", "let A=undefined; print(A[0]);");
     // ---- element index, from a function return ----
-    expect_out(&jx, "ret_null_eidx", "function f(){return null;} print(f()[0]);", "undefined");
-    expect_out(&jx, "ret_undef_eidx", "function f(){return undefined;} print(f()[0]);", "undefined");
+    expect_type_error(&jx, "ret_null_eidx", "function f(){return null;} print(f()[0]);");
+    expect_type_error(&jx, "ret_undef_eidx", "function f(){return undefined;} print(f()[0]);");
     // ---- element index, from a field ----
-    expect_out(&jx, "field_null_eidx", "let o={a:null}; print(o.a[0]);", "undefined");
-    expect_out(&jx, "field_undef_eidx", "let o={a:undefined}; print(o.a[0]);", "undefined");
+    expect_type_error(&jx, "field_null_eidx", "let o={a:null}; print(o.a[0]);");
+    expect_type_error(&jx, "field_undef_eidx", "let o={a:undefined}; print(o.a[0]);");
     // ---- element index, from a ternary ----
-    expect_out(&jx, "tern_null_eidx", "let x = 1 ? null : 1; print(x[0]);", "undefined");
-    expect_out(&jx, "tern_undef_eidx", "let x = 1 ? undefined : 1; print(x[0]);", "undefined");
+    expect_type_error(&jx, "tern_null_eidx", "let x = 1 ? null : 1; print(x[0]);");
+    expect_type_error(&jx, "tern_undef_eidx", "let x = 1 ? undefined : 1; print(x[0]);");
     // ---- element index, from a merge ----
-    expect_out(&jx, "merge_null_eidx", "let x; if(1){x=null;}else{x=1;} print(x[0]);", "undefined");
-    expect_out(&jx, "merge_undef_eidx", "let x; if(1){x=undefined;}else{x=1;} print(x[0]);", "undefined");
+    expect_type_error(&jx, "merge_null_eidx", "let x; if(1){x=null;}else{x=1;} print(x[0]);");
+    expect_type_error(&jx, "merge_undef_eidx", "let x; if(1){x=undefined;}else{x=1;} print(x[0]);");
     // ---- element index, from a parameter ----
-    expect_out(&jx, "param_null_eidx", "function f(x){return x[0];} print(f(null));", "undefined");
-    expect_out(&jx, "param_undef_eidx", "function f(x){return x[0];} print(f(undefined));", "undefined");
+    expect_type_error(&jx, "param_null_eidx", "function f(x){return x[0];} print(f(null));");
+    expect_type_error(&jx, "param_undef_eidx", "function f(x){return x[0];} print(f(undefined));");
 
     // ---- `.length`, from a literal ----
-    expect_out(&jx, "lit_null_len", "let A=null; print(A.length);", "undefined");
-    expect_out(&jx, "lit_undef_len", "let A=undefined; print(A.length);", "undefined");
+    expect_type_error(&jx, "lit_null_len", "let A=null; print(A.length);");
+    expect_type_error(&jx, "lit_undef_len", "let A=undefined; print(A.length);");
     // ---- `.length`, from a function return ----
-    expect_out(&jx, "ret_null_len", "function f(){return null;} print(f().length);", "undefined");
-    expect_out(&jx, "ret_undef_len", "function f(){return undefined;} print(f().length);", "undefined");
+    expect_type_error(&jx, "ret_null_len", "function f(){return null;} print(f().length);");
+    expect_type_error(&jx, "ret_undef_len", "function f(){return undefined;} print(f().length);");
     // ---- `.length`, from a field ----
-    expect_out(&jx, "field_null_len", "let o={a:null}; print(o.a.length);", "undefined");
-    expect_out(&jx, "field_undef_len", "let o={a:undefined}; print(o.a.length);", "undefined");
+    expect_type_error(&jx, "field_null_len", "let o={a:null}; print(o.a.length);");
+    expect_type_error(&jx, "field_undef_len", "let o={a:undefined}; print(o.a.length);");
     // ---- `.length`, from a ternary ----
-    expect_out(&jx, "tern_null_len", "let x = 1 ? null : 1; print(x.length);", "undefined");
-    expect_out(&jx, "tern_undef_len", "let x = 1 ? undefined : 1; print(x.length);", "undefined");
+    expect_type_error(&jx, "tern_null_len", "let x = 1 ? null : 1; print(x.length);");
+    expect_type_error(&jx, "tern_undef_len", "let x = 1 ? undefined : 1; print(x.length);");
     // ---- `.length`, from a merge ----
-    expect_out(&jx, "merge_null_len", "let x; if(1){x=null;}else{x=1;} print(x.length);", "undefined");
-    expect_out(&jx, "merge_undef_len", "let x; if(1){x=undefined;}else{x=1;} print(x.length);", "undefined");
+    expect_type_error(&jx, "merge_null_len", "let x; if(1){x=null;}else{x=1;} print(x.length);");
+    expect_type_error(&jx, "merge_undef_len", "let x; if(1){x=undefined;}else{x=1;} print(x.length);");
     // ---- `.length`, from a parameter ----
-    expect_out(&jx, "param_null_len", "function f(x){return x.length;} print(f(null));", "undefined");
-    expect_out(&jx, "param_undef_len", "function f(x){return x.length;} print(f(undefined));", "undefined");
+    expect_type_error(&jx, "param_null_len", "function f(x){return x.length;} print(f(null));");
+    expect_type_error(&jx, "param_undef_len", "function f(x){return x.length;} print(f(undefined));");
 }
 
 #[test]
