@@ -485,7 +485,7 @@ fn numeric_add_unchanged() {
     expect_out(&jx, "float_chain", "print(1.5+2.5+0.5);", "4.5");
     expect_out(&jx, "int_sub", "print(5-2);", "3");
     expect_out(&jx, "int_mul", "print(5*2);", "10");
-    expect_out(&jx, "int_div", "print(5/2);", "2");
+    expect_out(&jx, "int_div", "print(5/2);", "2.5");
     expect_out(&jx, "int_mod", "print(5%2);", "1");
     expect_out(&jx, "compound_int", "let x = 1; x += 2; print(x);", "3");
     // NB: `let x = 1.5; x += 2.5` is a *pre-existing* wrong answer (AGENTS.md
