@@ -26,6 +26,7 @@ pub mod native_transfer;
 pub mod native_root_bridge;
 pub mod dispatch;
 pub mod eval;
+pub mod fn_source;
 pub mod exceptions;
 pub mod fast_hash;
 pub mod frame;
