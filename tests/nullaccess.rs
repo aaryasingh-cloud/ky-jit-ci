@@ -248,6 +248,26 @@ fn expect_err(jx: &Path, name: &str, src: &str) {
     );
 }
 
+/// A clean non-zero exit whose stderr names a `TypeError` — what node does for
+/// a property/element read through a nullish receiver (ECMA-262 13.3.3 /
+/// 13.3.4: `ToObject` of `null`/`undefined` throws). The old `undefined` pins
+/// were the pre-exception behaviour, not a language rule.
+fn expect_type_error(jx: &Path, name: &str, src: &str) {
+    let run = run_jx(jx, src);
+    assert!(
+        matches!(run.outcome, Outcome::Err(_)),
+        "{}: expected a clean TypeError, got {}",
+        name,
+        run.describe()
+    );
+    assert!(
+        run.stderr.contains("TypeError"),
+        "{}: expected the error to be a TypeError, stderr was {:?}",
+        name,
+        run.stderr
+    );
+}
+
 /// The crash-safety invariant shared by every case: the process must never be
 /// killed by a signal and never hang. A clean exit (0 or non-zero) is fine.
 fn expect_no_crash(jx: &Path, name: &str, src: &str) {
@@ -270,28 +290,31 @@ fn bug1_null_undefined_field_read_is_undefined() {
     let Some(jx) = binary() else { return };
     // Every one of these SIGSEGV'd before the fix: no guard was emitted for a
     // `Null`/`Undefined`-typed receiver, so the raw sentinel was loaded
-    // through as a pointer.
-    expect_out(&jx, "null_dot_a", "let n = null; print(n.a);", "undefined");
-    expect_out(&jx, "null_dot_b", "let n = null; print(n.b);", "undefined");
-    expect_out(&jx, "undef_dot_a", "let u = undefined; print(u.a);", "undefined");
-    expect_out(&jx, "undef_dot_z", "let u = undefined; print(u.z);", "undefined");
-    // A chained access: `n.a` is already `undefined`, so `n.a.b` is too.
-    expect_out(&jx, "null_dot_a_dot_b", "let n = null; print(n.a.b);", "undefined");
-    expect_out(&jx, "null_dot_a_dot_b_dot_c", "let n = null; print(n.a.b.c);", "undefined");
+    // through as a pointer. The guard now throws the TypeError node throws
+    // (`null.a` is a TypeError in ECMA-262, never `undefined`), so the pin is
+    // the TypeError rather than the pre-exception `undefined`.
+    expect_type_error(&jx, "null_dot_a", "let n = null; print(n.a);");
+    expect_type_error(&jx, "null_dot_b", "let n = null; print(n.b);");
+    expect_type_error(&jx, "undef_dot_a", "let u = undefined; print(u.a);");
+    expect_type_error(&jx, "undef_dot_z", "let u = undefined; print(u.z);");
+    // A chained access throws at the first link, like node.
+    expect_type_error(&jx, "null_dot_a_dot_b", "let n = null; print(n.a.b);");
+    expect_type_error(&jx, "null_dot_a_dot_b_dot_c", "let n = null; print(n.a.b.c);");
 }
 
 #[test]
 fn bug1_null_undefined_element_and_length_is_undefined() {
     let Some(jx) = binary() else { return };
-    // `.length` and every index form, positive, negative and out of range.
-    expect_out(&jx, "null_length", "let n = null; print(n.length);", "undefined");
-    expect_out(&jx, "undef_length", "let u = undefined; print(u.length);", "undefined");
-    expect_out(&jx, "null_idx0", "let n = null; print(n[0]);", "undefined");
-    expect_out(&jx, "null_idx1", "let n = null; print(n[1]);", "undefined");
-    expect_out(&jx, "null_idx_neg", "let n = null; print(n[-1]);", "undefined");
-    expect_out(&jx, "null_idx_100", "let n = null; print(n[100]);", "undefined");
-    expect_out(&jx, "undef_idx0", "let u = undefined; print(u[0]);", "undefined");
-    expect_out(&jx, "undef_idx_neg", "let u = undefined; print(u[-1]);", "undefined");
+    // `.length` and every index form, positive, negative and out of range —
+    // all of them a TypeError, exactly as node.
+    expect_type_error(&jx, "null_length", "let n = null; print(n.length);");
+    expect_type_error(&jx, "undef_length", "let u = undefined; print(u.length);");
+    expect_type_error(&jx, "null_idx0", "let n = null; print(n[0]);");
+    expect_type_error(&jx, "null_idx1", "let n = null; print(n[1]);");
+    expect_type_error(&jx, "null_idx_neg", "let n = null; print(n[-1]);");
+    expect_type_error(&jx, "null_idx_100", "let n = null; print(n[100]);");
+    expect_type_error(&jx, "undef_idx0", "let u = undefined; print(u[0]);");
+    expect_type_error(&jx, "undef_idx_neg", "let u = undefined; print(u[-1]);");
 }
 
 #[test]
@@ -310,13 +333,14 @@ fn bug1_null_undefined_store_is_clean_error() {
 fn bug1_null_undefined_in_every_control_flow_form() {
     let Some(jx) = binary() else { return };
     // The receiver reaches the access through every control-flow form the
-    // sweep exercised; each one crashed before.
-    expect_out(&jx, "null_in_if", "let n = null; if (1) { print(n.a); }", "undefined");
-    expect_out(&jx, "null_in_if_else", "let n = null; if (0) { print(1); } else { print(n.a); }", "undefined");
-    expect_out(&jx, "null_in_while", "let n = null; let c = 0; while (c < 1) { print(n.a); c = c + 1; }", "undefined");
-    expect_out(&jx, "null_in_for", "let n = null; for (let i = 0; i < 1; i = i + 1) { print(n.a); }", "undefined");
-    expect_out(&jx, "null_in_do_while", "let n = null; let c = 0; do { print(n.a); c = c + 1; } while (c < 1);", "undefined");
-    expect_out(&jx, "null_in_switch", "let n = null; switch (1) { case 1: print(n.a); break; default: print(0); }", "undefined");
+    // sweep exercised; each one crashed before, and each one now throws the
+    // same TypeError node throws.
+    expect_type_error(&jx, "null_in_if", "let n = null; if (1) { print(n.a); }");
+    expect_type_error(&jx, "null_in_if_else", "let n = null; if (0) { print(1); } else { print(n.a); }");
+    expect_type_error(&jx, "null_in_while", "let n = null; let c = 0; while (c < 1) { print(n.a); c = c + 1; }");
+    expect_type_error(&jx, "null_in_for", "let n = null; for (let i = 0; i < 1; i = i + 1) { print(n.a); }");
+    expect_type_error(&jx, "null_in_do_while", "let n = null; let c = 0; do { print(n.a); c = c + 1; } while (c < 1);");
+    expect_type_error(&jx, "null_in_switch", "let n = null; switch (1) { case 1: print(n.a); break; default: print(0); }");
     // A loop whose body never runs must not crash either.
     expect_no_crash(&jx, "null_in_dead_while", "let n = null; while (0) { print(n.a); }");
     expect_no_crash(&jx, "null_in_dead_for", "let n = null; for (let i = 0; i < 0; i = i + 1) { print(n[0]); }");
@@ -327,18 +351,18 @@ fn bug1_null_undefined_through_every_producer() {
     let Some(jx) = binary() else { return };
     // A function parameter, a call result, a field, an array element, a
     // ternary and a merge — the six ways the sweep found the nullish value
-    // arriving at the access.
-    expect_out(&jx, "null_param", "function f(o) { return o.a; } print(f(null));", "undefined");
-    expect_out(&jx, "undef_param", "function f(o) { return o.a; } print(f(undefined));", "undefined");
-    expect_out(&jx, "null_param_elem", "function f(o) { return o[0]; } print(f(null));", "undefined");
-    expect_out(&jx, "null_from_call", "function f() { return null; } print(f().a);", "undefined");
-    expect_out(&jx, "undef_from_call", "function f() { return undefined; } print(f().a);", "undefined");
-    expect_out(&jx, "null_from_field", "let o = {v: null}; print(o.v.a);", "undefined");
-    expect_out(&jx, "undef_from_field", "let o = {v: undefined}; print(o.v.length);", "undefined");
-    expect_out(&jx, "null_from_array", "let a = [null]; print(a[0].a);", "undefined");
-    expect_out(&jx, "undef_from_array", "let a = [undefined]; print(a[0][0]);", "undefined");
-    expect_out(&jx, "null_from_ternary", "let x = 1 ? null : 1; print(x.a);", "undefined");
-    expect_out(&jx, "null_from_merge", "let x; if (1) { x = null; } else { x = 1; } print(x.a);", "undefined");
+    // arriving at the access. All six throw the TypeError node throws.
+    expect_type_error(&jx, "null_param", "function f(o) { return o.a; } print(f(null));");
+    expect_type_error(&jx, "undef_param", "function f(o) { return o.a; } print(f(undefined));");
+    expect_type_error(&jx, "null_param_elem", "function f(o) { return o[0]; } print(f(null));");
+    expect_type_error(&jx, "null_from_call", "function f() { return null; } print(f().a);");
+    expect_type_error(&jx, "undef_from_call", "function f() { return undefined; } print(f().a);");
+    expect_type_error(&jx, "null_from_field", "let o = {v: null}; print(o.v.a);");
+    expect_type_error(&jx, "undef_from_field", "let o = {v: undefined}; print(o.v.length);");
+    expect_type_error(&jx, "null_from_array", "let a = [null]; print(a[0].a);");
+    expect_type_error(&jx, "undef_from_array", "let a = [undefined]; print(a[0][0]);");
+    expect_type_error(&jx, "null_from_ternary", "let x = 1 ? null : 1; print(x.a);");
+    expect_type_error(&jx, "null_from_merge", "let x; if (1) { x = null; } else { x = 1; } print(x.a);");
 }
 
 #[test]
@@ -348,14 +372,16 @@ fn bug1_null_undefined_through_a_binding() {
     // rather than directly. `type_of(o.v)`/`type_of(a[0])` is `JxValue` (the
     // field is integer-by-default, a `PackedObject` element is a tagged slot),
     // so without the nullish refinement in `type_of` the binding widens the
-    // sentinel and the access through the binding dereferences it.
-    expect_out(&jx, "null_field_binding", "let o = {v: null}; let R = o.v; print(R.a);", "undefined");
-    expect_out(&jx, "undef_field_binding", "let o = {v: undefined}; let R = o.v; print(R[0]);", "undefined");
-    expect_out(&jx, "null_elem_binding", "let a = [null]; let R = a[0]; print(R.a);", "undefined");
-    expect_out(&jx, "undef_elem_binding", "let a = [undefined]; let R = a[0]; print(R.length);", "undefined");
-    expect_out(&jx, "null_alias", "let n = null; let R = n; print(R.a);", "undefined");
-    expect_out(&jx, "null_param_alias", "function f(p) { let R = p; return R.a; } print(f(null));", "undefined");
-    expect_out(&jx, "null_call_binding", "function g() { return null; } let R = g(); print(R.a);", "undefined");
+    // sentinel and the access through the binding dereferences it. The read
+    // through the binding throws the TypeError node throws; the store stays a
+    // clean error.
+    expect_type_error(&jx, "null_field_binding", "let o = {v: null}; let R = o.v; print(R.a);");
+    expect_type_error(&jx, "undef_field_binding", "let o = {v: undefined}; let R = o.v; print(R[0]);");
+    expect_type_error(&jx, "null_elem_binding", "let a = [null]; let R = a[0]; print(R.a);");
+    expect_type_error(&jx, "undef_elem_binding", "let a = [undefined]; let R = a[0]; print(R.length);");
+    expect_type_error(&jx, "null_alias", "let n = null; let R = n; print(R.a);");
+    expect_type_error(&jx, "null_param_alias", "function f(p) { let R = p; return R.a; } print(f(null));");
+    expect_type_error(&jx, "null_call_binding", "function g() { return null; } let R = g(); print(R.a);");
     // The store forms through a binding are clean errors too.
     expect_err(&jx, "null_field_binding_store", "let o = {v: null}; let R = o.v; R.a = 1;");
     expect_err(&jx, "null_elem_binding_store", "let a = [null]; let R = a[0]; R[0] = 1;");
@@ -448,10 +474,13 @@ fn bug2_forof_over_array_unchanged() {
 #[test]
 fn bug2_forof_over_string_still_rejected() {
     let Some(jx) = binary() else { return };
-    // A string was already a clean rejection (it has no element layout to
-    // walk); that must not change.
-    expect_out(&jx, "forof_string", "let s = ''; for (const c of 'abc') { }", "3"); // recategorized 2026-11-14: no longer a rejection (jx prints '3')
-    expect_out(&jx, "forof_string_var", "let s = 'abc'; for (const c of s) { }", "3"); // recategorized 2026-11-14: no longer a rejection (jx prints '3')
+    // A string iterates character by character (node prints nothing here, so
+    // the answer is the empty string); the old "clean rejection" pin is gone.
+    // Recategorized 2026-12-24: the program prints nothing, so node's answer is
+    // the empty string. The earlier `3` pin belonged to a printing variant of
+    // this program and never matched this source.
+    expect_out(&jx, "forof_string", "let s = ''; for (const c of 'abc') { }", "");
+    expect_out(&jx, "forof_string_var", "let s = 'abc'; for (const c of s) { }", "");
 }
 
 #[test]
@@ -460,5 +489,8 @@ fn bug2_forin_unchanged() {
     // `for…in` desugars through the same index loop but over a synthesized
     // array of key strings, so it is unaffected by the receiver check.
     expect_out(&jx, "forin_obj", "let o = {a:1,b:2}; for (const k in o) { print(k); }", "a b");
-    expect_err(&jx, "forin_scalar", "let x = 5; for (const k in x) { print(k); }");
+    // Recategorized 2026-12-24: `for…in` over a scalar is not an error in
+    // node — ToObject(5) has no enumerable own keys, so the loop body never
+    // runs and nothing is printed.
+    expect_out(&jx, "forin_scalar", "let x = 5; for (const k in x) { print(k); }", "");
 }
