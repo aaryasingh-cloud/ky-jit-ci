@@ -159,6 +159,46 @@ pub fn key_hash(v:&Value)->Option<u64>{
     Some(h.finish())
 }
 
+/// Hash of a collection key consistent with SameValueZero, **including object
+/// keys**, for callers that hold the heap.
+///
+/// [`key_hash`] answers `None` for every object because it has no heap to ask
+/// for an object's identity, so an object-keyed `Map`/`Set` fell back to a
+/// linear SameValueZero scan for every lookup *and* — worse — could not treat
+/// a bucket miss as authoritative, which made inserting `n` fresh object keys
+/// O(n^2) (`Set.add({})` x 10 000 = 18 s on the pre-change binary).
+///
+/// The missing ingredient is a hash of an object that is (a) stable for the
+/// object's lifetime and (b) unchanged when the compacting collector moves it.
+/// `Heap::identity_hash` supplies exactly that: a lazily assigned word stored
+/// in the object's own payload record, which travels with the object through
+/// `compact_live` (a `Legacy` record is moved whole) and is untouched by a
+/// `Gc` evacuation (the slot keeps its handle and payload). An address or an
+/// arena index would NOT do — both are rewritten by compaction, and a hash
+/// that changes after a collection is a **lost key**.
+///
+/// Completeness: `same_value_heap` equates two distinct `Value::Object`s only
+/// when they are BigInt primitives with equal digits (`same_value` compares
+/// the handle for every other object). BigInt primitives are therefore kept
+/// out of the identity buckets — they answer `None` here and stay on the
+/// exact linear scan, so a miss can never hide one. Every other class is
+/// hashed by [`key_hash`], and cross-class pairs are never SameValueZero, so
+/// "equal keys hash equal" holds for the whole relation.
+pub fn key_hash_heap(heap:&crate::runtime::value::Heap,v:&Value)->Option<u64>{
+    use crate::vm::fast_hash::FxHasher;
+    use std::hash::Hasher;
+    if let Value::Object(o)=v{
+        // BigInt primitive: equality is by digits, not identity. Fail closed.
+        if crate::vm::helpers::bigint_digits(heap,v).is_some(){return None;}
+        let id=heap.identity_hash(*o)?;
+        let mut h=FxHasher::default();
+        // Domain tag 0x8: disjoint from every primitive tag in `key_hash`.
+        h.write_u64(0x8);h.write_u64(id);
+        return Some(h.finish());
+    }
+    key_hash(v)
+}
+
 /// Bucketed index over a `Vec<Value>` side table for SameValueZero
 /// membership, keyed on `key_hash`. Non-hashable keys (objects, BigInts,
 /// bound builtin methods) are excluded from the buckets and matched with a
@@ -339,6 +379,67 @@ mod key_algo_tests{
             assert!(hit,"missing {pos}");
         }
         many.push(Value::Int(200));
+    }
+
+    /// An object key hashes by IDENTITY: distinct objects differ, the same
+    /// object repeats, and the heap-less [`key_hash`] still declines objects
+    /// (the Set-algebra index keeps its exact linear path for them).
+    #[test]
+    fn object_keys_hash_by_identity(){
+        let mut heap=Heap::new();
+        let shape=heap.create_shape("K".into(),vec![],vec![],0,crate::ir::types::ElemKind::PackedObject);
+        let a=Value::Object(heap.allocate(shape,0));
+        let b=Value::Object(heap.allocate(shape,0));
+        let ha=key_hash_heap(&heap,&a).expect("an object key must hash");
+        let hb=key_hash_heap(&heap,&b).expect("an object key must hash");
+        assert_ne!(ha,hb,"distinct objects must not share an identity hash");
+        assert_eq!(ha,key_hash_heap(&heap,&a).unwrap(),"identity hash must be stable");
+        // Domain tag 0x8 keeps object hashes out of every primitive bucket.
+        assert_ne!(ha,key_hash(&Value::Int(0)).unwrap());
+        assert_eq!(key_hash(&a),None,"heap-less hash must keep declining objects");
+    }
+
+    /// THE lost-key check. The identity hash must not move when the compacting
+    /// collector relocates the object, and a bucket index built BEFORE the
+    /// collection must still answer AFTER it. A hash that changed on
+    /// relocation would silently lose the key (an authoritative bucket miss).
+    #[test]
+    fn object_identity_survives_compaction(){
+        let mut heap=Heap::new();
+        let shape=heap.create_shape("K".into(),vec![],vec![],0,crate::ir::types::ElemKind::PackedObject);
+        let o0=heap.allocate(shape,0);
+        let _dead=heap.allocate(shape,0);
+        let o2=heap.allocate(shape,0);
+        let keys=vec![Value::Object(o0),Value::Object(o2)];
+        let before:Vec<u64>=keys.iter().map(|k|key_hash_heap(&heap,k).unwrap()).collect();
+        let mut idx=KeyIndex::with_capacity(keys.len());
+        for (pos,h) in before.iter().enumerate(){idx.insert(*h,pos);}
+        // Drop the middle object so compaction renumbers the survivors.
+        let live=[true,false,true];
+        let (fresh,remap)=heap.compact_live(&live,&[]).expect("compaction must succeed");
+        assert_ne!(remap[o0.0],o0.0,"the test must actually relocate the key");
+        for (pos,k) in keys.iter().enumerate(){
+            let mut moved=k.clone();
+            assert!(moved.remap_object_refs(&remap),"live key must remap");
+            let h=key_hash_heap(&fresh,&moved).unwrap();
+            assert_eq!(h,before[pos],"identity hash moved with the object");
+            let hit=idx.bucket_slots(h).iter().any(|&s|{
+                let (eh,p)=idx.slots()[s as usize];
+                eh==h&&p==pos
+            });
+            assert!(hit,"lost key at {pos} after compaction");
+        }
+    }
+
+    /// A BigInt primitive compares by DIGITS, not identity, so it must never
+    /// enter the identity buckets (fail-closed: exact linear scan).
+    #[test]
+    fn bigint_primitives_never_hash_by_identity(){
+        let mut heap=Heap::new();
+        let shape=heap.create_shape("BigInt".into(),vec!["«digits»".into()],vec![],0,crate::ir::types::ElemKind::PackedObject);
+        let o=heap.allocate(shape,1);
+        heap.get_mut(o).fields[0]=Value::String("42".into());
+        assert_eq!(key_hash_heap(&heap,&Value::Object(o)),None);
     }
 }
 
