@@ -580,3 +580,276 @@ fn negative_modulo_does_not_trap() {
     assert!(out.contains("x%0=NaN"), "x % 0 must be NaN: {out}");
     assert!(out.contains("obj=-2,0"), "heap store of the result: {out}");
 }
+
+// ---------------------------------------------------------------------------
+// 9. A caught throw must survive a *compacting* collection
+// ---------------------------------------------------------------------------
+//
+// The runtime handler runs one parked operation on the JX-VM through a
+// **transfer object** published on the global record. A collection inside that
+// sub-run *compacts* the semantic heap at this container's default budget
+// (`JX-GC: … arena 4096->106 compacted=1`, once per cycle), and a compaction
+// renumbers every live object: an `ObjectRef` held in the helper's Rust locals
+// then names a different object — or none, once the arena is shorter than the
+// index. The synthetic catch-all handler publishes a thrown operation *on the
+// transfer object*, so with a stale index that marker could not be read back,
+// the `Throw` was taken for a completed operation (an op with no `dst` answers
+// ST_OK), and the exception was **silently dropped**: the activation ran the
+// next instruction and the callee appeared to return.
+//
+// Measured before the fix (8-line reproducer, no strings, no user allocation):
+// `thrown=4000 caught=3999`, exactly one lost catch per compaction, at round
+// 397 of 400 — and three over 2 000 rounds, matching the three compactions the
+// GC log reports for that run. The old battery could not see it: its largest
+// throw loop was `i < 400`, an order of magnitude below the ~4 000-throw loss
+// point.
+//
+// Every test below therefore (a) crosses at least one compaction boundary, and
+// (b) turns the demote latch **off**, because the latch hands the hot body to
+// the interpreter mid-run and would answer correctly for the wrong reason (the
+// same defect was observed as `NaN`, as `466341`, and as the right number,
+// depending on when the latch fired).
+
+/// Forced per-function native execution that **stays** native for the whole
+/// run.
+fn granular_native(script: &PathBuf) -> Output {
+    run({
+        let mut c = jx();
+        c.env("JX_GRANULAR_FALLBACK", "1")
+            .env("JX_NATIVE_DEMOTE", "0")
+            .env("JX_TRACE_TIER", "1")
+            .arg(script);
+        c
+    })
+}
+
+/// The value of one `name=<digits>` field in the driver's `JX-GRANULAR-STATS`
+/// line, or `None` when the line is absent.
+fn stat_value(stderr: &str, name: &str) -> Option<u64> {
+    let i = stderr.find(name)?;
+    let rest = &stderr[i + name.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// `granular_native` vs the JX-VM, requiring (1) the native tier to have
+/// answered the program — a fall back to the interpreter would make the
+/// comparison vacuous — (2) the demote latch not to have fired, and (3) the two
+/// answers to be identical in stdout, exit status and rendered exception.
+/// Returns the shared stdout.
+fn assert_native_matches_vm(name: &str, src: &str) -> String {
+    let script = write_probe(name, src);
+    let g = granular_native(&script);
+    let v = vm_only(&script);
+    let ge = stderr_of(&g);
+    let ve = stderr_of(&v);
+    let gs = stdout_of(&g);
+    let vs = stdout_of(&v);
+    assert!(
+        ge.contains("JX-TIER: tier1"),
+        "[{name}] the program did not run on the per-function native tier, so \
+         this test does not exercise the native unwinder\nstderr:\n{ge}"
+    );
+    assert_eq!(
+        stat_value(&ge, "demoted="),
+        Some(0),
+        "[{name}] the demote latch fired despite JX_NATIVE_DEMOTE=0, so the \
+         interpreter may have answered part of the run\nstderr:\n{ge}"
+    );
+    assert!(
+        stat_value(&ge, "native_calls=").unwrap_or(0) > 0,
+        "[{name}] no native call was taken (native_calls=0)\nstderr:\n{ge}"
+    );
+    assert_eq!(
+        gs, vs,
+        "[{name}] stdout differs between the per-function native path (latch \
+         off) and the VM\nnative stderr:\n{ge}\nvm stderr:\n{ve}"
+    );
+    assert_eq!(
+        g.status.code(),
+        v.status.code(),
+        "[{name}] exit status differs: native {:?} vs vm {:?}\n\
+         native stderr:\n{ge}\nvm stderr:\n{ve}",
+        g.status.code(),
+        v.status.code()
+    );
+    assert_eq!(
+        vm_message(&ge),
+        vm_message(&ve),
+        "[{name}] the rendered exception differs between the native path and \
+         the VM"
+    );
+    gs
+}
+
+/// One catch per iteration, ten per outer round: 20 000 caught throws over
+/// 2 000 rounds, i.e. three compaction cycles. `thrown` is counted *inside* the
+/// callee immediately before its `throw`, so `thrown == caught` is the
+/// invariant a lost catch breaks — and a lost catch cannot be confused with a
+/// throw that never happened.
+const THROW_ACROSS_COMPACTIONS: &str = r#"
+function mayThrow(i) { if ((i & 1) === 0) { thrown = thrown + 1; throw (i % 10); } return 0; }
+var thrown = 0, caught = 0, sum = 0;
+for (var r = 0; r < 2000; r = r + 1) {
+  for (var i = 0; i < 20; i = i + 1) {
+    try { mayThrow(i + r); } catch (e) { caught = caught + 1; sum = sum + e; }
+  }
+}
+print("thrown=" + thrown + " caught=" + caught + " sum=" + sum);
+"#;
+
+#[test]
+fn caught_throw_survives_compaction() {
+    let out = assert_native_matches_vm("compaction_throw.js", THROW_ACROSS_COMPACTIONS);
+    assert_eq!(
+        out.trim(),
+        "thrown=20000 caught=20000 sum=80000",
+        "a caught throw was lost (or gained) across a compaction: {out}"
+    );
+}
+
+/// A `finally` on the path plus a rethrow, all in a **handler-bearing body that
+/// is compiled natively** (`mid` owns the `try`/`catch`/`finally`). The throw
+/// crosses two parks (the callee's `throw` and the rethrow's) each round.
+const FINALLY_RETHROW_ACROSS_COMPACTIONS: &str = r#"
+function leaf(i) { if ((i & 1) === 0) { throw (i % 7); } return i; }
+function mid(i) {
+  try { return leaf(i); }
+  catch (e) { throw (e + 100); }
+  finally { fin = fin + 1; }
+}
+var fin = 0, caught = 0, sum = 0;
+for (var r = 0; r < 2000; r = r + 1) {
+  for (var i = 0; i < 20; i = i + 1) {
+    try { mid(i + r); } catch (e) { caught = caught + 1; sum = sum + e; }
+  }
+}
+print("caught=" + caught + " fin=" + fin + " sum=" + sum);
+"#;
+
+#[test]
+fn finally_and_rethrow_survive_compaction() {
+    let out = assert_native_matches_vm("compaction_finally.js", FINALLY_RETHROW_ACROSS_COMPACTIONS);
+    assert_eq!(
+        out.trim(),
+        "caught=20000 fin=40000 sum=2060005",
+        "a rethrow through a finally was lost or re-run across a compaction: {out}"
+    );
+}
+
+/// The loss point swept: the first compaction lands at ~4 096 parks, so 7 000
+/// and 8 000 iterations are *below* it (they must agree anyway — this pins the
+/// boundary rather than assuming it), while 12 000 and 20 000 are past it.
+fn sweep_source(n: usize) -> String {
+    format!(
+        r#"
+function boom(i) {{ if ((i % 3) === 0) {{ thrown = thrown + 1; throw i; }} return i; }}
+var N = {n}, thrown = 0, caught = 0, sum = 0;
+for (var i = 0; i < N; i = i + 1) {{
+  try {{ boom(i); }} catch (e) {{ caught = caught + 1; sum = sum + e; }}
+}}
+print("n=" + N + " thrown=" + thrown + " caught=" + caught + " equal=" + (thrown === caught) + " sum=" + sum);
+"#
+    )
+}
+
+#[test]
+fn caught_equals_thrown_sweep() {
+    // One assertion per size, so a size-dependent loss is located instead of
+    // averaged away. 7 000 -> 2 334 throws, 8 000 -> 2 667 (both below the first
+    // compaction), 12 000 -> 4 000 and 20 000 -> 6 667 throws (past it).
+    for n in [7000usize, 8000, 12000, 20000] {
+        let name = format!("sweep_{n}.js");
+        let src = sweep_source(n);
+        let out = assert_native_matches_vm(&name, &src);
+        assert!(
+            out.contains("equal=true"),
+            "[{name}] caught != thrown, so a throw was lost: {out}"
+        );
+    }
+}
+
+/// A throw out of a **native helper** (`JSON.parse`, `Array(-1)`, a nullish
+/// read, and a plain throw) inside a loop past 10 000 iterations: the exception
+/// is raised by the VM inside the park, not by a `Throw` in the compiled body.
+const HELPER_THROW_ACROSS_COMPACTIONS: &str = r#"
+function helper(kind, k) {
+  if (kind === 0) { return JSON.parse("{bad"); }
+  if (kind === 1) { return new Array(-1); }
+  if (kind === 2) { var o = null; return o.x; }
+  throw "plain" + k;
+}
+var caught = 0, types = "";
+for (var i = 0; i < 12000; i = i + 1) {
+  try { helper(i % 4, i); } catch (e) { caught = caught + 1; types = types + (e && e.name ? e.name : "str"); }
+}
+print("caught=" + caught + " len=" + types.length + " tail=" + types.substring(types.length - 9));
+"#;
+
+#[test]
+fn helper_throw_survives_compaction() {
+    let out = assert_native_matches_vm("compaction_helper.js", HELPER_THROW_ACROSS_COMPACTIONS);
+    assert_eq!(
+        out.trim(),
+        "caught=12000 len=99000 tail=eErrorstr",
+        "a throw raised by a native helper was lost across a compaction: {out}"
+    );
+}
+
+/// The `str_length` lane at scale: 20 000 caught `Error`s whose `message` is
+/// read back through `e.message.length`, plus the running checksum. `lens` is
+/// the aggregate the lane answers, so a single wrong length moves it and a lost
+/// catch moves `caught`.
+const STR_LENGTH_AT_SCALE: &str = r#"
+function boom(i) { if ((i & 1) === 0) { throw new Error("bad" + (i % 10)); } return i; }
+var acc = 0, caught = 0, lens = 0;
+for (var r = 0; r < 2000; r = r + 1) {
+  for (var i = 0; i < 20; i = i + 1) {
+    try { acc = (acc + boom(i + r)) % 1000003; }
+    catch (e) { caught = caught + 1; lens = lens + e.message.length; acc = (acc + e.message.length) % 1000003; }
+  }
+}
+print("acc=" + acc + " caught=" + caught + " lens=" + lens);
+"#;
+
+#[test]
+fn string_length_aggregate_at_scale() {
+    let out = assert_native_matches_vm("strlen_scale.js", STR_LENGTH_AT_SCALE);
+    assert_eq!(
+        out.trim(),
+        "acc=259940 caught=20000 lens=80000",
+        "the primitive-string length lane (or the catch count) answered wrong \
+         at scale: {out}"
+    );
+}
+
+/// A handler that lives in a **closure**, called 20 000 times: the caught
+/// binding and the closure's own state must survive every compaction the parks
+/// trigger, and the second call after the loop pins that the closure is still
+/// the same one.
+const CLOSURE_HANDLER_AT_SCALE: &str = r#"
+function makeCounter() {
+  var n = 0;
+  return function (i) {
+    try { if ((i & 1) === 0) { throw i; } n = n + 1; }
+    catch (e) { n = (n + e + 1000) % 1000003; }
+    return n;
+  };
+}
+var c = makeCounter(), k = 0;
+for (var i = 0; i < 20000; i = i + 1) { k = c(i); }
+print("k=" + k + " n=" + c(2));
+"#;
+
+#[test]
+fn closure_handler_survives_compaction() {
+    let out = assert_native_matches_vm("compaction_closure.js", CLOSURE_HANDLER_AT_SCALE);
+    assert_eq!(
+        out.trim(),
+        "k=999673 n=672",
+        "a closure-resident handler answered wrong across a compaction: {out}"
+    );
+}
