@@ -3483,6 +3483,70 @@ fn the_aligned_receiver_puts_the_guarded_add_at_the_guards_own_pc() {
     jx_ir::vm::verify_module(&recv.module).expect("the receiver verifies");
 }
 
+/// SEV-1 (2026-12-23): a corridor is *identified*, so the native→VM receiver
+/// can refuse to resume one.
+///
+/// The resume gate lives in `backend::metal_dispatch::receive_transfer`, and
+/// its discriminator is this predicate: a program's own bytecode uses the same
+/// PC encoding as a corridor (`Pc { block, offset }` packs as
+/// `block << 32 | offset`), so no PC range can tell them apart, and the
+/// receiver's *identity* is what does. Both directions are pinned here: the
+/// module the builder emits is recognised, and an ordinary program module is
+/// not — a false positive would decline a legitimate resume, and a false
+/// negative would be the wrong answer this gate exists to prevent.
+#[test]
+fn an_aligned_receiver_module_identifies_itself_and_a_program_module_does_not() {
+    use jx_ir::lower::bytecode_to_pcssa::{
+        build_aligned_receiver, is_aligned_receiver_module, ALIGNED_RECEIVER_NAME,
+    };
+    use jx_ir::vm::bytecode::{Block, BytecodeFunction, BytecodeModule, Constant};
+    use jx_ir::vm::opcodes::Instr;
+
+    let view = overflow_view();
+    let recv = build_aligned_receiver(&view).expect("the guarded shape aligns");
+    assert!(
+        is_aligned_receiver_module(&recv.module),
+        "the builder's own module must be recognised as a corridor"
+    );
+    assert_eq!(recv.module.functions[1].name, ALIGNED_RECEIVER_NAME);
+
+    // A program's own module is not a corridor — even one whose entry is the
+    // second function, which is the only structural thing the two share.
+    let program = BytecodeModule::new(
+        vec![
+            BytecodeFunction {
+                name: "helper".into(),
+                param_count: 0,
+                register_count: 1,
+                constants: vec![Constant::Int(0)],
+                blocks: vec![Block {
+                    instrs: vec![Instr::Const { dst: 0, k: 0 }, Instr::Ret { val: 0 }],
+                }],
+                handlers: Vec::new(),
+                markers: Vec::new(),
+                src_map: Vec::new(),
+            },
+            BytecodeFunction {
+                name: "<main>".into(),
+                param_count: 0,
+                register_count: 1,
+                constants: vec![Constant::Int(0)],
+                blocks: vec![Block {
+                    instrs: vec![Instr::Const { dst: 0, k: 0 }, Instr::Ret { val: 0 }],
+                }],
+                handlers: Vec::new(),
+                markers: Vec::new(),
+                src_map: Vec::new(),
+            },
+        ],
+        1,
+    );
+    assert!(
+        !is_aligned_receiver_module(&program),
+        "a two-function program entered at index 1 is not a corridor"
+    );
+}
+
 #[test]
 fn a_view_with_a_trap_exit_has_no_aligned_receiver() {
     use jx_ir::backend::mssa::{MType, PcssaInst, PcssaOp};
