@@ -15,19 +15,22 @@
 //     strings (and null/undefined) are a TypeError too.
 //   - `iterator_done rd, rres` — the `next()` result must be an object
 //     (TypeError otherwise, as in node); `rd = ToBoolean(rres.done)`.
-//   - `enum_keys rd, ro` — for-in key collection: own enumerable string keys
-//     of `ro` and then each prototype's (each key once, own first), skipping
-//     internal `«…»` and symbol keys; arrays also enumerate their element
-//     indices; a string primitive enumerates its indices; null/undefined and
-//     the other primitives enumerate nothing (no throw, per ES §14.7.5.7).
+//   - `enum_keys rd, ro` — for-in. An object receiver (and every level of its
+//     prototype chain) is enumerated by the resumable ES §14.7.5.9
+//     `EnumerateObjectProperties` cursor below: `EnumKeys` builds the plan and
+//     the `GetIterator` the for-in lowerer emits right after it drives it, so
+//     a Proxy `ownKeys` / `getOwnPropertyDescriptor` / `getPrototypeOf` trap
+//     can run as the guest code it is. A string primitive enumerates its
+//     indices; null/undefined and the other primitives enumerate nothing (no
+//     throw, per ES §14.7.5.7).
 //
 // No panics: every malformed input returns `Err`.
 
 use crate::reference::interpreter::{ObjectRef, Value};
-use crate::vm::bytecode::BytecodeModule;
+use crate::vm::bytecode::{BytecodeModule, Pc};
 use crate::vm::helpers::{heap_get, heap_get_mut, is_array, obj_flags, proto_of, set_proto_link, to_boolean_heap, FLAG_ARRAY};
 use crate::vm::interpreter::Interpreter;
-use crate::vm::opcodes::Reg;
+use crate::vm::opcodes::{Instr, Reg};
 
 /// The well-known `Symbol.iterator` id, identical to the reference
 /// interpreter's `well_known_symbol("iterator")`.
@@ -89,6 +92,130 @@ fn shape_name(vm: &Interpreter, o: ObjectRef) -> Option<String> {
     vm.heap.get_shape(h.shape_id).map(|s| s.name.clone())
 }
 
+// ── for-in: the ES §14.7.5.9 enumeration cursor ────────────────────────────
+//
+// `EnumKeys` is ONE instruction and cannot run guest code, but `for-in` over a
+// Proxy — or over a chain that contains one — is defined in terms of
+// `[[OwnPropertyKeys]]`, `[[GetOwnProperty]]` and `[[GetPrototypeOf]]`, each of
+// which a Proxy answers with GUEST code (`ownKeys`, `getOwnPropertyDescriptor`,
+// `getPrototypeOf`). So `EnumKeys` produces this heap cursor instead of an
+// array of keys, and the `GetIterator` the for-in lowerer emits immediately
+// after it drives the state machine: every trap call parks exactly like an
+// `@@iterator` reached through a getter (`pending_mcall`), and the finished
+// walk hands the loop the same array iterator a plain for-in gets.
+//
+// The plan is the ES algorithm, split so the key SEQUENCE is what node yields:
+//
+//  1. COLLECT — from the receiver outwards: each level's own keys in
+//     `[[OwnPropertyKeys]]` order (canonical integer indices ascending first,
+//     then creation order), first sight of a name wins (that level is the
+//     name's HOME level and shadows every deeper level, whatever that deeper
+//     level's enumerability is), then the level's `[[GetPrototypeOf]]`. The
+//     whole chain is collected before the first key is yielded — node does the
+//     same, so a throwing `getPrototypeOf` trap throws before the body has run
+//     once.
+//  2. VISIT — one key at a time, in plan order, in one of two shapes:
+//     a chain with NO Proxy is handed to the loop as a lazy plan iterator (a
+//     6-slot `ArrayIterator`-shaped record whose `next` runs one VISIT step),
+//     so every key is re-checked exactly when the loop asks for it — the
+//     per-step `[[GetOwnProperty]]` node's `ForInNext` performs; a chain WITH
+//     a Proxy runs its traps in `GetIterator`, the one instruction that can
+//     suspend for them, and hands the loop the finished list as an array.
+//     Within a step:
+//       * a name that was own but NON-enumerable where it was claimed is not
+//         visited at all: it can only shadow the deeper copies of itself, and
+//         node never asks anything about it (its per-level key list is the
+//         level's enum cache for an ordinary object, and the whole `ownKeys`
+//         trap result for a Proxy);
+//       * the receiver is a Proxy: the key is probed from the receiver
+//         outwards with `[[GetOwnProperty]]` per level, stopping at the first
+//         level that owns it (node: `ForInNext` on a Proxy is a `HasProperty`
+//         walk). Presence AND enumerability are live, and the traps run in
+//         node's order with node's counts;
+//       * the HOME level is a Proxy (ordinary receiver): that Proxy's
+//         `[[GetOwnProperty]]` decides presence and enumerability, live;
+//       * the HOME level is an ordinary object: enumerability is the level's
+//         as it was at collection time (node reads the level's enum cache, so a
+//         mid-iteration `enumerable: false` flip is NOT observed), while
+//         EXISTENCE is live — a key deleted before its turn is not yielded.
+//         Existence uses the level's shape/field witness, so the common
+//         mutation-free loop costs one comparison per key; once the level has
+//         changed, its own-name list is recomputed exactly as
+//         `[[GetOwnProperty]]` would answer.
+//
+// A throwing trap is an ordinary guest abrupt completion: the three
+// `Reflect.*` internal methods run through the existing resumable Proxy
+// continuations, so their `Raise` unwinds to the guest handler table and their
+// `Err` is materialized by the dispatcher exactly like any other instruction's
+// (catchable, never a host exit). A revoked Proxy is node's catchable
+// `TypeError`. The chain walk is bounded (`FORIN_MAX_HOPS`), so a
+// `getPrototypeOf` trap that invents a fresh object forever stops cleanly
+// rather than overflowing the native stack.
+
+/// Shape name of the for-in enumeration cursor (never guest-reachable: it is
+/// written into a loop-private register and consumed by the very next
+/// `GetIterator`).
+const FORIN_CURSOR_SHAPE: &str = "«forin-enum»";
+/// Array of the chain levels found so far; index 0 is the receiver.
+const FL_LEVELS: usize = 0;
+/// Flat array of three numbers per level: `shape_id`, `fields.len()`,
+/// `array_named` length (`-1` when the level has no named sidecar). A change
+/// means the level's own keys changed since collection.
+const FL_WITS: usize = 1;
+/// Array of the per-level own-name arrays (as collected).
+const FL_ALL: usize = 2;
+/// Array of the per-level enumerable-name arrays (ordinary levels; empty for a
+/// Proxy level, whose enumerability is live).
+const FL_EN: usize = 3;
+/// Array of the deduped key names, in yield order.
+const FL_PLAN: usize = 4;
+/// Array of the home level index of each plan entry.
+const FL_HOME: usize = 5;
+/// Array of the collection-time enumerability of each plan entry.
+const FL_ENUM0: usize = 6;
+/// Array of the names yielded so far.
+const FL_OUT: usize = 7;
+/// Current level index: the collection cursor, then unused.
+const FL_LI: usize = 8;
+/// Current plan index (VISIT cursor).
+const FL_I: usize = 9;
+/// Current phase (see `forin_cursor_drive`).
+const FL_PHASE: usize = 10;
+/// The key whose `[[GetOwnProperty]]` is in flight.
+const FL_KEY: usize = 11;
+/// The level the VISIT walk is currently probing.
+const FL_WLEVEL: usize = 12;
+/// Prototype hops taken by the current VISIT walk.
+const FL_HOPS: usize = 13;
+/// Does the chain contain a Proxy (so the traps must run in the driver, and
+/// VISIT probes the whole chain per key)?
+const FL_WALK: usize = 14;
+/// Level index each name in «out» was claimed at (Proxy chains): the probe
+/// path to it is exactly the range a per-key revocation test must cover.
+const FL_OUTHOME: usize = 15;
+const FORIN_FIELDS: usize = 16;
+/// Field names of the cursor shape, in `FL_*` order.
+const FORIN_FIELD_NAMES: [&str; FORIN_FIELDS] = [
+    "«levels»", "«wits»", "«all»", "«enum»", "«plan»", "«home»", "«enum0»", "«out»", "«li»",
+    "«i»", "«phase»", "«key»", "«wlevel»", "«hops»", "«walk»", "«outhome»",
+];
+/// The «kind» marker of the loop-private for-in plan iterator (a 6th slot no
+/// `ArrayIterator` the guest can reach ever has).
+const FORIN_ITER_KIND: &str = "forin";
+/// Upper bound on the prototype hops one for-in walk may take. node answers an
+/// unbounded chain with a stack overflow; a clean stop is the better refusal.
+const FORIN_MAX_HOPS: usize = 256;
+
+/// The completion of one trap (or internal-method) call.
+enum ForinCall {
+    /// Answered inline (a native builtin, or an ordinary target).
+    Value(Value),
+    /// A guest callee was pushed; the interpreter resumes it.
+    Parked,
+    /// It threw and has already been unwound to the guest handler table.
+    Thrown,
+}
+
 // ── Tier-0 for-of fast paths ───────────────────────────────────────────────
 //
 // The for-of loop's bytecode is fixed (`GetIterator` → one `GetProp "next"`
@@ -141,6 +268,20 @@ const STRING_ITER_UNITS: usize = 2;
 const STRING_ITER_FAST: usize = 3;
 /// Slot of the internal StringIterator's reusable iterator-result object.
 const STRING_ITER_RESULT: usize = 4;
+/// Field name carrying the Map/Set iterator brand.
+const COLLECTION_ITER_BRAND: &str = "«collectionIteratorBrand»";
+/// Slot of the Map/Set iterator brand — the same slot in the public
+/// (`make_map_iterator`) and loop-private (`make_fast_collection_iterator`)
+/// record, so one field read answers the per-step brand test.
+const MAP_ITER_BRAND: usize = 3;
+/// Field name carrying a native collection's kind ("Map" | "Set" | …).
+const COLLECTION_KIND: &str = "«collectionKind»";
+/// Slot of the native collection's `«collectionKind»` field.
+const COLLECTION_KIND_SLOT: usize = 2;
+/// Slot of the internal Map/Set iterator's «fast» marker (`Value::Bool(true)`).
+const MAP_ITER_FAST: usize = 4;
+/// Slot of the internal Map/Set iterator's reusable iterator-result object.
+const MAP_ITER_RESULT: usize = 5;
 
 /// A one-byte ASCII string: the UTF-16 code unit IS the UTF-8 byte.
 #[inline]
@@ -148,6 +289,60 @@ fn ascii_unit_string(b: u8) -> String {
     let mut s = String::with_capacity(1);
     s.push(b as char);
     s
+}
+
+/// `JX_ITER_FAST=0` restores the pre-lane iterator advance cost model.
+///
+/// Both iterator fast lanes (the `call_builtin` `next` hoist and the ASCII
+/// unit-value table below) read this once per process, so a single binary can
+/// be A/B'd against itself exactly as `JX_VM_OWNPROP_FAST` does. The default
+/// (unset) is ON: the lanes are semantically invisible, so nothing but the
+/// cost model changes.
+#[inline]
+pub(crate) fn iter_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("JX_ITER_FAST").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+thread_local! {
+    /// The 128 single-code-unit ASCII strings as `Value`s, built once per
+    /// thread on first use.
+    ///
+    /// `SharedString::from(String)` already answers every one-byte string
+    /// from a 256-entry singleton table, so the *storage* was already shared;
+    /// what the string iterator paid per character was the one-byte Rust
+    /// `String` it built to reach that table — a `malloc` plus its `free` for
+    /// every `next()`. A cached handle removes both. Strings are immutable and
+    /// compared by content (`===`, `SameValue`, property keys), so a cached
+    /// handle is indistinguishable from a freshly built one: there is no
+    /// string identity to observe. `Value::String` holds an `Arc<Storage>`,
+    /// not a heap object, so nothing here is a GC root.
+    static ASCII_UNIT_VALUES: std::cell::RefCell<Vec<Value>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// One ASCII byte as a single-code-unit string `Value`.
+///
+/// `b >= 128` cannot occur on the string iterator's ASCII lane (an ASCII
+/// source has no such byte), but it is handled by the allocation path anyway
+/// so the helper stays total.
+#[inline]
+fn ascii_unit_value(b: u8) -> Value {
+    if b >= 128 || !iter_fast_on() {
+        return Value::String(ascii_unit_string(b).into());
+    }
+    ASCII_UNIT_VALUES.with(|cached| {
+        let mut table = cached.borrow_mut();
+        if table.len() != 128 {
+            table.clear();
+            for i in 0u8..128 {
+                table.push(Value::String(ascii_unit_string(i).into()));
+            }
+        }
+        crate::vm::ops_objects::clone_value(&table[b as usize])
+    })
 }
 
 /// One string-iterator step over a UTF-16 code-unit view.
@@ -198,11 +393,93 @@ fn string_units_view(source: &Value) -> Value {
     }
 }
 
+/// Length of a string value in UTF-16 CODE UNITS: the index range of a string
+/// primitive's own property keys.
+///
+/// A string is a sequence of code units, so an astral character occupies two
+/// indices and an unpaired surrogate one. `chars().count()` counted Unicode
+/// scalar values instead, which silently dropped every index a surrogate pair
+/// occupies — `for (k in "\u{1F600}")` enumerated nothing where node
+/// enumerates "0" and "1". No allocation: `len_utf16` is exact per char.
+pub(crate) fn string_code_unit_len(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.chars().map(|c| c.len_utf16()).sum(),
+        Value::Utf16String(u) => u.len(),
+        _ => 0,
+    }
+}
+
 /// Outcome of `iterator_done`: the boolean directly, or a getter frame the
 /// interpreter must push (the getter's result is the `done` value).
 pub enum DoneStep {
     Done(bool),
     Getter(Value, Value),
+}
+
+/// One pending `ArrayIterator.next` step over a Proxy `[[IteratedArrayLike]]`
+/// (see `Interpreter::array_iterator_step_lane`).
+///
+/// Holds no `ObjectRef` a collection could invalidate: the record is kept as a
+/// `Value` so the parking frame's GC visitor relocates it (see
+/// `frame::Frame::visit_values`), and every other field is plain data.
+#[derive(Debug, Clone)]
+pub struct ArrayIterStep {
+    /// The ArrayIterator record.
+    pub iter: Value,
+    /// `[[ArrayLikeNextIndex]]` read when the step began.
+    pub pos: usize,
+    /// Parsed «kind»: 0 = values, 1 = keys, 2 = entries.
+    pub kind: u8,
+    /// The in-flight observable read.
+    pub stage: ArrayIterStage,
+    /// `LengthOfArrayLike` answered for this step (meaningful once `stage` is
+    /// `Element`).
+    pub length: usize,
+}
+
+/// The in-flight observable read of one ArrayIterator step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayIterStage {
+    /// `Get(iterated, "length")` is in flight.
+    Length,
+    /// `Get(iterated, ToString(pos))` is in flight.
+    Element,
+}
+
+impl ArrayIterStep {
+    pub(crate) fn visit_values<F: FnMut(&Value)>(&self, mut f: F) {
+        f(&self.iter);
+    }
+    pub(crate) fn visit_values_mut<F: FnMut(&mut Value)>(&mut self, mut f: F) {
+        f(&mut self.iter);
+    }
+}
+
+/// Outcome of one resumable read (`Get(iterated, key)`).
+enum ArrayIterRead {
+    /// The value, read without running guest code.
+    Value(Value),
+    /// A guest continuation was pushed for `key`; `caller` is the index of the
+    /// frame that called `next` (captured BEFORE the push) and the second field
+    /// is the state to resume with that call's completion.
+    Park(ArrayIterStep, usize),
+    /// The read raised a JavaScript exception.
+    Raise(Value),
+}
+
+/// `ToLength` of the `length` value an ArrayIterator step read.
+///
+/// Identical coercion to the synchronous reader's `iterator_length`; a
+/// `length` that is an OBJECT needing a guest `ToPrimitive` keeps the
+/// fail-closed TypeError (declining a value, never inventing one).
+fn array_iter_to_length(v: &Value) -> Result<usize, String> {
+    let n = crate::runtime::coercion::primitive_to_number(v)
+        .ok_or("TypeError: ArrayIterator length requires a continuation")??;
+    if n.is_nan() || n <= 0.0 {
+        Ok(0)
+    } else {
+        Ok(n.floor().min(9007199254740991.0) as usize)
+    }
 }
 
 impl Interpreter {
@@ -218,6 +495,24 @@ impl Interpreter {
     ) -> Result<bool, String> {
         use crate::vm::ops_async::BuiltinOutcome;
         use crate::vm::ops_classes::PropOutcome;
+        // A for-in key list whose receiver (or a level of its prototype chain)
+        // is a Proxy arrives as the enumeration cursor: its `ownKeys` /
+        // `getOwnPropertyDescriptor` / `getPrototypeOf` traps are guest code,
+        // and THIS instruction is the one that can suspend for them.
+        if let Value::Object(o) = &obj {
+            if self.forin_cursor_is(*o) {
+                let cursor = *o;
+                // A chain with no Proxy needs no guest code per key, so the
+                // plan is handed over as a lazy iterator and every key is
+                // re-checked when the loop asks for it. A chain with a Proxy
+                // runs its traps here, at the one instruction that can suspend
+                // for them.
+                if !matches!(self.forin_slot(cursor, FL_WALK), Value::Bool(true)) {
+                    return self.forin_install_lazy(dst, cursor);
+                }
+                return self.forin_cursor_drive(Some(module), dst, cursor, None);
+            }
+        }
         // `@@iterator` is resolved EXACTLY ONCE here and shared by both the
         // elision test below and the generic call at the bottom, so the
         // resolution stays observable exactly as many times as before (a
@@ -257,9 +552,22 @@ impl Interpreter {
         // case falls through to the generic path below.
         if let Some(f) = &resolved {
             if self.pristine_array_iterator_method(f) && self.elidable_array_receiver(&obj) {
-                let iter=self.make_fast_array_iterator(obj.clone());
+                let iter=self.make_fast_array_iterator(obj.clone())?;
                 self.set_reg(dst, iter)?;
                 return Ok(false);
+            }
+            // Same elision for a plain Map/Set whose `@@iterator` still
+            // resolves to the pristine `%Map.prototype%[@@iterator]` /
+            // `%Set.prototype%[@@iterator]` builtin: the internal record is
+            // the same shape name, brand and prototype with two private
+            // slots added, so `next`/`return`, the `%MapIteratorPrototype%`
+            // brand and `IteratorClose` resolve identically. Any other
+            // receiver or method keeps the observable call below.
+            if let Some(brand) = self.pristine_collection_iterator_method(f) {
+                if let Some(iter) = self.make_fast_collection_iterator(&obj, brand)? {
+                    self.set_reg(dst, iter)?;
+                    return Ok(false);
+                }
             }
         }
         match &obj {
@@ -287,7 +595,7 @@ impl Interpreter {
                 }
             }
             Value::String(_) | Value::Utf16String(_) => {
-                let it=self.make_fast_string_iterator(obj.clone());
+                let it=self.make_fast_string_iterator(obj.clone())?;
                 self.set_reg(dst,it)?;
                 Ok(false)
             }
@@ -297,6 +605,15 @@ impl Interpreter {
 
     pub(crate) fn vm_get_iterator_method(&mut self, module: &BytecodeModule, dst: Reg, obj: Value, f: Value) -> Result<bool, String> {
         use crate::vm::ops_async::BuiltinOutcome;
+        // The resume point of a parked for-in trap call: `obj` is the cursor
+        // and `f` the trap's completion (the same shape `@@iterator` reached
+        // through a getter arrives in).
+        if let Value::Object(c) = &obj {
+            if self.forin_cursor_is(*c) {
+                let cursor = *c;
+                return self.forin_cursor_drive(Some(module), dst, cursor, Some(f));
+            }
+        }
         if !self.reflect_callable(&f) {
             return Err("TypeError: value is not iterable (no callable Symbol.iterator)".into());
         }
@@ -455,67 +772,1158 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     // StringExoticObject [[OwnPropertyKeys]]): `{...rest} = "foo"` copies
     // "f"/"o"/"o" (test262 dstr/obj-rest-str-val.js). `length` is NOT an
     // own key of a primitive string.
-    if let Value::String(s) = &obj {
-        for i in 0..s.chars().count() {
-            strings.push(i.to_string());
-        }
+    //
+    // The index range is the string's length in UTF-16 CODE UNITS, not in
+    // Unicode scalar values: a string is a sequence of code units, so an
+    // astral character occupies two indices and an unpaired surrogate one
+    // (`for (k in "\u{1F600}")` enumerates "0" and "1" in node, and
+    // `{...("\uD800")}` has the single key "0"). `chars().count()` counted
+    // scalar values and so dropped every index a surrogate pair occupies.
+    for i in 0..string_code_unit_len(&obj) {
+        strings.push(i.to_string());
     }
     let mut out: Vec<Value> = strings.into_iter().map(|s| Value::String(s.into())).collect();
     out.extend(symbols.into_iter().map(|s| Value::String(s.into())));
     Ok(self.make_array_value(out))
 }
 
-/// `enum_keys rd, ro` — the for-in key array (see the module doc).
+/// `enum_keys rd, ro` — the for-in enumeration plan (see the module doc and
+/// the cursor section above).
+///
+/// An object receiver gets the resumable cursor (its prototype chain may hold
+/// a Proxy whose traps are guest code); a string primitive enumerates its
+/// indices and every other primitive enumerates nothing (ES §14.7.5.7: no
+/// throw).
     pub fn vm_enum_keys(&mut self, obj: Value) -> Result<Value, String> {
-        let mut keys: Vec<String> = Vec::new();
-        match &obj {
-            Value::Object(o) => {
-                let mut cur = Some(*o);
-                let mut hops = 0usize;
-                while let Some(c) = cur {
-                    hops += 1;
-                    if hops > 256 {
-                        break; // cycle guard, as in the reference interpreter
+        let Value::Object(o) = &obj else {
+            let mut keys: Vec<String> = Vec::new();
+            // UTF-16 code-unit indices, exactly as `vm_enum_rest_keys`
+            // enumerates them (see `string_code_unit_len`): an astral
+            // character owns two indices, an unpaired surrogate one, and a
+            // `Value::Utf16String` receiver (a literal holding a lone
+            // surrogate) owns its unit count too.
+            for i in 0..string_code_unit_len(&obj) {
+                keys.push(i.to_string());
+            }
+            return Ok(self.make_array_value(
+                keys.into_iter().map(|s| Value::String(s.into())).collect(),
+            ));
+        };
+        let receiver = Value::Object(*o);
+        // A Proxy anywhere in the chain can answer the walk with guest code, so
+        // its plan can only be built by the driver: no array face then.
+        if self.forin_chain_has_proxy(&receiver) {
+            return self.forin_cursor_new(receiver, Vec::new(), None);
+        }
+        // No level can answer with guest code here, so the plan — and its key
+        // list, which is what `EnumKeys` has always produced — can be walked
+        // now. `next()` does NOT replay that answer: it walks the same plan and
+        // re-checks each key as the loop asks for it, so a key the loop body
+        // deleted before its turn is skipped (node: `ForInNext` re-checks
+        // existence per step).
+        let probe = match self.forin_cursor_new(receiver.clone(), Vec::new(), None)? {
+            Value::Object(p) => p,
+            _ => return Err("InternalError: for-in probe cursor is not an object".into()),
+        };
+        self.forin_collect_sync(probe)?;
+        self.forin_plan_class_order(probe);
+        let mut face: Vec<Value> = Vec::new();
+        while let Some(k) = self.forin_next_yield(probe)? {
+            face.push(k);
+        }
+        self.forin_cursor_new(receiver, face, Some(probe))
+    }
+
+    // ── the for-in cursor ─────────────────────────────────────────────────
+    //
+    // Every method below operates on the loop-private cursor described in the
+    // section above. `ObjectRef`s are stable semantic indices and the cursor is
+    // a live register value, so nothing here needs a GC root of its own.
+
+    /// Build the cursor for an object receiver.
+    ///
+    /// The cursor is an ARRAY-shaped record on purpose: its element slots are
+    /// the enumeration's key list (`face`), which is what the `EnumKeys`
+    /// instruction has always produced and what a non-`GetIterator` reader of
+    /// that value sees, with the fifteen state slots stored after them and the
+    /// array's logical length pinned to the key count. `carried` hands the
+    /// state (level list, plan, witnesses) of a synchronous probe cursor to the
+    /// record the driver will use, so the plan is walked once.
+    fn forin_cursor_new(
+        &mut self,
+        receiver: Value,
+        face: Vec<Value>,
+        carried: Option<ObjectRef>,
+    ) -> Result<Value, String> {
+        // A chain with a Proxy anywhere needs the driver (traps are guest
+        // code); one with none can be handed over lazily.
+        let walk = Value::Bool(self.forin_chain_has_proxy(&receiver));
+        let (levels, wits, all, en, plan, home, enum0) = match carried {
+            Some(p) => (
+                self.forin_slot(p, FL_LEVELS),
+                self.forin_slot(p, FL_WITS),
+                self.forin_slot(p, FL_ALL),
+                self.forin_slot(p, FL_EN),
+                self.forin_slot(p, FL_PLAN),
+                self.forin_slot(p, FL_HOME),
+                self.forin_slot(p, FL_ENUM0),
+            ),
+            None => (
+                self.make_array_value(vec![receiver.clone()]),
+                self.make_array_value(Vec::new()),
+                self.make_array_value(Vec::new()),
+                self.make_array_value(Vec::new()),
+                self.make_array_value(Vec::new()),
+                self.make_array_value(Vec::new()),
+                self.make_array_value(Vec::new()),
+            ),
+        };
+        let out = self.make_array_value(Vec::new());
+        let outhome = self.make_array_value(Vec::new());
+        let n = face.len();
+        let mut names: Vec<String> = Vec::with_capacity(n + FORIN_FIELDS);
+        for i in 0..n {
+            names.push(i.to_string());
+        }
+        names.extend(FORIN_FIELD_NAMES.iter().map(|s| s.to_string()));
+        let shape = self.heap.create_shape(
+            FORIN_CURSOR_SHAPE.into(),
+            names,
+            vec![crate::vm::helpers::dynamic_field_type(); n + FORIN_FIELDS],
+            FLAG_ARRAY,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        let cursor = self.heap.allocate(shape, n + FORIN_FIELDS);
+        let phase: &str = if carried.is_some() { "next" } else { "collect-keys" };
+        {
+            let h = heap_get_mut(&mut self.heap, cursor)?;
+            for (i, k) in face.into_iter().enumerate() {
+                h.fields[i] = k;
+            }
+            h.fields[n + FL_LEVELS] = levels;
+            h.fields[n + FL_WITS] = wits;
+            h.fields[n + FL_ALL] = all;
+            h.fields[n + FL_EN] = en;
+            h.fields[n + FL_PLAN] = plan;
+            h.fields[n + FL_HOME] = home;
+            h.fields[n + FL_ENUM0] = enum0;
+            h.fields[n + FL_OUT] = out;
+            h.fields[n + FL_LI] = Value::Number(0.0);
+            h.fields[n + FL_I] = Value::Number(0.0);
+            h.fields[n + FL_PHASE] = Value::String(phase.into());
+            h.fields[n + FL_KEY] = Value::Undefined;
+            h.fields[n + FL_WLEVEL] = Value::Undefined;
+            h.fields[n + FL_HOPS] = Value::Number(0.0);
+            h.fields[n + FL_WALK] = walk;
+            h.fields[n + FL_OUTHOME] = outhome;
+        }
+        // The element prefix is exactly the key count; the state slots after it
+        // are not elements.
+        self.heap.set_array_logical_length(cursor, n);
+        Ok(Value::Object(cursor))
+    }
+
+    /// Does the prototype chain below `receiver` contain a Proxy (so that the
+    /// walk needs guest code, which only the driver can run)?
+    ///
+    /// A pure shape walk: a Proxy is a header flag, so this never runs guest
+    /// code itself.
+    fn forin_chain_has_proxy(&self, receiver: &Value) -> bool {
+        let mut cur = match receiver {
+            Value::Object(o) => Some(*o),
+            _ => None,
+        };
+        let mut hops = 0usize;
+        while let Some(c) = cur {
+            hops += 1;
+            if hops > FORIN_MAX_HOPS {
+                // Unbounded chain: refuse the synchronous probe.
+                return true;
+            }
+            if c.0 >= self.heap.object_count() {
+                return true;
+            }
+            if self.vm_is_proxy(&Value::Object(c)) {
+                return true;
+            }
+            cur = proto_of(self.heap.get(c));
+        }
+        false
+    }
+
+    /// Is `o` one of this module's for-in cursors?
+    fn forin_cursor_is(&self, o: ObjectRef) -> bool {
+        crate::vm::helpers::shape_name_ref(&self.heap, o) == Some(FORIN_CURSOR_SHAPE)
+    }
+
+    /// Offset of the state slots inside a cursor (its element prefix is the
+    /// key list, so the state starts after it).
+    fn forin_base(&self, c: ObjectRef) -> usize {
+        if c.0 >= self.heap.object_count() {
+            return 0;
+        }
+        self.heap.get(c).fields.len().saturating_sub(FORIN_FIELDS)
+    }
+
+    /// One cursor slot (range-checked: never panics on a stale handle).
+    fn forin_slot(&self, c: ObjectRef, i: usize) -> Value {
+        if c.0 >= self.heap.object_count() {
+            return Value::Undefined;
+        }
+        let base = self.forin_base(c);
+        self.heap.get(c).fields.get(base + i).cloned().unwrap_or(Value::Undefined)
+    }
+
+    fn forin_set(&mut self, c: ObjectRef, i: usize, v: Value) {
+        if c.0 >= self.heap.object_count() {
+            return;
+        }
+        let base = self.forin_base(c);
+        if let Some(slot) = self.heap.get_mut(c).fields.get_mut(base + i) {
+            *slot = v;
+        }
+    }
+
+    /// A `usize` slot (never panics: a malformed slot reads as 0).
+    fn forin_num(&self, c: ObjectRef, i: usize) -> usize {
+        match self.forin_slot(c, i) {
+            Value::Number(n) if n >= 0.0 => n as usize,
+            Value::Int(n) if n >= 0 => n as usize,
+            _ => 0,
+        }
+    }
+
+    fn forin_set_num(&mut self, c: ObjectRef, i: usize, n: usize) {
+        self.forin_set(c, i, Value::Number(n as f64));
+    }
+
+    fn forin_phase(&self, c: ObjectRef) -> String {
+        match self.forin_slot(c, FL_PHASE) {
+            Value::String(s) => s.as_str().to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn forin_set_phase(&mut self, c: ObjectRef, phase: &str) {
+        self.forin_set(c, FL_PHASE, Value::String(phase.into()));
+    }
+
+    /// Length of one of the cursor's internal arrays.
+    fn forin_len(&self, arr: &Value) -> usize {
+        match arr {
+            Value::Object(a) if a.0 < self.heap.object_count() => self.heap.get(*a).fields.len(),
+            _ => 0,
+        }
+    }
+
+    /// One element of the cursor's internal arrays.
+    fn forin_at(&self, arr: &Value, i: usize) -> Value {
+        match arr {
+            Value::Object(a) if a.0 < self.heap.object_count() => {
+                self.heap.get(*a).fields.get(i).cloned().unwrap_or(Value::Undefined)
+            }
+            _ => Value::Undefined,
+        }
+    }
+
+    /// Push onto one of the cursor's internal arrays. These arrays are private
+    /// to the walk (never handed to guest code), so their element vector IS
+    /// their contents; `length` is never read.
+    fn forin_push(&mut self, arr: Value, v: Value) {
+        if let Value::Object(a) = arr {
+            if a.0 < self.heap.object_count() {
+                self.heap.get_mut(a).fields.push(v);
+            }
+        }
+    }
+
+    /// A cursor slot that holds an array, with `v` pushed onto it.
+    fn forin_push_slot(&mut self, c: ObjectRef, slot: usize, v: Value) {
+        let arr = self.forin_slot(c, slot);
+        self.forin_push(arr, v);
+    }
+
+    /// One chain level.
+    fn forin_level(&self, c: ObjectRef, i: usize) -> Value {
+        let levels = self.forin_slot(c, FL_LEVELS);
+        self.forin_at(&levels, i)
+    }
+
+    /// `(shape_id, fields.len(), array_named len)` of a level: the witness that
+    /// decides whether its own keys can have changed since collection.
+    fn forin_wit_now(&self, level: &Value) -> (f64, f64, f64) {
+        let Value::Object(o) = level else { return (0.0, 0.0, 0.0) };
+        if o.0 >= self.heap.object_count() {
+            return (0.0, 0.0, 0.0);
+        }
+        let h = self.heap.get(*o);
+        let named = self.heap.array_named(*o).map(|e| e.len() as f64).unwrap_or(-1.0);
+        (h.shape_id as f64, h.fields.len() as f64, named)
+    }
+
+    /// The stored witness of `level` (index into «levels»).
+    fn forin_wit(&self, c: ObjectRef, level: usize) -> (f64, f64, f64) {
+        let wits = self.forin_slot(c, FL_WITS);
+        let base = level * 3;
+        let n = |i: usize| match self.forin_at(&wits, i) {
+            Value::Number(v) => v,
+            Value::Int(v) => v as f64,
+            _ => 0.0,
+        };
+        (n(base), n(base + 1), n(base + 2))
+    }
+
+    /// Mark one key as yielded, recording the level that claimed it.
+    ///
+    /// `home` is the index in «levels» of the first level the probe found the
+    /// name own at. It bounds the revocation test `forin_walk_next` performs
+    /// per key: node's per-key re-check walks the receiver outwards and stops
+    /// at the first owning level, so a revoked Proxy BELOW that level is never
+    /// touched (measured: `var o=Object.create(revoked); o.y=2; o.z=3` still
+    /// yields `z` after the revoke).
+    fn forin_yield(&mut self, c: ObjectRef, name: &str, home: usize) {
+        self.forin_push_slot(c, FL_OUT, Value::String(name.into()));
+        self.forin_push_slot(c, FL_OUTHOME, Value::Number(home as f64));
+    }
+
+    /// Advance the VISIT cursor to the next plan entry.
+    fn forin_next_key(&mut self, c: ObjectRef) {
+        let i = self.forin_num(c, FL_I) + 1;
+        self.forin_set_num(c, FL_I, i);
+        self.forin_set_phase(c, "next");
+    }
+
+    /// Has `name` already been claimed by an inner level?
+    fn forin_plan_has(&self, c: ObjectRef, name: &str) -> bool {
+        let plan = self.forin_slot(c, FL_PLAN);
+        for i in 0..self.forin_len(&plan) {
+            if let Value::String(s) = self.forin_at(&plan, i) {
+                if s.as_str() == name {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// A `[[OwnPropertyKeys]]` entry as a name this walk can carry, or `None`
+    /// for a key type a for-in never yields (a symbol) or a name this
+    /// UTF-8-keyed walk cannot represent (ill-formed UTF-16).
+    fn forin_key_name(item: &Value) -> Option<String> {
+        match item {
+            Value::String(s) => Some(s.as_str().to_string()),
+            Value::Utf16String(u) => String::from_utf16(&u[..]).ok(),
+            _ => None,
+        }
+    }
+
+    /// Record one level's own keys: store its per-level lists, its witness, and
+    /// claim the names no inner level has claimed yet.
+    fn forin_add_level_keys(
+        &mut self,
+        cursor: ObjectRef,
+        level: &Value,
+        all: Vec<Value>,
+        en: Vec<String>,
+        always_visit: bool,
+    ) -> Result<(), String> {
+        let li = self.forin_num(cursor, FL_LI);
+        let all_arr = self.make_array_value(all.clone());
+        let en_arr = self.make_array_value(en.iter().map(|s| Value::String(s.as_str().into())).collect());
+        self.forin_push_slot(cursor, FL_ALL, all_arr);
+        self.forin_push_slot(cursor, FL_EN, en_arr);
+        let (shape, nfields, named) = self.forin_wit_now(level);
+        self.forin_push_slot(cursor, FL_WITS, Value::Number(shape));
+        self.forin_push_slot(cursor, FL_WITS, Value::Number(nfields));
+        self.forin_push_slot(cursor, FL_WITS, Value::Number(named));
+        for item in all {
+            let Some(name) = Self::forin_key_name(&item) else { continue };
+            if self.forin_plan_has(cursor, &name) {
+                continue;
+            }
+            // node's visit list is a level's own ENUMERABLE names for an
+            // ordinary object (its enum cache) and the whole `ownKeys` trap
+            // result for a Proxy, whose per-key descriptor is asked
+            // separately. A name that is own but non-enumerable is recorded
+            // only so it shadows every deeper level (ES `visited`).
+            let enumerable = always_visit || en.iter().any(|x| x == &name);
+            self.forin_push_slot(cursor, FL_PLAN, Value::String(name.as_str().into()));
+            self.forin_push_slot(cursor, FL_HOME, Value::Number(li as f64));
+            self.forin_push_slot(cursor, FL_ENUM0, Value::Bool(enumerable));
+        }
+        Ok(())
+    }
+
+    /// One ordinary level's own keys, as the COLLECT phase records them: the
+    /// full own-name list (for shadowing) and the enumerable subset (for
+    /// yielding). A module namespace's keys are live bindings, so reading one
+    /// may evaluate the deferred module it belongs to (unchanged behaviour).
+    fn forin_ordinary_keys(
+        &mut self,
+        level: &Value,
+    ) -> Result<(Vec<Value>, Vec<String>), String> {
+        let Value::Object(o) = level else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let all = self.own_string_names(*o, false)?;
+        if self.is_module_namespace(*o) {
+            for name in &all {
+                self.module_namespace_value(*o, &crate::vm::helpers::PropKey::Name(name.clone()))?;
+            }
+        }
+        let en = self.own_string_names(*o, true)?;
+        Ok((
+            all.into_iter().map(|s| Value::String(s.into())).collect(),
+            en,
+        ))
+    }
+
+    /// The Proxy behind `level`, if it is one, with node's revoked-Proxy
+    /// TypeError for the operation about to be attempted.
+    fn forin_proxy_level(&self, level: &Value, op: &str) -> Result<bool, String> {
+        let Value::Object(o) = level else { return Ok(false) };
+        if o.0 >= self.heap.object_count() {
+            return Ok(false);
+        }
+        if !self.vm_is_proxy(level) {
+            return Ok(false);
+        }
+        let handler = self.heap.get(*o).fields.get(1).cloned().unwrap_or(Value::Undefined);
+        if !self.reflect_object(&handler) {
+            // node: "Cannot perform 'ownKeys' on a proxy that has been
+            // revoked" — a catchable TypeError, never a process exit.
+            return Err(format!(
+                "TypeError: Cannot perform '{op}' on a proxy that has been revoked"
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Run one `Reflect.*` internal method for the cursor, parking the
+    /// `GetIterator` that drives it when the method needs guest code.
+    ///
+    /// `module` is `None` only for the synchronous probe `EnumKeys` runs to
+    /// produce the key list; that walk can never reach a Proxy, so it can never
+    /// reach this function.
+    fn forin_reflect(
+        &mut self,
+        module: Option<&BytecodeModule>,
+        dst: Reg,
+        cursor: ObjectRef,
+        method: &str,
+        args: Vec<Value>,
+    ) -> Result<ForinCall, String> {
+        use crate::vm::ops_async::BuiltinOutcome;
+        let module = match module {
+            Some(m) => m,
+            None => {
+                return Err(
+                    "InternalError: for-in needed guest code in a synchronous walk".into()
+                )
+            }
+        };
+        let caller = match self.frames.len().checked_sub(1) {
+            Some(c) => c,
+            None => return Err("missing for-in cursor caller".into()),
+        };
+        // The parking slot is set only once a callee frame actually exists, so
+        // a refusal (`Err`) or a throw leaves the frame exactly as it was.
+        match self.vm_proxy_opcode(module, method, args, false)? {
+            BuiltinOutcome::Direct(v) => Ok(ForinCall::Value(v)),
+            BuiltinOutcome::Pushed => {
+                self.frames[caller].pending_mcall = Some((dst, Value::Object(cursor), Vec::new()));
+                Ok(ForinCall::Parked)
+            }
+            BuiltinOutcome::Raise(v) => {
+                self.unwind(module, v)?;
+                Ok(ForinCall::Thrown)
+            }
+        }
+    }
+
+    /// `ToBoolean(desc.enumerable)` of a `[[GetOwnProperty]]` result, or `None`
+    /// when the descriptor is `undefined` (the level does not own the key).
+    fn forin_desc_enumerable(&mut self, desc: Value) -> Result<Option<bool>, String> {
+        use crate::vm::ops_classes::PropOutcome;
+        match &desc {
+            Value::Undefined | Value::Null => Ok(None),
+            other if self.reflect_object(other) => {
+                match self.vm_get_prop_or_accessor(desc.clone(), Value::String("enumerable".into()))? {
+                    PropOutcome::Value(b) => Ok(Some(to_boolean_heap(&self.heap, &b))),
+                    // `Reflect.getOwnPropertyDescriptor` answers with a
+                    // freshly normalized descriptor record whose `enumerable`
+                    // is a data field; a getter here cannot occur, and running
+                    // one synchronously would be guest code this step must not
+                    // run.
+                    PropOutcome::Getter(..) => Err(
+                        "InternalError: for-in descriptor without a data enumerable".into(),
+                    ),
+                }
+            }
+            _ => Err("TypeError: for-in property descriptor is not an object".into()),
+        }
+    }
+
+    /// Is `name` still an own property of the ordinary `level`?
+    ///
+    /// Enumerability is NOT re-read: it was settled at collection time, which
+    /// is what node observes (a level's enum cache is not refreshed mid-loop, so
+    /// a mid-iteration `enumerable: false` flip is not seen). Existence IS live:
+    /// a key deleted by the loop body before its turn is skipped.
+    ///
+    /// The witness comparison is what keeps the mutation-free loop O(1) per
+    /// key; a level that has changed since collection is re-enumerated exactly
+    /// as `[[GetOwnProperty]]` would answer it.
+    fn forin_ordinary_present(
+        &mut self,
+        cursor: ObjectRef,
+        home: usize,
+        level: &Value,
+        name: &str,
+    ) -> Result<bool, String> {
+        let Value::Object(o) = level else { return Ok(false) };
+        let o = *o;
+        let stored = self.forin_wit(cursor, home);
+        let now = self.forin_wit_now(level);
+        if stored == now {
+            // A dense array element can be deleted without changing the shape
+            // (the slot becomes the hole marker), so the index case is checked
+            // directly.
+            if is_array(&self.heap, o) {
+                if let Some(i) = crate::vm::helpers::canonical_array_index(name) {
+                    if i >= 0 {
+                        let i = i as usize;
+                        let h = heap_get(&self.heap, o)?;
+                        let present = match h.fields.get(i) {
+                            Some(Value::TdzSentinel) => self.heap.indexed_accessor(o, i).is_some(),
+                            Some(_) => true,
+                            None => false,
+                        };
+                        return Ok(present);
                     }
-                    // for-in yields string keys only, and only enumerable
-                    // ones; internal («…), symbol (@@symbol:…) and private
-                    // (#…) keys never appear. `own_enumerable_names` also
-                    // maps `«get»<n>`/`«set»<n>` accessor slots to `<n>` and
-                    // appends array indices, so an accessor inherited from a
-                    // prototype is enumerated exactly like node does.
-                    let mut own = self.own_enumerable_names(c)?;
-                    // ES [[OwnPropertyKeys]] orders each object's own keys
-                    // integer-index-first (ascending), then the remaining
-                    // string keys in creation order. `own_enumerable_names`
-                    // returns pure creation order, so `{z:1, a:2}` plus a
-                    // later `o[1]` would enumerate `z,a,1` where node gives
-                    // `1,z,a` (test262 for-in/obj-rest-order families).
-                    if self.is_module_namespace(c){
-                        for name in &own{self.module_namespace_value(c,&crate::vm::helpers::PropKey::Name(name.clone()))?;}
-                    }else{order_own_keys(&mut own);}
-                    for n in own {
-                        if !keys.contains(&n) {
-                            keys.push(n);
+                }
+            }
+            // Collected from this level and nothing about it changed: the name
+            // is still its own property.
+            return Ok(true);
+        }
+        let all = self.own_string_names(o, false)?;
+        Ok(all.iter().any(|x| x == name))
+    }
+
+    /// Resolve one prototype hop of the VISIT walk.
+    fn forin_next_proto(&mut self, level: &Value) -> Result<Value, String> {
+        match level {
+            Value::Object(o) => Ok(match proto_of(heap_get(&self.heap, *o)?) {
+                Some(p) => Value::Object(p),
+                None => Value::Null,
+            }),
+            _ => Ok(Value::Null),
+        }
+    }
+
+    /// Drive the for-in cursor. `resume` is the completion of the trap call the
+    /// previous step parked (`None` on first entry).
+    ///
+    /// Returns `Ok(true)` while a trap call is in flight — the caller must not
+    /// advance its PC — and `Ok(false)` once the key-list iterator has been
+    /// installed in `dst`.
+    fn forin_cursor_drive(
+        &mut self,
+        module: Option<&BytecodeModule>,
+        dst: Reg,
+        cursor: ObjectRef,
+        resume: Option<Value>,
+    ) -> Result<bool, String> {
+        let mut resume = resume;
+        loop {
+            // ── apply the completion of a parked call ─────────────────────
+            if let Some(v) = resume.take() {
+                let phase = self.forin_phase(cursor);
+                match phase.as_str() {
+                    // `ownKeys` answered: its list is the level's keys.
+                    "collect-keys-res" => {
+                        let li = self.forin_num(cursor, FL_LI);
+                        let level = self.forin_level(cursor, li);
+                        let Value::Object(list) = &v else {
+                            return Err(
+                                "TypeError: 'ownKeys' on proxy: trap returned non-object".into()
+                            );
+                        };
+                        let items = heap_get(&self.heap, *list)?.fields.clone();
+                        self.forin_add_level_keys(cursor, &level, items, Vec::new(), true)?;
+                        // node's chain walk does not continue past a Proxy that
+                        // it reached FROM an ordinary level: the proxy's own
+                        // keys are enumerated, its `[[GetPrototypeOf]]` is not
+                        // followed (measured: an ordinary receiver whose
+                        // prototype is a Proxy, and a Proxy whose trap answers
+                        // another Proxy, both stop there). A Proxy the walk
+                        // started from — the receiver — or one reached from
+                        // another Proxy keeps walking.
+                        let prev_is_proxy = li > 0
+                            && self.vm_is_proxy(&self.forin_level(cursor, li - 1));
+                        if li == 0 || prev_is_proxy {
+                            self.forin_set_phase(cursor, "collect-proto");
+                        } else {
+                            // The trap still RUNS (node calls it and then
+                            // discards the answer), but the level it answers is
+                            // not enumerated.
+                            self.forin_set_phase(cursor, "collect-stop");
                         }
                     }
-                    cur = proto_of(heap_get(&self.heap, c)?);
+                    // `[[GetPrototypeOf]]` answered: continue the chain, or
+                    // start VISIT.
+                    "collect-proto" => {
+                        if matches!(v, Value::Null) {
+                            self.forin_set_num(cursor, FL_I, 0);
+                            self.forin_set_phase(cursor, "next");
+                        } else if self.reflect_object(&v) {
+                            let li = self.forin_num(cursor, FL_LI);
+                            let hops = li + 1;
+                            if hops >= FORIN_MAX_HOPS {
+                                self.forin_set_num(cursor, FL_I, 0);
+                                self.forin_set_phase(cursor, "next");
+                            } else {
+                                self.forin_push_slot(cursor, FL_LEVELS, v);
+                                self.forin_set_num(cursor, FL_LI, hops);
+                                self.forin_set_phase(cursor, "collect-keys");
+                            }
+                        } else {
+                            return Err("TypeError: 'getPrototypeOf' trap returned neither object nor null".into());
+                        }
+                    }
+                    // `[[GetPrototypeOf]]` answered for a level the walk stops
+                    // at: validated, then discarded.
+                    "collect-stop" => {
+                        if !matches!(v, Value::Null) && !self.reflect_object(&v) {
+                            return Err(
+                                "TypeError: 'getPrototypeOf' trap returned neither object nor null"
+                                    .into(),
+                            );
+                        }
+                        self.forin_set_num(cursor, FL_I, 0);
+                        self.forin_set_phase(cursor, "next");
+                    }
+                    // One VISIT probe answered (`undefined` = not own here).
+                    "walk-gopd" | "home-gopd" => {
+                        if let Some(enumerable) = self.forin_desc_enumerable(v)? {
+                            if enumerable {
+                                let key = self.forin_slot(cursor, FL_KEY);
+                                if let Value::String(s) = &key {
+                                    let name = s.as_str().to_string();
+                                    // The level this name was CLAIMED at.
+                                    // A `walk-gopd` probe starts at the
+                                    // receiver and climbs one hop per
+                                    // `walk-proto`, so the hop count IS the
+                                    // level index; a `home-gopd` probe asks
+                                    // the plan's home level directly.
+                                    let home = if phase == "walk-gopd" {
+                                        self.forin_num(cursor, FL_HOPS)
+                                    } else {
+                                        let i = self.forin_num(cursor, FL_I);
+                                        let homes = self.forin_slot(cursor, FL_HOME);
+                                        match self.forin_at(&homes, i) {
+                                            Value::Number(n) if n >= 0.0 => n as usize,
+                                            Value::Int(n) if n >= 0 => n as usize,
+                                            _ => 0,
+                                        }
+                                    };
+                                    self.forin_yield(cursor, &name, home);
+                                }
+                            }
+                            self.forin_next_key(cursor);
+                        } else if phase == "walk-gopd" {
+                            // Not own at this level: probe the next one.
+                            self.forin_set_phase(cursor, "walk-proto");
+                        } else {
+                            self.forin_next_key(cursor);
+                        }
+                    }
+                    // The VISIT walk's `[[GetPrototypeOf]]` answered.
+                    "walk-proto" => {
+                        if matches!(v, Value::Null) {
+                            self.forin_next_key(cursor);
+                        } else {
+                            let hops = self.forin_num(cursor, FL_HOPS) + 1;
+                            if hops > FORIN_MAX_HOPS {
+                                self.forin_next_key(cursor);
+                            } else {
+                                self.forin_set_num(cursor, FL_HOPS, hops);
+                                self.forin_set(cursor, FL_WLEVEL, v);
+                                self.forin_set_phase(cursor, "walk-gopd");
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "InternalError: for-in cursor resumed in phase '{other}'"
+                        ))
+                    }
+                }
+                continue;
+            }
+
+            // ── advance the state machine ────────────────────────────────
+            let phase = self.forin_phase(cursor);
+            match phase.as_str() {
+                "collect-keys" => {
+                    let li = self.forin_num(cursor, FL_LI);
+                    let level = self.forin_level(cursor, li);
+                    if self.forin_proxy_level(&level, "ownKeys")? {
+                        self.forin_set_phase(cursor, "collect-keys-res");
+                        match self.forin_reflect(
+                            module,
+                            dst,
+                            cursor,
+                            "Reflect.ownKeys",
+                            vec![level],
+                        )? {
+                            ForinCall::Value(v) => resume = Some(v),
+                            ForinCall::Parked | ForinCall::Thrown => return Ok(true),
+                        }
+                    } else {
+                        let (all, en) = self.forin_ordinary_keys(&level)?;
+                        self.forin_add_level_keys(cursor, &level, all, en, false)?;
+                        self.forin_set_phase(cursor, "collect-proto");
+                    }
+                }
+                "collect-stop" | "collect-proto" => {
+                    let li = self.forin_num(cursor, FL_LI);
+                    let level = self.forin_level(cursor, li);
+                    if self.forin_proxy_level(&level, "getPrototypeOf")? {
+                        match self.forin_reflect(
+                            module,
+                            dst,
+                            cursor,
+                            "Reflect.getPrototypeOf",
+                            vec![level],
+                        )? {
+                            ForinCall::Value(v) => resume = Some(v),
+                            ForinCall::Parked | ForinCall::Thrown => return Ok(true),
+                        }
+                    } else {
+                        resume = Some(self.forin_next_proto(&level)?);
+                    }
+                }
+                "next" => {
+                    let i = self.forin_num(cursor, FL_I);
+                    let plan = self.forin_slot(cursor, FL_PLAN);
+                    if i >= self.forin_len(&plan) {
+                        self.forin_set_phase(cursor, "done");
+                        continue;
+                    }
+                    let key = self.forin_at(&plan, i);
+                    let Value::String(ks) = &key else {
+                        // A name this walk cannot carry was never added to the
+                        // plan.
+                        self.forin_next_key(cursor);
+                        continue;
+                    };
+                    let name = ks.as_str().to_string();
+                    let enum0s = self.forin_slot(cursor, FL_ENUM0);
+                    let enum0 = matches!(self.forin_at(&enum0s, i), Value::Bool(true));
+                    if !enum0 {
+                        // Own but non-enumerable where it was claimed: it only
+                        // shadows the deeper copies of the name, and node never
+                        // asks anything about it.
+                        self.forin_next_key(cursor);
+                        continue;
+                    }
+                    self.forin_set(cursor, FL_KEY, key.clone());
+                    if matches!(self.forin_slot(cursor, FL_WALK), Value::Bool(true)) {
+                        // Proxy receiver: probe from the receiver outwards.
+                        let l0 = self.forin_level(cursor, 0);
+                        self.forin_set_num(cursor, FL_HOPS, 0);
+                        self.forin_set(cursor, FL_WLEVEL, l0);
+                        self.forin_set_phase(cursor, "walk-gopd");
+                        continue;
+                    }
+                    let homes = self.forin_slot(cursor, FL_HOME);
+                    let home = match self.forin_at(&homes, i) {
+                        Value::Number(n) if n >= 0.0 => n as usize,
+                        Value::Int(n) if n >= 0 => n as usize,
+                        _ => 0,
+                    };
+                    let level = self.forin_level(cursor, home);
+                    if self.forin_proxy_level(&level, "getOwnPropertyDescriptor")? {
+                        self.forin_set_phase(cursor, "home-gopd");
+                        match self.forin_reflect(
+                            module,
+                            dst,
+                            cursor,
+                            "Reflect.getOwnPropertyDescriptor",
+                            vec![level, key.clone()],
+                        )? {
+                            ForinCall::Value(v) => resume = Some(v),
+                            ForinCall::Parked | ForinCall::Thrown => return Ok(true),
+                        }
+                    } else {
+                        if self.forin_ordinary_present(cursor, home, &level, &name)? {
+                            self.forin_yield(cursor, &name, home);
+                        }
+                        self.forin_next_key(cursor);
+                    }
+                }
+                "walk-gopd" => {
+                    let level = self.forin_slot(cursor, FL_WLEVEL);
+                    let key = self.forin_slot(cursor, FL_KEY);
+                    // `Reflect.getOwnPropertyDescriptor` answers for a Proxy
+                    // through its trap and for an ordinary level through the
+                    // ordinary [[GetOwnProperty]], so one call covers both.
+                    let _ = self.forin_proxy_level(&level, "getOwnPropertyDescriptor")?;
+                    match self.forin_reflect(
+                        module,
+                        dst,
+                        cursor,
+                        "Reflect.getOwnPropertyDescriptor",
+                        vec![level, key],
+                    )? {
+                        ForinCall::Value(v) => resume = Some(v),
+                        ForinCall::Parked | ForinCall::Thrown => return Ok(true),
+                    }
+                }
+                "walk-proto" => {
+                    let level = self.forin_slot(cursor, FL_WLEVEL);
+                    if self.forin_proxy_level(&level, "getPrototypeOf")? {
+                        match self.forin_reflect(
+                            module,
+                            dst,
+                            cursor,
+                            "Reflect.getPrototypeOf",
+                            vec![level],
+                        )? {
+                            ForinCall::Value(v) => resume = Some(v),
+                            ForinCall::Parked | ForinCall::Thrown => return Ok(true),
+                        }
+                    } else {
+                        resume = Some(self.forin_next_proto(&level)?);
+                    }
+                }
+                "done" => {
+                    return match module {
+                        Some(m) => self.forin_install(m, dst, cursor),
+                        // The synchronous probe: the walk is complete and the
+                        // key list is the cursor's array face.
+                        None => Ok(false),
+                    };
+                }
+                other => {
+                    return Err(format!(
+                        "InternalError: for-in cursor in unknown phase '{other}'"
+                    ))
                 }
             }
-            Value::String(s) => {
-                for i in 0..s.chars().count() {
-                    keys.push(i.to_string());
-                }
+        }
+    }
+
+    /// COLLECT for a chain with no Proxy: the plan, in `[[OwnPropertyKeys]]`
+    /// order per level, receiver outwards. No level can answer with guest code
+    /// (`forin_chain_has_proxy` already proved it), so this is a pure walk.
+    fn forin_collect_sync(&mut self, cursor: ObjectRef) -> Result<(), String> {
+        loop {
+            let li = self.forin_num(cursor, FL_LI);
+            if li >= FORIN_MAX_HOPS {
+                break;
             }
-            // null/undefined iterate zero times; other primitives have no
-            // enumerable string keys (functions' name/length are
-            // non-enumerable).
-            _ => {}
+            let level = self.forin_level(cursor, li);
+            let (all, en) = self.forin_ordinary_keys(&level)?;
+            self.forin_add_level_keys(cursor, &level, all, en, false)?;
+            let next = self.forin_next_proto(&level)?;
+            if matches!(next, Value::Null) {
+                break;
+            }
+            self.forin_push_slot(cursor, FL_LEVELS, next);
+            self.forin_set_num(cursor, FL_LI, li + 1);
         }
-        if let Value::Object(o) = &obj {
-            let classy = obj_flags(&self.heap, *o).map(|f| f & crate::vm::helpers::FLAG_CLASS != 0).unwrap_or(false);
-            crate::vm::ops_objects::order_class_names(classy, &mut keys);
+        self.forin_set_num(cursor, FL_I, 0);
+        Ok(())
+    }
+
+    /// Move `length`/`name`/`prototype` to the front of the plan, the spec
+    /// order a class object's own fields have (node:
+    /// `getOwnPropertyNames(C)` starts with `length`, `name`, `prototype`).
+    /// The plan, its home levels and its visit flags are rebuilt together.
+    fn forin_plan_class_order(&mut self, cursor: ObjectRef) {
+        let receiver = self.forin_level(cursor, 0);
+        let classy = match &receiver {
+            Value::Object(o) => obj_flags(&self.heap, *o)
+                .map(|f| f & crate::vm::helpers::FLAG_CLASS != 0)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !classy {
+            return;
         }
-        Ok(self.make_array_value(keys.into_iter().map(|s| Value::String(s.into())).collect()))
+        let plan_v = self.forin_slot(cursor, FL_PLAN);
+        let home_v = self.forin_slot(cursor, FL_HOME);
+        let enum_v = self.forin_slot(cursor, FL_ENUM0);
+        let n = self.forin_len(&plan_v);
+        let mut entries: Vec<(String, Value, Value)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let Some(name) = Self::forin_key_name(&self.forin_at(&plan_v, i)) else { continue };
+            entries.push((
+                name,
+                self.forin_at(&home_v, i),
+                self.forin_at(&enum_v, i),
+            ));
+        }
+        let mut ordered: Vec<(String, Value, Value)> = Vec::with_capacity(entries.len());
+        for key in ["length", "name", "prototype"] {
+            if let Some(pos) = entries.iter().position(|e| e.0 == key) {
+                ordered.push(entries.remove(pos));
+            }
+        }
+        ordered.append(&mut entries);
+        let mut plan = Vec::with_capacity(ordered.len());
+        let mut home = Vec::with_capacity(ordered.len());
+        let mut enum0 = Vec::with_capacity(ordered.len());
+        for (name, h, e) in ordered {
+            plan.push(Value::String(name.as_str().into()));
+            home.push(h);
+            enum0.push(e);
+        }
+        let plan_out = self.make_array_value(plan);
+        let home_out = self.make_array_value(home);
+        let enum_out = self.make_array_value(enum0);
+        self.forin_set(cursor, FL_PLAN, plan_out);
+        self.forin_set(cursor, FL_HOME, home_out);
+        self.forin_set(cursor, FL_ENUM0, enum_out);
+    }
+
+    /// One VISIT step over an ordinary chain: the next key the loop should see,
+    /// or `None` when the plan is exhausted.
+    ///
+    /// Synchronous by construction (an ordinary chain has no trap to run), so
+    /// the existence re-check happens exactly when the loop asks for the key —
+    /// which is what makes a delete by the loop body visible.
+    fn forin_next_yield(&mut self, cursor: ObjectRef) -> Result<Option<Value>, String> {
+        // A chain containing a Proxy decided its list while the driver ran its
+        // traps; `forin_walk_next` replays that list and re-tests per key what
+        // node's own re-check can observe without guest code.
+        if matches!(self.forin_slot(cursor, FL_WALK), Value::Bool(true)) {
+            return self.forin_walk_next(cursor);
+        }
+        loop {
+            let i = self.forin_num(cursor, FL_I);
+            let plan = self.forin_slot(cursor, FL_PLAN);
+            if i >= self.forin_len(&plan) {
+                return Ok(None);
+            }
+            self.forin_set_num(cursor, FL_I, i + 1);
+            let key = self.forin_at(&plan, i);
+            let Some(name) = Self::forin_key_name(&key) else { continue };
+            let enum0s = self.forin_slot(cursor, FL_ENUM0);
+            if !matches!(self.forin_at(&enum0s, i), Value::Bool(true)) {
+                // Own but non-enumerable where it was claimed: it only shadows
+                // the deeper copies of the name, and node never asks anything
+                // about it.
+                continue;
+            }
+            let homes = self.forin_slot(cursor, FL_HOME);
+            let home = match self.forin_at(&homes, i) {
+                Value::Number(n) if n >= 0.0 => n as usize,
+                Value::Int(n) if n >= 0 => n as usize,
+                _ => 0,
+            };
+            let level = self.forin_level(cursor, home);
+            if self.forin_ordinary_present(cursor, home, &level, &name)? {
+                return Ok(Some(key));
+            }
+        }
+    }
+
+    /// One key from a Proxy chain's decided list: the next name the walk
+    /// yielded in `GetIterator`, unless a Proxy on that name's probe path has
+    /// been revoked since.
+    ///
+    /// node answers the revoked case with a TypeError *before* the key is
+    /// yielded, and only when its per-key re-check actually reaches the
+    /// revoked Proxy — so the test is bounded by the claiming level, and a
+    /// loop whose own level still owns the name keeps iterating even after a
+    /// deeper Proxy is revoked (measured against node v22.24.0).
+    fn forin_walk_next(&mut self, cursor: ObjectRef) -> Result<Option<Value>, String> {
+        loop {
+            let i = self.forin_num(cursor, FL_I);
+            let out = self.forin_slot(cursor, FL_PLAN);
+            if i >= self.forin_len(&out) {
+                return Ok(None);
+            }
+            self.forin_set_num(cursor, FL_I, i + 1);
+            let key = self.forin_at(&out, i);
+            if Self::forin_key_name(&key).is_none() {
+                continue;
+            }
+            let homes = self.forin_slot(cursor, FL_OUTHOME);
+            let home = match self.forin_at(&homes, i) {
+                Value::Number(n) if n >= 0.0 => n as usize,
+                Value::Int(n) if n >= 0 => n as usize,
+                _ => 0,
+            };
+            if self.forin_walk_revoked(cursor, home) {
+                return Err(
+                    "TypeError: Cannot perform 'getOwnPropertyDescriptor' on a proxy that has been revoked"
+                        .into(),
+                );
+            }
+            return Ok(Some(key));
+        }
+    }
+
+    /// Has a Proxy the per-key probe would visit (levels `0..=home`) been
+    /// revoked?
+    ///
+    /// A revoked Proxy's handler slot is no longer an object, so this is a
+    /// header test plus a slot read: no guest code, no allocation. `home` is
+    /// the level that claimed the key, which is where node's walk stops, so a
+    /// revoked Proxy deeper in the chain is correctly NOT observed.
+    fn forin_walk_revoked(&self, cursor: ObjectRef, home: usize) -> bool {
+        let levels_v = self.forin_slot(cursor, FL_LEVELS);
+        let levels = match &levels_v {
+            Value::Object(a) if a.0 < self.heap.object_count() => self.heap.get(*a).fields.len(),
+            _ => 0,
+        };
+        if levels == 0 {
+            return false;
+        }
+        for li in 0..=home.min(levels - 1) {
+            let level = self.forin_level(cursor, li);
+            let Value::Object(o) = &level else { continue };
+            if o.0 >= self.heap.object_count() || !self.vm_is_proxy(&level) {
+                continue;
+            }
+            let handler = self
+                .heap
+                .get(*o)
+                .fields
+                .get(1)
+                .cloned()
+                .unwrap_or(Value::Undefined);
+            if !self.reflect_object(&handler) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Install the loop-private iterator that yields the plan one key per
+    /// `next()`, re-checking that key's existence at that moment.
+    ///
+    /// It is an `ArrayIterator`-shaped record (so `next` resolves to the
+    /// pristine `%ArrayIteratorPrototype%.next`, exactly as the array form did,
+    /// and `IteratorClose` behaves identically) with one extra private slot
+    /// that marks it as a for-in plan iterator; `vm_array_iterator_next`
+    /// dispatches on that slot.
+    fn forin_install_lazy(&mut self, dst: Reg, cursor: ObjectRef) -> Result<bool, String> {
+        let shape = self.heap.create_shape(
+            "ArrayIterator".into(),
+            vec![
+                "«target»".into(),
+                "«pos»".into(),
+                "«kind»".into(),
+                "«fast»".into(),
+                "«result»".into(),
+                "«forin-done»".into(),
+            ],
+            vec![crate::vm::helpers::dynamic_field_type(); 6],
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        let result = self.make_iter_result(Value::Undefined, true)?;
+        let obj = self.heap.allocate(shape, 6);
+        let proto = self.builtin_proto_for("ArrayIterator");
+        {
+            let h = heap_get_mut(&mut self.heap, obj)?;
+            set_proto_link(h, Some(proto));
+            h.fields[0] = Value::Object(cursor);
+            h.fields[1] = Value::Number(0.0);
+            h.fields[2] = Value::String(FORIN_ITER_KIND.into());
+            h.fields[3] = Value::Bool(true);
+            h.fields[4] = result;
+            h.fields[5] = Value::Bool(false);
+        }
+        self.vm_store_iterator(dst, Value::Object(obj))?;
+        Ok(false)
+    }
+
+    /// `next()` on a for-in plan iterator: one plan step, one result object.
+    fn forin_iter_next(&mut self, o: ObjectRef) -> Result<Value, String> {
+        let (cursor, cached, done) = {
+            let h = self.heap.get(o);
+            let cursor = match h.fields.first() {
+                Some(Value::Object(c)) => *c,
+                _ => return Err("ArrayIterator.next: for-in iterator has no plan".into()),
+            };
+            let cached = match h.fields.get(ARRAY_ITER_RESULT) {
+                Some(Value::Object(r)) => Some(*r),
+                _ => None,
+            };
+            let done = matches!(h.fields.get(5), Some(Value::Bool(true)));
+            (cursor, cached, done)
+        };
+        if done {
+            // A completed iterator stays completed: no plan step can revive it.
+            return self.finish_array_iter_result(o, cached, Value::Undefined, true, true);
+        }
+        match self.forin_next_yield(cursor)? {
+            Some(key) => self.finish_array_iter_result(o, cached, key, false, true),
+            None => {
+                let h = heap_get_mut(&mut self.heap, o)?;
+                if let Some(slot) = h.fields.get_mut(5) {
+                    *slot = Value::Bool(true);
+                }
+                self.finish_array_iter_result(o, cached, Value::Undefined, true, true)
+            }
+        }
+    }
+
+    /// Hand the loop its key-list iterator: the yielded names, in order, as a
+    /// fresh array through the ordinary `GetIterator` path — so the loop body,
+    /// the `next` resolution, the `IteratorClose` protocol and the per-step
+    /// cost are byte-identical to a plain for-in over an array.
+    fn forin_install(
+        &mut self,
+        module: &BytecodeModule,
+        dst: Reg,
+        cursor: ObjectRef,
+    ) -> Result<bool, String> {
+        // A Proxy chain's traps ran in the driver, so its key list is FINAL —
+        // but only in the sense that no further trap is asked for it. node
+        // still re-walks the receiver outwards per key, and the one thing that
+        // walk observes without running a trap is a REVOKED Proxy (every
+        // internal method on it throws). Handing the loop a frozen array made
+        // that unobservable, so the plan iterator (`forin_walk_next`) is
+        // installed instead; every other answer is unchanged.
+        if matches!(self.forin_slot(cursor, FL_WALK), Value::Bool(true)) {
+            let out = self.forin_slot(cursor, FL_OUT);
+            self.forin_set(cursor, FL_PLAN, out);
+            self.forin_set_num(cursor, FL_I, 0);
+            return self.forin_install_lazy(dst, cursor);
+        }
+        let out = self.forin_slot(cursor, FL_OUT);
+        // A class object's own fields are listed in spec order (node:
+        // getOwnPropertyNames(C) starts with length/name/prototype), which the
+        // per-level key order does not know about. Applied to the finished list
+        // for an object receiver, exactly as before.
+        let receiver = self.forin_level(cursor, 0);
+        if let Value::Object(o) = &receiver {
+            let classy = obj_flags(&self.heap, *o)
+                .map(|f| f & crate::vm::helpers::FLAG_CLASS != 0)
+                .unwrap_or(false);
+            if classy {
+                let mut names: Vec<String> = Vec::new();
+                for i in 0..self.forin_len(&out) {
+                    if let Value::String(s) = self.forin_at(&out, i) {
+                        names.push(s.as_str().to_string());
+                    }
+                }
+                crate::vm::ops_objects::order_class_names(classy, &mut names);
+                let rebuilt = self.make_array_value(
+                    names.into_iter().map(|s| Value::String(s.into())).collect(),
+                );
+                return self.vm_get_iterator(module, dst, rebuilt);
+            }
+        }
+        self.vm_get_iterator(module, dst, out)
     }
 
     /// Live ArrayIterator, holding its target, index and iteration KIND.
@@ -555,8 +1963,9 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     ///    in `vm_array_iterator_next` (dense element read, recycled result
     ///    object). A guest-held iterator is never marked, so `it.next()` twice
     ///    still returns two distinct result objects, as the spec requires.
-    ///  * `«result»` holds that one recyclable result object.
-    pub(crate) fn make_fast_array_iterator(&mut self, target: Value) -> Value {
+    ///  * `«result»` holds that one recyclable result object, created HERE so
+    ///    the first step already takes the cached lane.
+    pub(crate) fn make_fast_array_iterator(&mut self, target: Value) -> Result<Value, String> {
         debug_assert!(matches!(target, Value::Object(_) | Value::Closure { .. } | Value::BuiltinMethod { .. }));
         let shape = self.heap.create_shape(
             "ArrayIterator".into(),
@@ -571,6 +1980,9 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
             0,
             crate::vm::helpers::object_elem_kind(),
         );
+        // Created once per loop, not once per step: `finish_iter_step_result`
+        // then never has to test for a not-yet-created slot.
+        let result = self.make_iter_result(Value::Undefined, true)?;
         let obj = self.heap.allocate(shape, 5);
         let proto = self.builtin_proto_for("ArrayIterator");
         {
@@ -580,9 +1992,9 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
             h.fields[1] = Value::Number(0.0);
             h.fields[2] = Value::String("values".into());
             h.fields[3] = Value::Bool(true);
-            h.fields[4] = Value::Undefined; // «result», created on first use
+            h.fields[4] = result;
         }
-        Value::Object(obj)
+        Ok(Value::Object(obj))
     }
 
     /// One array-iterator step's result object.
@@ -646,12 +2058,14 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
         let result = match cached {
             Some(r) => r,
             None => {
-                let existing = {
-                    let h = heap_get(&self.heap, iter)?;
-                    match h.fields.get(result_slot) {
-                        Some(Value::Object(r)) => Some(*r),
-                        _ => None,
-                    }
+                // Inlined bounds check: `heap_get`'s `Result<_, String>` error
+                // path would put drop glue and a landing pad on every step.
+                if iter.0 >= self.heap.object_count() {
+                    return Err("internal: iterator out of range".into());
+                }
+                let existing = match self.heap.get(iter).fields.get(result_slot) {
+                    Some(Value::Object(r)) => Some(*r),
+                    _ => None,
                 };
                 match existing {
                     Some(r) => r,
@@ -671,8 +2085,17 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
                 }
             }
         };
+        // Both fields through ONE borrow, and through `get_mut` rather than
+        // indexing so a truncated record can never panic — a record that
+        // cannot hold `{value, done}` is a hard error, never a stale answer.
+        if result.0 >= self.heap.object_count() {
+            return Err("internal: iterator result out of range".into());
+        }
         {
-            let h = heap_get_mut(&mut self.heap, result)?;
+            let h = self.heap.get_mut(result);
+            if h.fields.len() < 2 {
+                return Err("internal: iterator result record is truncated".into());
+            }
             h.fields[0] = value;
             h.fields[1] = Value::Bool(done);
         }
@@ -700,7 +2123,13 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     /// therefore answers exactly as before, without the per-step sidecar hash
     /// probe on the (overwhelmingly common) accessor-free array.
     pub(crate) fn fast_array_step(&self, t: ObjectRef, pos: usize) -> Result<Option<(usize, Option<Value>)>, String> {
-        let Some(h) = heap_get(&self.heap, t).ok() else { return Ok(None) };
+        // Inlined bounds check: `heap_get` builds a formatted String on its
+        // error path, which would put drop glue and a landing pad on a lane
+        // that never takes it (the target is a live array iterator field).
+        if t.0 >= self.heap.object_count() {
+            return Ok(None);
+        }
+        let h = self.heap.get(t);
         // The array brand is a shape flag, so one shape resolution answers it.
         if self.heap.get_shape(h.shape_id).map(|s| s.flags & FLAG_ARRAY != 0) != Some(true) {
             return Ok(None);
@@ -764,7 +2193,7 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     /// array lane uses («fast» marker, reusable result object). `next`, the
     /// `%StringIteratorPrototype%` brand and `IteratorClose` resolve
     /// identically.
-    pub(crate) fn make_fast_string_iterator(&mut self, source: Value) -> Value {
+    pub(crate) fn make_fast_string_iterator(&mut self, source: Value) -> Result<Value, String> {
         debug_assert!(matches!(source,Value::String(_)|Value::Utf16String(_)));
         let units = string_units_view(&source);
         let shape = self.heap.create_shape(
@@ -783,6 +2212,8 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
             0,
             crate::vm::helpers::object_elem_kind(),
         );
+        // One recyclable result object per loop (see the array lane).
+        let result = self.make_iter_result(Value::Undefined, true)?;
         let obj = self.heap.allocate(shape, 5);
         let proto=self.builtin_proto_for("StringIterator");
         {
@@ -792,9 +2223,9 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
             h.fields[1] = Value::Number(0.0);
             h.fields[2] = units;
             h.fields[3] = Value::Bool(true);
-            h.fields[4] = Value::Undefined; // «result», created on first use
+            h.fields[4] = result;
         }
-        Value::Object(obj)
+        Ok(Value::Object(obj))
     }
 
     /// IteratorNext rereads the target's live length each time, then only
@@ -808,30 +2239,60 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     /// not met, so mutation during iteration, holes, accessors and prototype
     /// reads behave exactly as before.
     pub(crate) fn vm_array_iterator_next(&mut self, o: ObjectRef) -> Result<Value, String> {
+        // A for-in plan iterator is a 6-slot `ArrayIterator`-shaped record; no
+        // `ArrayIterator` the guest or the for-of lanes can produce has six
+        // slots, so the extra slot count is a free discriminator and the
+        // ordinary (3- and 5-slot) lanes pay nothing for it.
+        if o.0 < self.heap.object_count() && self.heap.get(o).fields.len() == 6 {
+            return self.forin_iter_next(o);
+        }
         // ONE borrow reads the whole iterator record: the target, the cursor,
         // the kind, the loop-private marker AND the recyclable result object.
+        //
+        // The bounds check is inlined instead of going through `heap_get`,
+        // whose `Result<_, String>` error path forces drop glue and a landing
+        // pad into this hot function for an error it never returns.
         let (target,pos,kind,internal,cached)={
-            let h=heap_get(&self.heap,o)?;
+            if o.0 >= self.heap.object_count() {
+                return Err("ArrayIterator.next: iterator out of range".into());
+            }
+            let h=self.heap.get(o);
             let pos=match h.fields.get(1){
                 Some(Value::Number(p)) if *p>=0.0=>*p as usize,
                 Some(Value::Int(i)) if *i>=0=>*i as usize,
                 _=>0,
             };
-            let kind=match h.fields.get(2){
-                Some(Value::String(k))=>match k.as_str(){
-                    "keys"=>1usize,
-                    "entries"=>2usize,
+            // The loop-private marker: a 5-slot record whose «fast» slot is
+            // `true`. The slot count is part of the test because a
+            // %TypedArray% iterator is a 4-slot record whose «done» slot
+            // latches to `true` once exhausted, and it must never be mistaken
+            // for the loop-private shape (it also keeps the «kind» read below
+            // mandatory for every other record).
+            let internal=h.fields.len()==5
+                && matches!(h.fields.get(ARRAY_ITER_FAST),Some(Value::Bool(true)));
+            // `make_fast_array_iterator` is the ONLY producer of the 5-slot
+            // loop-private shape and it hardcodes kind 'values', and no guest
+            // code can reach that record — so the «kind» read and its String
+            // compare are skipped on the internal lane. A guest-held iterator
+            // (3-slot shape, `internal == false`) always takes the read.
+            let kind=if internal{
+                debug_assert!(matches!(h.fields.get(2),Some(Value::String(k)) if k.as_str()=="values"));
+                0
+            }else{
+                match h.fields.get(2){
+                    Some(Value::String(k))=>match k.as_str(){
+                        "keys"=>1usize,
+                        "entries"=>2usize,
+                        _=>0,
+                    },
                     _=>0,
-                },
-                _=>0,
+                }
             };
-            let internal=h.fields.get(ARRAY_ITER_FAST)
-                .is_some_and(|v|matches!(v,Value::Bool(true)));
             let cached=match h.fields.get(ARRAY_ITER_RESULT){
                 Some(Value::Object(r))=>Some(*r),
                 _=>None,
             };
-            (h.fields.first().cloned().unwrap_or(Value::Undefined),pos,kind,internal,cached)
+            (match h.fields.first(){Some(t)=>t.clone(),None=>Value::Undefined},pos,kind,internal,cached)
         };
         // A completed ArrayIterator permanently clears [[IteratedObject]].
         // It must NOT see elements appended after a prior done:true result.
@@ -856,7 +2317,14 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
         };
         let cached=if pure {cached}else{None};
         if pos>=length {
-            { let h=heap_get_mut(&mut self.heap,o)?; h.fields[0]=Value::Undefined; } // latch IteratorComplete
+            // Latch IteratorComplete. `heap_get_mut` is exactly a range check
+            // plus `get_mut`, so the check is inlined to keep the formatted
+            // error String off this lane; `get_mut` (not indexing) so a
+            // truncated record can never panic.
+            if o.0 >= self.heap.object_count() {
+                return Err("ArrayIterator.next: iterator out of range".into());
+            }
+            if let Some(slot)=self.heap.get_mut(o).fields.get_mut(0){*slot=Value::Undefined;}
             return self.finish_array_iter_result(o,cached,Value::Undefined,true,internal);
         }
         let value=match kind{
@@ -868,7 +2336,7 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
                     Some(v)=>v,
                     None=>{
                         pure=false;
-                        self.vm_get_prop(target.clone(),Value::String(pos.to_string().into()))?
+                        self.vm_get_prop_proxy_aware(target.clone(),Value::String(pos.to_string().into()))?
                     }
                 };
                 self.vm_array_from_values(vec![Value::Number(pos as f64),element])?
@@ -877,12 +2345,29 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
                 Some(v)=>v,
                 None=>{
                     pure=false;
-                    self.vm_get_prop(target.clone(),Value::String(pos.to_string().into()))?
+                    self.vm_get_prop_proxy_aware(target.clone(),Value::String(pos.to_string().into()))?
                 }
             },
         };
-        { let h=heap_get_mut(&mut self.heap,o)?; h.fields[1]=Value::Number((pos+1) as f64); }
+        if o.0 >= self.heap.object_count() {
+            return Err("ArrayIterator.next: iterator out of range".into());
+        }
+        if let Some(slot)=self.heap.get_mut(o).fields.get_mut(1){*slot=Value::Number((pos+1) as f64);}
         let cached=if pure {cached}else{None};
+        // Inline the loop-private recycle: the cached result handle is
+        // already resolved, so the common step needs one borrow and no call.
+        if internal {
+            if let Some(r)=cached {
+                if r.0 < self.heap.object_count() {
+                    let h=self.heap.get_mut(r);
+                    if h.fields.len()>=2 {
+                        h.fields[0]=value;
+                        h.fields[1]=Value::Bool(false);
+                        return Ok(Value::Object(r));
+                    }
+                }
+            }
+        }
         self.finish_array_iter_result(o,cached,value,false,internal)
     }
 
@@ -891,46 +2376,383 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
     /// answers it (an array's `length` is `array_length`, every other
     /// receiver's is an ordinary [[Get]]).
     fn iterator_length(&mut self,target:&Value)->Result<usize,String>{
-        let l=self.vm_get_prop(target.clone(),Value::String("length".into()))?;
+        // Proxy-aware: a Proxy-wrapped array's `length` is a forwarded [[Get]]
+        // (the trap-free case is answered synchronously; a `get` trap or a
+        // nested Proxy declines rather than reading the Proxy's own slots and
+        // answering 0, which made `for (x of new Proxy([1,2,3],{}))` iterate
+        // zero times).
+        let l=self.vm_get_prop_proxy_aware(target.clone(),Value::String("length".into()))?;
         let n=crate::runtime::coercion::primitive_to_number(&l)
-            .ok_or("VM continuation required for ArrayIterator length")??;
+            .ok_or("TypeError: ArrayIterator length requires a continuation")??;
         if n.is_nan() || n<=0.0{Ok(0)}
         else{Ok(n.floor().min(9007199254740991.0) as usize)}
+    }
+
+    // ── ArrayIterator over a Proxy: the resumable step ──────────────────────
+    //
+    // `%ArrayIteratorPrototype%.next` is a SYNCHRONOUS reader
+    // (`vm_array_iterator_next`): it answers `LengthOfArrayLike` and the
+    // indexed element from one borrow of the record and one `[[Get]]`, so a
+    // Proxy `[[IteratedArrayLike]]` can only be answered while its handler
+    // provably carries no `get` trap (`vm_get_prop_proxy_aware` →
+    // `ops_objects::proxy_sync_get`). Every other Proxy declined with a
+    // catchable TypeError, which made `for (x of new Proxy([1,2,3],{get}))`,
+    // `[...p]`, `Array.from(p)`, `new Int8Array(p)` and `yield* p` all throw
+    // where node iterates (measured: `ops_objects.rs:3181`).
+    //
+    // A `get` trap is GUEST CODE, so the step has to park on the ordinary
+    // verified VM call stack exactly like `@@iterator` reached through a
+    // getter does. This stepper is that parking lane:
+    //
+    //  * `array_iterator_step_lane` is the single dispatch point (called from
+    //    `Interpreter::call_function_value`): it takes over ONLY a pristine
+    //    `ArrayIterator.next` invoked with no arguments on an `ArrayIterator`
+    //    record whose `[[IteratedArrayLike]]` is a Proxy. Every other `next`
+    //    call — including every ArrayIterator over a plain array — keeps the
+    //    synchronous reader byte-for-byte.
+    //  * One step is ES §23.1.5.2.1 in its own order: `LengthOfArrayLike`
+    //    (`Get(iterated,"length")` → ToLength), then the cursor advance, then
+    //    `Get(iterated, ToString(i))`. Each read is `Reflect.get(iterated,
+    //    key)` — the engine's resumable `[[Get]]`, so a `get` trap, a forwarded
+    //    accessor, a nested Proxy or a revoked Proxy all behave exactly as they
+    //    do for the bytecode's own `GetProp`, and a trap runs ONCE per read
+    //    (the trap counts node produces: `@@iterator`, then `length`+`i` per
+    //    element, then one final `length` on the exhausting step).
+    //  * The parked state rides the existing `pending_collection`
+    //    continuation, so `finish_call` resumes it with the trap's value and
+    //    the whole step is one `next()` result — no wrong element, no double
+    //    yield, no host exit, and a throw anywhere inside the trap surfaces as
+    //    a catchable exception at the `next()` call site it came from.
+
+    /// Is `o` an `ArrayIterator` record whose `[[IteratedArrayLike]]` is a
+    /// Proxy? The lane's whole admission test, as one borrow.
+    fn array_iter_over_proxy(&self, o: ObjectRef) -> bool {
+        if o.0 >= self.heap.object_count() {
+            return false;
+        }
+        let h = self.heap.get(o);
+        let target = match h.fields.first() {
+            Some(Value::Object(t)) => *t,
+            _ => return false,
+        };
+        // Cheapest rejection first: the iterated array-like of every ordinary
+        // (non-Proxy) ArrayIterator — the hot `for (x of array)` step — is a
+        // real object, so this one flag test keeps the whole lane off it.
+        if self.heap.get(target).flags & crate::runtime::object::PROXY_INSTANCE == 0 {
+            return false;
+        }
+        // The synchronous reader stays authoritative for every other record,
+        // including a `%TypedArray%` iterator (shape `TAIterator`, its own
+        // detached/resize-aware step) and any record the builtin would reject
+        // with its own brand TypeError.
+        self.heap
+            .get_shape(h.shape_id)
+            .is_some_and(|s| s.name.as_str() == "ArrayIterator")
+    }
+
+    /// Take over `ArrayIterator.prototype.next` when — and only when — the step
+    /// can only be answered by running a guest `get` trap.
+    ///
+    /// `Ok(None)` is the answer for every other call, so the caller continues
+    /// with the unchanged builtin dispatch.
+    pub(crate) fn array_iterator_step_lane(
+        &mut self,
+        module: &BytecodeModule,
+        function: &Value,
+        this_arg: &Value,
+        args: &[Value],
+    ) -> Result<Option<crate::vm::ops_async::BuiltinOutcome>, String> {
+        // `next()` takes no arguments (`args` is a register list the lowerer
+        // always leaves empty here); a realm-split builtin is the same pristine
+        // function.
+        if !args.is_empty() {
+            return Ok(None);
+        }
+        let method = match function {
+            Value::BuiltinMethod { method, .. } => method.as_str(),
+            _ => return Ok(None),
+        };
+        let base = crate::vm::realms::split_realm_builtin(method)
+            .map(|(_, b)| b)
+            .unwrap_or(method);
+        if base != "ArrayIterator.next" {
+            return Ok(None);
+        }
+        // `%ArrayIteratorPrototype%.next` uses its `this` value (the pristineness
+        // of the method was checked above), and a Proxy iterator RECORD is not
+        // the Proxy this lane is about.
+        let Value::Object(o) = this_arg else {
+            return Ok(None);
+        };
+        let o = *o;
+        if !self.array_iter_over_proxy(o) {
+            return Ok(None);
+        }
+        // A `next()` with no frame below it (a host/native caller) has no frame
+        // to park a continuation on: it keeps the fail-closed reader.
+        if self.frames.is_empty() {
+            return Ok(None);
+        }
+        let step = ArrayIterStep {
+            iter: this_arg.clone(),
+            pos: self.array_iter_cursor(o),
+            kind: self.array_iter_kind(o),
+            stage: ArrayIterStage::Length,
+            length: 0,
+        };
+        Ok(Some(self.array_iter_step_drive(module, step, None)?))
+    }
+
+    /// One `next()` step, resuming with `resumed` when a parked read finished.
+    pub(crate) fn array_iter_step_drive(
+        &mut self,
+        module: &BytecodeModule,
+        mut step: ArrayIterStep,
+        resumed: Option<Value>,
+    ) -> Result<crate::vm::ops_async::BuiltinOutcome, String> {
+        use crate::vm::ops_async::BuiltinOutcome;
+        let mut input = resumed;
+        loop {
+            match step.stage {
+                ArrayIterStage::Length => {
+                    let length_value = match input.take() {
+                        Some(v) => v,
+                        None => {
+                            match self.array_iter_read(
+                                module,
+                                &step,
+                                Value::String("length".into()),
+                            )? {
+                                ArrayIterRead::Value(v) => v,
+                                ArrayIterRead::Park(next, caller) => {
+                                    self.park_array_iter_step(next, caller)?;
+                                    return Ok(BuiltinOutcome::Pushed);
+                                }
+                                ArrayIterRead::Raise(reason) => {
+                                    return Ok(BuiltinOutcome::Raise(reason))
+                                }
+                            }
+                        }
+                    };
+                    // `LengthOfArrayLike(iterated)` = ToLength(Get(…,"length")).
+                    step.length = array_iter_to_length(&length_value)?;
+                    if step.pos >= step.length {
+                        // Spec step 7: a completed ArrayIterator permanently
+                        // clears [[IteratedArrayLike]], so elements appended
+                        // after `done` are never visited.
+                        return self.array_iter_complete(step, Value::Undefined, true);
+                    }
+                    // Spec step 8: the cursor advances BEFORE the element read,
+                    // so a trap that re-enters `next()` on this record (or that
+                    // throws) observes the advanced index, exactly as node does.
+                    self.array_iter_set_cursor(&step)?;
+                    if step.kind == 1 {
+                        // 'keys' reads no element at all.
+                        let index = Value::Number(step.pos as f64);
+                        return self.array_iter_complete(step, index, false);
+                    }
+                    step.stage = ArrayIterStage::Element;
+                }
+                ArrayIterStage::Element => {
+                    let element = match input.take() {
+                        Some(v) => v,
+                        None => {
+                            let key = Value::String(step.pos.to_string().into());
+                            match self.array_iter_read(module, &step, key)? {
+                                ArrayIterRead::Value(v) => v,
+                                ArrayIterRead::Park(next, caller) => {
+                                    self.park_array_iter_step(next, caller)?;
+                                    return Ok(BuiltinOutcome::Pushed);
+                                }
+                                ArrayIterRead::Raise(reason) => {
+                                    return Ok(BuiltinOutcome::Raise(reason))
+                                }
+                            }
+                        }
+                    };
+                    if step.kind == 2 {
+                        // 'entries': the [index, value] pair per step.
+                        let index = Value::Number(step.pos as f64);
+                        let pair = self.vm_array_from_values(vec![index, element])?;
+                        return self.array_iter_complete(step, pair, false);
+                    }
+                    return self.array_iter_complete(step, element, false);
+                }
+            }
+        }
+    }
+
+    /// `Get(iterated, key)` for one step.
+    ///
+    /// This is `Reflect.get(iterated, key)` — `[[Get]]` with the iterated object
+    /// as receiver — so the read is the SAME resumable internal method the
+    /// bytecode's own `GetProp` uses: an ordinary Proxy forwards or runs its
+    /// `get` trap once, a nested Proxy chains, an accessor forwards, a revoked
+    /// Proxy raises, and every guest call parks on the ordinary VM stack.
+    /// The caller's frame index is captured BEFORE the read, because a trap
+    /// pushes frames above it and `finish_call` resumes the frame below them.
+    fn array_iter_read(
+        &mut self,
+        module: &BytecodeModule,
+        step: &ArrayIterStep,
+        key: Value,
+    ) -> Result<ArrayIterRead, String> {
+        use crate::vm::ops_async::BuiltinOutcome;
+        let Some(target) = self.array_iter_target(step) else {
+            return Err("internal: ArrayIterator record lost its [[IteratedArrayLike]]".into());
+        };
+        let caller = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .ok_or("missing ArrayIterator caller")?;
+        match self.vm_reflect_call(module, "Reflect.get", &[target, key])? {
+            BuiltinOutcome::Direct(v) => Ok(ArrayIterRead::Value(v)),
+            BuiltinOutcome::Pushed => Ok(ArrayIterRead::Park(step.clone(), caller)),
+            BuiltinOutcome::Raise(reason) => Ok(ArrayIterRead::Raise(reason)),
+        }
+    }
+
+    /// Park `step` on the frame that called `next()`.
+    fn park_array_iter_step(&mut self, step: ArrayIterStep, caller: usize) -> Result<(), String> {
+        let frame = self
+            .frames
+            .get_mut(caller)
+            .ok_or("missing ArrayIterator caller")?;
+        if frame.pending_collection.len() >= 128 {
+            return Err("RangeError: internal method nesting limit".into());
+        }
+        frame
+            .pending_collection
+            .push(crate::vm::ops_classes::CollectionCallback::ArrayIterStep(step));
+        Ok(())
+    }
+
+    /// Finish one step: latch the record (only for `done`) and build the
+    /// iterator-result object.
+    ///
+    /// A Proxy-target record is never loop-private (`make_fast_array_iterator`
+    /// admits plain arrays only) and every step here ran guest code, so the
+    /// result object is always a fresh one — spec: each `next()` answers a
+    /// distinct object.
+    fn array_iter_complete(
+        &mut self,
+        step: ArrayIterStep,
+        value: Value,
+        done: bool,
+    ) -> Result<crate::vm::ops_async::BuiltinOutcome, String> {
+        let Value::Object(o) = step.iter else {
+            return Err("internal: ArrayIterator record is not an object".into());
+        };
+        if done {
+            if o.0 >= self.heap.object_count() {
+                return Err("ArrayIterator.next: iterator out of range".into());
+            }
+            if let Some(slot) = self.heap.get_mut(o).fields.get_mut(0) {
+                *slot = Value::Undefined;
+            }
+        }
+        let result = self.finish_array_iter_result(o, None, value, done, false)?;
+        Ok(crate::vm::ops_async::BuiltinOutcome::Direct(result))
+    }
+
+    /// `[[IteratedArrayLike]]` of the record `step` names.
+    fn array_iter_target(&self, step: &ArrayIterStep) -> Option<Value> {
+        let Value::Object(o) = &step.iter else {
+            return None;
+        };
+        if o.0 >= self.heap.object_count() {
+            return None;
+        }
+        self.heap.get(*o).fields.first().cloned()
+    }
+    /// `[[ArrayLikeNextIndex]]` of an ArrayIterator record (same parse as the
+    /// synchronous reader).
+    fn array_iter_cursor(&self, o: ObjectRef) -> usize {
+        if o.0 >= self.heap.object_count() {
+            return 0;
+        }
+        match self.heap.get(o).fields.get(1) {
+            Some(Value::Number(p)) if *p >= 0.0 => *p as usize,
+            Some(Value::Int(i)) if *i >= 0 => *i as usize,
+            _ => 0,
+        }
+    }
+
+    /// Parsed «kind» of an ArrayIterator record: 0 = values, 1 = keys,
+    /// 2 = entries.
+    fn array_iter_kind(&self, o: ObjectRef) -> u8 {
+        if o.0 >= self.heap.object_count() {
+            return 0;
+        }
+        match self.heap.get(o).fields.get(2) {
+            Some(Value::String(k)) => match k.as_str() {
+                "keys" => 1,
+                "entries" => 2,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    /// Write `[[ArrayLikeNextIndex]] = pos + 1` (spec step 8).
+    fn array_iter_set_cursor(&mut self, step: &ArrayIterStep) -> Result<(), String> {
+        let Value::Object(o) = &step.iter else {
+            return Err("internal: ArrayIterator record is not an object".into());
+        };
+        let o = *o;
+        if o.0 >= self.heap.object_count() {
+            return Err("ArrayIterator.next: iterator out of range".into());
+        }
+        if let Some(slot) = self.heap.get_mut(o).fields.get_mut(1) {
+            *slot = Value::Number((step.pos + 1) as f64);
+        }
+        Ok(())
     }
 
     /// `StringIterator.next` — one step over the string's chars.
     ///
     /// The source, its cached unit view, the cursor, the loop-private marker
-    /// and the recyclable result object are all read inside ONE borrow, so a
-    /// step never clones the string: an ASCII source indexes its own bytes
-    /// (one byte IS one code unit) and every other kind uses the view built
-    /// once by `make_string_iterator_value`. The lane runs no guest code and
-    /// allocates nothing in the JS heap, so the cached result handle is always
-    /// safe to reuse.
+    /// and the recyclable result object are all resolved inside ONE mutable
+    /// borrow, which also advances the cursor in place, so a step never
+    /// clones the string and never re-resolves the iterator handle: an ASCII
+    /// source indexes its own bytes (one byte IS one code unit) and every
+    /// other kind uses the view built once by `make_string_iterator_value`.
+    /// The lane runs no guest code and allocates nothing in the JS heap, so
+    /// the cached result handle is always safe to reuse.
     pub(crate) fn vm_string_iterator_next(&mut self, o: ObjectRef) -> Result<Value, String> {
         // ECMAScript strings use UTF-16 code units, including unpaired
         // surrogate values. Advance by a full pair if present.
-        let (value,done,next_pos,internal,cached)={
-            let h=heap_get(&self.heap,o)?;
+        let (value,done,internal,cached)={
+            // Inlined bounds check (see the array lane): `heap_get`'s error
+            // path is a formatted String this lane never produces.
+            if o.0 >= self.heap.object_count() {
+                return Err("StringIterator.next: iterator out of range".into());
+            }
+            let h=self.heap.get_mut(o);
             let pos=match h.fields.get(1){
                 Some(Value::Number(p))=>*p as usize,
                 Some(Value::Int(i)) if *i>=0=>*i as usize,
                 _=>0,
             };
-            let internal=h.fields.get(STRING_ITER_FAST)
-                .is_some_and(|v|matches!(v,Value::Bool(true)));
+            // Loop-private marker (see the array lane): 5-slot record with
+            // «fast» == true. A guest StringIterator is a 3-slot record.
+            let internal=h.fields.len()==5
+                && matches!(h.fields.get(STRING_ITER_FAST),Some(Value::Bool(true)));
             let cached=match h.fields.get(STRING_ITER_RESULT){
                 Some(Value::Object(r))=>Some(*r),
                 _=>None,
             };
-            let (value,done,advance)=match &h.fields.first(){
-                Some(Value::String(s)) if matches!(h.fields.get(STRING_ITER_UNITS),Some(Value::Bool(false)))=>{
-                    match s.as_bytes().get(pos){
-                        Some(&b)=>(Value::String(ascii_unit_string(b).into()),false,1),
-                        None=>(Value::Undefined,true,0),
-                    }
-                }
-                Some(Value::String(s))=>match h.fields.get(STRING_ITER_UNITS){
+            // One read of the «units» slot answers both the ASCII test and
+            // the non-ASCII arm.
+            let units_slot=h.fields.get(STRING_ITER_UNITS);
+            let ascii=matches!(units_slot,Some(Value::Bool(false)));
+            let (value,done,advance)=match h.fields.first(){
+                Some(Value::String(s)) if ascii=>match s.as_bytes().get(pos){
+                    Some(&b)=>(ascii_unit_value(b),false,1usize),
+                    None=>(Value::Undefined,true,0),
+                },
+                Some(Value::String(s))=>match units_slot{
                     Some(Value::Utf16String(u))=>string_iter_step(u.as_slice(),pos),
                     _=>{
                         let units:Vec<u16>=s.encode_utf16().collect();
@@ -940,12 +2762,444 @@ pub(crate) fn vm_enum_rest_keys(&mut self, obj: Value) -> Result<Value, String> 
                 Some(Value::Utf16String(u))=>string_iter_step(u,pos),
                 _=>return Err("TypeError: StringIterator malformed string data".into()),
             };
-            (value,done,if advance>0{Some((pos+advance) as f64)}else{None},internal,cached)
+            // The cursor advance rides the same borrow that read it.
+            if advance>0{
+                if let Some(slot)=h.fields.get_mut(1){*slot=Value::Number((pos+advance) as f64);}
+            }
+            (value,done,internal,cached)
         };
-        if let Some(np)=next_pos{
-            let h=heap_get_mut(&mut self.heap,o)?;
-            h.fields[1]=Value::Number(np);
+        // Inline the loop-private recycle (one borrow, no call) exactly as the
+        // array lane does; `finish_string_iter_result` keeps the guest-held
+        // (fresh result object per `next()`) semantics.
+        if internal {
+            if let Some(r)=cached {
+                if r.0 < self.heap.object_count() {
+                    let h=self.heap.get_mut(r);
+                    if h.fields.len()>=2 {
+                        h.fields[0]=value;
+                        h.fields[1]=Value::Bool(done);
+                        return Ok(Value::Object(r));
+                    }
+                }
+            }
         }
         self.finish_string_iter_result(o,cached,value,done,internal)
+    }
+
+    // ── Map / Set iteration ────────────────────────────────────────────────
+    //
+    // `for (const x of map)` runs the fixed for-of bytecode: `GetIterator`,
+    // one `GetProp "next"`, then a `CallThis next()` plus `done`/`value`
+    // reads per step. The generic stepper (`ops_classes::vm_map_iterator_next`)
+    // costs, per step, a `field_names` scan for the brand, a `String` clone of
+    // the «kind» field, a second full record read, and a freshly allocated
+    // iterator-result object. None of that is observable to a loop that never
+    // touches the iterator record, so the same discipline the array/string
+    // lanes use applies here:
+    //
+    //  * `vm_get_iterator` hands a plain Map/Set loop an INTERNAL record with
+    //    the same shape name, the same brand and the same
+    //    `%MapIteratorPrototype%`/`%SetIteratorPrototype%`, plus two private
+    //    `«…»` slots (a «fast» marker and one reusable result object). Guest
+    //    code cannot reach that record: a guest-held iterator
+    //    (`map[Symbol.iterator]()`) is created by the public builtin and keeps
+    //    the 4-slot shape with a fresh result object per `next()`.
+    //  * the elision is admitted only while `@@iterator` still resolves to the
+    //    pristine builtin on a real, non-Proxy Map/Set of the matching kind.
+    //    A custom `@@iterator`, a replaced `next`, a Proxy, a subclassed
+    //    iterator, a WeakMap/WeakSet or a generator all keep the generic path.
+    //  * a recycled result object is never handed to guest code: the bytecode
+    //    reads exactly `done` then `value` off it as data properties.
+    //  * `«…»`-named slots are invisible to every guest-visible key operation
+    //    (`own_string_names` skips them), so the two extra slots change no
+    //    observable answer.
+
+    /// Is `f` the pristine `%Map.prototype%[@@iterator]` /
+    /// `%Set.prototype%[@@iterator]` builtin, and if so which iterator brand
+    /// does it produce?
+    ///
+    /// Those two well-known methods ARE `Map.prototype.entries` and
+    /// `Set.prototype.values`, installed as unbound `BuiltinMethod`s
+    /// (receiver `null`). A realm-split (`RE2.…`) builtin, a guest function,
+    /// a bound function or a replaced method keeps the observable call.
+    pub(crate) fn pristine_collection_iterator_method(&self, f: &Value) -> Option<&'static str> {
+        match f {
+            Value::BuiltinMethod { method, receiver } if matches!(&**receiver, Value::Null) => {
+                match method.as_str() {
+                    "MapProto.entries" => Some("MapIterator"),
+                    "SetProto.values" => Some("SetIterator"),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The INTERNAL Map/Set iterator a plain `for-of` loop gets, or `None`
+    /// when `target` must take the generic `@@iterator` call.
+    ///
+    /// The record keeps the public layout in its first four slots
+    /// («target», «pos», «kind», «collectionIteratorBrand»), so every reader
+    /// of the public record — including `ops_collection_ctor`'s native
+    /// stepper, which admits a Map/Set iterator by shape name — answers
+    /// exactly as before; slots 4 and 5 are the loop-private marker and the
+    /// one recyclable iterator-result object, created here so the first step
+    /// already takes the cached lane.
+    pub(crate) fn make_fast_collection_iterator(
+        &mut self,
+        target: &Value,
+        brand: &'static str,
+    ) -> Result<Option<Value>, String> {
+        let Value::Object(o) = target else { return Ok(None) };
+        let o = *o;
+        // A Proxy has no internal collection slot; the pristine builtin would
+        // raise on it through the generic path, so it keeps that path.
+        if self.vm_is_proxy(target) {
+            return Ok(None);
+        }
+        // The pristine builtin requires the matching internal slot: `entries`
+        // needs a Map, `values` needs a Set (a WeakMap/WeakSet raises).
+        let kind = match (self.collection_kind(o), brand) {
+            (Some("Map"), "MapIterator") => "entries",
+            (Some("Set"), "SetIterator") => "values",
+            _ => return Ok(None),
+        };
+        let shape = self.heap.create_shape(
+            brand.into(),
+            vec![
+                "«target»".into(),
+                "«pos»".into(),
+                "«kind»".into(),
+                COLLECTION_ITER_BRAND.into(),
+                "«fast»".into(),
+                "«result»".into(),
+            ],
+            vec![crate::vm::helpers::dynamic_field_type(); 6],
+            0,
+            crate::vm::helpers::object_elem_kind(),
+        );
+        // One recyclable result object per loop (see the array lane).
+        let result = self.make_iter_result(Value::Undefined, true)?;
+        let obj = self.heap.allocate(shape, 6);
+        let proto = self.builtin_proto_for(brand);
+        {
+            let h = heap_get_mut(&mut self.heap, obj).expect("fresh object in range");
+            set_proto_link(h, Some(proto));
+            h.fields[0] = target.clone();
+            h.fields[1] = Value::Number(0.0);
+            h.fields[2] = Value::String(kind.into());
+            h.fields[3] = Value::String(brand.into());
+            h.fields[4] = Value::Bool(true);
+            h.fields[5] = result;
+        }
+        Ok(Some(Value::Object(obj)))
+    }
+
+    /// Slot of the `«collectionIteratorBrand»` field of `o`, or `None` when
+    /// the record has no brand.
+    ///
+    /// The two engine-created collection-iterator shapes (public and
+    /// loop-private) both keep the brand in slot 3, so one field read answers
+    /// the per-step brand test instead of re-scanning `shape.field_names`;
+    /// every other shape takes the same scan `collection_iterator_brand`
+    /// performs, so the answer is identical for every reachable object.
+    fn collection_iterator_brand_slot(&self, o: ObjectRef) -> Option<usize> {
+        if o.0 >= self.heap.object_count() {
+            return None;
+        }
+        let shape = self.heap.get_shape(self.heap.get(o).shape_id)?;
+        if matches!(shape.name.as_str(), "MapIterator" | "SetIterator")
+            && shape.field_names.get(MAP_ITER_BRAND).map(|n| n.as_str())
+                == Some(COLLECTION_ITER_BRAND)
+        {
+            return Some(MAP_ITER_BRAND);
+        }
+        shape
+            .field_names
+            .iter()
+            .position(|n| n == COLLECTION_ITER_BRAND)
+    }
+
+    /// The `«entries»` array of a native Map/Set, or `None` when `t` is not
+    /// one — the same test `ops_classes::map_entries` makes, with the
+    /// `«collectionKind»` slot resolved from the shape name instead of a
+    /// per-step field-name scan.
+    fn collection_entries_of(&self, t: ObjectRef) -> Option<ObjectRef> {
+        if t.0 >= self.heap.object_count() {
+            return None;
+        }
+        let h = self.heap.get(t);
+        let shape = self.heap.get_shape(h.shape_id)?;
+        let slot = if matches!(shape.name.as_str(), "Map" | "Set" | "WeakMap" | "WeakSet")
+            && shape.field_names.get(COLLECTION_KIND_SLOT).map(|n| n.as_str())
+                == Some(COLLECTION_KIND)
+        {
+            COLLECTION_KIND_SLOT
+        } else {
+            shape.field_names.iter().position(|n| n == COLLECTION_KIND)?
+        };
+        if !matches!(h.fields.get(slot), Some(Value::String(_))) {
+            return None;
+        }
+        match h.fields.first() {
+            Some(Value::Object(e)) => Some(*e),
+            _ => None,
+        }
+    }
+
+    /// One live step over the target's entry list: the same walk
+    /// `vm_map_iterator_next` performs (skip tombstones left by `delete`,
+    /// keep insertion order, see mutations that happened before the cursor,
+    /// and yield a fresh `[key, value]` array for the `entries` kind), with
+    /// the pair read cloned only for the halves the kind actually yields.
+    fn collection_iterator_step(
+        &mut self,
+        target: &Value,
+        pos: usize,
+        kind: u8,
+    ) -> Result<(Value, bool, usize), String> {
+        let Value::Object(t) = target else {
+            // A completed iterator clears its target; it must stay done.
+            return Ok((Value::Undefined, true, pos));
+        };
+        let t = *t;
+        let e = self
+            .collection_entries_of(t)
+            .ok_or_else(|| "TypeError: incompatible Map/Set receiver".to_string())?;
+        let slots = &heap_get(&self.heap, e)?.fields;
+        let Some(i) = crate::runtime::collections::next_live_index(slots, pos) else {
+            return Ok((Value::Undefined, true, pos));
+        };
+        let Value::Object(p) = slots[i] else {
+            return Err("TypeError: corrupt collection entry".into());
+        };
+        let value = match kind {
+            // 1 = "keys": only the key half is read.
+            1 => heap_get(&self.heap, p)?
+                .fields
+                .first()
+                .cloned()
+                .unwrap_or(Value::Undefined),
+            // 0 = "values": only the value half is read.
+            0 => heap_get(&self.heap, p)?
+                .fields
+                .get(1)
+                .cloned()
+                .unwrap_or(Value::Undefined),
+            // 2 = "entries": a fresh `[key, value]` array per step, exactly
+            // the array `vm_construct_array(&[k, v])` builds (same shape,
+            // same prototype, same dense fields).
+            _ => {
+                let (k, v) = {
+                    let f = &heap_get(&self.heap, p)?.fields;
+                    (
+                        f.first().cloned().unwrap_or(Value::Undefined),
+                        f.get(1).cloned().unwrap_or(Value::Undefined),
+                    )
+                };
+                self.vm_array_from_values(vec![k, v])?
+            }
+        };
+        Ok((value, false, i + 1))
+    }
+
+    /// Is the call currently executing the `next()` of a `for-of` STEP over a
+    /// Map/Set iterator of `brand`?
+    ///
+    /// The loop head's bytecode is fixed — `CallThis dst, next_recv, []`
+    /// immediately followed by `IteratorDone d, dst` — and a block always ends
+    /// in a terminator, so "a call whose result register the very NEXT
+    /// instruction consumes as an iterator result" identifies a step of a
+    /// `for-of` loop and nothing else. The current instruction is the calling
+    /// frame's own `pc` (an opcode only advances `pc` when it completes, and a
+    /// `Direct` builtin result pushes no frame), so this reads the site the
+    /// call came from without any extra interpreter state.
+    ///
+    /// Two further tests make the site exact rather than merely similar: the
+    /// callee register must hold THIS pristine `%MapIteratorPrototype%.next` /
+    /// `%SetIteratorPrototype%.next` builtin (the loop fetches `next` once, so
+    /// that is what a step calls), and the brand must be the record's own. A
+    /// guest override never gets here — it is a guest function, and the call
+    /// it makes to the original builtin (`orig.call(this)`) comes from a
+    /// `CallMethod` site that is not followed by `IteratorDone`.
+    fn at_for_of_step(&self, brand: &str) -> bool {
+        let Some(frame) = self.frames.last() else { return false };
+        let Some(module) = self.module.as_ref() else { return false };
+        let Some(func) = module.functions.get(frame.func as usize) else { return false };
+        let pc = frame.pc;
+        let (dst, callee) = match func.instr_at(pc) {
+            Some(Instr::CallThis { dst, callee, .. }) => (*dst, *callee),
+            _ => return false,
+        };
+        let pristine = match frame.regs.get(callee as usize) {
+            Some(Value::BuiltinMethod { method, .. }) => {
+                // A realm-split builtin (`RE2.MapIterator.next`) is still the
+                // engine's pristine `next` (a pure function of the record), so
+                // compare the base name exactly as `ops_collection_ctor` does.
+                let base = crate::vm::realms::split_realm_builtin(method)
+                    .map(|(_, b)| b)
+                    .unwrap_or(method.as_str());
+                match brand {
+                    "MapIterator" => base == "MapIterator.next",
+                    "SetIterator" => base == "SetIterator.next",
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        pristine
+            && matches!(
+                func.instr_at(Pc::new(pc.block, pc.offset.wrapping_add(1))),
+                Some(Instr::IteratorDone { res, .. }) if *res == dst
+            )
+    }
+
+    /// The one `{value, done}` record a `for-of` STEP rewrites in place, so a
+    /// step over a guest-visible iterator allocates nothing.
+    ///
+    /// Sound because the record never leaves the loop: the step's result goes
+    /// into the loop's own register, which `IteratorDone` reads `done` from and
+    /// `GetProp value` reads `value` from, both immediately after the call and
+    /// both before any guest code runs. Registers are not guest-visible, and a
+    /// guest can only ever receive a result object from a `next()` call it made
+    /// itself — those are not `for-of` steps (`at_for_of_step`), so they keep
+    /// the spec-mandated fresh object. Nothing observable can name this record,
+    /// so rewriting it in place is indistinguishable from allocating it anew.
+    ///
+    /// It is held across steps in `Interpreter::iter_step_result`, which is a
+    /// hidden GC root (`gc_hidden_roots`) relocated by `remap_promise_jobs`,
+    /// exactly like the other interpreter-owned values.
+    fn for_of_step_result(&mut self) -> Option<ObjectRef> {
+        if let Some(Value::Object(r)) = &self.iter_step_result {
+            let r = *r;
+            if r.0 < self.heap.object_count() {
+                let live = self
+                    .iter_result_shape_id
+                    .is_some_and(|s| self.heap.get(r).shape_id == s);
+                if live {
+                    return Some(r);
+                }
+            }
+            // A record that is no longer the engine's iterator-result object
+            // (only reachable from a test that collected with no hidden
+            // roots) is dropped rather than reused.
+            self.iter_step_result = None;
+        }
+        let r = match self.make_iter_result(Value::Undefined, true) {
+            Ok(Value::Object(r)) => r,
+            _ => return None,
+        };
+        self.iter_step_result = Some(Value::Object(r));
+        Some(r)
+    }
+
+    /// `MapIterator.next` / `SetIterator.next` for `brand` — the whole step,
+    /// including the brand check, in ONE pass over the iterator record.
+    ///
+    /// `None` means "`o` is not a `brand` iterator" (the caller raises the
+    /// same `TypeError` the generic path does); `Some(Ok(..))` carries the
+    /// iterator result. The record is read once (target, cursor, kind, the
+    /// loop-private marker and the recyclable result), the «kind» field is
+    /// classified in place instead of being cloned, and the brand is a single
+    /// field read instead of a `field_names` scan.
+    pub(crate) fn vm_collection_iterator_next(
+        &mut self,
+        o: ObjectRef,
+        brand: &str,
+    ) -> Option<Result<Value, String>> {
+        let (target, pos, kind, internal, cached) = {
+            // Out of range and "no brand slot" are both a brand mismatch, so
+            // they raise the same TypeError the generic dispatch does.
+            let slot = self.collection_iterator_brand_slot(o)?;
+            let h = self.heap.get(o);
+            if !matches!(h.fields.get(slot), Some(Value::String(s)) if s.as_str() == brand) {
+                return None;
+            }
+            let pos = match h.fields.get(1) {
+                Some(Value::Number(p)) => *p as usize,
+                Some(Value::Int(i)) => *i as usize,
+                _ => 0,
+            };
+            // The loop-private marker: a 6-slot record whose «fast» slot is
+            // `true`. `make_fast_collection_iterator` is its ONLY producer,
+            // and no guest code can reach that record, so the «kind» read
+            // below stays mandatory for every other (public, 4-slot) record.
+            let internal = h.fields.len() == MAP_ITER_RESULT + 1
+                && matches!(h.fields.get(MAP_ITER_FAST), Some(Value::Bool(true)));
+            let kind = match h.fields.get(2) {
+                Some(Value::String(k)) => match k.as_str() {
+                    "keys" => 1u8,
+                    "values" => 0u8,
+                    _ => 2u8,
+                },
+                // `vm_map_iterator_next` defaults a missing/odd «kind» to
+                // "entries"; this is the same answer.
+                _ => 2u8,
+            };
+            let cached = match h.fields.get(MAP_ITER_RESULT) {
+                Some(Value::Object(r)) => Some(*r),
+                _ => None,
+            };
+            let target = h.fields.first().cloned().unwrap_or(Value::Undefined);
+            (target, pos, kind, internal, cached)
+        };
+        let (value, done, next_pos) = match self.collection_iterator_step(&target, pos, kind) {
+            Ok(step) => step,
+            Err(e) => return Some(Err(e)),
+        };
+        if o.0 >= self.heap.object_count() {
+            return Some(Err("MapIterator.next: iterator out of range".into()));
+        }
+        {
+            let h = self.heap.get_mut(o);
+            if let Some(slot) = h.fields.get_mut(1) {
+                *slot = Value::Number(next_pos as f64);
+            }
+            // IteratorComplete latches: a completed iterator never sees
+            // entries appended after its `done: true` result.
+            if done {
+                if let Some(slot) = h.fields.get_mut(0) {
+                    *slot = Value::Undefined;
+                }
+            }
+        }
+        // The entries lane allocates the `[key, value]` pair, so its cached
+        // handle is dropped here and `finish_iter_step_result` re-reads the
+        // slot itself (the keys/values lanes allocate nothing and keep it).
+        let cached = if kind == 2 { None } else { cached };
+        // Inline the loop-private recycle, exactly as the array/string lanes
+        // do; `finish_iter_step_result` keeps the guest-held (fresh result
+        // object per `next()`) semantics.
+        if internal {
+            if let Some(r) = cached {
+                if r.0 < self.heap.object_count() {
+                    let h = self.heap.get_mut(r);
+                    if h.fields.len() >= 2 {
+                        h.fields[0] = value;
+                        h.fields[1] = Value::Bool(done);
+                        return Some(Ok(Value::Object(r)));
+                    }
+                }
+            }
+        }
+        // A `for-of` STEP over a guest-visible record (`for (var v of
+        // m.values())`) takes the same recycle: the step's result object is
+        // only ever read by the loop's own `IteratorDone` / `GetProp value`,
+        // never by guest code (`at_for_of_step` proves the site), so the
+        // interpreter's own record stands in for the spec's fresh one.
+        // `JX_ITER_FAST=0` restores the pre-lane cost model.
+        if iter_fast_on() && !internal && self.at_for_of_step(brand) {
+            if let Some(r) = self.for_of_step_result() {
+                if r.0 < self.heap.object_count() {
+                    let h = self.heap.get_mut(r);
+                    if h.fields.len() >= 2 {
+                        h.fields[0] = value;
+                        h.fields[1] = Value::Bool(done);
+                        return Some(Ok(Value::Object(r)));
+                    }
+                }
+            }
+        }
+        Some(self.finish_iter_step_result(o, MAP_ITER_RESULT, cached, value, done, internal))
     }
 }
