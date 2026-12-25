@@ -400,6 +400,30 @@ impl<'a> T1Compiler<'a> {
             );
         }
 
+        // --- double remainder admission: T1 has no exact `%` ---
+        // `F64Mod` is the one arithmetic op T1 cannot speculate on. Its result
+        // is *legitimately* NaN (a zero divisor, an infinite dividend) and
+        // legitimately `-0` (`-4 % 2`), and T1's float-arithmetic guard set
+        // pins both away (`NonNaN`, `NonNegZero`) because it assumes every
+        // double it computes is a plain number — so a body carrying this op
+        // would trap on the first negative even remainder. The op also has no
+        // T1 instruction: it is the x87 `fprem` sequence, which this tier's
+        // emitter does not run. The defined fallback is to keep the T2 body,
+        // which does compute it exactly.
+        let has_f64_mod = inlined.blocks.as_slice().iter().any(|b| {
+            b.ops
+                .as_slice()
+                .iter()
+                .any(|o| matches!(o, Op::F64Mod { .. }))
+        });
+        if has_f64_mod {
+            return Err(
+                "function computes a double remainder (`%`), which T1 does not speculate on; \
+                 keeping the T2 body"
+                    .to_string(),
+            );
+        }
+
         // --- pass 5: gap enumeration ---
         let analysis = analyze(&inlined);
         let types = TypeEnv::build(&inlined, &analysis);
@@ -1534,7 +1558,8 @@ pub fn visit_op_operands(op: &Op, f: &mut dyn FnMut(VReg)) {
         | I32Div { left, right } | I32Mod { left, right }
         | CheckedI32Add { left, right, .. } | CheckedI32Sub { left, right, .. }
         | CheckedI32Mul { left, right, .. } | F64Add { left, right } | F64Sub { left, right }
-        | F64Mul { left, right } | F64Div { left, right } | I32Eq { left, right }
+        | F64Mul { left, right } | F64Div { left, right } | F64Mod { left, right }
+        | I32Eq { left, right }
         | I32Ne { left, right } | I32Lt { left, right } | I32Le { left, right }
         | I32Gt { left, right } | I32Ge { left, right } | F64Eq { left, right }
         | F64Lt { left, right } | F64Le { left, right } => {
@@ -1625,7 +1650,7 @@ fn op_result_type(op: &Op) -> Option<Type> {
         I32Add { ty, .. } | I32Sub { ty, .. } | I32Mul { ty, .. } => ty.clone(),
         I32Div { .. } | I32Mod { .. } => Type::I32 { range: None },
         CheckedI32Add { .. } | CheckedI32Sub { .. } | CheckedI32Mul { .. } => Type::I32 { range: None },
-        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } => Type::F64,
+        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } | F64Mod { .. } => Type::F64,
         I32ToF64 { .. } => Type::F64,
         F64ToI32 { .. } => Type::I32 { range: None },
         I32Eq { .. } | I32Ne { .. } | I32Lt { .. } | I32Le { .. } | I32Gt { .. }
@@ -2573,6 +2598,7 @@ fn rewrite_vregs(op: &Op, remap: &impl Fn(VReg) -> Option<VReg>) -> Op {
         Op::F64Sub { left, right } => Op::F64Sub { left: rw(*left), right: rw(*right) },
         Op::F64Mul { left, right } => Op::F64Mul { left: rw(*left), right: rw(*right) },
         Op::F64Div { left, right } => Op::F64Div { left: rw(*left), right: rw(*right) },
+        Op::F64Mod { left, right } => Op::F64Mod { left: rw(*left), right: rw(*right) },
         Op::I32ToF64 { value } => Op::I32ToF64 { value: rw(*value) },
         Op::F64ToI32 { value } => Op::F64ToI32 { value: rw(*value) },
         Op::I32Eq { left, right } => Op::I32Eq { left: rw(*left), right: rw(*right) },
@@ -5688,7 +5714,9 @@ mod tests {
     /// CLI driver (`src/bin/` — its stdout/stderr is the binary's interface
     /// and integration tests assert its stderr report), and the reference
     /// interpreter (its `println!` is the `print` builtin: program output,
-    /// not a debug print). Everything from the first `#[cfg(test)]` on is
+    /// not a debug print). Individual program-output sites inside otherwise
+    /// scanned files are listed in [`is_program_output_site`], one exact
+    /// (file, line) pair each. Everything from the first `#[cfg(test)]` on is
     /// test code and is not scanned.
     #[test]
     fn test_no_ungated_eprintln() {
@@ -5749,17 +5777,283 @@ mod tests {
             if !PRINTS.iter().any(|m| t.contains(m)) {
                 continue;
             }
-            // Gated when an env-var check or a debug_assertions cfg sits on
-            // this line or within the few lines above it (the gate's `if`/`{`
-            // lines sit between the check and the print).
-            let gated = (i.saturating_sub(10)..=i).any(|back| {
-                let l = lines[back];
-                l.contains("std::env::var") || l.contains("debug_assertions")
-            });
-            if !gated {
+            if !is_gated(&lines, i) && !is_program_output_site(path, t) {
                 offenders.push(format!("{}:{}: {}", path.display(), i + 1, t.trim_end()));
             }
         }
+    }
+
+    /// The crate's env-var gates, as spelled at a *call* site. Two forms:
+    ///
+    /// * `std::env::var` — the direct read, and `debug_assertions` for a
+    ///   cfg-compiled-out print.
+    /// * The cached readers. `gc_phase_enabled`/`gc_stats_enabled`
+    ///   (`runtime::value`) and every `park_prof_on`-style switch in
+    ///   `backend::baseline` are a `OnceLock`/`AtomicU8` around one
+    ///   `var_os`, so the hot path reads a flag instead of the environment.
+    ///   The crate names all of them `*_on()`/`*_enabled()`, which is what
+    ///   the two suffixes below match; writing `var_os` at each print site
+    ///   instead would turn a silent-by-default trace into a per-operation
+    ///   `getenv`.
+    const ENV_GATES: [&str; 4] = [
+        "std::env::var",
+        "gc_phase_enabled",
+        "gc_stats_enabled",
+        "debug_assertions",
+    ];
+
+    /// A cached env gate, by this crate's naming convention (see [`ENV_GATES`]).
+    fn is_gate_helper_call(text: &str) -> bool {
+        text.contains("_enabled()") || text.contains("_on()")
+    }
+
+    /// Whether an env check sits on `at` or in the few lines above it (a
+    /// gate's `if`/`{` lines sit between the check and the thing it guards).
+    fn env_check_near(lines: &[&str], at: usize) -> bool {
+        (at.saturating_sub(10)..=at).any(|back| {
+            let l = lines[back];
+            !l.trim_start().starts_with("//")
+                && (ENV_GATES.iter().any(|g| l.contains(g)) || is_gate_helper_call(l))
+        })
+    }
+
+    /// A print is gated when it cannot run unless someone asked for it. Four
+    /// shapes satisfy that, and all four are verified here rather than
+    /// assumed:
+    ///
+    /// 1. **Direct** — an env check on/above the print (see [`env_check_near`]).
+    /// 2. **Option-derived** — the print hangs off an `Option` that an env
+    ///    gate produced (see [`option_gate_is_env_derived`]): the phase-trace
+    ///    idiom `if let Some(t) = __phase { … }` with
+    ///    `__phase = gc_phase_enabled().then(…)`.
+    /// 3. **Behind a gate helper** — the print sits in a private helper whose
+    ///    *every* call site in the file is inside an env check, e.g.
+    ///    `if gc_stats_enabled() { log_collection(…) }`. The one-line
+    ///    `JX-GC:`/`JX-GC-PHASE:` collectors are written this way so the hot
+    ///    path pays one relaxed load, not a `getenv` per collection.
+    /// 4. **`Drop`-time reporter** — the print is in `impl Drop for T`, and
+    ///    every `.with(|_| {})` that initialises `T`'s thread-local sits
+    ///    behind an env check (or in an explicit `set_*` opt-in). A lazy
+    ///    thread-local only registers its destructor when it is first touched,
+    ///    so an untouched reporter prints nothing.
+    fn is_gated(lines: &[&str], i: usize) -> bool {
+        if env_check_near(lines, i) {
+            return true;
+        }
+        if option_gate_is_env_derived(lines, i) {
+            return true;
+        }
+        if enclosing_fn_is_only_called_under_env_check(lines, i) {
+            return true;
+        }
+        drop_reporter_is_env_gated(lines, i)
+    }
+
+    /// Shape 2: the print sits inside `if let Some(x) = <v>` (or
+    /// `if <v>.is_some()`), and `<v>` is only ever `Some` because an env gate
+    /// said so. This is the phase-trace idiom — the `OnceLock`-cached gate is
+    /// read **once per operation** into an `Option<Instant>`, and the print
+    /// hangs off the `Option` so the hot path pays no second `getenv`:
+    ///
+    /// ```text
+    /// let __phase = gc_phase_enabled().then(Instant::now);
+    /// …
+    /// if let Some(t) = __phase { eprintln!("JX-GC-PHASE: …"); }
+    /// ```
+    ///
+    /// The `Option` must be *derived* from a gate in the same file, so this is
+    /// not "any `if let Some(…)`" — an `Option` taken from program data does
+    /// not make a print gated.
+    fn option_gate_is_env_derived(lines: &[&str], i: usize) -> bool {
+        // Nearest enclosing `if let Some(x) = <v>` / `if <v>.is_some()`.
+        let mut guard_var: Option<String> = None;
+        for back in (i.saturating_sub(60)..i).rev() {
+            let t = lines[back].trim_start();
+            if is_fn_header(t) || t.starts_with("impl ") || t.starts_with("impl<") {
+                break;
+            }
+            if let Some(rest) = t.strip_prefix("if let Some(") {
+                // `if let Some(x) = <v> {`
+                if let Some(eq) = rest.find(") = ") {
+                    let v = &rest[eq + 4..];
+                    guard_var = Some(ident_prefix(v));
+                    break;
+                }
+            }
+            if let Some(rest) = t.strip_prefix("if ") {
+                if rest.contains(".is_some()") {
+                    guard_var = Some(ident_prefix(rest));
+                    break;
+                }
+            }
+        }
+        let Some(var) = guard_var else { return false };
+        if var.is_empty() {
+            return false;
+        }
+        // The `let`/`matches!` that produces it, back to the fn header.
+        let assigns = [format!("let {var} ="), format!("let mut {var} ="), format!("{var} =")];
+        (0..i).rev().take_while(|back| {
+            let t = lines[*back].trim_start();
+            !(is_fn_header(t) || t.starts_with("impl ") || t.starts_with("impl<"))
+        }).any(|back| {
+            let l = lines[back];
+            assigns.iter().any(|a| l.contains(a.as_str()))
+                && (ENV_GATES.iter().any(|g| l.contains(g)) || is_gate_helper_call(l))
+        })
+    }
+
+    /// Whether a trimmed line begins a function item.
+    fn is_fn_header(t: &str) -> bool {
+        ["pub(crate) fn ", "pub(super) fn ", "pub fn ", "fn "]
+            .iter()
+            .any(|p| t.starts_with(p))
+    }
+
+    /// The leading identifier of `text` (`__phase`, `prof_start`, …), skipping
+    /// a `mut ` and an opening `(`.
+    fn ident_prefix(text: &str) -> String {
+        let t = text.trim_start().trim_start_matches('(').trim_start();
+        let t = t.strip_prefix("mut ").unwrap_or(t);
+        t.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect()
+    }
+
+    /// The `fn` that encloses `i`, as its name, if the nearest declaration
+    /// above it is a function. Stops at an `impl` header so a method is not
+    /// mistaken for a free function of the same name.
+    fn enclosing_fn_name(lines: &[&str], i: usize) -> Option<String> {
+        for back in (0..i).rev() {
+            let t = lines[back].trim_start();
+            if t.starts_with("impl ") || t.starts_with("impl<") || t.starts_with("mod ") {
+                return None;
+            }
+            let decl = ["pub(crate) fn ", "pub(super) fn ", "pub fn ", "fn "]
+                .iter()
+                .find_map(|p| t.strip_prefix(p));
+            if let Some(rest) = decl {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                return if name.is_empty() { None } else { Some(name) };
+            }
+        }
+        None
+    }
+
+    fn enclosing_fn_is_only_called_under_env_check(lines: &[&str], i: usize) -> bool {
+        let Some(name) = enclosing_fn_name(lines, i) else { return false };
+        let needle = format!("{name}(");
+        let declaration = format!("fn {name}(");
+        let mut call_sites = 0usize;
+        for (j, l) in lines.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let t = l.trim_start();
+            if t.starts_with("//") || t.contains(&declaration) {
+                continue; // comments and the declaration itself
+            }
+            if !l.contains(&needle) {
+                continue;
+            }
+            call_sites += 1;
+            if !env_check_near(lines, j) && !option_gate_is_env_derived(lines, j) {
+                return false;
+            }
+        }
+        call_sites > 0
+    }
+
+    /// Shape 4: `impl Drop for T` reporter, initialised only behind an env
+    /// check. See [`is_gated`].
+    fn drop_reporter_is_env_gated(lines: &[&str], i: usize) -> bool {
+        // The `impl` block around the print, found by brace depth: the print
+        // sits in `fn drop`, so its `impl` header is more than one line up and
+        // a `fn`-line stop would never reach it.
+        let mut depth: i32 = 0;
+        let mut owner: Option<String> = None;
+        for back in (0..=i).rev() {
+            let l = lines[back];
+            depth += l.matches('}').count() as i32 - l.matches('{').count() as i32;
+            let t = l.trim_start();
+            if depth <= 0 && t.starts_with("impl") {
+                if let Some(rest) = t.strip_prefix("impl Drop for ") {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        owner = Some(name);
+                    }
+                }
+                break;
+            }
+        }
+        let Some(owner) = owner else { return false };
+        // The `static NAME: T = T;` that instantiates it.
+        let decl = format!(":{owner}={owner}");
+        let Some(static_name) = lines.iter().find_map(|l| {
+            let t = l.trim_start();
+            if !t.starts_with("static ") || !t.replace(' ', "").contains(&decl) {
+                return None;
+            }
+            let after = t["static ".len()..].trim_start();
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
+        }) else {
+            return false;
+        };
+        let touch = format!("{static_name}.with(");
+        for (j, l) in lines.iter().enumerate() {
+            if !l.contains(&touch) || l.trim_start().starts_with("//") {
+                continue;
+            }
+            // Behind an env check, or an explicit host opt-in
+            // (`set_clean_add_stats(true)` — its only caller is an
+            // integration test asking for the counters).
+            let explicit_opt_in = (j.saturating_sub(10)..j).any(|back| {
+                let l = lines[back].trim_start();
+                ["fn set_", "pub fn set_", "pub(crate) fn set_"]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+            });
+            if !env_check_near(lines, j) && !explicit_opt_in {
+                return false;
+            }
+        }
+        // No touch site at all means the thread-local is never initialised, so
+        // its destructor never runs and nothing prints.
+        true
+    }
+
+    /// Print sites that *are* the program's output, so they are not debug
+    /// prints and no env gate can legitimately switch them off. The list is
+    /// exact — one (file, trimmed line) pair per site — rather than a
+    /// file-level exemption, so a debug print added to the same file is still
+    /// caught.
+    fn is_program_output_site(path: &std::path::Path, line: &str) -> bool {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        const SITES: [(&str, &str); 2] = [
+            // The `print` builtin (`BuiltinMethod` "print"): the VM's own
+            // stdout writer, the same observable the reference interpreter's
+            // `println!` is exempted for above. test262 `$DONE` reports
+            // through it.
+            ("ops_async.rs", "println!(\"{text}\");"),
+            // `console.error`/`console.warn`: node's own stderr writers. The
+            // host `console` object must write to stderr exactly as node does,
+            // so this is PROGRAM OUTPUT (the stderr half of the line above),
+            // never an engine diagnostic.
+            ("ops_async.rs", "eprintln!(\"{text}\");"),
+        ];
+        SITES.iter().any(|(file, text)| *file == name.as_str() && *text == line.trim_end())
     }
 
     // -----------------------------------------------------------------------
