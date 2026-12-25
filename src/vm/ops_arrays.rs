@@ -16,6 +16,17 @@ use crate::vm::interpreter::Interpreter;
 /// Maximum array length accepted by `new_array` (spec: RangeError above this).
 pub const MAX_ARRAY_LENGTH: i64 = 4_294_967_295; // 2^32 - 1
 
+/// `JX_ARRAYS_ATTR_SCAN=1` restores the whole-table descriptor scan in the
+/// dense `splice`/`sort` guards (the A/B arm of the O(1) predicate). Read
+/// once; both arms compute the same one-bit answer — "does this receiver
+/// carry any attribute row?" — so the flag only selects how it is obtained.
+fn arrays_attr_scan_legacy()->bool{
+    static LEGACY:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *LEGACY.get_or_init(||{
+        std::env::var_os("JX_ARRAYS_ATTR_SCAN").as_deref()==Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 /// A resumable implementation of Array.prototype.forEach. Snapshot the
 /// length once, but perform HasProperty/Get at each visit.
 #[derive(Debug,Clone)]
@@ -55,7 +66,15 @@ pub struct TypedSortState{
     merge:crate::runtime::buffer::StableMergeOrder,
 }
 #[derive(Debug,Clone,Copy)]
-pub enum ArrayForEachStage { Length, CoerceGet(u8), CoerceCall(u8), CoerceResult(u8), BeginSpecies, SpeciesConstructor, SpeciesValue, SpeciesResult, Visit, Element, CallbackResult, FlattenVisit, FlattenElement, ConcatItem, ConcatSpread, ConcatLength, ConcatVisit, ConcatElement, ConcatDone, FromMethod, FromConstruct, FromConstructed, FromIterator, FromNextMethod, FromNext, FromStep, FromDone, FromVisit, FromValue, FromMapped, FromFinish, FromCloseGet, FromCloseCall, FromCloseDone, TypedConvert, TypedStore, DataViewArgument, DataViewConverted, BufferLength, BufferOptions, BufferMaximum, BufferAllocate, BufferMethodConverted, TypedMutationArgument, TypedMutationConverted, TypedMapStore, TypedFilterStore, TypedSetOffset, TypedSetSource, TypedSetLength, TypedSetVisit, TypedSetValue, TypedSetStore, TypedSortCompare, TypedSortResult, TypedStaticConstruct, TypedStaticConstructed, TypedStaticMap, TypedJoinSeparator, ArrayToStringJoin, EncodingAlphabet, EncodingOption, HtmlConvert, DatePrimGet, DatePrimCall, DatePrimResult, DateSetterArgument, DateSetterConverted, DateJsonPrimitive, DateJsonCall, DateJsonDone, DateConstructArgument, DateConstructConverted, DateParseValue, RegExpFlagGet, RegExpFlagValue }
+pub enum ArrayForEachStage { Length, CoerceGet(u8), CoerceCall(u8), CoerceResult(u8), BeginSpecies, SpeciesConstructor, SpeciesValue, SpeciesResult, Visit, Element, CallbackResult, FlattenVisit, FlattenElement, ConcatItem, ConcatSpread, ConcatLength, ConcatVisit, ConcatElement, ConcatDone, FromMethod, FromConstruct, FromConstructed, FromIterator, FromNextMethod, FromNext, FromStep, FromDone, FromVisit, FromValue, FromMapped, FromFinish, FromCloseGet, FromCloseCall, FromCloseDone, TypedConvert, TypedStore, DataViewArgument, DataViewConverted, BufferLength, BufferOptions, BufferMaximum, BufferAllocate, BufferMethodConverted, TypedMutationArgument, TypedMutationConverted, TypedMapStore, TypedFilterStore, TypedSetOffset, TypedSetSource, TypedSetLength, TypedSetVisit, TypedSetValue, TypedSetStore, TypedSortCompare, TypedSortResult, TypedStaticConstruct, TypedStaticConstructed, TypedStaticMap, TypedJoinSeparator, ArrayToStringJoin, EncodingAlphabet, EncodingOption, HtmlConvert, DatePrimGet, DatePrimCall, DatePrimResult, DateSetterArgument, DateSetterConverted, DateJsonPrimitive, DateJsonCall, DateJsonDone, DateConstructArgument, DateConstructConverted, DateParseValue, RegExpFlagGet, RegExpFlagValue,
+    /// A Proxy `has` trap result is in flight. The payload selects the site
+    /// whose HasProperty ran: 0 = the ordinary Visit loop, 1 = the `concat`
+    /// spread loop, 2 = the `flatMap` flatten loop.
+    ProxyHas(u8),
+    /// LengthOfArrayLike of the array a `flatMap` callback returned: the Get
+    /// itself, then the conversion of its value.
+    FlattenStart,
+    FlattenLength }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ArrayPredicate { ForEach, Some, Every, Find, FindIndex, FindLast, FindLastIndex, Reduce, ReduceRight, Map, Filter, FlatMap, Concat, From, Typed, DataView, Buffer, BufferMethod, TypedMutation, TypedSet, TypedSort, TypedStatic, TypedJoin, ToString, Uint8Encoding, Html, DatePrimitive, DateSetter, DateJson, DateConstruct, DateParse, RegExpFlags }
 impl ArrayPredicate {
@@ -70,6 +89,19 @@ impl ArrayPredicate {
         _=>Value::Undefined,
     }}
 }
+
+/// Outcome of ONE observably-resumable `[[Get]]` in an array continuation.
+/// `Call(callee,this,args)` is either an accessor `get` or a Proxy `get` trap:
+/// the continuation parks its own state and runs the call, so the value that
+/// comes back is consumed by the stage the caller already selected. This is
+/// what lets `map`/`filter`/`flatMap`/`concat`/`slice` read `length`,
+/// `constructor`, `@@species`, `@@isConcatSpreadable` and indexed elements
+/// through Proxy traps without ever inventing an `undefined`.
+pub(crate) enum ArrayPropGet{Value(Value),Call(Value,Value,Vec<Value>)}
+
+/// Outcome of ONE observably-resumable `[[HasProperty]]` (holes and the Proxy
+/// `has` trap); the boolean `Present` is the answer when no guest call runs.
+pub(crate) enum ArrayPropHas{Present(bool),Call(Value,Value,Vec<Value>)}
 
 /// Dedicated, effect-preserving Array indexOf/lastIndexOf/includes search state.
 /// Every user getter/coercion call parks on the ordinary VM callback stack.
@@ -167,6 +199,8 @@ pub struct ArraySliceState {
 enum ArraySliceStage {
     Start,Length,StartArg,EndArg,BeginSpecies,SpeciesCtor,SpeciesValue,
     SpeciesResult,Visit,Element,Finish,AfterLengthSetter,
+    /// A Proxy `has` trap result for the indexed HasProperty of `slice`.
+    ProxyHas,
     CoerceGet(u8),CoerceCall(u8),CoerceResult(u8),AfterPrimitive,
 }
 
@@ -246,9 +280,9 @@ impl Interpreter {
         // presence bits are conservative: rejecting an object with a stale
         // bit takes the original spec path; it never invents a successful
         // fast write. Eliminate duplicate arena lookups on EVERY append.
-        if own_shape.flags & FLAG_ARRAY == 0
+        if index != own.fields.len()
+            || own_shape.flags & FLAG_ARRAY == 0
             || own_shape.name != "Array"
-            || index != own.fields.len()
             || own.flags & (crate::runtime::object::ARRAY_LENGTH_OVERRIDE
                 |crate::runtime::object::ARRAY_NAMED_PROPERTIES) != 0
             || crate::runtime::object::has_indexed_descriptors(own)
@@ -367,7 +401,7 @@ impl Interpreter {
         use crate::vm::ops_async::BuiltinOutcome;
         let len=argv.len().min(7);
         if !argv.iter().take(len).any(|v|matches!(v,Value::Object(_))&&crate::vm::helpers::bigint_digits(&self.heap,v).is_none()){
-            return Ok(BuiltinOutcome::Direct(Value::Number(crate::runtime::date::components(
+            return Ok(BuiltinOutcome::Direct(Value::Number(crate::runtime::date::components_utc(
                 &argv.iter().take(len).map(|v|crate::vm::helpers::as_f64(v)).collect::<Result<Vec<_>,_>>()?
             ))));
         }
@@ -527,23 +561,24 @@ impl Interpreter {
     }
 
     pub(crate) fn start_array_to_string(&mut self,module:&crate::vm::bytecode::BytecodeModule,mut receiver:Value)->Result<crate::vm::ops_async::BuiltinOutcome,String>{
-        use crate::vm::ops_classes::{PropOutcome,CollectionCallback};
+        use crate::vm::ops_classes::CollectionCallback;
         use crate::vm::ops_async::BuiltinOutcome;
         if matches!(receiver,Value::Null|Value::Undefined){return Err("TypeError: nullish Array.toString receiver".into());}
         if !matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
             receiver=self.vm_wrap_primitive(receiver)?;
         }
-        if self.vm_is_proxy(&receiver){return Err("TypeError: Array.toString requires proxy dispatch".into());}
         let state=ArrayForEachState{receiver:receiver.clone(),callback:Value::Undefined,this_arg:Value::Undefined,
             length:0,cursor:0,stage:ArrayForEachStage::ArrayToStringJoin,length_object:None,mode:ArrayPredicate::ToString,
             current:Value::Undefined,accumulator:None,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,
             concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,
             ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:None};
-        match self.vm_get_prop_or_accessor(receiver,Value::String("join".into()))?{
-            PropOutcome::Value(v)=>self.resume_array_foreach(module,state,v),
-            PropOutcome::Getter(f,recv)=>{
+        // ES Array.prototype.toString: Get(array, "join") is an ordinary
+        // property read, so a Proxy array answers it through its `get` trap.
+        match self.array_prop_get(&receiver,Value::String("join".into()))?{
+            ArrayPropGet::Value(v)=>self.resume_array_foreach(module,state,v),
+            ArrayPropGet::Call(f,recv,argv)=>{
                 self.frames.last_mut().ok_or("missing Array.toString caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
-                match self.call_function_value(module,f,recv,vec![])?{
+                match self.call_function_value(module,f,recv,argv)?{
                     BuiltinOutcome::Direct(v)=>{
                         let Some(CollectionCallback::ArrayForEach(state))=self.frames.last_mut().and_then(|f|f.pending_collection.pop())else{return Err("missing Array.toString continuation".into());};
                         self.resume_array_foreach(module,state,v)
@@ -649,7 +684,7 @@ impl Interpreter {
 
     pub(crate) fn start_array_foreach(&mut self,module:&crate::vm::bytecode::BytecodeModule,receiver:Value,callback:Value,this_arg:Value,mode:ArrayPredicate,initial:Option<Value>)
         ->Result<crate::vm::ops_async::BuiltinOutcome,String>{
-        use crate::vm::ops_classes::{CollectionCallback,PropOutcome};
+        use crate::vm::ops_classes::CollectionCallback;
         use crate::vm::ops_async::BuiltinOutcome;
         if matches!(receiver,Value::Null|Value::Undefined){
             return Err("TypeError: Array.prototype.forEach on nullish receiver".into());
@@ -657,11 +692,11 @@ impl Interpreter {
         let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){receiver}
             else{self.vm_wrap_primitive(receiver)?};
         let state=ArrayForEachState{receiver:receiver.clone(),callback,this_arg,length:0,cursor:0,stage:ArrayForEachStage::Length,length_object:None,mode,current:Value::Undefined,accumulator:initial,output:None,output_pos:0,flatten_source:None,flatten_length:0,flatten_index:0,concat_items:vec![],concat_item:0,fresh_output:false,from_ctor:Value::Undefined,from_method:None,from_iterator:None,from_next:None,ta_coercing_element:false,typed_callback:false,typed_sort:None,native_realm:self.native_call_realm};
-        match self.vm_get_prop_or_accessor(receiver,Value::String("length".into()))?{
-            PropOutcome::Value(v)=>self.resume_array_foreach(module,state,v),
-            PropOutcome::Getter(f,recv)=>{
+        match self.array_prop_get(&receiver,Value::String("length".into()))?{
+            ArrayPropGet::Value(v)=>self.resume_array_foreach(module,state,v),
+            ArrayPropGet::Call(f,recv,argv)=>{
                 self.frames.last_mut().ok_or("missing array caller")?.pending_collection.push(CollectionCallback::ArrayForEach(state));
-                match self.call_function_value(module,f,recv,vec![])?{
+                match self.call_function_value(module,f,recv,argv)?{
                     BuiltinOutcome::Direct(v)=>{
                         let Some(CollectionCallback::ArrayForEach(state))=self.frames.last_mut().and_then(|f|f.pending_collection.pop()) else{
                             return Err("missing array continuation".into());
@@ -868,19 +903,22 @@ impl Interpreter {
                     continue;
                 }
                 ArrayForEachStage::BeginSpecies=>{
+                    // ES ArraySpeciesCreate(O, len): IsArray(O) decides whether
+                    // `constructor` is read at all; a TypedArray result always
+                    // takes the species path. A Proxy-wrapped array IS an array
+                    // here (IsArray unwraps it), so it reads `constructor`
+                    // through its `get` trap — no IsArray refusal remains.
                     let len=if state.mode==ArrayPredicate::Map{state.length}else{0};
-                    if self.vm_is_proxy(&state.receiver){return Err("TypeError: array species Proxy IsArray requires canonical dispatch".into());}
-                    if state.typed_callback || matches!(&state.receiver,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o)){
-                        state.stage=ArrayForEachStage::SpeciesConstructor;
-                        match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("constructor".into()))?{
-                            PropOutcome::Value(v)=>{value=v;continue;}
-                            PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
-                        }
-                    }else{
+                    if !state.typed_callback && !self.array_is_array(&state.receiver)?{
                         state.output=Some(self.vm_new_array_holes(len as i64)?);
                         state.fresh_output=true;
                         state.stage=if state.mode==ArrayPredicate::Concat{ArrayForEachStage::ConcatItem}else{ArrayForEachStage::Visit};
                         continue;
+                    }
+                    state.stage=ArrayForEachStage::SpeciesConstructor;
+                    match self.array_prop_get(&state.receiver.clone(),Value::String("constructor".into()))?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;}
+                        ArrayPropGet::Call(f,recv,argv)=>(f,recv,argv),
                     }
                 }
                 // OrdinaryToPrimitive(number), preceded by GetMethod(@@toPrimitive).
@@ -964,15 +1002,24 @@ impl Interpreter {
                         state.stage=ArrayForEachStage::SpeciesValue;
                         continue;
                     }
+                    // A non-Object `constructor` skips the @@species read and
+                    // fails IsConstructor below, exactly like the reference.
                     if !matches!(value,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
                         || crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
                         return Err("TypeError: array constructor is not an object".into());
                     }
+                    let ctor=value.clone();
                     state.stage=ArrayForEachStage::SpeciesValue;
                     let key=Value::Symbol(crate::runtime::symbol::well_known_symbol("species").unwrap());
-                    match self.vm_get_prop_or_accessor(value,key)?{
-                        PropOutcome::Value(v)=>{value=v;continue;}
-                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    match self.array_prop_get(&ctor,key)?{
+                        ArrayPropGet::Value(v)=>{
+                            value=if self.array_species_is_receiver(&ctor,&v)?{ctor}else{v};
+                            continue;
+                        }
+                        ArrayPropGet::Call(f,recv,argv)=>{
+                            if Self::array_intrinsic_species(&f){value=ctor;continue;}
+                            (f,recv,argv)
+                        }
                     }
                 }
                 ArrayForEachStage::SpeciesValue=>{
@@ -994,7 +1041,7 @@ impl Interpreter {
                         state.stage=if state.mode==ArrayPredicate::Concat{ArrayForEachStage::ConcatItem}else{ArrayForEachStage::Visit};
                         continue;
                     }
-                    if !crate::vm::ops_classes::is_constructible_value(&self.heap,&value){
+                    if !crate::vm::ops_classes::is_constructor_value(&self.heap,&value){
                         return Err("TypeError: array species is not a constructor".into());
                     }
                     state.stage=ArrayForEachStage::SpeciesResult;
@@ -1036,6 +1083,10 @@ impl Interpreter {
                         return Err("TypeError: species constructor did not produce an object".into());
                     }
                     state.output=Some(std::mem::replace(&mut value,Value::Undefined));
+                    // A species-constructed result is never the engine's own
+                    // fresh dense array: element creation must go through the
+                    // observable CreateDataPropertyOrThrow path.
+                    state.fresh_output=false;
                     state.stage=if state.mode==ArrayPredicate::Concat{ArrayForEachStage::ConcatItem}else{ArrayForEachStage::Visit};
                     continue;
                 }
@@ -1198,7 +1249,7 @@ impl Interpreter {
                         if self.vm_is_proxy(&value){return Err("TypeError: HTML conversion requires proxy dispatch".into());}
                         state.length_object=Some(std::mem::replace(&mut value,Value::Undefined));state.stage=ArrayForEachStage::CoerceGet(0);continue;
                     }
-                    if matches!(value,Value::Symbol(_)){return Err("TypeError: Cannot convert Symbol to string".into());}
+                    if matches!(value,Value::Symbol(_)){return Err(crate::vm::helpers::SYMBOL_TO_STRING_ERROR.into());}
                     let units=match value{Value::Utf16String(u)=>u,_=>self.render_val(&value).encode_utf16().collect()};
                     let Value::String(method)=&state.current else{return Err("missing HTML method".into());};
                     let (_,attr)=crate::runtime::annex_b_strings::tag_and_attr(method)?;
@@ -1245,7 +1296,7 @@ impl Interpreter {
                     if state.cursor>=state.length{
                         if matches!(&state.current,Value::String(s) if s=="UTC"){
                             let nums=state.concat_items.iter().map(|v|crate::runtime::coercion::primitive_to_number(v).ok_or("incomplete Date.UTC coercion")?).collect::<Result<Vec<_>,_>>()?;
-                            return Ok(BuiltinOutcome::Direct(Value::Number(crate::runtime::date::components(&nums))));
+                            return Ok(BuiltinOutcome::Direct(Value::Number(crate::runtime::date::components_utc(&nums))));
                         }
                         return Ok(BuiltinOutcome::Direct(self.vm_construct_builtin("Date",&state.concat_items)?));
                     }
@@ -1708,24 +1759,26 @@ impl Interpreter {
                         state.current=item.clone();
                         state.stage=ArrayForEachStage::ConcatSpread;
                         if matches!(item,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})&&crate::vm::helpers::bigint_digits(&self.heap,&item).is_none(){
-                            if self.vm_is_proxy(&item){return Err("TypeError: concat proxy spreadability requires canonical dispatch".into());}
+                            // `@@isConcatSpreadable` is an ordinary Get, so a
+                            // Proxy item answers it through its trap; the
+                            // IsArray fallback in ConcatSpread is Proxy-aware.
                             let key=Value::Symbol(crate::runtime::symbol::well_known_symbol("isConcatSpreadable").unwrap());
-                            match self.vm_get_prop_or_accessor(item,key)?{
-                                PropOutcome::Value(v)=>{value=v;continue;}
-                                PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                            match self.array_prop_get(&item,key)?{
+                                ArrayPropGet::Value(v)=>{value=v;continue;}
+                                ArrayPropGet::Call(f,recv,argv)=>(f,recv,argv),
                             }
                         }else{value=Value::Bool(false);continue;}
                     }
                 }
                 ArrayForEachStage::ConcatSpread=>{
                     let spread=if matches!(value,Value::Undefined){
-                        matches!(&state.current,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o))
+                        self.array_is_array(&state.current)?
                     }else{crate::vm::helpers::to_boolean_heap(&self.heap,&value)};
                     if spread{
                         state.stage=ArrayForEachStage::ConcatLength;
-                        match self.vm_get_prop_or_accessor(state.current.clone(),Value::String("length".into()))?{
-                            PropOutcome::Value(v)=>{value=v;continue;}
-                            PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                        match self.array_prop_get(&state.current.clone(),Value::String("length".into()))?{
+                            ArrayPropGet::Value(v)=>{value=v;continue;}
+                            ArrayPropGet::Call(f,recv,argv)=>(f,recv,argv),
                         }
                     }else{
                         if state.output_pos>=9007199254740991{return Err("TypeError: array length overflow".into());}
@@ -1743,13 +1796,23 @@ impl Interpreter {
                     }
                     if state.flatten_index>(1<<22){return Err("RangeError: concat iteration exceeds allocation limit".into());}
                     let key=Value::String(state.flatten_index.to_string().into());
-                    if !self.vm_has_prop(state.current.clone(),key.clone())?{
-                        state.flatten_index+=1;state.output_pos+=1;continue;
+                    let mut pending=None;
+                    match self.array_has_prop(&state.current.clone(),key.clone())?{
+                        ArrayPropHas::Present(false)=>{
+                            state.flatten_index+=1;state.output_pos+=1;continue;
+                        }
+                        ArrayPropHas::Present(true)=>{}
+                        ArrayPropHas::Call(f,recv,argv)=>{
+                            state.stage=ArrayForEachStage::ProxyHas(1);
+                            pending=Some((f,recv,argv));
+                        }
                     }
-                    state.stage=ArrayForEachStage::ConcatElement;
-                    match self.vm_get_prop_or_accessor(state.current.clone(),key)?{
-                        PropOutcome::Value(v)=>{value=v;continue;}
-                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    if let Some(call)=pending{call}else{
+                        state.stage=ArrayForEachStage::ConcatElement;
+                        match self.array_prop_get(&state.current.clone(),key)?{
+                            ArrayPropGet::Value(v)=>{value=v;continue;}
+                            ArrayPropGet::Call(f,recv,argv)=>(f,recv,argv),
+                        }
                     }
                 }
                 ArrayForEachStage::ConcatElement=>{
@@ -1762,10 +1825,23 @@ impl Interpreter {
                         if state.typed_callback&&state.mode==ArrayPredicate::Filter{
                             state.stage=ArrayForEachStage::BeginSpecies;continue;
                         }
-                        let result=if state.mode.reduces(){state.accumulator.take().ok_or("TypeError: reduce of empty array without initial value")?}
-                            else if state.mode.creates_array(){state.output.take().ok_or("missing array species result")?}
-                            else{state.mode.empty_result()};
-                        return Ok(BuiltinOutcome::Direct(result));
+                        if state.mode.reduces(){
+                            return Ok(BuiltinOutcome::Direct(state.accumulator.take()
+                                .ok_or("TypeError: reduce of empty array without initial value")?));
+                        }
+                        if !state.mode.creates_array(){
+                            return Ok(BuiltinOutcome::Direct(state.mode.empty_result()));
+                        }
+                        if state.typed_callback{
+                            return Ok(BuiltinOutcome::Direct(state.output.take()
+                                .ok_or("missing array species result")?));
+                        }
+                        // ES `map`/`filter`/`flatMap` finish with the result
+                        // built only by CreateDataPropertyOrThrow: there is no
+                        // closing length write, so a species constructor that
+                        // produced its own length keeps it (node-verified).
+                        return Ok(BuiltinOutcome::Direct(state.output.take()
+                            .ok_or("missing array species result")?));
                     }
                     // Preserve reference implementation's bounded work policy.
                     if state.cursor>(1<<22){return Err("RangeError: array operation exceeds allocation limit".into());}
@@ -1817,13 +1893,26 @@ impl Interpreter {
                         }
                     }
                     let key=Value::String(i.to_string().into());
-                    if !state.mode.visits_holes() && !self.vm_has_prop(state.receiver.clone(),key.clone())?{
-                        state.cursor+=1;continue;
+                    let mut pending=None;
+                    if !state.mode.visits_holes(){
+                        // HasProperty(O, Pk) — a hole skips the indexed Get, and
+                        // a Proxy answers through its `has` trap (forwarded to
+                        // the target when it has none).
+                        match self.array_has_prop(&state.receiver.clone(),key.clone())?{
+                            ArrayPropHas::Present(false)=>{state.cursor+=1;continue;}
+                            ArrayPropHas::Present(true)=>{}
+                            ArrayPropHas::Call(f,recv,argv)=>{
+                                state.stage=ArrayForEachStage::ProxyHas(0);
+                                pending=Some((f,recv,argv));
+                            }
+                        }
                     }
-                    state.stage=ArrayForEachStage::Element;
-                    match self.vm_get_prop_or_accessor(state.receiver.clone(),key)?{
-                        PropOutcome::Value(v)=>{value=v;continue;}
-                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    if let Some(call)=pending{call}else{
+                        state.stage=ArrayForEachStage::Element;
+                        match self.array_prop_get(&state.receiver.clone(),key)?{
+                            ArrayPropGet::Value(v)=>{value=v;continue;}
+                            ArrayPropGet::Call(f,recv,argv)=>(f,recv,argv),
+                        }
                     }
                 }
                 ArrayForEachStage::Element=>{
@@ -1858,19 +1947,89 @@ impl Interpreter {
                     }
                     let src=state.flatten_source.clone().ok_or("missing flatMap source")?;
                     let key=Value::String(state.flatten_index.to_string().into());
-                    if !self.vm_has_prop(src.clone(),key.clone())?{
-                        state.flatten_index+=1;continue;
+                    let mut pending=None;
+                    match self.array_has_prop(&src,key.clone())?{
+                        ArrayPropHas::Present(false)=>{state.flatten_index+=1;continue;}
+                        ArrayPropHas::Present(true)=>{}
+                        ArrayPropHas::Call(f,recv,argv)=>{
+                            state.stage=ArrayForEachStage::ProxyHas(2);
+                            pending=Some((f,recv,argv));
+                        }
                     }
-                    state.stage=ArrayForEachStage::FlattenElement;
-                    match self.vm_get_prop_or_accessor(src,key)?{
-                        PropOutcome::Value(v)=>{value=v;continue;}
-                        PropOutcome::Getter(f,recv)=>(f,recv,vec![]),
+                    if let Some(call)=pending{call}else{
+                        state.stage=ArrayForEachStage::FlattenElement;
+                        match self.array_prop_get(&src,key)?{
+                            ArrayPropGet::Value(v)=>{value=v;continue;}
+                            ArrayPropGet::Call(f,recv,argv)=>(f,recv,argv),
+                        }
                     }
                 }
                 ArrayForEachStage::FlattenElement=>{
                     self.array_callback_create_data(state.output.as_ref().ok_or("missing flatMap result")?,state.fresh_output,state.output_pos,std::mem::replace(&mut value,Value::Undefined))?;
                     state.output_pos+=1;
                     state.flatten_index+=1;
+                    state.stage=ArrayForEachStage::FlattenVisit;
+                    continue;
+                }
+                // A Proxy `has` trap answer. `false` is a hole: the site skips
+                // its indexed Get and advances exactly as HasProperty-false
+                // would; `true` runs the indexed Get of that same site.
+                ArrayForEachStage::ProxyHas(site)=>{
+                    let present=crate::vm::helpers::to_boolean_heap(&self.heap,&value);
+                    if !present{
+                        match site{
+                            0=>state.cursor+=1,
+                            1=>{state.flatten_index+=1;state.output_pos+=1;}
+                            _=>state.flatten_index+=1,
+                        }
+                        state.stage=match site{
+                            0=>ArrayForEachStage::Visit,
+                            1=>ArrayForEachStage::ConcatVisit,
+                            _=>ArrayForEachStage::FlattenVisit,
+                        };
+                        continue;
+                    }
+                    let (source,key)=match site{
+                        0=>{
+                            let i=if state.mode.reverse(){state.length-1-state.cursor}else{state.cursor};
+                            (state.receiver.clone(),Value::String(i.to_string().into()))
+                        }
+                        1=>(state.current.clone(),Value::String(state.flatten_index.to_string().into())),
+                        _=>(state.flatten_source.clone().ok_or("missing flatMap source")?,
+                            Value::String(state.flatten_index.to_string().into())),
+                    };
+                    state.stage=match site{
+                        0=>ArrayForEachStage::Element,
+                        1=>ArrayForEachStage::ConcatElement,
+                        _=>ArrayForEachStage::FlattenElement,
+                    };
+                    match self.array_prop_get(&source,key)?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;}
+                        ArrayPropGet::Call(f,recv,argv)=>(f,recv,argv),
+                    }
+                }
+                // LengthOfArrayLike of the array a flatMap callback returned.
+                // The logical length is a real `Get`, so a Proxy flatten source
+                // answers it through its trap and an override is honoured.
+                ArrayForEachStage::FlattenStart=>{
+                    let src=state.flatten_source.clone().ok_or("missing flatMap source")?;
+                    state.stage=ArrayForEachStage::FlattenLength;
+                    match self.array_prop_get(&src,Value::String("length".into()))?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;}
+                        ArrayPropGet::Call(f,recv,argv)=>(f,recv,argv),
+                    }
+                }
+                ArrayForEachStage::FlattenLength=>{
+                    if crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
+                        return Err("TypeError: Cannot convert a BigInt value to a number".into());
+                    }
+                    let n=crate::runtime::coercion::primitive_to_number(&value)
+                        .ok_or("TypeError: flatMap source length requires a primitive")??;
+                    let len=if n.is_nan()||n<=0.0{0}
+                        else{n.trunc().min(9_007_199_254_740_991.0) as u64};
+                    if len>(1<<22){return Err("RangeError: array operation exceeds allocation limit".into());}
+                    state.flatten_length=len;
+                    state.flatten_index=0;
                     state.stage=ArrayForEachStage::FlattenVisit;
                     continue;
                 }
@@ -1891,21 +2050,18 @@ impl Interpreter {
                             self.array_callback_create_data(state.output.as_ref().ok_or("missing map result")?,state.fresh_output,state.cursor,std::mem::replace(&mut value,Value::Undefined))?;
                         }
                         ArrayPredicate::FlatMap=>{
-                            if self.vm_is_proxy(&value){
-                                return Err("TypeError: flatMap proxy IsArray requires canonical dispatch".into());
+                            // IsArray(element) decides the flatten step; a
+                            // Proxy-wrapped array unwraps here instead of being
+                            // refused, and its length is read observably by the
+                            // FlattenStart/FlattenLength stages.
+                            if self.array_is_array(&value)?{
+                                state.flatten_source=Some(std::mem::replace(&mut value,Value::Undefined));
+                                state.stage=ArrayForEachStage::FlattenStart;
+                                continue;
+                            }else{
+                                self.array_callback_create_data(state.output.as_ref().ok_or("missing flatMap result")?,state.fresh_output,state.output_pos,std::mem::replace(&mut value,Value::Undefined))?;
+                                state.output_pos+=1;
                             }
-                            if let Value::Object(o)=&value{
-                                if crate::vm::helpers::is_array(&self.heap,*o){
-                                    state.flatten_length=self.heap.array_length(*o) as u64;
-                                    if state.flatten_length>(1<<22){return Err("RangeError: array operation exceeds allocation limit".into());}
-                                    state.flatten_index=0;
-                                    state.flatten_source=Some(std::mem::replace(&mut value,Value::Undefined));
-                                    state.stage=ArrayForEachStage::FlattenVisit;
-                                    continue;
-                                }
-                            }
-                            self.array_callback_create_data(state.output.as_ref().ok_or("missing flatMap result")?,state.fresh_output,state.output_pos,std::mem::replace(&mut value,Value::Undefined))?;
-                            state.output_pos+=1;
                         }
                         ArrayPredicate::Filter if yes=>{
                             if state.typed_callback{
@@ -2001,18 +2157,43 @@ impl Interpreter {
             let i=index as usize;
             let h=heap_get(&self.heap,*o)?;
             let dense=h.fields.len();
-            let logical=self.heap.array_length(*o);
+            // `Heap::array_length` is exactly `array_length_override(..)
+            // .unwrap_or(fields.len())`, and the override bit and the sidecar
+            // map are written together, so a clear bit proves the dense prefix
+            // and skips a whole object resolution on EVERY created element.
+            let overridden=h.flags&crate::runtime::object::ARRAY_LENGTH_OVERRIDE!=0;
+            let logical=if overridden{self.heap.array_length(*o)}else{dense};
             if self.heap.get_shape(h.shape_id).is_some_and(|s|s.name=="Array"&&s.field_names.is_empty())
                 && !crate::runtime::object::has_indexed_descriptors(h)
-                && self.heap.array_named(*o).is_none()
+                // `Heap::array_named` tests exactly this bit before touching
+                // its map, so the flag short-circuits the resolution.
+                && !(h.flags&crate::runtime::object::ARRAY_NAMED_PROPERTIES!=0
+                    && self.heap.array_named(*o).is_some())
                 && i.saturating_sub(dense)<=16384 && i < (1<<22) {
-                let h=heap_get_mut(&mut self.heap,*o)?;
-                if i>=dense{
-                    h.fields.try_reserve(i+1-dense).map_err(|_|"RangeError: array allocation failed".to_string())?;
-                    h.fields.resize(i+1,Value::TdzSentinel);
+                // With the override bit clear the logical length IS the dense
+                // prefix, so the canonical `set_array_logical_length(logical
+                // .max(i+1))` call would only clear an already-clear bit and
+                // drop a sidecar entry that cannot exist (`set_array_logical_
+                // length` / `clear_array_logical_length` are the only writers
+                // and always write bit and map together — the invariant the
+                // relocation path at `runtime/value.rs:1749` also relies on).
+                // Every reader (`array_length_override`, `array_length`) tests
+                // the bit first, so skipping the call is observably identical
+                // and saves the two further resolutions it performs per
+                // created element.
+                let mut logical_after=None;
+                {
+                    let h=heap_get_mut(&mut self.heap,*o)?;
+                    if i>=dense{
+                        h.fields.try_reserve(i+1-dense).map_err(|_|"RangeError: array allocation failed".to_string())?;
+                        h.fields.resize(i+1,Value::TdzSentinel);
+                    }
+                    h.fields[i]=value;
+                    if overridden{logical_after=Some(logical.max(i+1));}
                 }
-                h.fields[i]=value;
-                self.heap.set_array_logical_length(*o,logical.max(i+1));
+                if let Some(len)=logical_after{
+                    self.heap.set_array_logical_length(*o,len);
+                }
                 return Ok(());
             }
         }
@@ -2022,6 +2203,246 @@ impl Interpreter {
             Some(false)=>Err("TypeError: cannot create array result property".into()),
             None=>Err("TypeError: species result needs exotic DefineOwnProperty dispatch".into()),
         }
+    }
+
+    // ------------------------------------------------------------------
+    // ES §7.3.2 IsArray, §10.5.8 [[Get]]/[[HasProperty]] for the array
+    // continuations, and §9.4.2.3 ArraySpeciesCreate support.
+    //
+    // Every one of these is Proxy-aware in *observable order*: a trap that
+    // must run is handed back as `ArrayPropGet::Call`/`ArrayPropHas::Call` so
+    // the caller can park its own continuation and reach the guest call on the
+    // ordinary VM frame stack. Nothing here fabricates `undefined` for a Proxy
+    // it cannot read: the unreadable cases (a revoked Proxy, a Proxy handler,
+    // an accessor for the trap name) are catchable TypeErrors.
+    // ------------------------------------------------------------------
+
+    /// ES IsArray with Proxy unwrapping. A revoked Proxy throws the catchable
+    /// TypeError node raises; a nested Proxy chain is walked within the
+    /// engine's bounded hop budget. Anything that is not an Object is `false`.
+    pub(crate) fn array_is_array(&self,v:&Value)->Result<bool,String>{
+        let mut current=v.clone();
+        for _ in 0..256{
+            let o=match &current{Value::Object(o)=>*o,_=>return Ok(false)};
+            if !self.vm_is_proxy(&Value::Object(o)){
+                return Ok(crate::vm::helpers::is_array(&self.heap,o));
+            }
+            let h=heap_get(&self.heap,o)?;
+            if !self.reflect_object(h.fields.get(1).unwrap_or(&Value::Null)){
+                return Err("TypeError: Cannot perform 'IsArray' on a proxy that has been revoked".into());
+            }
+            current=h.fields.first().cloned().unwrap_or(Value::Null);
+        }
+        Err("RangeError: proxy chain too deep for Array species".into())
+    }
+
+    /// `GetMethod(handler, name)` for a Proxy trap, without running guest code.
+    /// `Ok(None)` means the trap is absent, so the internal method forwards to
+    /// the target; `Err` is a catchable TypeError for the cases a
+    /// non-suspending read cannot honour (a Proxy handler, an accessor for the
+    /// trap name, a non-callable trap).
+    fn array_proxy_trap(&mut self,handler:&Value,name:&str)->Result<Option<Value>,String>{
+        use crate::vm::ops_classes::PropOutcome;
+        if self.vm_is_proxy(handler){
+            return Err(format!("TypeError: Array method proxy handler {name} requires canonical dispatch"));
+        }
+        match self.vm_get_prop_or_accessor(handler.clone(),Value::String(name.into()))?{
+            PropOutcome::Value(v)=>{
+                if matches!(v,Value::Undefined|Value::Null){return Ok(None);}
+                if !self.reflect_callable(&v){
+                    return Err(format!("TypeError: proxy handler {name} is not a function"));
+                }
+                Ok(Some(v))
+            }
+            PropOutcome::Getter(..)=>
+                Err(format!("TypeError: Array method proxy handler {name} accessor requires canonical dispatch")),
+        }
+    }
+
+    /// Proxy `[[Get]]`: forward to the target while the handler carries no
+    /// `get` trap (ES [[Get]] step: GetMethod(handler,"get") is undefined),
+    /// keeping the original Receiver down the whole chain.
+    fn array_proxy_get(&mut self,first:ObjectRef,key:&Value,recv:Value)->Result<ArrayPropGet,String>{
+        use crate::vm::ops_classes::PropOutcome;
+        let mut proxy=first;
+        for _ in 0..256{
+            let (target,handler)={
+                let h=heap_get(&self.heap,proxy)?;
+                (h.fields.first().cloned().unwrap_or(Value::Undefined),
+                 h.fields.get(1).cloned().unwrap_or(Value::Undefined))
+            };
+            if !self.reflect_object(&handler){
+                return Err("TypeError: Cannot perform 'get' on a proxy that has been revoked".into());
+            }
+            if let Some(trap)=self.array_proxy_trap(&handler,"get")?{
+                return Ok(ArrayPropGet::Call(trap,handler,vec![target,key.clone(),recv]));
+            }
+            match self.vm_get_until_proxy(target,key,recv.clone())?{
+                Ok(PropOutcome::Value(v))=>return Ok(ArrayPropGet::Value(v)),
+                Ok(PropOutcome::Getter(f,this))=>return Ok(ArrayPropGet::Call(f,this,vec![])),
+                Err(next)=>proxy=next,
+            }
+        }
+        Err("RangeError: proxy chain too deep for Array method".into())
+    }
+
+    /// Observably-resumable `[[Get]]` for the array continuations: an ordinary
+    /// read, an accessor call, or a Proxy `get` trap, in ES order.
+    pub(crate) fn array_prop_get(&mut self,obj:&Value,key:Value)->Result<ArrayPropGet,String>{
+        use crate::vm::ops_classes::PropOutcome;
+        match self.vm_get_until_proxy(obj.clone(),&key,obj.clone())?{
+            Ok(PropOutcome::Value(v))=>Ok(ArrayPropGet::Value(v)),
+            Ok(PropOutcome::Getter(f,this))=>Ok(ArrayPropGet::Call(f,this,vec![])),
+            Err(proxy)=>self.array_proxy_get(proxy,&key,obj.clone()),
+        }
+    }
+
+    /// Proxy `[[HasProperty]]`, forwarding to the target when the handler
+    /// carries no `has` trap.
+    fn array_proxy_has(&mut self,first:ObjectRef,key:&Value)->Result<ArrayPropHas,String>{
+        let mut proxy=first;
+        for _ in 0..256{
+            let (target,handler)={
+                let h=heap_get(&self.heap,proxy)?;
+                (h.fields.first().cloned().unwrap_or(Value::Undefined),
+                 h.fields.get(1).cloned().unwrap_or(Value::Undefined))
+            };
+            if !self.reflect_object(&handler){
+                return Err("TypeError: Cannot perform 'has' on a proxy that has been revoked".into());
+            }
+            if let Some(trap)=self.array_proxy_trap(&handler,"has")?{
+                return Ok(ArrayPropHas::Call(trap,handler,vec![target,key.clone()]));
+            }
+            match self.vm_has_prop_until_proxy(target,key)?{
+                Ok(present)=>return Ok(ArrayPropHas::Present(present)),
+                Err(next)=>proxy=next,
+            }
+        }
+        Err("RangeError: proxy chain too deep for Array method".into())
+    }
+
+    /// HasProperty for the array continuations (holes and the Proxy `has`
+    /// trap). A false answer is a hole: `map`/`filter`/`slice`/`concat` skip
+    /// the indexed Get exactly as the reference algorithm does.
+    pub(crate) fn array_has_prop(&mut self,obj:&Value,key:Value)->Result<ArrayPropHas,String>{
+        match self.vm_has_prop_until_proxy(obj.clone(),&key)?{
+            Ok(present)=>Ok(ArrayPropHas::Present(present)),
+            Err(proxy)=>self.array_proxy_has(proxy,&key),
+        }
+    }
+
+    /// `true` for the intrinsic `%Ctor%[@@species]` accessor. Per spec it
+    /// answers its receiver (`this`) and has no side effects, so a caller may
+    /// use the receiver instead of invoking it.
+    fn array_intrinsic_species(f:&Value)->bool{
+        matches!(f,Value::BuiltinMethod{method,..} if method.ends_with("get [Symbol.species]"))
+    }
+
+    /// `true` when the `@@species` value `resolved` must be replaced by the
+    /// constructor `ctor` itself.
+    ///
+    /// ES `SpeciesConstructor` reads `Get(C, @@species)`, and the *intrinsic*
+    /// `%Ctor%[@@species]` accessor answers its receiver. This VM's
+    /// constructor-property lookup serves an inherited native sidecar entry as
+    /// a plain value owned by the prototype constructor, so `class A extends
+    /// Array {}` currently reads `A[@@species] === Array` (node: `A`). When
+    /// `ctor` owns no `@@species` of its own and the lookup produced a *native*
+    /// constructor value, that value is the prototype owner the accessor sits
+    /// on, not its receiver — so the reference answer is `ctor`. A constructor
+    /// that owns `@@species` (data property, or a guest accessor which arrives
+    /// as a call) is left untouched, and a Proxy `ctor` is never inspected
+    /// (its own `[[GetOwnProperty]]` trap would become observable).
+    fn array_species_is_receiver(&mut self,ctor:&Value,resolved:&Value)->Result<bool,String>{
+        if !matches!(resolved,Value::BuiltinMethod{..}){return Ok(false);}
+        if self.vm_is_proxy(ctor){return Ok(false);}
+        let Some(species)=crate::runtime::symbol::well_known_symbol("species") else{return Ok(false);};
+        let own=match self.vm_object_get_own_property_descriptor(
+            ctor.clone(),Value::Symbol(species)){
+            Ok(v)=>v,
+            // An unreadable own-property answer never licenses a substitution.
+            Err(_)=>return Ok(false),
+        };
+        Ok(matches!(own,Value::Undefined))
+    }
+
+    /// ES `Array.prototype.join` re-enters itself through
+    /// `ToString(element)`: for an Array element that is `element.toString()`
+    /// → `element.join()`, and for a built-in callee the VM runs that inline
+    /// (`call_builtin`), i.e. on the **Rust** stack. A self-referential array
+    /// (`var a=[1]; a[1]=a; a.join()`) therefore recursed until the process
+    /// aborted with a stack overflow (SIGABRT, exit 134).
+    ///
+    /// The fix is the reference engine's **JoinStack**: the enclosing joins are
+    /// exactly the `ArrayJoin` continuations parked on the VM frame stack while
+    /// the nested join runs, so this returns how many are live and whether
+    /// `receiver` is already one of them. Matching node (verified against
+    /// v22.24.0): a cycle renders as the empty string (`[1, a].join(",")` is
+    /// `"1,"`, `[a].join()` is `""`, `a=[],b=[];a[0]=b;b[0]=a` is `""`), and
+    /// the identity test is on the *receiver*, not on "is an Array", because a
+    /// self-referential array-like whose `toString` is `Array.prototype.toString`
+    /// is guarded the same way (`"1,"`) while one that keeps
+    /// `Object.prototype.toString` is not (`"1,[object Object]"`).
+    fn array_join_stack(&self,receiver:&Value)->(usize,bool){
+        let mut depth=0usize;
+        let mut cyclic=false;
+        for frame in &self.frames{
+            for cb in &frame.pending_collection{
+                if let crate::vm::ops_classes::CollectionCallback::ArrayJoin(state)=cb{
+                    depth+=1;
+                    if matches!((&state.receiver,receiver),(Value::Object(a),Value::Object(b)) if a==b){
+                        cyclic=true;
+                    }
+                }
+            }
+        }
+        (depth,cyclic)
+    }
+
+    /// ArraySpeciesCreate(O, len) is exactly %ArrayCreate(len) only when the
+    /// receiver yields no constructor override: `IsArray(O)` false, or
+    /// `Get(O,"constructor")` undefined, or `C[@@species]` undefined/null/
+    /// %Array%. `Ok(false)` therefore means a *guest* constructor has to run,
+    /// which a non-suspending copier cannot do — the caller decides whether to
+    /// decline. `Err` is an unreadable case (a getter or a Proxy trap).
+    fn array_species_is_default(&mut self,obj:&Value)->Result<bool,String>{
+        use crate::vm::ops_classes::PropOutcome;
+        if !self.array_is_array(obj)?{return Ok(true);}
+        // A trap-free Proxy forwards `constructor` to its target; a handler
+        // that owns a `get` trap declines instead of guessing.
+        let ctor=self.vm_get_prop_proxy_aware(obj.clone(),Value::String("constructor".into()))?;
+        if matches!(ctor,Value::Undefined){return Ok(true);}
+        if !matches!(ctor,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..})
+            || crate::vm::helpers::bigint_digits(&self.heap,&ctor).is_some(){
+            // IsConstructor(C) is false: the algorithm throws TypeError, it
+            // never silently produces a plain Array.
+            return Err("TypeError: Array species is not a constructor".into());
+        }
+        let species_key=Value::Symbol(crate::runtime::symbol::well_known_symbol("species")
+            .ok_or("missing @@species")?);
+        if self.vm_is_proxy(&ctor){
+            // Reading @@species through a Proxy needs its `get` trap.
+            return Err("TypeError: Array species Proxy requires VM continuation".into());
+        }
+        let species=match self.vm_get_prop_or_accessor(ctor.clone(),species_key)?{
+            PropOutcome::Value(v)=>v,
+            // The intrinsic accessor answers its receiver, so an inherited
+            // species is exactly `C` itself (a subclass constructor, which
+            // needs a guest call); any other accessor is unreadable here.
+            PropOutcome::Getter(f,_recv)=>{
+                if Self::array_intrinsic_species(&f){
+                    ctor.clone()
+                }else{
+                    return Err("TypeError: Array species accessor requires VM continuation".into());
+                }
+            }
+        };
+        // A native constructor value read off an inherited `@@species` is the
+        // prototype owner, not its receiver: the species is `C` (see
+        // `array_species_is_receiver`), i.e. a guest constructor this
+        // non-suspending path must decline.
+        if self.array_species_is_receiver(&ctor,&species)?{return Ok(false);}
+        Ok(matches!(species,Value::Undefined|Value::Null)
+            || matches!(&species,Value::BuiltinMethod{method,..} if method=="Array"))
     }
 
     /// The shared "Array" shape (created once, cached on the interpreter).
@@ -2114,7 +2535,11 @@ impl Interpreter {
                 // every guard this access needs — the previous three separate
                 // lookups (shape flags, length override, object header) are gone.
                 let h = heap_get(&self.heap, o)?;
-                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                // ONE interned-shape lookup for the whole read: the same
+                // borrow answers "ordinary Array?" (flags) and, on the
+                // non-Array branch, "TypedArray view?" (name).
+                let shape = self.heap.get_shape(h.shape_id);
+                let shape_flags = shape.map(|s| s.flags).unwrap_or(0);
                 if shape_flags & FLAG_ARRAY != 0 && i >= 0 {
                     let index = i as usize;
                     // A descriptor-carrying array needs the observable checks
@@ -2148,14 +2573,11 @@ impl Interpreter {
                     });
                 }
                 // Ordinary arrays have no TypedArray capability: the interned
-                // shape is already in hand (`h.shape_id`), so one borrowed name
-                // lookup answers the typed-array question without a String
-                // clone on every dense indexed access.
+                // shape is already in hand, so the name test reuses the ONE
+                // shape lookup above instead of resolving it a second time on
+                // every non-Array indexed read.
                 let ta = i >= 0
-                    && self
-                        .heap
-                        .get_shape(h.shape_id)
-                        .is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
+                    && shape.is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
                 if ta {
                     // TypedArray receiver: a canonical view takes the Tier-0
                     // element reader (one header fetch, one shape fetch, one
@@ -2185,16 +2607,19 @@ impl Interpreter {
             (Value::Object(o), Value::Int(i)) => {
                 let o = *o;
                 let i = *i;
-                // One heap resolution: the shape flags answer "ordinary
-                // Array?" and "TypedArray view?" from the same interned
-                // shape. `ta_make_view` allocates its shapes with flags 0
+                // One heap resolution and ONE interned-shape lookup for the
+                // whole dispatch: the shape flags answer "ordinary Array?"
+                // and the shape name answers "TypedArray view?" from the same
+                // borrow. `ta_make_view` allocates its shapes with flags 0
                 // and `array_shape` with FLAG_ARRAY, so the two families are
                 // disjoint — the previous code cloned the shape name into a
                 // fresh String on EVERY element write just to test for the
-                // TypedArray family. That allocation now happens only on the
+                // TypedArray family, and then looked the shape up a second
+                // time to answer it. That allocation now happens only on the
                 // (uncommon) non-Array branch that actually needs the name.
                 let h = heap_get(&self.heap, o)?;
-                let shape_flags = self.heap.get_shape(h.shape_id).map(|s| s.flags).unwrap_or(0);
+                let shape = self.heap.get_shape(h.shape_id);
+                let shape_flags = shape.map(|s| s.flags).unwrap_or(0);
                 if i >= 0 {
                     if shape_flags & FLAG_ARRAY != 0 {
                         return vm_set_elem_index(self, o, i as i64, val).map(|_| ());
@@ -2203,9 +2628,7 @@ impl Interpreter {
                     // already in hand (`h.shape_id`), so one borrowed name
                     // lookup answers the typed-array question without a String
                     // clone on every element write.
-                    let ta = self
-                        .heap
-                        .get_shape(h.shape_id)
+                    let ta = shape
                         .is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
                     if ta {
                         // TypedArray indexed write (with per-type clamping).
@@ -2233,7 +2656,31 @@ impl Interpreter {
             (Value::Null | Value::Undefined, _) => Err(format!(
                 "TypeError: set_elem of {arr:?}"
             )),
-            _ => Err(format!("TypeError: set_elem of {arr:?}: not an object")),
+            // A PRIMITIVE receiver is not a failure. ES §10.1.9 +
+            // §6.2.5.6 (`PutValue`): the write is `[[Set]]` on the transient
+            // wrapper, whose own properties (`length`, in-range indices) are
+            // non-writable and which cannot be extended — a silent no-op in
+            // sloppy code and a `TypeError` in strict code. That split (and
+            // node's exact wording, including the read-only spelling for a
+            // String's own `length`/indices) is owned by the shared `[[Set]]`
+            // walker, so route through it instead of raising here: the old
+            // raise made `var s = "abc"; s[0] = "z"` throw in SLOPPY code,
+            // where node performs the no-op, and gave strict code a
+            // non-node message.
+            //
+            // Every arm above already claimed heap objects, functions and the
+            // null/undefined bases, so only primitive values arrive here. The
+            // walker cannot produce a setter for one (every `Setter` exit of
+            // `vm_set_prop_walk` requires a heap receiver), so that arm is
+            // unreachable; it declines rather than silently dropping a call.
+            _ => {
+                use crate::vm::ops_classes::SetOutcome;
+                match self.vm_set_prop_or_accessor(arr.clone(), idx, val)? {
+                    SetOutcome::Done(_) => Ok(()),
+                    SetOutcome::Setter(..) =>
+                        Err("VM continuation required for primitive element setter".into()),
+                }
+            }
         }
     }
 
@@ -2636,11 +3083,19 @@ impl Interpreter {
         let proto=self.builtin_proto_for("Array");
         let h=heap_get(&self.heap,o)?;
         let shape=self.heap.get_shape(h.shape_id).ok_or("Array.splice missing shape")?;
+        // "Does this receiver carry any attribute row?" is answered in O(1)
+        // (`AttrTable::has_rows_for`, exact — see its contract); the whole-table
+        // scan it replaces grew with every descriptor row ever recorded.
+        let attr_rows=if arrays_attr_scan_legacy(){
+            self.property_attrs.keys().any(|(id,_)|*id==o.0)
+        }else{
+            self.property_attrs.has_rows_for(o.0)
+        };
         if shape.name!="Array"||!shape.field_names.is_empty()||crate::vm::helpers::proto_of(h)!=Some(proto)
             ||self.heap.array_length_override(o).is_some()||crate::runtime::object::has_indexed_descriptors(h)
             ||self.heap.array_named(o).is_some()||!crate::runtime::object::is_extensible(h)
             ||h.fields.iter().any(|v|matches!(v,Value::TdzSentinel))
-            ||self.property_attrs.keys().any(|(id,_)|*id==o.0){
+            ||attr_rows{
             return Err("Array.splice descriptor-aware path required (clean refusal)".into());
         }
         let len=h.fields.len();
@@ -2708,7 +3163,20 @@ impl Interpreter {
         match &arr {
             Value::Object(o) => {
                 let o = *o;
-                if obj_flags(&self.heap, o)? & FLAG_ARRAY == 0 {
+                // ONE object resolution and ONE shape lookup for the whole
+                // kind decision: `obj_flags` (a second resolution) and the
+                // shape re-reads below are gone. `flags`/`shape_id` are copied
+                // out so the borrow ends before any `&mut self` call in the
+                // non-Array branch.
+                let (shape_id, obj_flags_word) = {
+                    let h = heap_get(&self.heap, o)?;
+                    (h.shape_id, h.flags)
+                };
+                let is_array = self
+                    .heap
+                    .get_shape(shape_id)
+                    .is_some_and(|s| s.flags & FLAG_ARRAY != 0);
+                if !is_array {
                     // ArraySpeciesCreate is ordinary ArrayCreate for a
                     // non-array receiver. Restrict this migration to ordinary
                     // objects until proxy/typed-array callbacks are available.
@@ -2718,7 +3186,7 @@ impl Interpreter {
                     let ordinary=shape=="Object" || ((shape.starts_with("shape+") || shape.starts_with("shape-"))
                         && (proto==Some(plain_proto) || proto.is_none()));
                     if !ordinary{
-                        return Err("Array.slice exotic receiver requires continuation".into());
+                        return Err("TypeError: Array.slice exotic receiver requires continuation".into());
                     }
                     let len=match self.vm_get_prop_or_accessor(arr.clone(),Value::String("length".into()))?{
                         PropOutcome::Value(v)=>crate::vm::helpers::to_number(&v)?,
@@ -2735,15 +3203,36 @@ impl Interpreter {
                         let v=if self.vm_has_prop(arr.clone(),key.clone())?{
                             match self.vm_get_prop_or_accessor(arr.clone(),key)?{
                                 PropOutcome::Value(v)=>v,
-                                PropOutcome::Getter(..)=>return Err("Array.slice indexed getter requires continuation".into()),
+                                PropOutcome::Getter(..)=>return Err("TypeError: Array.slice indexed getter requires continuation".into()),
                             }
                         }else{Value::TdzSentinel};
                         values.push(v);
                     }
                     return self.vm_array_from_values(values);
                 }
-                if self.heap.array_length_override(o).is_some(){
-                    let len=self.heap.array_length(o);
+                // NOTE (species lane): ArraySpeciesCreate is NOT applied on
+                // this dense/sparse copier. `vm_array_slice` is entered from
+                // the non-suspending fast-path dispatch in
+                // `src/vm/ops_async.rs` (`"Array.slice"` arm), which has no
+                // continuation, so a species constructor cannot be invoked
+                // here. Declining would turn a pinned pre-existing deviation
+                // (`tests/async2_fast.rs` `subclass_species`,
+                // `tests/arrays_hot2.rs` `species-slice` both expect the plain
+                // Array) into an error without ever producing the reference
+                // answer; the exact species path lives in
+                // `start_array_slice`/`resume_array_slice` above and is used
+                // for every receiver the fast path declines.
+                // The header bit is the authoritative sparse signal
+                // (`set_array_logical_length`/`clear_array_logical_length`
+                // maintain bit and sidecar together). A clear bit therefore
+                // proves the dense prefix with the flags already in hand and
+                // skips `array_length_override`'s second object resolution; a
+                // set bit still reads the canonical value, so even a stale bit
+                // behaves exactly as before.
+                let sparse_len = if obj_flags_word & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0 {
+                    self.heap.array_length_override(o)
+                } else { None };
+                if let Some(len) = sparse_len {
                     let a=crate::vm::helpers::to_number(&start)? as i64;
                     let b=if matches!(end,Value::Undefined){len as i64}else{crate::vm::helpers::to_number(&end)? as i64};
                     let range=crate::runtime::string::slice_range(len,a,b,crate::runtime::string::SliceKind::Slice);
@@ -2754,7 +3243,7 @@ impl Interpreter {
                         let v=if self.vm_has_prop(arr.clone(),key.clone())?{
                             match self.vm_get_prop_or_accessor(arr.clone(),key)?{
                                 PropOutcome::Value(v)=>v,
-                                PropOutcome::Getter(..)=>return Err("Array.slice indexed getter requires continuation".into()),
+                                PropOutcome::Getter(..)=>return Err("TypeError: Array.slice indexed getter requires continuation".into()),
                             }
                         }else{Value::TdzSentinel};
                         values.push(v);
@@ -2769,14 +3258,17 @@ impl Interpreter {
                 // Value traffic and making tiny slices of large arrays O(len).
                 // This path accepts only primitive numeric conversions, so
                 // no guest callback can mutate the backing store between the
-                // length snapshot and the indexed copy.
-                let len = heap_get(&self.heap, o)?.fields.len();
+                // length snapshot and the indexed copy. ONE borrow serves both
+                // the length snapshot and the range copy (the second
+                // resolution is gone).
+                let h = heap_get(&self.heap, o)?;
+                let len = h.fields.len();
                 let start_i = crate::vm::helpers::to_number(&start)? as i64;
                 let end_i = if matches!(end, Value::Undefined) { len as i64 }
                     else { crate::vm::helpers::to_number(&end)? as i64 };
                 let range = crate::runtime::string::slice_range(len, start_i, end_i,
                     crate::runtime::string::SliceKind::Slice);
-                let values = heap_get(&self.heap, o)?.fields[range].to_vec();
+                let values = h.fields[range].to_vec();
                 self.vm_array_from_values(values)
             }
             Value::Null | Value::Undefined => Err(format!("TypeError: Array.prototype.slice on {arr:?}")),
@@ -3643,7 +4135,7 @@ impl Interpreter {
                     | Value::Bool(_) | Value::Null =>
                         Some(crate::vm::helpers::render(&v).encode_utf16().collect()),
                     Value::Symbol(_) =>
-                        return Err("TypeError: Cannot convert Symbol to string".into()),
+                        return Err(crate::vm::helpers::SYMBOL_TO_STRING_ERROR.into()),
                     _ => return Err("VM continuation required for Array sort ToString".into()),
                 };
                 sortable.push((key, v));
@@ -3665,16 +4157,12 @@ impl Interpreter {
     /// accessors and species constructors require a resumable VM path and
     /// cleanly refuse instead of treating effects as absent.
     pub(crate) fn vm_array_flat(&mut self, receiver:Value, args:&[Value])->Result<Value,String>{
-        use crate::vm::ops_classes::PropOutcome;
         if matches!(receiver,Value::Null|Value::Undefined){
             return Err("TypeError: Array.flat requires object-coercible receiver".into());
         }
         let object=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
             receiver
         }else{self.vm_wrap_primitive(receiver)?};
-        if self.vm_is_proxy(&object){
-            return Err("TypeError: Array.flat proxy IsArray requires continuation".into());
-        }
         let depth=match args.first(){
             None|Some(Value::Undefined)=>1i64,
             Some(arg)=>{
@@ -3682,64 +4170,108 @@ impl Interpreter {
                     return Err("TypeError: BigInt flat depth".into());
                 }
                 let raw=crate::runtime::coercion::primitive_to_number(arg)
-                    .ok_or("VM continuation required for Array.flat depth coercion")??;
+                    .ok_or("TypeError: Array.flat depth requires VM continuation")??;
                 if raw.is_nan(){0}else if raw.is_infinite(){if raw.is_sign_positive(){i64::MAX}else{0}}
                 else{raw.trunc().max(0.0).min(i64::MAX as f64) as i64}
             }
         };
-        // ArraySpeciesCreate requires a custom constructor invocation for
-        // nonstandard species. Even when that constructor only throws, do
-        // not fabricate an output or lose the constructor's guest effects.
-        if matches!(&object,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o)){
-            let ctor=match self.vm_get_prop_or_accessor(object.clone(),Value::String("constructor".into()))?{
-                PropOutcome::Value(v)=>v,
-                PropOutcome::Getter(..)=>return Err("VM continuation required for Array.flat species getter".into()),
-            };
-            if !matches!(ctor,Value::Undefined|Value::Null)
-                && !matches!(&ctor,Value::BuiltinMethod{method,..} if method=="Array"){
-                return Err("TypeError: Array.flat custom species requires continuation".into());
-            }
+        // ArraySpeciesCreate(O, 0): only the intrinsic %ArrayCreate(0) result is
+        // reproducible without running a guest constructor. IsArray unwraps a
+        // Proxy, and a trap-free Proxy forwards `constructor`/`@@species`, so
+        // `new Proxy([1,[2]], {})` still flattens to a plain Array. Anything
+        // else declines with a catchable TypeError rather than fabricating a
+        // plain Array of the wrong class.
+        if !self.array_species_is_default(&object)?{
+            return Err("TypeError: Array.flat custom species requires VM continuation".into());
         }
         fn read(vm:&mut Interpreter,obj:Value,key:Value)->Result<Value,String>{
-            match vm.vm_get_prop_or_accessor(obj,key)?{
-                PropOutcome::Value(v)=>Ok(v),
-                PropOutcome::Getter(..)=>Err("VM continuation required for Array.flat getter".into()),
-            }
+            // Proxy-aware and never fabricated: a handler that owns a `get`
+            // trap (or a forwarded accessor) declines with a catchable
+            // TypeError from the synchronous reader instead of answering
+            // `undefined` for a Proxy it treated as an ordinary object.
+            vm.vm_get_prop_proxy_aware(obj,key)
         }
-        fn walk(vm:&mut Interpreter,source:Value,depth:i64,limit:usize,
-                out:&mut Vec<Value>,nest:usize)->Result<(),String>{
-            if nest>256{return Err("RangeError: Array.flat nesting limit".into());}
+        /// LengthOfArrayLike of one source, as the walker reads it.
+        fn source_len(vm:&mut Interpreter,source:&Value)->Result<u64,String>{
             let lenval=read(vm,source.clone(),Value::String("length".into()))?;
             if crate::vm::helpers::bigint_digits(&vm.heap,&lenval).is_some(){
                 return Err("TypeError: BigInt flat length".into());
             }
             let raw=crate::runtime::coercion::primitive_to_number(&lenval)
-                .ok_or("VM continuation required for Array.flat length coercion")??;
-            let len=if raw.is_nan()||raw<=0.0{0}else{
+                .ok_or("TypeError: Array.flat length requires VM continuation")??;
+            Ok(if raw.is_nan()||raw<=0.0{0}else{
                 raw.trunc().min(9_007_199_254_740_991.0) as u64
-            };
-            if len>limit as u64{return Err("RangeError: Array.flat source exceeds bounded iteration budget".into());}
-            for i in 0..len{
-                let key=Value::String(i.to_string().into());
-                if !vm.vm_has_prop(source.clone(),key.clone())?{continue;}
-                let v=read(vm,source.clone(),key)?;
-                if depth>0 {
-                    if vm.vm_is_proxy(&v){return Err("TypeError: Array.flat proxy IsArray requires continuation".into());}
-                    if let Value::Object(o)=&v{
-                        if crate::vm::helpers::is_array(&vm.heap,*o){
-                            walk(vm,v,depth-1,limit,out,nest+1)?;
-                            continue;
-                        }
-                    }
-                }
-                if out.len()>=limit{return Err("RangeError: Array.flat output allocation limit".into());}
-                out.push(v);
-            }
-            Ok(())
+            })
         }
-        const MAX_FLATTEN:usize=1<<18;
-        let mut result=Vec::new();
-        walk(self,object,depth,MAX_FLATTEN,&mut result,0)?;
+        // FlattenIntoArray as an explicit heap work list (ES §23.1.3.10.2).
+        //
+        // The walk used to be a Rust recursion bounded by `nest > 256`, so
+        // `[..].flat(Infinity)` on a 300-deep array threw `RangeError` where
+        // node returns a flat array, and *removing* that bound without
+        // changing the shape would have overflowed the Rust stack (SIGABRT)
+        // on a deep or cyclic input. The parent frame now stays on this
+        // vector while a child is flattened, so nesting costs heap memory
+        // only and `nest` is a pure policy bound.
+        //
+        // `MAX_FLAT_NEST` is node's own limit with a 2x margin: node v22.24.0
+        // recurses in C++ and throws `RangeError: Maximum call stack size
+        // exceeded` at 7828 levels (measured), so every depth node accepts is
+        // accepted here, and beyond the cap the failure is node's catchable
+        // `RangeError` — never a crash and never a silently truncated array.
+        const MAX_FLAT_NEST:usize=16_384;
+        const MAX_FLATTEN:usize=1<<22;
+        struct FlatFrame{source:Value,index:u64,len:u64,depth:i64}
+        /// One source's iteration budget: an array-like whose `length` exceeds
+        /// it is a RangeError rather than an unbounded key list.
+        fn checked_len(vm:&mut Interpreter,source:&Value)->Result<u64,String>{
+            let len=source_len(vm,source)?;
+            if len>MAX_FLATTEN as u64{
+                return Err("RangeError: Array.flat source exceeds bounded iteration budget".into());
+            }
+            Ok(len)
+        }
+        let root_len=checked_len(self,&object)?;
+        let mut stack:Vec<FlatFrame>=vec![FlatFrame{source:object,index:0,len:root_len,depth}];
+        let mut result:Vec<Value>=Vec::new();
+        loop{
+            let exhausted=match stack.last(){
+                None=>break,
+                Some(top)=>top.index>=top.len,
+            };
+            if exhausted{
+                stack.pop();
+                continue;
+            }
+            let Some(top)=stack.last_mut() else{break;};
+            let i=top.index;
+            top.index+=1;
+            let source=top.source.clone();
+            let depth=top.depth;
+            let key=Value::String(i.to_string().into());
+            // HasProperty(O, Pk): a trap-free Proxy forwards to its target
+            // (`array_has_prop`), and only a handler that actually owns a
+            // `has` trap has to run guest code — which this non-suspending
+            // walker declines with a catchable TypeError.
+            match self.array_has_prop(&source,key.clone())?{
+                ArrayPropHas::Present(true)=>{},
+                ArrayPropHas::Present(false)=>continue,
+                ArrayPropHas::Call(..)=>
+                    return Err("TypeError: Array.flat Proxy has trap requires VM continuation".into()),
+            }
+            let v=read(self,source,key)?;
+            if depth>0 && self.array_is_array(&v)? {
+                if stack.len()>=MAX_FLAT_NEST{
+                    return Err("RangeError: Maximum call stack size exceeded".into());
+                }
+                let len=checked_len(self,&v)?;
+                stack.push(FlatFrame{source:v,index:0,len,depth:depth-1});
+                continue;
+            }
+            if result.len()>=MAX_FLATTEN{
+                return Err("RangeError: Array.flat output allocation limit".into());
+            }
+            result.push(v);
+        }
         self.vm_array_from_values(result)
     }
 
@@ -4013,7 +4545,7 @@ impl Interpreter {
                         Value::Utf16String(u)=>u.to_vec(),
                         Value::Int(_)|Value::Float(_)|Value::Number(_)|Value::Null|Value::Bool(_)=>
                             crate::vm::helpers::render(&value).encode_utf16().collect::<Vec<_>>(),
-                        Value::Symbol(_)=>return Err("TypeError: Cannot convert Symbol to string".into()),
+                        Value::Symbol(_)=>return Err(crate::vm::helpers::SYMBOL_TO_STRING_ERROR.into()),
                         _=>return Err("TypeError: Array.sort ToString needs primitive".into()),
                     };
                     if state.conversion_target==0{
@@ -4095,13 +4627,23 @@ impl Interpreter {
         const MAX_OUTPUT:usize=isize::MAX as usize;
         let Value::Object(o)=receiver else{return None};
         let h=heap_get(&self.heap,*o).ok()?;
-        if !crate::vm::helpers::is_array(&self.heap,*o)
-            || self.heap.array_length_override(*o).is_some()
+        // ONE object resolution and ONE shape lookup for the whole guard set.
+        // `is_array` (itself an `obj_flags` resolution), `array_length_override`
+        // (a second resolution) and `array_named` (a third, and a bit test that
+        // is already on this header) all collapse into reads of the header and
+        // interned shape in hand. `is_array` is exactly
+        // `get_shape(h.shape_id).flags & FLAG_ARRAY`, and `array_named`
+        // returns None whenever the sidecar bit is clear, so the substituted
+        // tests are the same tests.
+        let shape=self.heap.get_shape(h.shape_id);
+        if shape.map(|s|s.flags).unwrap_or(0) & FLAG_ARRAY == 0
+            || h.flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0
             || crate::runtime::object::has_indexed_descriptors(h)
-            || self.heap.array_named(*o).is_some()
+            || (h.flags & crate::runtime::object::ARRAY_NAMED_PROPERTIES != 0
+                && self.heap.array_named(*o).is_some())
             || self.heap.indexed_accessors(*o).is_some()
             || h.fields.len()!=len
-            || !self.heap.get_shape(h.shape_id).is_some_and(|s|s.field_names.is_empty())
+            || !shape.is_some_and(|s|s.field_names.is_empty())
         {return None;}
         let mut out=Vec::<u16>::new();
         for (index,value) in h.fields.iter().enumerate(){
@@ -4189,14 +4731,27 @@ impl Interpreter {
         &mut self,module:&crate::vm::bytecode::BytecodeModule,
         receiver:Value,argv:Vec<Value>
     )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
+        use crate::vm::ops_async::BuiltinOutcome;
         if matches!(receiver,Value::Null|Value::Undefined){
             return Err("TypeError: Cannot convert null or undefined to object".into());
         }
         let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
             receiver
         }else{self.vm_wrap_primitive(receiver)?};
-        if self.vm_is_proxy(&receiver){
-            return Err("Array.join proxy receiver requires VM trap continuation".into());
+        // JoinStack (see `array_join_stack`): a cycle contributes the empty
+        // string instead of recursing forever, and the nesting depth is bounded
+        // well below the Rust stack limit so a pathological structure ends in
+        // the same catchable RangeError ordinary guest recursion produces —
+        // never a stack overflow / SIGABRT. `MAX_JOIN_DEPTH` is 2048: node
+        // (v22.24.0) succeeds up to ~3000 nesting levels and throws
+        // `Maximum call stack size exceeded` from ~3200, while the release
+        // binary only overflows past ~25000 levels, so this keeps a >10x
+        // release margin (and >2x for an unoptimized build).
+        const MAX_JOIN_DEPTH:usize=2048;
+        let (depth,cyclic)=self.array_join_stack(&receiver);
+        if cyclic{return Ok(BuiltinOutcome::Direct(Value::String("".into())));}
+        if depth>=MAX_JOIN_DEPTH{
+            return Err("RangeError: Maximum call stack size exceeded".into());
         }
         self.resume_array_join(module,ArrayJoinState{
             receiver,
@@ -4230,16 +4785,15 @@ impl Interpreter {
         mut state:ArrayJoinState,mut value:Value,
     )->Result<crate::vm::ops_async::BuiltinOutcome,String>{
         use crate::vm::ops_async::BuiltinOutcome;
-        use crate::vm::ops_classes::PropOutcome;
         const MAX_ITER:usize=1<<18;
         const MAX_OUTPUT:usize=1<<23;
         loop{
             match state.stage{
                 ArrayJoinStage::Start=>{
                     state.stage=ArrayJoinStage::Length;
-                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("length".into()))?{
-                        PropOutcome::Value(v)=>{value=v;continue;},
-                        PropOutcome::Getter(f,this)=>return self.array_join_call_guest(module,state,f,this,vec![]),
+                    match self.array_prop_get(&state.receiver.clone(),Value::String("length".into()))?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;},
+                        ArrayPropGet::Call(f,this,argv)=>return self.array_join_call_guest(module,state,f,this,argv),
                     }
                 },
                 ArrayJoinStage::Length=>{
@@ -4257,7 +4811,7 @@ impl Interpreter {
                     // Even length=0 still performs ToString(separator) when
                     // a separator was supplied. Only the indexed Get loop
                     // is skipped. (ES Array.prototype.join, steps 3-7.)
-                    if len>MAX_ITER{return Err("Array.join large array-like requires streaming VM continuation".into());}
+                    if len>MAX_ITER{return Err("RangeError: Array.join length exceeds the supported bound".into());}
                     state.len=len;
                     state.stage=ArrayJoinStage::Separator;continue;
                 },
@@ -4288,9 +4842,9 @@ impl Interpreter {
                     }
                     let key=Value::String(state.idx.to_string().into());
                     state.stage=ArrayJoinStage::GotElement;
-                    match self.vm_get_prop_or_accessor(state.receiver.clone(),key)?{
-                        PropOutcome::Value(v)=>{value=v;continue;},
-                        PropOutcome::Getter(f,this)=>return self.array_join_call_guest(module,state,f,this,vec![]),
+                    match self.array_prop_get(&state.receiver.clone(),key)?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;},
+                        ArrayPropGet::Call(f,this,argv)=>return self.array_join_call_guest(module,state,f,this,argv),
                     }
                 },
                 ArrayJoinStage::GotElement=>{
@@ -4313,9 +4867,9 @@ impl Interpreter {
                         _=>Value::String(if state.conversion_target==2{"toString"}else{"valueOf"}.into()),
                     };
                     state.stage=ArrayJoinStage::CoerceCall(step);
-                    match self.vm_get_prop_or_accessor(object,key)?{
-                        PropOutcome::Value(v)=>{value=v;continue;},
-                        PropOutcome::Getter(f,this)=>return self.array_join_call_guest(module,state,f,this,vec![]),
+                    match self.array_prop_get(&object,key)?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;},
+                        ArrayPropGet::Call(f,this,argv)=>return self.array_join_call_guest(module,state,f,this,argv),
                     }
                 },
                 ArrayJoinStage::CoerceCall(step)=>{
@@ -4347,7 +4901,7 @@ impl Interpreter {
                         Value::Utf16String(u)=>u.to_vec(),
                         Value::Int(_)|Value::Number(_)|Value::Float(_)|Value::Bool(_)|Value::Null=>
                             crate::vm::helpers::render(&value).encode_utf16().collect(),
-                        Value::Symbol(_)=>return Err("TypeError: Cannot convert Symbol to string".into()),
+                        Value::Symbol(_)=>return Err(crate::vm::helpers::SYMBOL_TO_STRING_ERROR.into()),
                         _=>return Err("TypeError: Array.join ToString requires primitive".into()),
                     };
                     if state.conversion_target==0{
@@ -4379,9 +4933,9 @@ impl Interpreter {
         let receiver=if matches!(receiver,Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}){
             receiver
         }else{self.vm_wrap_primitive(receiver)?};
-        if self.vm_is_proxy(&receiver){
-            return Err("Array.slice Proxy IsArray and traps require continuation".into());
-        }
+        // A Proxy receiver is handled by the continuation itself: Length, the
+        // ArraySpeciesCreate `constructor`/`@@species` reads and every indexed
+        // HasProperty/Get run their traps on the ordinary VM frame stack.
         let state=ArraySliceState{
             receiver,start_arg:args.first().cloned().unwrap_or(Value::Undefined),
             end_arg:args.get(1).cloned().unwrap_or(Value::Undefined),
@@ -4433,9 +4987,9 @@ impl Interpreter {
             match state.stage{
                 ArraySliceStage::Start=>{
                     state.stage=ArraySliceStage::Length;
-                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("length".into()))?{
-                        PropOutcome::Value(v)=>{value=v;continue;},
-                        PropOutcome::Getter(f,this)=>return self.array_slice_call_guest(module,state,f,this,vec![]),
+                    match self.array_prop_get(&state.receiver.clone(),Value::String("length".into()))?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;},
+                        ArrayPropGet::Call(f,this,argv)=>return self.array_slice_call_guest(module,state,f,this,argv),
                     }
                 },
                 ArraySliceStage::Length=>{
@@ -4478,15 +5032,18 @@ impl Interpreter {
                     state.stage=ArraySliceStage::BeginSpecies;continue;
                 },
                 ArraySliceStage::BeginSpecies=>{
-                    if !matches!(&state.receiver,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o)){
+                    // ES ArraySpeciesCreate(O, count): IsArray decides whether
+                    // `constructor` is read; a Proxy-wrapped array IS an array,
+                    // so the read goes through its `get` trap.
+                    if !self.array_is_array(&state.receiver)?{
                         state.output=Some(self.vm_new_array_holes(state.count as i64)?);
                         state.fresh_output=true;
                         state.cursor=0;state.stage=ArraySliceStage::Visit;continue;
                     }
                     state.stage=ArraySliceStage::SpeciesCtor;
-                    match self.vm_get_prop_or_accessor(state.receiver.clone(),Value::String("constructor".into()))?{
-                        PropOutcome::Value(v)=>{value=v;continue;},
-                        PropOutcome::Getter(f,this)=>return self.array_slice_call_guest(module,state,f,this,vec![]),
+                    match self.array_prop_get(&state.receiver.clone(),Value::String("constructor".into()))?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;},
+                        ArrayPropGet::Call(f,this,argv)=>return self.array_slice_call_guest(module,state,f,this,argv),
                     }
                 },
                 ArraySliceStage::SpeciesCtor=>{
@@ -4497,11 +5054,18 @@ impl Interpreter {
                         ||crate::vm::helpers::bigint_digits(&self.heap,&value).is_some(){
                         return Err("TypeError: Array.slice constructor is not an object".into());
                     }
+                    let ctor=value.clone();
                     state.stage=ArraySliceStage::SpeciesValue;
                     let key=Value::Symbol(crate::runtime::symbol::well_known_symbol("species").unwrap());
-                    match self.vm_get_prop_or_accessor(value,key)?{
-                        PropOutcome::Value(v)=>{value=v;continue;},
-                        PropOutcome::Getter(f,this)=>return self.array_slice_call_guest(module,state,f,this,vec![]),
+                    match self.array_prop_get(&ctor,key)?{
+                        ArrayPropGet::Value(v)=>{
+                            value=if self.array_species_is_receiver(&ctor,&v)?{ctor}else{v};
+                            continue;
+                        }
+                        ArrayPropGet::Call(f,this,argv)=>{
+                            if Self::array_intrinsic_species(&f){value=ctor;continue;}
+                            return self.array_slice_call_guest(module,state,f,this,argv);
+                        }
                     }
                 },
                 ArraySliceStage::SpeciesValue=>{
@@ -4542,13 +5106,36 @@ impl Interpreter {
                     }
                     let index=state.start+state.cursor as f64;
                     let key=Value::String(format!("{index:.0}").into());
-                    if !self.vm_has_prop(state.receiver.clone(),key.clone())?{
-                        state.cursor+=1;state.output_index+=1;continue;
+                    // HasProperty(O, Pk): a hole still advances the output index
+                    // (`slice` numbers the result by source index), and a Proxy
+                    // answers through its `has` trap.
+                    match self.array_has_prop(&state.receiver.clone(),key.clone())?{
+                        ArrayPropHas::Present(false)=>{
+                            state.cursor+=1;state.output_index+=1;continue;
+                        }
+                        ArrayPropHas::Present(true)=>{}
+                        ArrayPropHas::Call(f,this,argv)=>{
+                            state.stage=ArraySliceStage::ProxyHas;
+                            return self.array_slice_call_guest(module,state,f,this,argv);
+                        }
                     }
                     state.stage=ArraySliceStage::Element;
-                    match self.vm_get_prop_or_accessor(state.receiver.clone(),key)?{
-                        PropOutcome::Value(v)=>{value=v;continue;},
-                        PropOutcome::Getter(f,this)=>return self.array_slice_call_guest(module,state,f,this,vec![]),
+                    match self.array_prop_get(&state.receiver.clone(),key)?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;},
+                        ArrayPropGet::Call(f,this,argv)=>return self.array_slice_call_guest(module,state,f,this,argv),
+                    }
+                },
+                ArraySliceStage::ProxyHas=>{
+                    if !crate::vm::helpers::to_boolean_heap(&self.heap,&value){
+                        state.cursor+=1;state.output_index+=1;
+                        state.stage=ArraySliceStage::Visit;continue;
+                    }
+                    let index=state.start+state.cursor as f64;
+                    let key=Value::String(format!("{index:.0}").into());
+                    state.stage=ArraySliceStage::Element;
+                    match self.array_prop_get(&state.receiver.clone(),key)?{
+                        ArrayPropGet::Value(v)=>{value=v;continue;},
+                        ArrayPropGet::Call(f,this,argv)=>return self.array_slice_call_guest(module,state,f,this,argv),
                     }
                 },
                 ArraySliceStage::Element=>{
@@ -4896,7 +5483,14 @@ impl Interpreter {
         }
         let h=heap_get(&self.heap,o)?;
         let shape=self.heap.get_shape(h.shape_id).ok_or("Array.sort missing shape")?;
-        if self.heap.array_length_override(o).is_some() || !shape.field_names.is_empty()||!crate::runtime::object::is_extensible(h)||self.property_attrs.keys().any(|(id,_)|*id==o.0){
+        // O(1) exact form of "any attribute row for this receiver"; the scan it
+        // replaces was O(rows ever recorded) on every default sort.
+        let attr_rows=if arrays_attr_scan_legacy(){
+            self.property_attrs.keys().any(|(id,_)|*id==o.0)
+        }else{
+            self.property_attrs.has_rows_for(o.0)
+        };
+        if self.heap.array_length_override(o).is_some() || !shape.field_names.is_empty()||!crate::runtime::object::is_extensible(h)||attr_rows{
             return Err("Array.sort custom descriptors unavailable (clean refusal)".into());
         }
         let mut items=Vec::with_capacity(h.fields.len());
@@ -5188,7 +5782,7 @@ mod tests {
         let data=&vm.heap.get(sorted_o).fields;
         assert_eq!(data.len(),96);
         assert!(data[..94].windows(2).all(|pair|match (&pair[0],&pair[1]){
-            (Value::String(a),Value::String(b))=>a.encode_utf16().le(b.encode_utf16()),
+            (Value::String(a),Value::String(b))=>a.as_str()<=b.as_str(),
             _=>false,
         }));
         assert_eq!(&data[94..],[Value::Undefined,Value::Undefined]);
@@ -5283,6 +5877,126 @@ mod tests {
         assert_eq!(vm.vm_array_pop(arr).unwrap(), Value::Undefined);
     }
 
+    // ---- holey arrays grow densely (the 16384 store cliff) -----------------
+    //
+    // `new Array(n)` for `n > 16384` is HOLEY: one empty dense prefix plus the
+    // logical length in `ARRAY_LENGTH_OVERRIDE`, so nothing is materialised.
+    // Element writes used to take the named-property body (a linear scan of
+    // `Heap::array_named`), which is O(n²) to fill. These tests pin the
+    // representation, not a clock: "no named sidecar entry" and "the dense
+    // prefix grew by one" is exactly the structural proof that a write is O(1).
+
+    fn holey(vm: &mut Interpreter, len: i64) -> ObjectRef {
+        let Value::Object(o) = vm.vm_new_array(len).expect("new_array") else { panic!("expected array") };
+        o
+    }
+
+    fn holey_flags(vm: &Interpreter, o: ObjectRef) -> u16 {
+        vm.heap.get(o).flags
+            & (crate::runtime::object::ARRAY_LENGTH_OVERRIDE
+                | crate::runtime::object::ARRAY_NAMED_PROPERTIES)
+    }
+
+    #[test]
+    fn holey_array_starts_empty_and_keeps_its_logical_length() {
+        let mut vm = make_interpreter();
+        let o = holey(&mut vm, 100000);
+        assert!(vm.heap.get(o).fields.is_empty(), "new Array(1e5) must not materialise holes");
+        assert!(vm.heap.array_named(o).is_none());
+        assert_eq!(vm.heap.array_length(o), 100000);
+        assert_eq!(holey_flags(&vm, o), crate::runtime::object::ARRAY_LENGTH_OVERRIDE);
+        // Absent elements read as holes, not as stored `undefined`.
+        assert!(vm.vm_array_index_miss(o, &Value::Int(0)));
+        assert_eq!(vm.vm_get_elem(Value::Object(o), Value::Int(0)).unwrap(), Value::Undefined);
+    }
+
+    #[test]
+    fn holey_array_sequential_store_grows_the_dense_prefix() {
+        let mut vm = make_interpreter();
+        let o = holey(&mut vm, 16385);
+        for i in 0..10i64 {
+            assert!(vm_set_elem_index(&mut vm, o, i, Value::Int(i as i32)).unwrap());
+        }
+        // Ten writes → ten dense slots, no named entry, logical length intact.
+        assert_eq!(vm.heap.get(o).fields.len(), 10);
+        assert!(vm.heap.array_named(o).is_none());
+        assert_eq!(vm.heap.array_length(o), 16385);
+        assert_eq!(holey_flags(&vm, o), crate::runtime::object::ARRAY_LENGTH_OVERRIDE);
+        // Finishing the fill retires the override: the prefix now IS the length.
+        for i in 10..16385i64 {
+            assert!(vm_set_elem_index(&mut vm, o, i, Value::Int(i as i32)).unwrap());
+        }
+        assert_eq!(vm.heap.get(o).fields.len(), 16385);
+        assert!(vm.heap.array_named(o).is_none(), "a sequential fill must never take the named representation");
+        assert_eq!(holey_flags(&vm, o), 0, "the override retires when the prefix catches the length");
+        assert_eq!(vm.heap.array_length(o), 16385);
+        assert_eq!(vm.heap.get(o).fields[0], Value::Int(0));
+        assert_eq!(vm.heap.get(o).fields[16384], Value::Int(16384));
+    }
+
+    #[test]
+    fn holey_array_reverse_fill_is_dense() {
+        let mut vm = make_interpreter();
+        let o = holey(&mut vm, 16385);
+        for i in (0..16385i64).rev() {
+            assert!(vm_set_elem_index(&mut vm, o, i, Value::Int(i as i32)).unwrap());
+        }
+        assert!(vm.heap.array_named(o).is_none());
+        assert_eq!(holey_flags(&vm, o), 0);
+        assert_eq!(vm.heap.get(o).fields.len(), 16385);
+        assert_eq!(vm.heap.array_length(o), 16385);
+        assert_eq!(vm.heap.get(o).fields[16384], Value::Int(16384));
+    }
+
+    #[test]
+    fn holey_array_far_write_stays_sparse() {
+        let mut vm = make_interpreter();
+        let o = holey(&mut vm, 1000000);
+        // A far write must NOT materialise a million holes.
+        assert!(vm_set_elem_index(&mut vm, o, 999999, Value::Int(7)).unwrap());
+        assert!(vm.heap.get(o).fields.is_empty(), "a far write must not materialise the gap");
+        assert_eq!(vm.heap.array_length(o), 1000000);
+        assert_eq!(holey_flags(&vm, o),
+            crate::runtime::object::ARRAY_LENGTH_OVERRIDE | crate::runtime::object::ARRAY_NAMED_PROPERTIES);
+        assert_eq!(vm.heap.array_named_property(o, "999999").and_then(|d| d.value.clone()), Some(Value::Int(7)));
+        assert_eq!(vm.heap.array_named(o).map(|e| e.len()), Some(1));
+        assert_eq!(vm.vm_get_elem(Value::Object(o), Value::Int(999999)).unwrap(), Value::Int(7));
+        // A later near write keeps the established named representation rather
+        // than shadowing that entry with a dense slot.
+        assert!(vm_set_elem_index(&mut vm, o, 0, Value::Int(1)).unwrap());
+        assert_eq!(vm.vm_get_elem(Value::Object(o), Value::Int(0)).unwrap(), Value::Int(1));
+        assert_eq!(vm.vm_get_elem(Value::Object(o), Value::Int(999999)).unwrap(), Value::Int(7));
+        assert_eq!(vm.heap.array_length(o), 1000000);
+    }
+
+    #[test]
+    fn holey_array_gap_inside_the_window_is_holes_not_undefined() {
+        let mut vm = make_interpreter();
+        let o = holey(&mut vm, 20000);
+        assert!(vm_set_elem_index(&mut vm, o, 0, Value::Int(1)).unwrap());
+        assert!(vm_set_elem_index(&mut vm, o, 5, Value::Int(6)).unwrap());
+        assert_eq!(vm.heap.get(o).fields.len(), 6);
+        for i in 1..5 {
+            assert_eq!(vm.heap.get(o).fields[i], Value::TdzSentinel, "index {i} must stay a hole");
+            assert!(vm.vm_array_index_miss(o, &Value::Int(i as i32)));
+        }
+        assert_eq!(vm.heap.array_length(o), 20000);
+        assert_eq!(vm.vm_get_elem(Value::Object(o), Value::Int(3)).unwrap(), Value::Undefined);
+        assert_eq!(vm.vm_get_elem(Value::Object(o), Value::Int(5)).unwrap(), Value::Int(6));
+    }
+
+    #[test]
+    fn holey_array_non_extensible_never_grows_densely() {
+        let mut vm = make_interpreter();
+        let o = holey(&mut vm, 20000);
+        crate::runtime::object::prevent_extensions(vm.heap.get_mut(o));
+        // A non-extensible header keeps the observable [[Set]] body: the dense
+        // fast path must not materialise a slot.
+        let _ = vm_set_elem_index(&mut vm, o, 0, Value::Int(1));
+        assert!(vm.heap.get(o).fields.is_empty(),
+            "a non-extensible holey array must not take the dense fast path");
+        assert_eq!(vm.heap.array_length(o), 20000);
+    }
 
 }
 
@@ -5293,9 +6007,114 @@ pub fn vm_set_elem_index(vm: &mut Interpreter, o: ObjectRef, i: i64, val: Value)
     if !(0..4_294_967_295).contains(&i) {
         return vm.vm_set_prop(Value::Object(o), Value::String(i.to_string().into()), val);
     }
+    let idx=i as usize;
+    // ONE object resolution for the whole dense store.
+    //
+    // `Heap::object_at` is a two-level chase (semantic slot table → handle →
+    // payload), so this borrows the header ONCE and reads every fact the
+    // dense store needs from it: the dense prefix length, the
+    // `ARRAY_LENGTH_OVERRIDE` bit, the indexed-descriptor sidecar bit and
+    // extensibility. The previous shape resolved the object once for the
+    // guards and again for the store, paying two chases on EVERY in-range
+    // element write and on every append inside the dense-growth window.
+    //
+    // The guard recipe is unchanged, and every case it does not prove still
+    // runs the canonical body below byte for byte:
+    //   * indexed descriptors or a non-extensible header → the observable
+    //     `[[Set]]` denial checks below must run,
+    //   * a HOLEY array (`ARRAY_LENGTH_OVERRIDE`: the logical length differs
+    //     from the dense prefix) → the length may not absorb the growth, or a
+    //     named sidecar entry may already own this index, so the checked
+    //     holey-growth path below decides,
+    //   * growth beyond `16384` dense slots → the ordered named-property
+    //     store below.
+    // When those bits are clear, an in-range store is exactly
+    // `fields[idx] = val` and a growth of at most 16384 slots is exactly
+    // `resize` + store: the same two writes the canonical body performs, in
+    // the same order, with no guest-visible operation in between (no
+    // allocation that can reach the collector, no callback, no getter).
+    //
+    // HOLEY ARRAYS GROW DENSELY. `vm_new_array` keeps `new Array(n)` holey for
+    // `n > 16384` (one empty dense prefix + the logical length in
+    // `ARRAY_LENGTH_OVERRIDE`) so that `new Array(1e9)` allocates nothing. That
+    // representation used to send EVERY element write to the ordered body
+    // below, whose store is a linear scan of `Heap::array_named`
+    // (`Vec<(String, PropertyDesc)>`) — O(#named) per write, i.e. O(n²) to
+    // fill a holey array: 8 339 ms at n = 16 385 against 33 ms at n = 16 380
+    // (the "16384 cliff"). A write inside the same 16384-slot window this
+    // path already uses is dense growth, never a sparse descriptor: the
+    // prefix is extended, the length is bookkept (and the override retires as
+    // soon as the prefix catches the logical length), and every far write
+    // still takes the named body byte for byte.
+    let mut holey_grow=false;
+    {
+        let h=heap_get_mut(&mut vm.heap,o)?;
+        let n=h.fields.len();
+        let override_len=h.flags&crate::runtime::object::ARRAY_LENGTH_OVERRIDE!=0;
+        let custom=crate::runtime::object::has_indexed_descriptors(h)
+            || !crate::runtime::object::is_extensible(h);
+        if !custom {
+            if idx<n {
+                h.fields[idx]=val;
+                return Ok(true);
+            }
+            if idx-n<=16384 {
+                if !override_len {
+                    h.fields.try_reserve(idx+1-n)
+                        .map_err(|_|"RangeError: array allocation failed".to_string())?;
+                    h.fields.resize(idx+1,Value::TdzSentinel);
+                    h.fields[idx]=val;
+                    return Ok(true);
+                }
+                // A named sidecar entry at or below this index would be
+                // shadowed (and enumerated twice) by a dense slot, so a holey
+                // array that has already taken the named representation keeps
+                // it. `length` writability and indexed accessors need `vm`
+                // itself, so the checked path below re-resolves the header
+                // once — it is O(1) per write either way, against O(#named).
+                if h.flags&crate::runtime::object::ARRAY_NAMED_PROPERTIES==0 {
+                    holey_grow=true;
+                }
+            }
+        }
+    }
+    if holey_grow {
+        let logical=vm.heap.array_length(o);
+        // Growing PAST the logical length is a `length` write: it needs a
+        // writable length, exactly like the named body's own check.
+        if idx<logical || vm.array_length_writable(o) {
+            if vm.heap.indexed_accessor(o,idx).is_none() {
+                let mut grew=false;
+                if let Ok(h)=heap_get_mut(&mut vm.heap,o) {
+                    let n=h.fields.len();
+                    if idx>=n && idx-n<=16384
+                        && h.flags&crate::runtime::object::ARRAY_LENGTH_OVERRIDE!=0
+                        && h.flags&crate::runtime::object::ARRAY_NAMED_PROPERTIES==0
+                        && !crate::runtime::object::has_indexed_descriptors(h)
+                        && crate::runtime::object::is_extensible(h)
+                    {
+                        if h.fields.try_reserve(idx+1-n).is_ok() {
+                            h.fields.resize(idx+1,Value::TdzSentinel);
+                            h.fields[idx]=val.clone();
+                            grew=true;
+                        }
+                    }
+                }
+                if grew {
+                    // Never shortens the logical length; catching up with it
+                    // retires the override (`set_array_logical_length` clears
+                    // the bit), which restores the fully dense representation.
+                    if idx+1>=logical {
+                        vm.heap.set_array_logical_length(o,idx+1);
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        // Not provable here: fall through to the canonical body unchanged.
+    }
     let h=heap_get(&vm.heap,o)?;
     let n=h.fields.len();
-    let idx=i as usize;
     // The ARRAY_LENGTH_OVERRIDE bit on the header already in hand is the
     // authoritative sparse signal: `set_array_logical_length` /
     // `clear_array_logical_length` maintain the bit and the sidecar map

@@ -692,6 +692,7 @@ fn transfer(
             | Op::I32Div { .. } | Op::I32Mod { .. } | Op::CheckedI32Add { .. }
             | Op::CheckedI32Sub { .. } | Op::CheckedI32Mul { .. } | Op::F64Add { .. }
             | Op::F64Sub { .. } | Op::F64Mul { .. } | Op::F64Div { .. }
+            | Op::F64Mod { .. }
             | Op::I32ToF64 { .. } | Op::F64ToI32 { .. } | Op::I32Eq { .. }
             | Op::I32Ne { .. } | Op::I32Lt { .. } | Op::I32Le { .. } | Op::I32Gt { .. }
             | Op::I32Ge { .. } | Op::F64Eq { .. } | Op::F64Lt { .. } | Op::F64Le { .. }
@@ -1233,6 +1234,7 @@ fn operand_vregs(op: &Op) -> Vec<VReg> {
         | Op::F64Sub { left, right }
         | Op::F64Mul { left, right }
         | Op::F64Div { left, right }
+        | Op::F64Mod { left, right }
         | Op::I32Eq { left, right }
         | Op::I32Ne { left, right }
         | Op::I32Lt { left, right }
@@ -2109,6 +2111,7 @@ fn map_op_vregs_mut(op: &mut Op, f: &mut dyn FnMut(VReg) -> VReg) {
         | Op::F64Sub { left, right }
         | Op::F64Mul { left, right }
         | Op::F64Div { left, right }
+        | Op::F64Mod { left, right }
         | Op::I32Eq { left, right }
         | Op::I32Ne { left, right }
         | Op::I32Lt { left, right }
