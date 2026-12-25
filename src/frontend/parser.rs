@@ -112,6 +112,14 @@ fn is_strict_reserved(name: &str) -> bool {
     )
 }
 
+/// The message node v22 raises for an escaped spelling of a reserved word
+/// (`v\u0061r`, `\u0066unction`, `1 + \u0074his`): the token is a keyword the
+/// grammar must not accept, so the spelling is an early error at the token.
+/// The escape pre-pass marks such an identifier with `ESC_SENTINEL`; the
+/// binding (`check_binding_name_str`), reference (`var_expr`) and label arms
+/// raise this message instead of decoding it into the keyword.
+const ESCAPED_KEYWORD_MSG: &str = "Keyword must not contain escaped characters";
+
 /// Words that are reserved in *every* mode: an identifier containing a
 /// `\uXXXX` escape that spells one of them is never a valid token (node
 /// rejects `n\u0065w.target`, `im\u0070ort.meta`, `cl\u0061ss C {}`, …).
@@ -337,6 +345,12 @@ pub struct Parser {
     pos: usize,
     source: Option<std::sync::Arc<str>>,
     source_offsets: Option<Vec<usize>>,
+    /// Lexed-char-boundary -> original-source byte offset, built when the
+    /// pre-pass rewrote the text (see `with_original_source`). Entry `k` is
+    /// the byte offset in `source` of the boundary *before* lexed char `k`;
+    /// `None` there means the correspondence is not proven for that boundary
+    /// and any span touching it must be declined (never guessed).
+    source_map: Option<std::sync::Arc<Vec<Option<u32>>>>,
     allow_dynamic: bool,
     #[cfg(feature="test262-audit")]
     allow_d8_intrinsics: bool,
@@ -714,7 +728,7 @@ impl Parser {
         Self {
             toks,
             pos: 0,
-            source:None,source_offsets:None,
+            source:None,source_offsets:None,source_map:None,
             delete_chain_probe: None,
             allow_dynamic,
             #[cfg(feature="test262-audit")]
@@ -1054,11 +1068,58 @@ impl Parser {
         self.cur() == t
     }
 
+    /// Retain the original source text for exact [[SourceText]] attribution
+    /// (`Function.prototype.toString`), given the text the lexer actually saw.
+    ///
+    /// `original == lexed` is the trivial case. Otherwise the pre-pass
+    /// (`frontend::preprocess_source`) rewrote something — `#private` names,
+    /// a template literal, a BigInt/`0b`/`0o` literal, a numeric separator,
+    /// a `\u` identifier escape or an HTML comment — and the token spans the
+    /// parser carries are indices into `lexed`, not into `original`.
+    ///
+    /// A retained pointer must address the **exact** original text of the
+    /// function, so the correspondence is not assumed: `lex_to_orig_map`
+    /// re-walks the original text against the lexed text and records, for
+    /// every lexed char, the original char it was emitted from. A construct
+    /// whose emission it cannot reproduce exactly is left unmapped, and a
+    /// span whose endpoints fall on an unmapped boundary is declined by
+    /// `source_span` — the caller then falls back, which is always legal.
     pub(crate) fn with_original_source(mut self, original:&str, lexed:&str)->Self{
         if original==lexed{
             self.source=Some(std::sync::Arc::from(original));
             if !original.is_ascii(){self.source_offsets=Some(original.char_indices().map(|(i,_)|i).chain(std::iter::once(original.len())).collect());}
+            return self;
         }
+        let Some(map)=lex_to_orig_map(original,lexed) else{return self};
+        // char index -> byte offset in `original` (identity for ASCII, which
+        // is the overwhelmingly common case; no allocation then).
+        let offs=if original.is_ascii(){None}else{
+            Some(original.char_indices().map(|(i,_)|i).chain(std::iter::once(original.len())).collect::<Vec<usize>>())
+        };
+        let byte=|p:usize|->Option<usize>{
+            match &offs{Some(v)=>v.get(p).copied(),None=>Some(p)}
+        };
+        let mut lines:Vec<Option<u32>>=Vec::with_capacity(map.len()+1);
+        // Boundary `k` is the boundary before lexed char `k`; `k == len` is
+        // end of text.
+        let len=map.len();
+        lines.push(Some(0));
+        for k in 1..=len{
+            let prev=if k>0{map[k-1]}else{None};
+            let next=if k<len{map[k]}else{None};
+            lines.push(match (prev,next){
+                // Both sides mapped: they must be adjacent in the original,
+                // otherwise the two neighbours are not a contiguous pair and
+                // the boundary between them is not proven.
+                (Some(p),Some(q)) if q as usize==p as usize+1=>byte(p as usize+1).map(|b|b as u32),
+                (Some(_),Some(_))=>None,
+                (Some(p),None)=>byte(p as usize+1).map(|b|b as u32),
+                (None,Some(q))=>byte(q as usize).map(|b|b as u32),
+                (None,None)=>None,
+            });
+        }
+        self.source=Some(std::sync::Arc::from(original));
+        self.source_map=Some(std::sync::Arc::new(lines));
         self
     }
     fn source_span(&self,start:usize)->Option<crate::frontend::ast::SourceSpan>{
@@ -1066,8 +1127,17 @@ impl Parser {
         let a=self.toks.get(start)?.source_start;
         let b=self.toks.get(self.pos.checked_sub(1)?)?.source_end;
         if b<=a{return None;}
-        let byte=|i:usize|match &self.source_offsets{Some(v)=>v.get(i).copied(),None=>Some(i)};
-        let (start,end)=(byte(a)?,byte(b)?);
+        let (start,end)=match &self.source_map{
+            Some(v)=>(
+                (v.get(a).copied().flatten())? as usize,
+                (v.get(b).copied().flatten())? as usize,
+            ),
+            None=>{
+                let byte=|i:usize|match &self.source_offsets{Some(v)=>v.get(i).copied(),None=>Some(i)};
+                (byte(a)?,byte(b)?)
+            }
+        };
+        if start>=end{return None;}
         text.get(start..end)?;
         Some(crate::frontend::ast::SourceSpan{text:text.clone(),start,end})
     }
@@ -1741,10 +1811,15 @@ impl Parser {
                     return self.labeled_break(&label);
                 }
                 self.expect_semi_asi()?;
-                // A plain `break` is an early error unless a loop, `switch` or
-                // labeled statement encloses it (node: SyntaxError at top
-                // level, in a plain block, and inside a class static block).
-                if self.breakable_depth == 0 && self.label_stack.is_empty() {
+                // A plain `break` is an early error unless a loop or `switch`
+                // encloses it (node: SyntaxError at top level, in a plain
+                // block, inside a class static block, and — the case an
+                // enclosing *label* used to slip through — inside a labeled
+                // non-loop statement: `lab: break;` and `lab: { break; }` are
+                // "Illegal break statement", only `lab: break lab;` targets
+                // the label). A label is not a break target for a bare
+                // `break`, so `label_stack` must not enter this test.
+                if self.breakable_depth == 0 {
                     return self.err_at(
                         &bt,
                         "break outside of a loop or switch is not allowed".to_string(),
@@ -1952,6 +2027,21 @@ impl Parser {
                     && name != "case"
                     && name != "default" =>
             {
+                // The label token, kept for position-accurate errors: the
+                // early errors below run after the label and the `:` are
+                // consumed, so `self.cur_token()` is already the statement
+                // that follows (node points at the label itself).
+                let label_tok = self.cur_token().clone();
+                // A private name is not a label (`#m: 1;`; node raises
+                // "Unexpected identifier '#m'"). A private name only names a
+                // class member and is only *used* after `.`, in `#x in o`, or
+                // as a member key.
+                if name.starts_with(PRIVATE_SENTINEL) {
+                    return self.err_at(
+                        &label_tok,
+                        format!("unexpected identifier `{}`", fix_ident(&name)),
+                    );
+                }
                 self.advance(); // label
                 self.advance(); // `:`
                 // `await` is not a valid label inside an async context (or a
@@ -1970,10 +2060,8 @@ impl Parser {
                 }
                 if let Some(rest) = name.strip_prefix(super::ESC_SENTINEL) {
                     if is_hard_reserved(rest) {
-                        return self.err_at(
-                            &self.cur_token().clone(),
-                            format!("`{}` is a reserved word", rest),
-                        );
+                        // node: "Keyword must not contain escaped characters".
+                        return self.err_at(&label_tok, ESCAPED_KEYWORD_MSG.to_string());
                     }
                     if rest == "yield" && (self.gen_depth > 0 || self.strict) {
                         return self.err("`yield` is not a valid label here".to_string());
@@ -2634,8 +2722,20 @@ impl Parser {
             Tok::Kw(k) => k.as_str().to_string(),
             other => return self.err(format!("expected identifier, found {}", other.describe())),
         };
-        if name == "super" || name == "enum" || name == "debugger" {
+        if is_hard_reserved(&name) {
+            // A keyword is never a class name (`class if {}`, `class var {}`,
+            // `class true {}`, `class new {}`, `class this {}` — node:
+            // "Unexpected token 'if'"). Those used to parse, because this arm
+            // accepted a keyword token as an identifier; only `super`, `enum`
+            // and `debugger` were spelled out here. `undefined`, `of`, `async`
+            // and `get` stay legal (node accepts them as class names).
             return self.err_at(&tok, format!("`{}` is a reserved word", name));
+        }
+        // A private name is never a class name (`class #g {}`): node raises
+        // "Unexpected identifier '#g'". Only the class *body* declares
+        // private names.
+        if name.starts_with('#') {
+            return self.err_at(&tok, format!("unexpected identifier `{}`", name));
         }
         // `await` is a reserved word inside an async function body, a module
         // and a class static initialization block, so it cannot name a class
@@ -2677,12 +2777,22 @@ impl Parser {
     /// and the cover-grammar positions — object-pattern shorthand, object-
     /// literal shorthand — where a keyword token may arrive as a name.
     fn check_binding_name_str(&self, raw: &str, tok: &Token) -> Result<(), String> {
+        // A private name (`#x`) is never a binding: node rejects every one of
+        // `var #x = 1;`, `var [#a] = []`, `function #f(){}`, `(#p) => 1`,
+        // `try{}catch(#e){}` and `for (var #k in o)` ("Unexpected identifier
+        // '#x'"). Those declarations used to parse, binding an unreachable
+        // name nothing can read. Class members and `this.#x` / `#x in o` take
+        // their own private-name arms, so they are unaffected.
+        if raw.starts_with(PRIVATE_SENTINEL) {
+            return self.err_at(tok, format!("unexpected identifier `{}`", fix_ident(raw)));
+        }
         // An identifier written with a `\uXXXX` escape that spells a reserved
         // word is never a valid binding (or reference): node rejects
         // `var bre\u0061k = 1;` and `({ bre\u0061k }) => {}` alike.
         if let Some(rest) = raw.strip_prefix(super::ESC_SENTINEL) {
             if is_hard_reserved(rest) {
-                return self.err_at(tok, format!("`{}` is a reserved word", rest));
+                // node: "Keyword must not contain escaped characters".
+                return self.err_at(tok, ESCAPED_KEYWORD_MSG.to_string());
             }
             if rest == "yield" && (self.gen_depth > 0 || self.strict) {
                 return self.err_at(tok, "`yield` is not a valid binding identifier here".to_string());
@@ -7557,7 +7667,8 @@ impl Parser {
         // `im\u0070ort.meta`, `n\u0065w Object()` (all SyntaxErrors).
         if let Some(rest) = name.strip_prefix(super::ESC_SENTINEL) {
             if is_hard_reserved(rest) {
-                return self.err_at(tok, format!("`{}` is a reserved word", rest));
+                // node: "Keyword must not contain escaped characters".
+                return self.err_at(tok, ESCAPED_KEYWORD_MSG.to_string());
             }
             if rest == "yield" && (self.gen_real > 0 || self.strict) {
                 return self.err_at(tok, "`yield` is not allowed as an identifier reference here".to_string());
@@ -7837,14 +7948,261 @@ impl Parser {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Lexed -> original source correspondence
+// ---------------------------------------------------------------------------
+//
+// The pre-pass (`frontend::preprocess_source`) rewrites a handful of
+// constructs into text the lexer accepts, so for such a file the token
+// `source_start`/`source_end` indices address the *lexed* text, not the
+// original. `Function.prototype.toString` must answer the exact original
+// text, so `with_original_source` needs a correspondence. It is computed
+// here, and it is proven, not assumed:
+
+//   * at every position the original char and the lexed char must be equal
+//     (the pre-pass copies everything it does not rewrite verbatim), or
+//   * the position starts a construct the pre-pass rewrites, in which case
+//     the emission is recomputed **with the pre-pass's own routine** and
+//     must match the lexed text exactly before the two are related.
+//
+// Every construct is consumed with the same helper the pre-pass uses
+// (`rewrite_template`, `rewrite_number`, `parse_unicode_escape`), so an
+// emission can only match when it really is that construct's emission. A
+// construct whose emission cannot be reproduced (a `\u` escape that spells a
+// keyword, a malformed escape, a sentinel character in real source) matches
+// nothing and the whole file declines attribution — the fallback is legal,
+// a wrong span is not.
+
+/// Recompute what the pre-pass emits for the construct starting at `chars[i]`.
+/// Returns the index just past the consumed original characters, or `None`
+/// when `i` does not start a rewritten construct.
+fn construct_emission(chars:&[char],i:usize,html_comments:bool)->Option<(usize,String)>{
+    let n=chars.len();
+    let mut out=String::new();
+    let c=*chars.get(i)?;
+    match c{
+        '`'=>{
+            let end=super::rewrite_template(chars,i,&mut out,html_comments);
+            Some((end,out))
+        }
+        '#'=>{out.push(super::PRIVATE_SENTINEL);Some((i+1,out))}
+        '\\' if chars.get(i+1)==Some(&'u')=>{
+            // A `\u` escape outside strings/comments is an identifier escape;
+            // only the plain decodable form is reproduced here. Anything the
+            // pre-pass does differently (an escape spelling a contextual
+            // keyword, a malformed escape, an ID_Continue-only char at the
+            // start of an identifier) emits different text, fails the match
+            // below and drops attribution for the file.
+            let (ch,e)=super::parse_unicode_escape(chars,i)?;
+            if !super::ident_char(ch){return None;}
+            out.push(ch);
+            Some((e,out))
+        }
+        '<' if html_comments&&chars.get(i..i+4)==Some(&['<','!','-','-'])=>{
+            out.push_str("//  ");
+            let mut j=i+4;
+            while j<n&&!matches!(chars[j],'\n'|'\r'|'\u{2028}'|'\u{2029}'){out.push(chars[j]);j+=1;}
+            Some((j,out))
+        }
+        '-' if html_comments&&chars.get(i..i+3)==Some(&['-','-','>'])=>{
+            out.push_str("// ");
+            let mut j=i+3;
+            while j<n&&!matches!(chars[j],'\n'|'\r'|'\u{2028}'|'\u{2029}'){out.push(chars[j]);j+=1;}
+            Some((j,out))
+        }
+        c if c.is_ascii_digit()||(c=='.'&&chars.get(i+1).is_some_and(|d|d.is_ascii_digit()))=>{
+            let end=super::rewrite_number(chars,i,&mut out);
+            Some((end,out))
+        }
+        c if matches!(c,super::PRIVATE_SENTINEL|super::ESC_SENTINEL|super::TEMPLATE_STRING_SENTINEL|super::TEMPLATE_SITE_SENTINEL)=>{
+            out.push(super::ESC_ERR);
+            Some((i+1,out))
+        }
+        _=>None,
+    }
+}
+
+/// How many chars of `tail` the emission accounts for, when `tail` really is
+/// that emission. The template marker carries a per-parse site number
+/// (`ªsite("17"`), which differs between passes by construction, so the digit
+/// run right after the marker is compared for presence only.
+fn match_emission(emitted:&str,tail:&[char])->Option<usize>{
+    let e:Vec<char>=emitted.chars().collect();
+    let (mut a,mut b)=(0usize,0usize);
+    while a<e.len(){
+        if e[a]==super::TEMPLATE_SITE_SENTINEL{
+            if tail.get(b)!=Some(&super::TEMPLATE_SITE_SENTINEL){return None;}
+            a+=1;b+=1;
+            for want in ['(','"']{
+                if e.get(a)!=Some(&want)||tail.get(b)!=Some(&want){return None;}
+                a+=1;b+=1;
+            }
+            while a<e.len()&&e[a].is_ascii_digit(){a+=1;}
+            while b<tail.len()&&tail[b].is_ascii_digit(){b+=1;}
+            continue;
+        }
+        if tail.get(b)!=Some(&e[a]){return None;}
+        a+=1;b+=1;
+    }
+    Some(b)
+}
+
+/// Map each char of the preprocessed `lexed` text to the char index of the
+/// `original` source it was emitted from; `None` where the correspondence is
+/// not proven (inside a rewritten construct). Returns `None` when the two
+/// texts cannot be related end to end — the caller then keeps no pointer, so
+/// every function falls back instead of risking another function's text.
+fn lex_to_orig_map(original:&str,lexed:&str)->Option<Vec<Option<u32>>>{
+    let chars:Vec<char>=original.chars().collect();
+    let lchars:Vec<char>=lexed.chars().collect();
+    let (olen,llen)=(chars.len(),lchars.len());
+    let mut map:Vec<Option<u32>>=Vec::with_capacity(llen);
+    let (mut i,mut j)=(0usize,0usize);
+    // HashbangComment: rewritten to `//` at the first source character, and
+    // the rest of that line stays copied verbatim (it is a comment now).
+    if chars.first()==Some(&'#')&&chars.get(1)==Some(&'!')
+        &&lchars.first()==Some(&'/')&&lchars.get(1)==Some(&'/')
+    {
+        map.push(Some(0));map.push(Some(1));i=2;j=2;
+    }
+    while i<olen||j<llen{
+        if i>=olen||j>=llen{return None;}
+        let mut done=false;
+        // `html_comments` is Script-goal only and this parser does not know
+        // which goal was parsed, so both are tried: an emission only matches
+        // when the pre-pass really produced it.
+        for html in [true,false]{
+            let Some((end,emitted))=construct_emission(&chars,i,html) else{continue};
+            let Some(used)=match_emission(&emitted,&lchars[j..]) else{continue};
+            if end<=i||used==0{continue;}
+            // The emission stands for exactly the consumed original chars.
+            // Only a same-width emission (`#` -> private-name sentinel, an
+            // HTML comment opener/closer, a verbatim-copied literal) keeps a
+            // positional correspondence; a grown or shrunk one is unmapped.
+            let positional=end-i==used;
+            for k in 0..used{
+                map.push(if positional{Some((i+k) as u32)}else{None});
+            }
+            i=end;j+=used;done=true;
+            break;
+        }
+        if done{continue;}
+        // Ordinary text: the pre-pass copies it verbatim.
+        if chars[i]==lchars[j]{
+            map.push(Some(i as u32));i+=1;j+=1;continue;
+        }
+        return None;
+    }
+    Some(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frontend::ast::SourceSpan;
     use crate::frontend::lexer::tokenize;
     use crate::frontend::{parse, parse_dynamic};
 
+    // --- exact [[SourceText]] attribution across the pre-pass ---------------
+
+    /// The retained exact source text of a top-level `function` declaration.
+    fn exact_declared_source(src: &str, name: &str) -> Option<String> {
+        let p = parse(src).ok()?;
+        exact_declared_in(&p.body, name)
+    }
+    fn exact_declared_in(body: &[Stmt], name: &str) -> Option<String> {
+        body.iter().find_map(|s| match s {
+            Stmt::Function(f) if f.name == name => {
+                f.source.as_ref().map(|x| x.as_str().to_string())
+            }
+            _ => None,
+        })
+    }
+
+    /// One file that contains every construct the pre-pass rewrites — a
+    /// template literal, a `#private` name, a BigInt, hex/octal/binary and
+    /// numeric-separator literals, a `\u` escape and an HTML comment. Its
+    /// functions must still answer their exact original text (previously the
+    /// whole file fell back to `[native code]`).
+    #[test]
+    fn exact_source_survives_every_prepass_construct() {
+        let src = r#"
+var tpl = `a${1 + 1}b`;
+class K { #p = 10n; get p() { return this.#p; } }
+function alpha(a) { return a * 2; }
+var hex = 0x1f, oct = 0o17, bin = 0b101, sep = 1_000;
+var esc = "\u0041";
+<!-- an HTML comment line
+function beta(b) {
+  return `v=${b}`;
+}
+"#;
+        assert_eq!(
+            exact_declared_source(src, "alpha").as_deref(),
+            Some("function alpha(a) { return a * 2; }")
+        );
+        assert_eq!(
+            exact_declared_source(src, "beta").as_deref(),
+            Some("function beta(b) {\n  return `v=${b}`;\n}")
+        );
+    }
+
+    /// A class's span is exact too when the file needed preprocessing.
+    #[test]
+    fn class_source_is_exact_when_the_file_was_rewritten() {
+        let src = "var t = `x`;\nclass Z { m() { return 1_000; } }";
+        let p = parse(src).expect("class source parses");
+        let text = p.body.iter().find_map(|s| match s {
+            Stmt::Class(c) => c.source.as_ref().map(|x| x.as_str().to_string()),
+            _ => None,
+        });
+        assert_eq!(text.as_deref(), Some("class Z { m() { return 1_000; } }"));
+    }
+
+    /// Neighbouring functions keep their own text across a rewritten literal.
+    #[test]
+    fn neighbouring_functions_never_share_text_across_a_construct() {
+        let src = "function one() { return 1; }\nvar s = 1_000;\nfunction two() { return 2; }";
+        assert_eq!(
+            exact_declared_source(src, "one").as_deref(),
+            Some("function one() { return 1; }")
+        );
+        assert_eq!(
+            exact_declared_source(src, "two").as_deref(),
+            Some("function two() { return 2; }")
+        );
+    }
+
+    /// A construct whose emission the correspondence cannot reproduce is
+    /// declined end to end: no pointer, so every function falls back. A
+    /// fallback is legal; a span that addresses other text is not.
+    #[test]
+    fn unprovable_rewrites_decline_instead_of_guessing() {
+        let orig = "var \\u0061sync = 1;";
+        let lex = super::super::preprocess_source(orig).into_owned();
+        assert_ne!(orig, lex.as_str());
+        assert!(lex_to_orig_map(orig, &lex).is_none());
+        // Positive control: an ordinary template is mapped end to end.
+        let orig2 = "var t = `x`;";
+        let lex2 = super::super::preprocess_source(orig2).into_owned();
+        assert_ne!(orig2, lex2.as_str());
+        assert!(lex_to_orig_map(orig2, &lex2).is_some());
+    }
+
     fn prog(src: &str) -> Program {
         parse(src).unwrap_or_else(|e| panic!("parse failed for {:?}: {}", src, e))
+    }
+
+    /// The `source` span a whole-program single declaration parses with: the
+    /// entire source, `[0, len)`. `FunctionDecl::source` is load-bearing — it
+    /// is the text a deopt/diagnostic position re-parses — so these tests pin
+    /// it exactly instead of writing `None` and silently losing the source.
+    fn whole(src: &str) -> Option<SourceSpan> {
+        Some(SourceSpan {
+            text: std::sync::Arc::from(src),
+            start: 0,
+            end: src.len(),
+        })
     }
 
     fn expr(src: &str) -> Expr {
@@ -7956,9 +8314,10 @@ mod tests {
 
     #[test]
     fn test_function_declaration() {
+        let src = "function add(a, b) { return a + b; }";
         assert_eq!(
-            prog("function add(a, b) { return a + b; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(src).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(src),
                 name: "add".into(),
                 params: vec!["a".into(), "b".into()],
                 body: vec![Stmt::Return(Some(bin(BinOp::Add, v("a"), v("b"))))],
@@ -7968,9 +8327,10 @@ mod tests {
 
     #[test]
     fn test_function_with_trailing_comma_in_params() {
+        let src = "function f(a, b,) { return a; }";
         assert_eq!(
-            prog("function f(a, b,) { return a; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(src).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(src),
                 name: "f".into(),
                 params: vec!["a".into(), "b".into()],
                 body: vec![Stmt::Return(Some(v("a")))],
@@ -7980,17 +8340,19 @@ mod tests {
 
     #[test]
     fn test_return_with_and_without_value() {
+        let bare = "function f() { return; }";
         assert_eq!(
-            prog("function f() { return; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(bare).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(bare),
                 name: "f".into(),
                 params: vec![],
                 body: vec![Stmt::Return(None)],
             })]
         );
+        let valued = "function f() { return 42; }";
         assert_eq!(
-            prog("function f() { return 42; }").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(valued).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(valued),
                 name: "f".into(),
                 params: vec![],
                 body: vec![Stmt::Return(Some(i(42)))],
@@ -9447,9 +9809,10 @@ class_expr: None
 
     #[test]
     fn test_empty_function_body_and_empty_blocks() {
+        let src = "function f() {}";
         assert_eq!(
-            prog("function f() {}").body,
-            vec![Stmt::Function(FunctionDecl { source: None,
+            prog(src).body,
+            vec![Stmt::Function(FunctionDecl { source: whole(src),
                 name: "f".into(),
                 params: vec![],
                 body: vec![],
@@ -9881,18 +10244,67 @@ kind: PropertyKind::Normal, func: None
     }
 
     #[test]
-    fn test_import_proposal_syntax_rejected() {
-        // node v22 (script goal) rejects all of these with a SyntaxError;
-        // jx must not accept and run them (false passes on test262).
-        perr("import.defer(function(){});");
-        perr("import.source('x');");
+    fn test_import_proposal_call_forms_are_parsed() {
+        // `import.defer(…)` (import-defer) and `import.source(…)`
+        // (import-source) are proposals that node v22 does not ship, so node
+        // is not the oracle for them. jx implements both end to end: the
+        // parser tags the callee `«import.defer»`/`«import.source»`
+        // (`parse_primary`), the lowering turns it into
+        // `«dynamic-import-source»` (`lower/semantic_to_bytecode.rs`), and the
+        // VM / reference interpreter dispatch through `Module.defer` and
+        // `Module.source` (`vm/ops_calls.rs`, `reference/interpreter.rs`);
+        // test262 carries the conformance suites
+        // (`language/expressions/dynamic-import/import-defer/**`,
+        // `.../import-source/**`). The old assertion that these must not
+        // parse predates that implementation — it was written when jx could
+        // only fail them at run time, and following it would now mean keeping
+        // 298 test262 parse gaps open.
+        for src in [
+            "import.defer(function(){});",
+            "import.source('x');",
+            "let f = () => import.defer('./empty_FIXTURE.js');",
+            "function f() { return import.source('<module source>'); }",
+            "import.defer('x').then(function(){});",
+        ] {
+            assert!(parse(src).is_ok(), "must parse: {src}");
+        }
+        // The callee keeps its proposal identity — it is not a plain
+        // `import` call, or the runtime could not tell the phases apart.
+        assert!(matches!(
+            expr("import.defer('x')"),
+            Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Var(n) if n == "«import.defer»")
+        ));
+        assert!(matches!(
+            expr("import.source('x')"),
+            Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Var(n) if n == "«import.source»")
+        ));
+    }
+
+    #[test]
+    fn test_import_proposal_bare_forms_are_early_errors() {
+        // The half of the old `test_import_proposal_syntax_rejected` that is
+        // still true, and the half that actually prevents false passes:
+        // `import` is a reserved word, so a bare `import` used as a value, an
+        // unknown `import.<name>`, and a proposal *property* read without its
+        // call are SyntaxErrors. Those are the shapes that used to parse and
+        // then fail at run time (`ReferenceError: import is not defined`),
+        // which the test262 harness reports as a plain failure instead of the
+        // expected SyntaxError.
         perr("import.foo;");
         perr("x = import;");
         perr("function f(a = import.defer) {}");
-        perr("let f = () => import.defer('./empty_FIXTURE.js');");
-        perr("return import.source('<module source>');");
+        perr("function f(a = import.source) {}");
+        perr("let y = import.defer;");
+        perr("let y = import.source;");
+        perr("import.defer + 1;");
         eerr("import.defer");
         eerr("import.source");
+    }
+
+    #[test]
+    fn test_import_meta_goal_symbol() {
         // `import.meta` is a module-only meta property. node v22.23.5's
         // automatic module detection reparses a file that contains it as a
         // module — verified with `node file.js`: a file whose only
@@ -10236,9 +10648,21 @@ kind: PropertyKind::Normal, func: None
     }
 
     #[test]
-    fn test_lone_surrogate_escape_maps_to_replacement_char() {
-        assert_eq!(expr("\"\\uD800\""), s("\u{FFFD}"));
-        assert_eq!(expr("\"\\u{DC00}\""), s("\u{FFFD}"));
+    fn test_lone_surrogate_escape_is_preserved_as_a_code_unit() {
+        // A JS string is a sequence of UTF-16 code units, so `"\uD800"` is a
+        // *valid* string literal of length 1 whose only unit is the lone
+        // surrogate 0xD800: node v22.23.5 answers
+        // `"\uD800".length === 1` and `"\uD800".charCodeAt(0) === 55296`.
+        // Mapping it to U+FFFD (the old expectation) is only correct when the
+        // units are transcoded to UTF-8/scalar values — doing it in the
+        // literal itself loses information the program can observe, and made
+        // `charCodeAt`/`codePointAt`/`length` disagree with node. The literal
+        // therefore keeps the exact units; transcoding stays a runtime
+        // display/encoding concern.
+        assert_eq!(expr("\"\\uD800\""), Expr::Lit(Literal::Utf16(vec![0xD800])));
+        assert_eq!(expr("\"\\u{DC00}\""), Expr::Lit(Literal::Utf16(vec![0xDC00])));
+        // Paired surrogates are a single scalar and keep their own form.
+        assert_eq!(expr("\"\\uD83D\\uDE00\""), s("\u{1F600}"));
     }
 
     #[test]
@@ -10445,10 +10869,23 @@ kind: PropertyKind::Normal, func: None
         let Expr::Object(props) = target.as_ref() else {
             panic!("expected object target, got {:?}", target)
         };
+        // `{ x = yield }` is a `CoverInitializedName`: the property value keeps
+        // the key and its default apart as `x = <default>` (see
+        // `parse_property` — "Keep CoverInitializedName explicit"), so the
+        // `Yield` operator is the *default* of property `x`, never the whole
+        // property value. Asserting on `props[0].value` alone would have
+        // accepted a parser that dropped the key.
+        let Expr::Assign { target: bind, value: default, .. } = &props[0].value else {
+            panic!(
+                "expected a cover-initialized-name property `x = <default>`, got {:?}",
+                props[0].value
+            )
+        };
+        assert!(matches!(bind.as_ref(), Expr::Var(n) if n == "x"), "got {:?}", bind);
         assert!(
-            matches!(&props[0].value, Expr::Unary { op: UnOp::Yield, .. }),
+            matches!(default.as_ref(), Expr::Unary { op: UnOp::Yield, .. }),
             "got {:?}",
-            props[0].value
+            default
         );
     }
 
@@ -10468,10 +10905,20 @@ kind: PropertyKind::Normal, func: None
         let Expr::Object(props) = target.as_ref() else {
             panic!("expected object target, got {:?}", target)
         };
+        // Same cover-initialized-name shape as the generator test above: the
+        // default is the *value* of the `x = <default>` property, and outside
+        // a generator `yield` there is the identifier, not the operator.
+        let Expr::Assign { target: bind, value: default, .. } = &props[0].value else {
+            panic!(
+                "expected a cover-initialized-name property `x = <default>`, got {:?}",
+                props[0].value
+            )
+        };
+        assert!(matches!(bind.as_ref(), Expr::Var(n) if n == "x"), "got {:?}", bind);
         assert!(
-            matches!(&props[0].value, Expr::Var(n) if n == "yield"),
+            matches!(default.as_ref(), Expr::Var(n) if n == "yield"),
             "got {:?}",
-            props[0].value
+            default
         );
     }
 
@@ -10682,6 +11129,83 @@ kind: PropertyKind::Normal, func: None
         prog("for (;;) { l1: break; } l1: 0;");
         prog("l1: {} function f() { l1: 0; }");
         prog("l1: l2: 0;");
+    }
+
+    /// Invalid programs that must be a parse error (node v22: SyntaxError),
+    /// never accepted — and never evaluated to a value. Three shapes were
+    /// accepted before: an escaped spelling of a reserved word decoded into
+    /// the keyword (`\u0076ar a = 1;` became a *declaration*), a private name
+    /// used as a binding/label/class name (`var #x = 1;`), and a bare `break`
+    /// inside a labeled non-loop statement (`lab: break;`).
+    #[test]
+    fn test_invalid_statement_forms_are_early_errors() {
+        // An escaped spelling of a keyword is never the keyword (node:
+        // "Keyword must not contain escaped characters"), so the statement /
+        // reference / binding it would form is not there at all.
+        perr(r"\u0076ar a = 1;");
+        perr(r"\u0063onst b = 2;");
+        perr(r"\u0066unction f() {}");
+        perr(r"\u0069f (1) {}");
+        perr(r"\u0077hile (0) {}");
+        perr(r"\u0066or (;;) {}");
+        perr(r"\u0073witch (1) {}");
+        perr(r"function q() { \u0072eturn 1; }");
+        perr(r"\u0074hrow 1;");
+        perr(r"\u0074ry {} catch (e) {}");
+        perr(r"\u0064ebugger;");
+        perr(r"var a = 1 + \u0076ar b = 2;");
+        perr(r"var a = 1 + \u0066unction f() {};");
+        perr(r"var a = 1 + \u0074his;");
+        perr(r"var r = 'a' \u0069n o;");
+        // …while the same words stay ordinary IdentifierNames where node
+        // accepts them: property keys, member names, class element names and
+        // destructuring keys.
+        prog(r"var o = { \u0076ar: 1 };");
+        prog(r"var o = {}; o.\u0069f;");
+        prog(r"var o = { \u0074ry() {} };");
+        prog(r"class C { \u0077hile() {} \u0074his = 1; }");
+        prog(r"var { \u0069f: z } = {};");
+        // A private name declares a class member; it is never a binding, a
+        // label or a class name (node: "Unexpected identifier '#x'").
+        perr("var #x = 1;");
+        perr("var [#a] = [];");
+        perr("function #f() {}");
+        perr("class #g {}");
+        perr("(#p) => 1;");
+        perr("try {} catch (#e) {}");
+        perr("for (var #k in o) {}");
+        perr("#m: 1;");
+        prog("class C { #x = 1; #m() { return this.#x } static #s; }");
+        prog("class C { #t; m(o) { return #t in o } }");
+        // A keyword is not a class name (`class if {}`, `class var {}` and the
+        // expression form `var K = class var {}` — node: "Unexpected token
+        // 'if'"), while the identifiers node allows there stay legal.
+        perr("class if {}");
+        perr("class var {}");
+        perr("class true {}");
+        perr("class null {}");
+        perr("class new {}");
+        perr("class this {}");
+        perr("class return {}");
+        perr("class while {}");
+        perr("var K = class if {};");
+        perr("class C extends (class if {}) {}");
+        prog("class undefined {}");
+        prog("class of {}");
+        prog("class async {}");
+        prog("class get {}");
+        prog("var o = { if() {} };");
+        prog("class K2 { if() {} }");
+        // A bare `break` needs a loop or `switch`; an enclosing label is not a
+        // break target for it (node: "Illegal break statement") — only
+        // `break lab` targets the label.
+        perr("lab: break;");
+        perr("lab: { break; }");
+        perr("lab: if (1) break;");
+        prog("lab: while (1) break;");
+        prog("lab: { break lab; }");
+        prog("switch (1) { case 1: break; }");
+        prog("for (;;) { lab: break; }");
     }
 
 }
