@@ -230,7 +230,12 @@ fn main() -> ExitCode {
     if output.is_some()&&(matches!(tier,CliTier::VmOnly|CliTier::ReferenceOnly)||module_goal||prelude_path.is_some()) {
         eprintln!("jx: standalone native output does not support this tier, module or separate prelude");return ExitCode::from(2);
     }
-    let tier_trace=requested_tier.is_some()||std::env::var("JX_TRACE_TIER").is_ok();
+    // Tier tracing is OPT-IN only. `--tier=…` used to imply it, which made
+    // every explicit-tier run write `JX-TIER-ENTER:`/`JX-TIER:`/`JX-BACKEND:`
+    // lines to stderr while node is silent — an observable divergence for any
+    // script or CI job that diffs stderr. `JX_TRACE_TIER=1` (or the alias
+    // `JX_TIER_TRACE=1`) turns the trace back on; nothing else does.
+    let tier_trace=tier_trace_enabled();
     let path = match path {
         Some(p) => p,
         None => {
@@ -784,6 +789,414 @@ fn tier2_enabled() -> bool {
     { false }
 }
 
+// ---------------------------------------------------------------------------
+// Pre-entry admission: the guard-dependent **string** class
+// ---------------------------------------------------------------------------
+//
+// ## Why a second rule exists
+//
+// The whole-pipeline cost model above (`baseline::decline_to_vm`) charges the
+// operations the Tier-1 emitter has **no lane** for. It is blind to the second
+// way a native body loses: an operation that *has* a lane, but whose lane is a
+// **guard** — a primitive string operation whose receiver the body never proved
+// to be a string (`s.length`, `s.charCodeAt(i)`, `s[i]`, `s.split(",")`). The
+// lane exists, so the cost model counts it as native work; at run time it clears
+// its guard and **parks** on the JX-VM through the runtime-handler shim, and a
+// body that parks keeps clearing the interpreter's per-site property caches
+// (`Interpreter::run_verified_module` drops `ic_sites`/`decoded` when the module
+// arena changes, which every park does). The measured effect on this engine is
+// large and one-sided:
+//
+// | program | default tier | whole program on the JX-VM | Δ (VM − native) |
+// |---|---|---|---|
+// | `bench/strings.js`            | 18.68 s | 14.93 s | **−20 %** |
+// | `bench/jx/micro/strings.js`   | 0.60 s  | 0.54 s  | −10 % |
+// | `bench/jx/micro/regex.js`     | 4.04 s  | 3.42 s  | **−15 %** |
+// | `bench/jx/micro/array_hof.js` | 1.46 s  | 1.41 s  | −3 % (noise) |
+// | `bench/jx/micro/typed_arrays.js` | 0.10 s | 0.15 s | +50 % (**native keeps it**) |
+// | `bench/jx/micro/recursion_tree.js` | 3.33 s | 5.60 s | +68 % (**native keeps it**) |
+// | `bench/jx/perf_prop_miss_long.js` | 0.67 s | 2.36 s | +252 % (**native keeps it**) |
+// | `bench/richards_small.js`     | 9.49 s  | 15.43 s | +63 % (**native keeps it**) |
+//
+// (measured in interleaved round-robin windows, the duplicate-arm noise floor
+// per probe in §1/§8 of the lane's STATUS.md; every arm answers
+// byte-identically — checksums in the same tables.)
+//
+// So a body whose hot region is made of guard-dependent **string** operations is
+// *not* a native body on this engine: it pays the guards, parks, demotes at the
+// latch, and hands the rest of the frame to the JX-VM — the verified bytecode is
+// the faster and always-correct path. Deciding that **before entry** is what
+// makes it sound: a declined *entry* cannot be handed back mid-run, while
+// compiling the unit and demoting later can only lose.
+//
+// ## Why the charge set is exactly "string operations"
+//
+// The bytecode carries **no receiver type**, so the only static trace of a
+// string operation is the member *name* the lowerer put in the constant pool
+// (plus the three primitive-string opcodes, which the lowerer emits only when it
+// has already proved the receiver). A broader charge set was implemented and
+// **falsified by measurement**: charging property stores and every method call
+// also declined `bench/richards_small.js`, which the native tier answers **63 %
+// faster** than the JX-VM (it stores 7.5 M properties and makes 3 M method calls
+// per run — all through lanes whose guards hit). Not charged, therefore:
+//
+// * property **reads** (`perf_prop_miss_long` is 3.5×, `perf_prop_miss_hot`
+//   2.3×, `perf_register_string_get` ~1.3× faster natively),
+// * property **stores** and ordinary **method calls** on program objects
+//   (`richards_small` +63 % natively, `micro/classes`, `micro/json`,
+//   `micro/closures`, `micro/async_chain`),
+// * **element** operations (`typed_arrays` is a native win; the same opcode
+//   serves a typed view, a dense array and a string index),
+// * **plain calls** (`f(x)` — the native register-call lane answers them; a
+//   `micro/recursion_tree` hot loop is nothing but plain calls and is 68 %
+//   faster natively),
+// * the global **environment record** (a top-level `var` store stays native: a
+//   pure-numeric 600 k loop that pays one per iteration is 12× faster natively
+//   than on the JX-VM).
+//
+// `length` is **not** in the name set for the same reason: `x.length` is a
+// property read, and `perf_register_string_get` (`object.longField.length` in a
+// 200 k loop) is a native win.
+//
+// ## Fail-closed
+//
+// * No loop at all → `None` (a straight-line body keeps today's behaviour).
+// * `JX_NATIVE_PROP_DECLINE=0` → `None`, byte-identical to the pre-change
+//   driver.
+// * A declined unit runs the **verified bytecode**, which is the correctness
+//   floor: the answer cannot change, only the engine that produces it.
+const PROP_DECLINE_ENV: &str = "JX_NATIVE_PROP_DECLINE";
+
+/// The permille threshold of [`PROP_DECLINE_ENV`]'s rule
+/// (`JX_NATIVE_PROP_SHARE`, clamped to ≤ 1000).
+const PROP_SHARE_ENV: &str = "JX_NATIVE_PROP_SHARE";
+
+/// The measured threshold: a hot region whose guard-dependent **string**
+/// operations reach 25 ‰ of its (loop-weighted) operations, with at least one
+/// such operation per iteration.
+///
+/// The number is set by measurement, not by taste. Every program measured to
+/// lose on the native tier charges 40–110 ‰ here (`bench/strings.js` 96 ‰,
+/// `micro/strings` 109 ‰, `micro/regex` 85 ‰, `micro/json` 49 ‰,
+/// `micro/array_hof` 40 ‰), and every program measured to win natively charges
+/// **0 ‰** (the numeric kernels, `perf_prop_miss_*`, `perf_register_*`,
+/// `typed_arrays`, `recursion_tree`, `richards_small`, `richards`). The
+/// band between the two is empty on the measured corpus; the per-program shares
+/// the driver prints (`JX-ADMISSION-PARK-PROFILE`) are the calibration evidence
+/// and are tabulated in the lane's STATUS.md, and `JX_NATIVE_PROP_SHARE`
+/// re-runs the same decision at another threshold without a rebuild.
+const PROP_SHARE_PERMILLE: u32 = 25;
+
+/// Weight of a block covered by a backward branch (a loop body), mirroring the
+/// baseline cost model's `LOOP_WEIGHT` (private there). Weight, never a
+/// product, so nested loops do not compound.
+const PROP_LOOP_WEIGHT: u64 = 8;
+
+/// The member names that mark a hot region as a **string** region.
+///
+/// Every entry is a `String.prototype` (or primitive-string) member that this
+/// engine's native lanes answer only for a receiver the body has already proved
+/// to be a string: `charCodeAt`/`charAt`/`slice`/`indexOf`/`split`/`join`/…
+/// The list is the measured losing class (nine string/property micros, the
+/// `bench/strings.js` kernels and `micro/{strings,regex}`), and it deliberately
+/// leaves out `length` (a read), `toString`/`valueOf`/`hasOwnProperty` (used by
+/// ordinary object programs) and every array method that no measured loser
+/// needs — an unrecognised name is simply *not charged*, which keeps today's
+/// behaviour.
+const STRING_MEMBER_NAMES: &[&str] = &[
+    "charAt",
+    "charCodeAt",
+    "codePointAt",
+    "indexOf",
+    "lastIndexOf",
+    "includes",
+    "startsWith",
+    "endsWith",
+    "slice",
+    "substring",
+    "substr",
+    "split",
+    "join",
+    "concat",
+    "replace",
+    "replaceAll",
+    "match",
+    "matchAll",
+    "search",
+    "toUpperCase",
+    "toLowerCase",
+    "toLocaleUpperCase",
+    "toLocaleLowerCase",
+    "trim",
+    "trimStart",
+    "trimEnd",
+    "padStart",
+    "padEnd",
+    "repeat",
+    "localeCompare",
+    "normalize",
+];
+
+/// One unit's static park profile (see the section comment above).
+#[derive(Debug, Clone)]
+struct ParkProfile {
+    /// The function's name, for the trace line.
+    name: String,
+    /// Loop-weighted operation count of the hot region.
+    loop_ops: u64,
+    /// Loop-weighted guard-dependent string operations.
+    park_ops: u64,
+    /// `park_ops / loop_ops` in permille.
+    share_permille: u32,
+    /// Blocks covered by a backward branch.
+    loop_blocks: u32,
+    /// The function's block count (context for the trace line).
+    blocks: u32,
+}
+
+/// Why the driver refused native admission for a program.
+///
+/// Both variants mean the same thing to the caller — *run the verified
+/// bytecode, compile nothing* — and differ only in the evidence they carry
+/// (`JX-ADMISSION-COST` vs `JX-ADMISSION-PARK-CLASS` in the trace).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+enum AdmissionDecline {
+    /// The baseline's delegated-operation share (an opcode with no lane).
+    ParkShare(jx_ir::backend::baseline::AdmissionEstimate),
+    /// The driver's guard-dependent string share.
+    ParkClass(ParkProfile),
+}
+
+/// The string payload of one constant-pool entry, when it has one.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn constant_str<'a>(
+    consts: &'a [jx_ir::vm::bytecode::Constant],
+    k: usize,
+) -> Option<&'a str> {
+    match consts.get(k)? {
+        jx_ir::vm::bytecode::Constant::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Is this constant-pool entry one of [`STRING_MEMBER_NAMES`]?
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn is_string_member(consts: &[jx_ir::vm::bytecode::Constant], k: usize) -> bool {
+    constant_str(consts, k).map_or(false, |n| STRING_MEMBER_NAMES.contains(&n))
+}
+
+/// Estimate one function's hot-region string-operation share.
+///
+/// One forward pass over the function in layout order: block weights first (the
+/// baseline model's rule), then the charged operations, with two small maps that
+/// recover the *member name* of a fetch whose key arrived in a register
+/// (`s.charCodeAt` lowers to `Str key` + `GetProp` + `CallThis`, and the `Str`
+/// sits in the prologue, so the maps are per function, not per block).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn estimate_park_profile(func: &jx_ir::vm::bytecode::BytecodeFunction) -> ParkProfile {
+    use jx_ir::vm::Instr as I;
+    let n = func.blocks.len();
+    // Loop regions: a backward branch `b -> t` (a `LoopPoll`/`Jmp`/`Jcc` whose
+    // target is at or before the block that terminates it) makes `t..=b` a
+    // loop. Same weighting rule as the baseline model.
+    let mut weight = vec![1u64; n];
+    for (b, block) in func.blocks.iter().enumerate() {
+        let mut region: Option<usize> = None;
+        for i in &block.instrs {
+            let target = match i {
+                I::LoopPoll { target } | I::Jmp { target } | I::Jcc { target, .. } => {
+                    Some(*target as usize)
+                }
+                _ => None,
+            };
+            if let Some(t) = target {
+                if t <= b && region.map_or(true, |r| t < r) {
+                    region = Some(t);
+                }
+            }
+        }
+        if let Some(t) = region {
+            for w in weight.iter_mut().take(b + 1).skip(t) {
+                *w = (*w).max(PROP_LOOP_WEIGHT);
+            }
+        }
+    }
+    // Register -> constant index of the string it was last loaded with, and
+    // register -> constant index of the key a member fetch produced it from.
+    let slots = func.register_count as usize + 1;
+    let mut key_of: Vec<Option<usize>> = vec![None; slots];
+    let mut callee_key: Vec<Option<usize>> = vec![None; slots];
+    let get_key = |m: &Vec<Option<usize>>, r: jx_ir::vm::Reg| -> Option<usize> {
+        m.get(r as usize).copied().flatten()
+    };
+    let mut loop_ops = 0u64;
+    let mut park_ops = 0u64;
+    let mut loop_blocks = 0u32;
+    for (b, block) in func.blocks.iter().enumerate() {
+        let w = weight[b];
+        let hot = w > 1;
+        if hot {
+            loop_blocks += 1;
+        }
+        for i in &block.instrs {
+            if hot {
+                loop_ops += w;
+            }
+            // The charge: a primitive string lane, a member fetch or method
+            // call whose *name* is a string member, or an opcode with no lane.
+            let charged = match i {
+                I::StrLen { .. } | I::StrCharAt { .. } | I::StrSlice { .. } => true,
+                I::GetProp { key, .. } => get_key(&key_of, *key)
+                    .map_or(false, |k| is_string_member(&func.constants, k)),
+                I::GetPropConst { key, .. } => is_string_member(&func.constants, *key as usize),
+                I::CallMethodConst { method, .. } => {
+                    is_string_member(&func.constants, *method as usize)
+                }
+                I::CallThis { callee, .. } => get_key(&callee_key, *callee)
+                    .map_or(false, |k| is_string_member(&func.constants, k)),
+                other => jx_ir::backend::baseline::parks_on_the_vm(other.opcode()),
+            };
+            if hot && charged {
+                park_ops += w;
+            }
+            // Then advance the maps: values are read first (a `Mov` may name
+            // its own destination), cleared for every register this
+            // instruction defines, and re-set for the one it is.
+            let new_key = match i {
+                I::Str { k, .. } | I::Const { k, .. } => Some(*k as usize),
+                I::Mov { src, .. } => get_key(&key_of, *src),
+                _ => None,
+            };
+            let new_callee = match i {
+                I::Mov { src, .. } => get_key(&callee_key, *src),
+                I::GetProp { key, .. } => get_key(&key_of, *key),
+                I::GetPropConst { key, .. } => Some(*key as usize),
+                _ => None,
+            };
+            for d in i.defs() {
+                if let Some(slot) = key_of.get_mut(d as usize) {
+                    *slot = None;
+                }
+                if let Some(slot) = callee_key.get_mut(d as usize) {
+                    *slot = None;
+                }
+            }
+            match i {
+                I::Str { dst, .. } | I::Const { dst, .. } => {
+                    if let Some(slot) = key_of.get_mut(*dst as usize) {
+                        *slot = new_key;
+                    }
+                }
+                I::Mov { dst, .. } => {
+                    if let Some(slot) = key_of.get_mut(*dst as usize) {
+                        *slot = new_key;
+                    }
+                    if let Some(slot) = callee_key.get_mut(*dst as usize) {
+                        *slot = new_callee;
+                    }
+                }
+                I::GetProp { dst, .. } | I::GetPropConst { dst, .. } => {
+                    if let Some(slot) = callee_key.get_mut(*dst as usize) {
+                        *slot = new_callee;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let share_permille = if loop_ops == 0 {
+        0
+    } else {
+        ((park_ops as u128 * 1000) / loop_ops as u128) as u32
+    };
+    ParkProfile {
+        name: func.name.clone(),
+        loop_ops,
+        park_ops,
+        share_permille,
+        loop_blocks,
+        blocks: n as u32,
+    }
+}
+
+/// The share threshold (see [`PROP_SHARE_ENV`] / [`PROP_SHARE_PERMILLE`]).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn prop_share_threshold() -> u32 {
+    std::env::var_os(PROP_SHARE_ENV)
+        .and_then(|v| v.to_string_lossy().trim().parse::<u32>().ok())
+        .filter(|p| *p <= 1000)
+        .unwrap_or(PROP_SHARE_PERMILLE)
+}
+
+/// Is the string admission rule allowed to decline? (`=0` restores the
+/// pre-change driver byte for byte.)
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn prop_decline_enabled() -> bool {
+    match std::env::var_os(PROP_DECLINE_ENV) {
+        None => true,
+        Some(v) => {
+            let s = v.to_string_lossy();
+            !(s == "0"
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("no"))
+        }
+    }
+}
+
+/// The worst (highest-share) function profile of the module, if any function has
+/// a loop at all. Diagnostic only: no threshold is applied here.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn worst_park_profile(module: &jx_ir::vm::bytecode::BytecodeModule) -> Option<ParkProfile> {
+    let mut worst: Option<ParkProfile> = None;
+    for f in &module.functions {
+        let p = estimate_park_profile(f);
+        if p.loop_ops == 0 {
+            continue;
+        }
+        let better = worst
+            .as_ref()
+            .map_or(true, |w| p.share_permille > w.share_permille);
+        if better {
+            worst = Some(p);
+        }
+    }
+    worst
+}
+
+/// Should this module be **declined pre-entry** because its hot region is made
+/// of guard-dependent string operations?
+///
+/// `None` — admit (no loop, no charged operation, or the rule is off);
+/// `Some(profile)` — the worst function's profile, which names why.
+///
+/// Like [`jx_ir::backend::baseline::decline_to_vm`] the whole program is
+/// declined rather than one function: the entry body cannot be handed back to
+/// the JX-VM mid-run, so the decision has to be made before compiling.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn prop_decline(profile: Option<&ParkProfile>) -> Option<ParkProfile> {
+    if !prop_decline_enabled() {
+        return None;
+    }
+    // The rule's premise is the demote latch: a body that parks is demoted and
+    // its remaining frame handed to the JX-VM, where the per-site property ICs
+    // are gone. An operator who turned the latch off (`JX_NATIVE_DEMOTE=0`)
+    // asked for the parks to be answered in place, so the premise does not
+    // hold and the body keeps its native code (this is also what the park-lane
+    // measurement arms in the test suite rely on).
+    if !jx_ir::backend::baseline::demote_enabled() {
+        return None;
+    }
+    let threshold = prop_share_threshold();
+    let p = profile?;
+    // A charged operation has to be both present (≥ one per iteration on
+    // average) and a real share of the hot region.
+    if p.park_ops < PROP_LOOP_WEIGHT || p.share_permille < threshold {
+        return None;
+    }
+    Some(p.clone())
+}
+
 fn run_vm_tier_source(
     source: &str, echo: bool, module_goal:bool, trace:bool,
     allow_native_v2:bool,
@@ -793,7 +1206,7 @@ fn run_vm_tier_source(
     use jx_ir::reference::interpreter::Value;
 
     let run = || -> Result<&'static str, String> {
-        let prog = if module_goal {jx_ir::frontend::parse_module_program(source)} else {jx_ir::frontend::parse(source)}.map_err(|e| format!("parse: {e}"))?;
+        let prog = if module_goal {jx_ir::frontend::parse_module_program(source)} else {parse_legacy(source)}.map_err(|e| format!("parse: {e}"))?;
         let lowered = if module_goal {
             BytecodeLowerer::lower_isolated_module(&prog)?
         } else {
@@ -807,6 +1220,23 @@ fn run_vm_tier_source(
         } else {None};
         jx_ir::vm::verify_module(&lowered.module).map_err(|e|format!("bytecode verify: {e:?}"))?;
         let mut vm = jx_ir::vm::interpreter::Interpreter::new();
+        // `Function.prototype.toString` (ES §20.2.4.6 [[SourceText]]): the
+        // exact source text the front end recorded for each lowered function,
+        // in `fid` order. Set before any execution — native or VM — so every
+        // tier answers the same text. Entries are validated against the
+        // `BytecodeFunction` they describe, so a later arena swap can only
+        // fall back to the NativeFunction form, never answer with another
+        // function's text.
+        //
+        // A module entry is NOT installed at fid 0: `run_next_verified`
+        // APPENDS it to the realm arena after the bootstrap Script has run, so
+        // its texts are registered at that offset instead (see the module
+        // branch below). Registering them here would fingerprint-mismatch and
+        // fall back.
+        if !module_goal {
+            vm.eval_cache
+                .set_fn_sources(&lowered.fn_sources, &lowered.module.functions);
+        }
         #[cfg(feature="llvm-backend")]
         if !module_goal && allow_native_v2 &&
             (std::env::var("JX_SPP_NATIVE_FILL_PAIRS").ok().as_deref()==Some("1") ||
@@ -816,23 +1246,115 @@ fn run_vm_tier_source(
             }
         }
         if std::env::var_os("JX_VM_AUDIT_ASYNC").is_some(){vm.enable_rejection_audit()?;}
+        // May the per-function native unit take this program? `Safe` is the
+        // default boundary: a module that carries an exception handler table
+        // needs the VM's unwinding machinery, so it keeps the interpreter it
+        // has always had.
+        #[cfg_attr(not(all(target_arch = "x86_64", target_os = "linux")), allow(unused_variables))]
+        let admit = match granular {
+            Granular::Off => false,
+            Granular::Always => true,
+            Granular::Safe => lowered.module.functions.iter().all(|f| f.handlers.is_empty()),
+        };
+        if granular == Granular::Safe && !admit && trace {
+            eprintln!(
+                "JX-GRANULAR-SKIP: the program carries an exception handler table; \
+                 the interpreter answers it (JX_GRANULAR_FALLBACK=1 forces per-function native)"
+            );
+        }
+        // Whole-pipeline cost admission (BASELINE F7). Tier-1 does not lower
+        // every bytecode operation: the ones it has no lane for are delegated to
+        // the JX-VM through the runtime-handler park, which costs 77–88 µs
+        // against the ~1 µs the same operation costs in the VM's own dispatch
+        // (measured on property churn). A body that delegates a noticeable share
+        // of its operations is therefore 12–15× SLOWER natively than as verified
+        // bytecode, so it is not admitted at all: it runs on the JX-VM, which is
+        // the correctness floor and, for this class of body, the faster path.
+        // Declining is fail-closed — it can never produce a different answer.
+        //
+        // Deciding here (before `CompiledUnit::compile`) rather than at call time
+        // is what makes it sound: a *declined function* is safe (its calls go to
+        // the VM), but a *declined entry* cannot be handed back mid-run, because
+        // `finish_native`'s `ST_DECLINE` replay is only sound before an
+        // observable effect.
+        // `JX_NATIVE_ADMISSION_COST=0` restores the old always-admit path.
+        // A second, independent rule follows it for the guard-dependent
+        // string class the first one cannot see (a lane that exists but parks
+        // at run time — see the section above this function);
+        // `JX_NATIVE_PROP_DECLINE=0` restores this rule's old always-admit
+        // path on its own.
+        // An explicit *force* (`JX_GRANULAR_FALLBACK=1` → `Granular::Always`) is
+        // honoured: the cost model is the **default** policy, not a veto over an
+        // operator who asked for per-function native.
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let park_profile = if admit && granular == Granular::Safe && bootstrap.is_none() {
+            let profile = worst_park_profile(&lowered.module);
+            // The evidence, always: every admitted *and* declined unit's worst
+            // hot region, so a change of tier for a program is explainable
+            // from the trace alone.
+            if trace {
+                if let Some(p) = &profile {
+                    eprintln!(
+                        "JX-ADMISSION-PARK-PROFILE: function `{}` hot region = {} of {} blocks, \
+                         {}/{} loop-weighted guard-dependent string operations = {}\u{2030} \
+                         (threshold {}\u{2030})",
+                        p.name, p.loop_blocks, p.blocks, p.park_ops, p.loop_ops,
+                        p.share_permille, prop_share_threshold()
+                    );
+                }
+            }
+            profile
+        } else {
+            None
+        };
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let admission_declined = if admit && granular == Granular::Safe && bootstrap.is_none() {
+            // Two independent measured rules, both fail-closed. The first is
+            // the baseline's delegated-operation share (an opcode with no
+            // native lane); the second is the driver's guard-dependent string
+            // share (a lane that exists but parks at run time — see the
+            // section above `run_vm_tier_source`). Either one declining means
+            // the verified bytecode answers the program.
+            match jx_ir::backend::baseline::decline_to_vm(&lowered.module) {
+                Some(est) => {
+                    if trace {
+                        eprintln!(
+                            "JX-ADMISSION-COST: declining native admission (function `{}` \
+                             delegates {}/{} loop-weighted operations to the JX-VM = {}\u{2030}, \
+                             over the {}\u{2030} threshold): the verified bytecode runs on the JX-VM",
+                            est.name,
+                            est.weighted_parks,
+                            est.weighted_ops,
+                            est.share_permille,
+                            jx_ir::backend::baseline::admission_share_permille()
+                        );
+                    }
+                    Some(AdmissionDecline::ParkShare(est))
+                }
+                None => prop_decline(park_profile.as_ref()).map(|p| {
+                    if trace {
+                        eprintln!(
+                            "JX-ADMISSION-PARK-CLASS: declining native admission (function `{}` \
+                             runs {}/{} loop-weighted guard-dependent string operations in its \
+                             hot region = {}\u{2030}, over the {}\u{2030} threshold): the verified \
+                             bytecode runs on the JX-VM",
+                            p.name, p.park_ops, p.loop_ops, p.share_permille,
+                            prop_share_threshold()
+                        );
+                    }
+                    AdmissionDecline::ParkClass(p)
+                }),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let admission_declined: Option<()> = None;
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         let tier1 = {
-            // May the per-function native unit take this program? `Safe` is the
-            // default boundary: a module that carries an exception handler
-            // table needs the VM's unwinding machinery, so it keeps the
-            // interpreter it has always had.
-            let admit = match granular {
-                Granular::Off => false,
-                Granular::Always => true,
-                Granular::Safe => lowered.module.functions.iter().all(|f| f.handlers.is_empty()),
-            };
-            if granular == Granular::Safe && !admit && trace {
-                eprintln!(
-                    "JX-GRANULAR-SKIP: the program carries an exception handler table; \
-                     the interpreter answers it (JX_GRANULAR_FALLBACK=1 forces per-function native)"
-                );
-            }
+            // The cost model may have refused the program (see
+            // `JX-ADMISSION-COST`); a refused program is never compiled.
+            let admit = admit && admission_declined.is_none();
             let tier1 = if bootstrap.is_none() && (admit || tier1_enabled()) {
                 // A *forced* (granular-fallback) Tier-1 compile is an
                 // optimisation of the VM run below, never a precondition for
@@ -844,6 +1366,13 @@ fn run_vm_tier_source(
                 match jx_ir::backend::baseline::CompiledUnit::compile(&lowered.module) {
                     Ok(mut unit) => {
                         if trace { eprintln!("JX-TIER-ENTER: tier1"); }
+                        // The runtime admission latch is the *driver's* policy:
+                        // the library keeps every lowerable body native unless
+                        // the workload owner asks for the whole-pipeline cost
+                        // rule (`JX_NATIVE_DEMOTE=0` turns it off).
+                        if jx_ir::backend::baseline::demote_enabled() {
+                            unit.enable_demote_latch();
+                        }
                         // A guest error is the answer the VM would give, and
                         // `backend::baseline` already replays its own
                         // *pre-effect* declines internally (`finish_native`'s
@@ -863,9 +1392,11 @@ fn run_vm_tier_source(
                             let s = unit.stats();
                             eprintln!(
                                 "JX-GRANULAR-STATS: functions_compiled={} functions_declined={} \
-                                 vm_op_calls={} helper_calls={} native_calls={} code_bytes={}",
+                                 vm_op_calls={} helper_calls={} native_calls={} code_bytes={} \
+                                 demoted={}",
                                 s.functions_compiled, s.functions_declined, s.vm_op_calls,
-                                s.helper_calls, s.native_calls, s.code_bytes
+                                s.helper_calls, s.native_calls, s.code_bytes,
+                                jx_ir::backend::baseline::demoted_functions()
                             );
                         }
                         Some(outcome?)
@@ -889,7 +1420,11 @@ fn run_vm_tier_source(
         // declines to the path below, which is therefore the fallback — a VM
         // run through Tier-2 is never reported as a Tier-2 result.
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let tier2 = if bootstrap.is_none() && tier1.is_none() && tier2_enabled() {
+        let tier2 = if bootstrap.is_none()
+            && tier1.is_none()
+            && admission_declined.is_none()
+            && tier2_enabled()
+        {
             match jx_ir::backend::tier2::run_program(&lowered.module,&mut vm,trace)? {
                 Some((value, _stats)) => Some(value),
                 None => None,
@@ -901,12 +1436,39 @@ fn run_vm_tier_source(
         let tier2 = None;
         let (v,route) = if let Some(value) = tier1 {
             (value, "tier1")
+        } else if admission_declined.is_some() {
+            // The admission cost model refused native for this program (see
+            // `JX-ADMISSION-COST` above). Verified bytecode on the JX-VM is the
+            // answer the engine guarantees; it is also 12–15× faster than a
+            // native body that would park per delegated operation. Nothing
+            // native has run at this point, so there is nothing to replay.
+            if trace{eprintln!("JX-TIER-ENTER: vm");}
+            let value=match vm.run(&lowered.module){
+                Ok(v)=>v,
+                Err(e)=>{if trace&&vm.uncaught.is_some(){
+                    eprintln!("JX-MODULE-ERROR: runtime");
+                    if let Some(name)=vm.uncaught_global_constructor(){eprintln!("JX-UNCAUGHT-CONSTRUCTOR: {name}");}
+                }return Err(e);}
+            };
+            (value,"vm")
         } else if let Some(value)=tier2 {
             (value, "tier2")
         } else if let Some(bootstrap)=bootstrap {
             if trace{eprintln!("JX-TIER-ENTER: vm");}
             vm.run(&bootstrap)?;
             vm.uncaught=None;
+            // `Function.prototype.toString` for the module unit: its functions
+            // are APPENDED at the current arena length by `run_next_verified`
+            // (see `vm::interpreter::run_next_with_env`), so register the
+            // texts at exactly that offset — and fingerprint them against the
+            // merged arena the install will build, so a mismatch can only
+            // fall back.
+            if let Some(base)=vm.module.clone(){
+                let offset=base.functions.len();
+                let merged=jx_ir::vm::eval::merge_module(&base,&lowered.module,offset);
+                vm.eval_cache
+                    .extend_fn_sources(offset,&lowered.fn_sources,&merged.functions);
+            }
             let value=match vm.run_next_verified(&lowered.module){
                 Ok(v)=>v,
                 Err(e)=>{if trace&&vm.uncaught.is_some(){
@@ -947,7 +1509,7 @@ fn run_vm_tier_source(
             (value,chosen)
         };
         emit_vm_async_audit(&vm);
-        if echo && !module_goal && !vm.printed && !matches!(v,Value::Undefined){
+        if echo && !module_goal && !vm.printed && echo_completion_allowed(&vm,&v){
             println!("{}",vm.format_completion(&v));
         }
         Ok(route)
@@ -973,6 +1535,61 @@ fn emit_vm_async_audit(vm:&jx_ir::vm::interpreter::Interpreter){
 
 fn trace_tier(tier: &str, trace:bool) {
     if trace { eprintln!("JX-TIER: {tier}"); }
+}
+
+/// `JX_TRACE_TIER=1` (or the alias `JX_TIER_TRACE=1`) asks for the tier
+/// trace. Anything else — including an explicit `--tier=…` — stays silent, so
+/// a script's stderr matches node's (empty) stderr.
+fn tier_trace_enabled() -> bool {
+    let on = |k: &str| {
+        std::env::var(k).is_ok_and(|v| !(v.is_empty() || v == "0" || v == "off" || v == "false"))
+    };
+    on("JX_TRACE_TIER") || on("JX_TIER_TRACE")
+}
+
+/// Whether the host may echo a Script completion value to stdout.
+///
+/// node prints NOTHING for a script whose value is discarded, so the echo is
+/// suppressed for every NON-primitive completion: an object/array/function/
+/// Promise completion used to be dumped through `format_completion`, which is
+/// how a discarded `(async function(){…})();` printed the promise's internal
+/// slots to stdout.
+///
+/// A PRIMITIVE completion keeps the historical scalar echo (`21*2;` answers
+/// `42`). That is a deliberate, documented divergence from node: ~35 test
+/// files in this repo drive programs whose only output is a scalar completion
+/// value, so removing it wholesale would erase the behavioural coverage those
+/// tests provide. `JX_ECHO_COMPLETION` overrides both directions:
+///
+///   * `JX_ECHO_COMPLETION=0` (or `off`/`false`/empty) — never echo (exactly
+///     node's behaviour for every program).
+///   * `JX_ECHO_COMPLETION=1` (or `on`/`true`/`all`) — echo every defined
+///     completion, containers included (the pre-2026-12-24 behaviour).
+///   * unset — echo primitives only.
+fn echo_completion_allowed(
+    vm: &jx_ir::vm::interpreter::Interpreter,
+    v: &jx_ir::reference::interpreter::Value,
+) -> bool {
+    use jx_ir::reference::interpreter::Value as V;
+    match std::env::var("JX_ECHO_COMPLETION").ok() {
+        Some(v) if v.is_empty() || v == "0" || v == "off" || v == "false" => false,
+        Some(_) => !matches!(v, V::Undefined),
+        None => {
+            matches!(
+                v,
+                V::Int(_)
+                    | V::Float(_)
+                    | V::Number(_)
+                    | V::String(_)
+                    | V::Utf16String(_)
+                    | V::Bool(_)
+                    | V::Null
+                    | V::Symbol(_)
+            // A BigInt is heap-backed (a "BigInt"-shaped object) but prints
+            // as the primitive `10n`, so it echoes like one.
+            ) || jx_ir::vm::helpers::bigint_digits(&vm.heap, v).is_some()
+        }
+    }
 }
 
 fn vm_selected(
@@ -1014,7 +1631,7 @@ fn vm_selected_script_import(program:&jx_ir::frontend::ast::Program,path:&std::p
         if trace{eprintln!("JX-TIER-ENTER: vm");}
         let v=vm.run_script_with_imports(&script,path)?;
         emit_vm_async_audit(&vm);
-        if !vm.printed&&!matches!(v,jx_ir::runtime::value::Value::Undefined){
+        if !vm.printed&&echo_completion_allowed(&vm,&v){
             println!("{}",vm.format_completion(&v));
         }
         Ok(())
@@ -1472,6 +2089,38 @@ fn enter_with_receiver(
         }
     }
 }
+/// Parse a Script-goal program for the driver's execution paths (the legacy
+/// lowerer at the top of `run`, and the JX-VM tier), tolerating a top-level
+/// `return`.
+///
+/// The parser is deliberately strict: a `return` outside every function body is
+/// an early SyntaxError in a Script (node v22 rejects it too) and
+/// `frontend::parse` enforces that — this wrapper does NOT weaken it. But the
+/// integration harnesses write snippets as a function body whose trailing
+/// `return` hands back the program's result. Mirroring
+/// `vm::source::parse_src` and `e2e::parse_program`, such a snippet is parsed
+/// inside a throwaway function wrapper and the wrapper's body is spliced back
+/// to program level: the identical statement list, whose explicit top-level
+/// `Stmt::Return` the legacy lowerer (`AstLowerer::lower_program`) preserves as
+/// `<main>`'s return — the completion value. A program without a top-level
+/// `return` parses normally and is returned verbatim, so behaviour stays
+/// byte-identical. Any other parse error is surfaced unchanged (fail-closed).
+fn parse_legacy(source: &str) -> Result<jx_ir::frontend::Program, String> {
+    use jx_ir::frontend::{self, Stmt};
+    match frontend::parse(source) {
+        Ok(p) => Ok(p),
+        Err(e) if e.contains("Illegal return statement") => {
+            let wrapped = format!("function __main_wrapper__() {{ {} }}", source);
+            let mut wp = frontend::parse(&wrapped)?;
+            let Some(Stmt::Function(f)) = wp.body.pop() else {
+                return Err("driver: wrapper function vanished".into());
+            };
+            wp.body = f.body;
+            Ok(wp)
+        }
+        Err(e) => Err(e),
+    }
+}
 fn run(
     source: &str,
     source_path:&std::path::Path,
@@ -1499,7 +2148,7 @@ fn run(
     // 1. Parse.
     let mut program=if module_goal{frontend::parse_module_program(source)?}else if parse_only{
         frontend::parse_script_only(source).map_err(|e|if e.starts_with("module syntax"){format!("SyntaxError: {e}")}else{e})?
-    }else{frontend::parse(source)?};
+    }else{parse_legacy(source)?};
     if parse_only {
         return Ok(());
     }
@@ -1515,6 +2164,34 @@ fn run(
     if program.module_goal && !module_goal {
         if let Ok(script)=frontend::parse_script_only(source) {
             program=script;
+        }
+    }
+    // node v22 automatic module detection: a top-level `await` makes the file a
+    // module — a *Script* cannot contain one. Our Script-goal parser accepts a
+    // top-level `await` (`top_level_await_operand`, so a `.js` whose only
+    // module-only construct is TLA still parses), but the Program it yields is
+    // a Script carrying a top-level await, which is not a Script at all. Run
+    // through the Script + dynamic-import lane, that program leaves the entry
+    // suspended at `root_awaiting`; the post-run module-graph drain then tries
+    // to enter a freshly loaded unit while the root is still awaiting and the
+    // VM rejects it ("cannot enter another unit while guest execution is
+    // active") — an engine-internal string surfaced as the program's failure
+    // (e.g. `const ns = await import("./dep.js")`). Re-parse such a file in the
+    // module goal so it is evaluated as the module it is, exactly as
+    // `node file.js` does (verified against node v22.24.0, whose default
+    // `--experimental-detect-module` runs a `.js` whose only module-only syntax
+    // is a top-level `await` as ESM). The switch fires only when the module
+    // parse actually carries a top-level `await` (`ModuleInfo::has_tla`), so an
+    // ordinary Script — or one whose only `await`s are inside functions — is
+    // untouched, and a file that has a top-level `await` but is not valid module
+    // source stays a Script (node likewise reports the classic-script
+    // SyntaxError in that case). The reference-only audit lane keeps its
+    // historical Script oracle and is not re-routed.
+    if !module_goal && !program.module_goal && tier!=CliTier::ReferenceOnly && source.contains("await") {
+        if let Ok(module_program)=frontend::parse_module_program(source) {
+            if module_program.module.as_ref().is_some_and(|m|m.has_tla) {
+                program=module_program;
+            }
         }
     }
     // Only a program that is *still* in the module goal after that re-parse
@@ -1664,15 +2341,27 @@ fn run(
             //
             // A program the bytecode frontend refuses simply runs without a
             // receiver: the pre-C1 path, never a wrong answer.
-            let receiver_module = (|| -> Result<jx_ir::vm::bytecode::BytecodeModule, String> {
+            let receiver_module = (|| -> Result<
+                (jx_ir::vm::bytecode::BytecodeModule, Vec<Option<std::rc::Rc<str>>>),
+                String,
+            > {
                 let prog = jx_ir::frontend::parse(source).map_err(|e| format!("parse: {e}"))?;
                 let bc = jx_ir::lower::semantic_to_bytecode::BytecodeLowerer::lower_program(&prog)?;
                 jx_ir::vm::verify_module(&bc.module).map_err(|e| format!("bytecode verify: {e:?}"))?;
-                Ok(bc.module)
+                Ok((bc.module, bc.fn_sources))
             })();
             let mut vm = jx_ir::vm::interpreter::Interpreter::new();
+            if let Ok((module, fn_sources)) = &receiver_module {
+                // `Function.prototype.toString` (ES §20.2.4.6 [[SourceText]]):
+                // the exact source text for the receiver's functions, the same
+                // table the verified-bytecode lane installs, so a native body
+                // that parks the operation on the JX-VM answers the same text.
+                // Validated against `module.functions`, so a mismatch falls
+                // back instead of answering another function's text.
+                vm.eval_cache.set_fn_sources(fn_sources, &module.functions);
+            }
             let entered = match &receiver_module {
-                Ok(module) => metal_enter_aligned(
+                Ok((module, _)) => metal_enter_aligned(
                     &lowered, tier, tier_trace, backend, module, &mut vm,
                 ),
                 Err(_) => Ok(match metal_enter(&lowered, tier, tier_trace, backend)? {
@@ -1695,7 +2384,7 @@ fn run(
                         // the program's own output; echo only what the VM
                         // tier would, so a printing program is not printed
                         // twice and a silent one still renders its completion.
-                        if !vm.printed && !matches!(value, Value::Undefined) {
+                        if !vm.printed && echo_completion_allowed(&vm, &value) {
                             println!("{}", vm.format_completion(&value));
                         }
                         if tier_trace{eprintln!("JX-C1-HANDOFF: resumed");}
@@ -1713,6 +2402,9 @@ fn run(
                             "Metal scalar bridge: a native exit could not transfer to the JX-VM".into(),
                             tier_trace,
                         );
+                    } else if !echo_completion_allowed(&vm, &value) {
+                        // `JX_ECHO_COMPLETION` asked for silence: the native
+                        // scalar answer is discarded, exactly like node.
                     } else {
                         match value {
                             Value::Int(n)=>println!("{n}"),
@@ -2180,27 +2872,89 @@ fn run(
     let result = unsafe { main.call_i64() };
     if redirected {
         unsafe { libc::fflush(STDOUT_FILE) };
+        // Rust's own stdout handle buffers too, and a `print` that ended
+        // without a newline could still be sitting in it — which would make
+        // the byte count below read zero while bytes had in fact been
+        // produced. Flush it into the scratch file (fd 1 is still redirected
+        // here) before the file is measured.
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
     }
     let trap = jx_ir::backend::x86_64::last_trap();
     let heap_overflow = trap.is_some_and(is_generic_fallback_trap);
     // A native trap can happen after observable guest effects. Even if the
     // original entry had no output, we cannot prove that getters, setters,
-    // host calls or mutations have not already happened. A whole-program
-    // replay through either AST or bytecode is therefore unsound. Restore
-    // the caller stdout and emit already-completed prints once.
+    // host calls or mutations have not already happened — a whole-program
+    // replay after such an effect would be unsound, so the default is to
+    // restore the caller stdout and emit already-completed prints once. The
+    // one exception is measured below (`emitted_bytes == 0`): when the native
+    // run provably reached the caller with nothing, there is no effect to
+    // duplicate and the generic path may answer from the start.
     let eval_reject_msg=if trap==Some(jx_ir::backend::x86_64::EVAL_REJECT_TRAP){
         jx_ir::backend::x86_64::take_eval_reject()
     }else{None};
+    // Did the native run reach the caller at all? This path buffers native
+    // stdout into `scratch` (`freopen`) precisely so the answer is *countable*:
+    // the compiled program owns its bump heap and its globals (both discarded
+    // with this process), every guest `print`/Map/Set print lands in the
+    // scratch file, and no host helper in this closed-world in-memory CLI
+    // writes anywhere else. A zero-length scratch file is therefore a proof
+    // that no guest effect escaped — the same "pre-effect" precondition
+    // `native_declined` relies on for a *pre-entry* refusal, and the one the
+    // granular `baseline` unit cannot make (its native prints bypass
+    // `Interpreter::printed`). `u64::MAX` when the redirect never took effect:
+    // then nothing is known and the refusal below stands (fail-closed).
+    let emitted_bytes = if redirected {
+        std::fs::metadata(&scratch).map(|m| m.len()).unwrap_or(u64::MAX)
+    } else {
+        u64::MAX
+    };
+    // A generic-fallback trap — the fixed 16 MiB bump heap ran out
+    // (`HEAP_OVERFLOW_TRAP`), or a store-growth guard fired
+    // (`STORE_GROWTH_TRAP`) — is by contract "the compiled path declined this
+    // program at run time; the generic path must run it instead", never a
+    // program error (see `is_generic_fallback_trap` and the `compile_with_tiers`
+    // note: "the driver catches it and re-runs the whole program on the
+    // interpreter, which has a real generational GC"). Refusing it declined a
+    // *valid* program: `var a=[]; for(i=0;i<3000;i++) a.push(i);
+    // for (x of a) s+=x;` exits 1 on the hybrid tier while `--tier=vm-only`
+    // answers 4498500. A `push`-grown array allocates a fresh backing store per
+    // element (quadratic bytes), so past ~2.5k elements the reserve is gone
+    // even though the program is perfectly ordinary.
+    //
+    // A pre-entry decline cannot decide this one: the same
+    // `checked_i32add(array_length, 1)` + `alloc_array` shape appears inside a
+    // loop in spectral, fannkuch and nbody, and whether it exhausts the reserve
+    // is a *quantitative* question (trip count × live length) that no cheap
+    // static rule separates from the kernels. So the decline is answered here
+    // instead, under the rule the whole design already uses: replay only when
+    // nothing was observable. `emitted_bytes == 0` is that proof, the replay
+    // runs the verified bytecode VM from the start on a fresh realm (the
+    // correctness floor, exactly `--tier=vm-only`), and a single emitted byte
+    // keeps today's refusal so an effect can never be doubled.
+    //
+    // `--tier=metal-only` / `--tier=legacy-native-only` asked for native
+    // execution explicitly, so a decline stays the hard error it always was.
+    let replay_after_decline = heap_overflow
+        && redirected
+        && emitted_bytes == 0
+        && !matches!(tier, CliTier::MetalOnly | CliTier::LegacyNativeOnly);
     if redirected {
         unsafe {
             libc::dup2(saved_stdout,libc::STDOUT_FILENO);
             libc::close(saved_stdout);
         }
-        if let Ok(bytes)=std::fs::read(&scratch){
-            use std::io::Write as _;
-            let mut stdout=std::io::stdout();
-            let _=stdout.write_all(&bytes);
-            let _=stdout.flush();
+        // Nothing is copied when the program is replayed: the scratch bytes
+        // are zero by construction, and the VM below emits the program's whole
+        // output itself. Copying them would be the double effect this rule
+        // exists to prevent.
+        if !replay_after_decline {
+            if let Ok(bytes)=std::fs::read(&scratch){
+                use std::io::Write as _;
+                let mut stdout=std::io::stdout();
+                let _=stdout.write_all(&bytes);
+                let _=stdout.flush();
+            }
         }
         let _=std::fs::remove_file(&scratch);
     }
@@ -2212,6 +2966,20 @@ fn run(
             return Err(msg);
         }
         let cause=if heap_overflow{"native heap/growth trap"}else{"native guard trap"};
+        if replay_after_decline {
+            if tier_trace {
+                eprintln!(
+                    "JX-NATIVE-DECLINED: {cause} {trap} before any guest effect; \
+                     replaying on the verified bytecode VM"
+                );
+            }
+            // The pure verified-bytecode VM — `allow_native_v2 = false`, so
+            // this is the same engine `--tier=vm-only` runs, never a native
+            // tier that could reserve the same fixed heap and trap again.
+            return vm_selected(source, true, false, tier_trace, false).map_err(|e| {
+                format!("native: {cause} {trap} declined before any guest effect; {e}")
+            });
+        }
         return Err(format!(
             "{cause} {trap}: precise VM continuation unavailable; refusing replay after guest execution"
         ));
@@ -2293,6 +3061,7 @@ fn returns_f64(f: &jx_ir::ssa::braun::Function) -> bool {
                             | Op::F64Sub { .. }
                             | Op::F64Mul { .. }
                             | Op::F64Div { .. }
+                            | Op::F64Mod { .. }
                     ) {
                         return true;
                     }
@@ -2371,6 +3140,7 @@ fn op_name(op: &jx_ir::ssa::braun::Op) -> String {
         Op::F64Sub { left, right } => format!("f64sub %{}, %{}", left.0, right.0),
         Op::F64Mul { left, right } => format!("f64mul %{}, %{}", left.0, right.0),
         Op::F64Div { left, right } => format!("f64div %{}, %{}", left.0, right.0),
+        Op::F64Mod { left, right } => format!("f64mod %{}, %{}", left.0, right.0),
         Op::I32Eq { left, right } => format!("i32eq %{}, %{}", left.0, right.0),
         Op::I32Ne { left, right } => format!("i32ne %{}, %{}", left.0, right.0),
         Op::I32Lt { left, right } => format!("i32lt %{}, %{}", left.0, right.0),
@@ -2465,7 +3235,9 @@ fn op_result_type(op: &jx_ir::Op) -> Option<jx_ir::Type> {
         CheckedI32Add { .. } | CheckedI32Sub { .. } | CheckedI32Mul { .. } => {
             jx_ir::Type::I32 { range: None }
         }
-        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } => jx_ir::Type::F64,
+        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } | F64Mod { .. } => {
+            jx_ir::Type::F64
+        }
         I32ToF64 { .. } => jx_ir::Type::F64,
         F64ToI32 { .. } => jx_ir::Type::I32 { range: None },
         I32Eq { .. } | I32Ne { .. } | I32Lt { .. } | I32Le { .. } | I32Gt { .. } | I32Ge { .. }
@@ -2637,7 +3409,8 @@ fn map_op_vregs(op: &mut jx_ir::Op, f: &mut dyn FnMut(&mut jx_ir::VReg)) {
         | I32Div { left, right } | I32Mod { left, right } | CheckedI32Add { left, right, .. }
         | CheckedI32Sub { left, right, .. } | CheckedI32Mul { left, right, .. }
         | F64Add { left, right } | F64Sub { left, right } | F64Mul { left, right }
-        | F64Div { left, right } | I32Eq { left, right } | I32Ne { left, right }
+        | F64Div { left, right } | F64Mod { left, right } | I32Eq { left, right }
+        | I32Ne { left, right }
         | I32Lt { left, right } | I32Le { left, right } | I32Gt { left, right }
         | I32Ge { left, right } | F64Eq { left, right } | F64Lt { left, right }
         | F64Le { left, right } => {
