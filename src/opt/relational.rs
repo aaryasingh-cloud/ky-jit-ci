@@ -668,7 +668,14 @@ mod tests {
         assert!(RelInterval::new(0, 5).is_nonneg());
         assert!(!RelInterval::new(-1, 5).is_nonneg());
         assert_eq!(RelInterval::new(-10, 5).abs_max(), 10);
-        assert_eq!(RelInterval::new(-3, -8).abs_max(), 8);
+        // `new(lo, hi)`: the interval is `[-8, -3]` (lo first). Writing the
+        // bounds the other way round builds an EMPTY interval (`lo > hi`), for
+        // which `abs_max` answers 0 fail-closed — pin both spellings so the
+        // argument order cannot be misread again.
+        assert!(!RelInterval::new(-8, -3).is_empty());
+        assert_eq!(RelInterval::new(-8, -3).abs_max(), 8);
+        assert!(RelInterval::new(-3, -8).is_empty());
+        assert_eq!(RelInterval::new(-3, -8).abs_max(), 0);
     }
 
     #[test]
