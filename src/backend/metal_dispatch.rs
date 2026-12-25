@@ -1352,6 +1352,26 @@ pub struct NativeRuntimeScope {
     tokens: Vec<u64>,
     // Internal reusable slot indices, never external root tokens.
     free: Vec<u64>,
+    /// Zero-initialisation scratch for `alloc_object`, reused across objects.
+    ///
+    /// The initial field image is a pure function of the shape's pointer mask,
+    /// so it does not need a fresh `Vec` per allocation: the compiled
+    /// allocation helper used to build one `Vec<NativeField>` for every object
+    /// it created, i.e. one heap allocation per object on the native tier.
+    /// The buffer is cleared (not shrunk) so its capacity is retained, and it
+    /// is never a GC root — it holds `Bits(0)`/`NullReference` only, both of
+    /// which are barrier-free non-references.
+    init_scratch: Vec<NativeField>,
+    /// Handles currently pinned by this scope, and the high-water mark of that
+    /// number.
+    ///
+    /// `peak_live` is the metric that names the leak this scope used to have:
+    /// it grew with the number of *allocations* rather than with the guest's
+    /// live set, because nothing released a handle before `finish`. It is
+    /// reported (to stderr only) when `JX_METAL_ROOTS` is set, and costs one
+    /// increment per issuance/release otherwise.
+    live: usize,
+    peak_live: usize,
     stats: NativeScopeStats,
 }
 
@@ -1362,6 +1382,9 @@ impl NativeRuntimeScope {
             roots: vec![None],
             tokens: vec![0],
             free: Vec::new(),
+            init_scratch: Vec::new(),
+            live: 0,
+            peak_live: 0,
             stats: NativeScopeStats::ZERO,
         }
     }
@@ -1399,6 +1422,16 @@ impl NativeRuntimeScope {
         self.roots.clear();
         self.tokens.clear();
         self.free.clear();
+        // Opt-in observability for the pinned-root set. `peak_live` is the
+        // number of objects the region held alive at once; with
+        // `insert_root_releases` it tracks the guest's live set, without it it
+        // tracked the region's allocation count.
+        if std::env::var_os("JX_METAL_ROOTS").is_some() {
+            eprintln!(
+                "JX-METAL-ROOTS: allocations={} pins={} releases={} peak_live_roots={}",
+                self.stats.allocations, self.stats.pins, self.stats.releases, self.peak_live
+            );
+        }
         self.stats
     }
 
@@ -1418,6 +1451,10 @@ impl NativeRuntimeScope {
         } else {
             self.roots.push(Some(root));
             self.tokens.push(token);
+        }
+        self.live += 1;
+        if self.live > self.peak_live {
+            self.peak_live = self.live;
         }
         Some(token)
     }
@@ -1448,21 +1485,22 @@ impl NativeRuntimeScope {
         if mask.len() != count {
             return None;
         }
-        let fields: Vec<NativeField> = mask
-            .iter()
-            .map(|&is_ref| {
-                if is_ref {
-                    NativeField::NullReference
-                } else {
-                    NativeField::Bits(0)
-                }
-            })
-            .collect();
+        // Reuse the scope's scratch image instead of allocating one `Vec` per
+        // object. `clear()` keeps the capacity, and every element is
+        // overwritten below, so no stale field value can survive.
+        self.init_scratch.clear();
+        self.init_scratch.extend(mask.iter().map(|&is_ref| {
+            if is_ref {
+                NativeField::NullReference
+            } else {
+                NativeField::Bits(0)
+            }
+        }));
         // `allocate_rooted` validates shape, layout and mask, allocates, and
         // pins the new object before returning: the root exists before any
         // caller-visible safepoint can run.
         let root = NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .allocate_rooted(shape, &fields)
+            .allocate_rooted(shape, &self.init_scratch)
             .ok()?;
         let token = self.issue(root);
         if token.is_none() {
@@ -1514,40 +1552,24 @@ impl NativeRuntimeScope {
         Some(same)
     }
 
-    /// Resolve slot `index` of `root` to its registered field name and GC
-    /// classification, through the collector's own descriptors.
-    ///
-    /// Returns `None` for a released/foreign handle, an out-of-range index, a
-    /// non-ordinary object, an out-of-line field, or a layout/mask
-    /// disagreement. Nothing here is guessed from the caller's word.
-    fn field_of(&self, root: GcHandle, index: usize) -> Option<(String, bool)> {
-        let object = unsafe { &*self.heap }.resolve_native_handle(root)?;
-        // The header's shape id is the collector's own record of what this
-        // object is; the layout and mask are then read back for that exact id.
-        let id = u32::from(unsafe { (*object.as_ptr()).shape_id });
-        let heap = unsafe { &*self.heap };
-        let layout = heap.get_layout(LayoutShapeId(id))?;
-        let field = layout.fields.get(index)?;
-        if !field.is_fixed_offset || field.size != 8 {
-            return None;
-        }
-        let mask = heap.gc().native_shape_mask(u16::try_from(id).ok()?)?;
-        if mask.len() != layout.fields.len() || mask.get(index) != Some(&field.is_gc_ref) {
-            return None;
-        }
-        Some((field.name.clone(), field.is_gc_ref))
-    }
-
     /// Raw own-data slot read. NOT JavaScript `[[Get]]`.
+    ///
+    /// The compiled helper ABI already carries the certified slot *index*, so
+    /// no field name is materialised: the previous shape of this call cloned
+    /// the layout's `String` and handed it to a name-addressed load that
+    /// searched the layout for the position it had just come from — one heap
+    /// allocation and one name scan per slot operation, on every object field
+    /// the native tier touches. `NativeOrdinaryContext::load_own_data_at`
+    /// validates the index directly (and fails closed on an ambiguous or
+    /// out-of-line field, exactly as the name-addressed path did).
     ///
     /// A reference result is issued as a FRESH scope-owned strong root before
     /// returning, so it is released exactly once at scope end even when the
     /// caller declines to take it.
     fn read_slot(&mut self, handle: u64, index: usize) -> Option<NativeSlotRead> {
         let root = self.root_of(handle)?;
-        let (name, _) = self.field_of(root, index)?;
         let field = NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .load_own_data(root, &name)
+            .load_own_data_at(root, index)
             .ok()?;
         self.stats.slot_reads += 1;
         match field {
@@ -1569,12 +1591,8 @@ impl NativeRuntimeScope {
     /// reference value here; those go through `store_reference`.
     fn store_scalar(&mut self, handle: u64, index: usize, bits: u64) -> Option<()> {
         let root = self.root_of(handle)?;
-        let (name, is_ref) = self.field_of(root, index)?;
-        if is_ref {
-            return None;
-        }
         NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .store_own_data(root, &name, NativeField::Bits(bits))
+            .store_own_data_at(root, index, NativeField::Bits(bits))
             .ok()?;
         self.stats.scalar_stores += 1;
         Some(())
@@ -1586,12 +1604,8 @@ impl NativeRuntimeScope {
     /// reached so the obligation is auditable rather than assumed.
     fn store_reference(&mut self, owner: u64, index: usize, child: u64) -> Option<()> {
         let (owner_root, child_root) = (self.root_of(owner)?, self.root_of(child)?);
-        let (name, is_ref) = self.field_of(owner_root, index)?;
-        if !is_ref {
-            return None;
-        }
         NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .store_own_data(owner_root, &name, NativeField::Reference(child_root))
+            .store_own_data_at(owner_root, index, NativeField::Reference(child_root))
             .ok()?;
         self.stats.reference_stores += 1;
         Some(())
@@ -1619,6 +1633,9 @@ impl NativeRuntimeScope {
         let index = handle & NATIVE_ROOT_SLOT_MASK;
         self.roots[index as usize] = None;
         self.free.push(index);
+        if self.live > 0 {
+            self.live -= 1;
+        }
         self.stats.releases += 1;
         Some(())
     }
@@ -2389,6 +2406,422 @@ fn c1_entry_handoff_eligible(mfunc: &crate::backend::mssa::MFunction) -> bool {
     helper_calls == 1
 }
 
+// ---------------------------------------------------------------------------
+// Root-handle lifetime: release at last use
+// ---------------------------------------------------------------------------
+
+/// The runtime helpers that hand compiled code a *new* scope-owned root handle.
+///
+/// A handle is an index into [`NativeRuntimeScope`]'s table, and every table
+/// entry is a **strong** GC root: while the entry exists the object it names
+/// can never be collected. The scope released every handle it issued only when
+/// the region ended (`finish`), so a region that allocated N objects pinned all
+/// N of them for its whole life even when the guest dropped each one on the
+/// next instruction. A churn loop therefore grew peak RSS in proportion to the
+/// number of *dead* objects: measured 115.5 / 154.9 / 269.3 / 457.5 MB for
+/// 1 / 2 / 5 / 10 rounds of 300 k dead `{x,y}` objects against a flat
+/// 98.4 / 99.6 / 100.2 / 100.5 MB on `--tier=vm-only` — ≈126 B per dead
+/// object, unbounded.
+///
+/// The emitter is the only place that lifetime is knowable, because a handle
+/// is an SSA value and every instruction that can read it is an explicit use.
+/// [`insert_root_releases`] gives each handle a lifetime that ends at its last
+/// use.
+fn root_issuing_helpers() -> [RuntimeHelper; 3] {
+    [
+        RuntimeHelper::AllocObject,
+        RuntimeHelper::LoadRootReference,
+        RuntimeHelper::PinRoot,
+    ]
+}
+
+/// Whether `helper` only *consumes* a root handle.
+///
+/// Each of these resolves the handle through the active scope and answers with
+/// a scalar, a boolean, or a **new** handle. None of them stores the handle
+/// where a later instruction could recover it, and none returns the handle
+/// itself to a caller — so a handle whose last use is one of these is dead
+/// afterwards. Any other consumer (a call, a return, a deopt record, a throw)
+/// can hand the word to code the emitter does not see, and is refused.
+fn helper_consumes_root(helper: RuntimeHelper) -> bool {
+    matches!(
+        helper,
+        RuntimeHelper::SameRootObject
+            | RuntimeHelper::ReadRootSlot
+            | RuntimeHelper::StoreRootScalar
+            | RuntimeHelper::StoreRootReference
+            | RuntimeHelper::LoadRootReference
+            | RuntimeHelper::RootShape
+            | RuntimeHelper::ReleaseRoot
+    )
+}
+
+/// Whether the emitter gives each root handle a lifetime that ends at its last
+/// use.
+///
+/// `JX_METAL_ROOT_RELEASE=0` restores the pre-fix whole-region pinning, which
+/// is what makes the before/after measurable on one binary. Default: on.
+fn root_release_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("JX_METAL_ROOT_RELEASE").as_deref(),
+            Ok("0") | Ok("off") | Ok("false") | Ok("no")
+        )
+    })
+}
+
+/// Release every scope-issued root handle at its last use.
+///
+/// Appends one `jx_rt_release_root` call per handle immediately after the last
+/// instruction that can read it, and answers with the number inserted.
+///
+/// # The liveness argument
+///
+/// A handle `v` is an SSA value with a single definition, so the set of
+/// instructions that can read it is exactly the set of explicit uses
+/// (`MFunction::uses`, which is exhaustive over [`MOp`] — the match has no
+/// wildcard arm, so a new opcode fails to compile until it is classified). A
+/// release is inserted only when all three of these hold:
+///
+/// 1. **Every use is in the block that defines `v`.** A φ's use is recorded in
+///    the φ's own block, so this also rules out a handle carried across an
+///    edge. `v` is therefore not live out of that block: after its last use in
+///    program order inside that block, no instruction the emitter will ever
+///    emit can read it.
+/// 2. **Every use is a `jx_rt_*` call from the P0 root family**
+///    ([`helper_consumes_root`]). Those answer with a scalar, a boolean or a
+///    new handle, and never let the handle escape into storage the emitter
+///    cannot see. A handle passed to `MOp::Call`/`MOp::DirectCall` (a callee may
+///    return its argument), named by `MOp::Ret` (it must outlive the frame),
+///    carried by `MOp::Deopt` (the record hands it to the VM) or thrown is
+///    refused.
+/// 3. **The block holds no `MOp::Box`/`MOp::Unbox`.** `MOp::uses` does not name
+///    `Box`'s operand — it is a PC-SSA `ValueId`, not an `MValueId`, and the
+///    producer's value map is not available here — so a boxed handle would be a
+///    use this pass cannot see. Refusing the whole function keeps the analysis
+///    total instead of assuming an operand is unused.
+///
+/// The call is placed after the last use but **before the block's terminator**,
+/// so it runs on the same path the last use did. If a trap or an exit sits
+/// between the last use and the release, the release does not run and the
+/// handle keeps its old scope-end lifetime: one leaked handle, never a release
+/// of a live one. Releasing is idempotent per handle (one definition, one
+/// release), and [`NativeRuntimeScope::issue`] stamps a process-global 40-bit
+/// serial into every handle, so a stale register copy of an earlier handle can
+/// never match a recycled table slot.
+///
+/// A released handle is not the only thing keeping its object alive: a child
+/// object reachable from a live parent's reference slot is traced through that
+/// slot (`Heap::store_native_slot` resolves the child handle and stores the raw
+/// pointer, which the collector's shape mask marks), so releasing the child's
+/// own handle cannot free an object the guest can still reach.
+fn insert_root_releases(f: &mut crate::backend::mssa::MFunction) -> usize {
+    use crate::backend::mssa::{MBlockId, MType, MValueId, MOp};
+
+    // (3) A boxed value's operand is invisible to `MOp::uses`.
+    if f.insts
+        .values()
+        .any(|i| matches!(&i.op, MOp::Box { .. } | MOp::Unbox { .. }))
+    {
+        return 0;
+    }
+
+    // Every handle this function defines, with its block, the index of its
+    // definition, and the index of its last use so far.
+    struct Site {
+        value: MValueId,
+        block: MBlockId,
+        def_pos: usize,
+        last_use: Option<usize>,
+        refused: bool,
+    }
+    let mut sites: Vec<Site> = Vec::new();
+    for (&block, ids) in &f.blocks {
+        for (pos, &id) in ids.iter().enumerate() {
+            let Some(inst) = f.insts.get(&id) else { continue };
+            let MOp::HelperCall { helper, ret, .. } = &inst.op else { continue };
+            if *ret == MType::Void {
+                continue;
+            }
+            let Some(h) = runtime_helper_from_dispatch_id(*helper) else { continue };
+            if !root_issuing_helpers().contains(&h) {
+                continue;
+            }
+            sites.push(Site {
+                value: MValueId(id.0),
+                block,
+                def_pos: pos,
+                last_use: None,
+                refused: false,
+            });
+        }
+    }
+    if sites.is_empty() {
+        return 0;
+    }
+
+    // Classify every use. A use in another block, or by an instruction that may
+    // hand the word to code this pass cannot see, retires the handle.
+    for (&block, ids) in &f.blocks {
+        for (pos, &id) in ids.iter().enumerate() {
+            let Some(inst) = f.insts.get(&id) else { continue };
+            for u in f.uses(id) {
+                let Some(slot) = sites.iter().position(|s| s.value == u) else { continue };
+                let site = &mut sites[slot];
+                if site.block != block {
+                    site.refused = true;
+                    continue;
+                }
+                let consumes = match &inst.op {
+                    MOp::HelperCall { helper, .. } => runtime_helper_from_dispatch_id(*helper)
+                        .map(helper_consumes_root)
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if !consumes {
+                    site.refused = true;
+                    continue;
+                }
+                site.last_use = Some(match site.last_use {
+                    Some(p) if p > pos => p,
+                    _ => pos,
+                });
+            }
+        }
+    }
+
+    // Where each release goes. A block's terminator is its last instruction, so
+    // the insertion index must stay strictly below the block length.
+    let mut plan: std::collections::BTreeMap<MBlockId, Vec<(usize, MValueId)>> =
+        std::collections::BTreeMap::new();
+    for site in &sites {
+        if site.refused {
+            continue;
+        }
+        let len = f.blocks.get(&site.block).map(|v| v.len()).unwrap_or(0);
+        let at = match site.last_use {
+            Some(p) => p + 1,
+            None => site.def_pos + 1,
+        };
+        // The release must run after the definition and before the terminator.
+        // (A φ operand is a use in the φ's block, so this also keeps a release
+        // from ever being placed ahead of the allocation it releases.)
+        if at <= site.def_pos || at >= len {
+            continue;
+        }
+        plan.entry(site.block).or_default().push((at, site.value));
+    }
+
+    let mut inserted = 0usize;
+    for (block, mut list) in plan {
+        // Descending, so an earlier insertion never shifts a later index.
+        list.sort_by(|a, b| b.0.cmp(&a.0));
+        for (at, value) in list {
+            let id = f.add_inst(
+                block,
+                MOp::HelperCall {
+                    helper: runtime_helper_dispatch_id(RuntimeHelper::ReleaseRoot),
+                    args: vec![value],
+                    ret: MType::Void,
+                },
+                MType::Void,
+            );
+            // `add_inst` appends; move it to the planned slot, which is before
+            // the terminator.
+            if let Some(ids) = f.blocks.get_mut(&block) {
+                ids.pop();
+                let at = at.min(ids.len());
+                ids.insert(at, id);
+            }
+            inserted += 1;
+        }
+    }
+    inserted
+}
+
+#[cfg(test)]
+mod root_release_lifetime_tests {
+    use super::*;
+    use crate::backend::mssa::{ConstImm, MFunction, MInstId, MType, MValueId, MOp};
+
+    /// A block-local handle: `alloc` + two slot stores, then `term`.
+    fn alloc_then_stores(f: &mut MFunction, block: crate::backend::mssa::MBlockId) -> MValueId {
+        let shape = f.add_inst(
+            block,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(1) },
+            MType::I64,
+        );
+        let count = f.add_inst(
+            block,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(2) },
+            MType::I64,
+        );
+        let handle = f.add_inst(
+            block,
+            MOp::HelperCall {
+                helper: runtime_helper_dispatch_id(RuntimeHelper::AllocObject),
+                args: vec![MValueId(shape.0), MValueId(count.0)],
+                ret: MType::Ptr,
+            },
+            MType::Ptr,
+        );
+        let index = f.add_inst(
+            block,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(8) },
+            MType::I64,
+        );
+        let value = f.add_inst(
+            block,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(7) },
+            MType::I64,
+        );
+        for _ in 0..2 {
+            f.add_inst(
+                block,
+                MOp::HelperCall {
+                    helper: runtime_helper_dispatch_id(RuntimeHelper::StoreRootScalar),
+                    args: vec![MValueId(handle.0), MValueId(index.0), MValueId(value.0)],
+                    ret: MType::Void,
+                },
+                MType::Void,
+            );
+        }
+        MValueId(handle.0)
+    }
+
+    fn release_ids(f: &MFunction) -> Vec<MInstId> {
+        f.insts
+            .values()
+            .filter(|i| match &i.op {
+                MOp::HelperCall { helper, .. } => {
+                    runtime_helper_from_dispatch_id(*helper) == Some(RuntimeHelper::ReleaseRoot)
+                }
+                _ => false,
+            })
+            .map(|i| i.id)
+            .collect()
+    }
+
+    /// The churn shape: a handle used only inside the block that allocated it is
+    /// released once, after its last use and before the terminator.
+    #[test]
+    fn block_local_handle_is_released_after_its_last_use() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        f.add_inst(entry, MOp::Ret { val: None }, MType::Void);
+
+        assert_eq!(insert_root_releases(&mut f), 1, "exactly one release");
+        let ids = f.blocks.get(&entry).expect("entry block");
+        let releases = release_ids(&f);
+        assert_eq!(releases.len(), 1);
+        // Last instruction is still the terminator; the release sits directly
+        // before it, i.e. after both stores.
+        assert!(matches!(&f.insts[&ids[ids.len() - 1]].op, MOp::Ret { .. }));
+        assert_eq!(ids[ids.len() - 2], releases[0]);
+        assert_eq!(
+            f.uses(releases[0]),
+            vec![handle],
+            "the release names the handle and nothing else"
+        );
+    }
+
+    /// A handle the function RETURNS must outlive the frame: no release.
+    #[test]
+    fn returned_handle_is_never_released() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        f.add_inst(entry, MOp::Ret { val: Some(handle) }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// A handle carried across an edge is live out of its block: no release.
+    #[test]
+    fn handle_used_in_another_block_is_never_released() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        let tail = f.add_block();
+        f.add_inst(entry, MOp::Jump { target: tail }, MType::Void);
+        let index = f.add_inst(
+            tail,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(8) },
+            MType::I64,
+        );
+        let value = f.add_inst(
+            tail,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(9) },
+            MType::I64,
+        );
+        f.add_inst(
+            tail,
+            MOp::HelperCall {
+                helper: runtime_helper_dispatch_id(RuntimeHelper::StoreRootScalar),
+                args: vec![handle, MValueId(index.0), MValueId(value.0)],
+                ret: MType::Void,
+            },
+            MType::Void,
+        );
+        f.add_inst(tail, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// A handle handed to a call may be returned by the callee: no release.
+    #[test]
+    fn handle_passed_to_a_call_is_never_released() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        f.add_inst(
+            entry,
+            MOp::Call { target: handle, args: vec![handle], ret: MType::I64 },
+            MType::I64,
+        );
+        f.add_inst(entry, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// `MOp::uses` does not name `Box`'s operand, so a boxed function is left
+    /// alone entirely rather than releasing a handle whose uses are not total.
+    #[test]
+    fn boxed_function_keeps_the_region_lifetime() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let _ = alloc_then_stores(&mut f, entry);
+        f.add_inst(
+            entry,
+            MOp::Box { val: crate::ir::pcssa::ValueId(0), ty: MType::I64 },
+            MType::Ptr,
+        );
+        f.add_inst(entry, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// Two handles dying at different points in one block each get exactly one
+    /// release, and neither lands after the terminator.
+    #[test]
+    fn several_handles_get_one_release_each_in_order() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let _first = alloc_then_stores(&mut f, entry);
+        let _second = alloc_then_stores(&mut f, entry);
+        f.add_inst(entry, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f), 2);
+        let ids = f.blocks.get(&entry).expect("entry block");
+        assert!(matches!(&f.insts[&ids[ids.len() - 1]].op, MOp::Ret { .. }));
+        let releases = release_ids(&f);
+        assert_eq!(releases.len(), 2);
+        assert!(ids[..ids.len() - 1].contains(&releases[0]));
+        assert!(ids[..ids.len() - 1].contains(&releases[1]));
+    }
+}
+
 #[cfg(test)]
 mod c1_entry_replay_safety_tests {
     use super::*;
@@ -3045,6 +3478,11 @@ fn decline() -> i32 {
 /// anything can move, and released once the VM's own frame roots it. A record
 /// that breaks any of those rules is refused before a single word is
 /// interpreted, and the VM is never touched.
+///
+/// A transfer whose published receiver is a *synthetic aligned receiver*
+/// ([`crate::lower::bytecode_to_pcssa::is_aligned_receiver_module`]) is
+/// refused outright (SEV-1, 2026-12-23) — see the gate in `receive_transfer`
+/// for why that corridor is not a resumable continuation.
 #[cfg(feature = "llvm-backend")]
 fn receive_transfer(
     rec: &transfer_wire::JxTransferRecord,
@@ -3076,6 +3514,50 @@ fn receive_transfer(
         let Some(receiver) = borrow.as_ref() else {
             return Err("no native exit receiver is published on this thread".to_string());
         };
+
+        // ---- 0a. A synthetic corridor is not a resumable continuation -----
+        //
+        // SEV-1 (2026-12-23): `var t = (a*b)|0` with `a*b` past i32 answered
+        // `a*b` (10000000000) where the program answers ToInt32(a*b)
+        // (1410065408). The aligned receiver's corridor re-executes the
+        // admitted view's operations in JS, and that view has *lost* the
+        // ToInt32 a source `| 0` applies: `I32Wrap` of an int-typed value
+        // lowers to the identity (`bin/jx/llvm_entry.rs`, `Op::I32Wrap`) —
+        // sound on the success path, where the machine word already *is* the
+        // i32, and a guard exit is raised exactly when that stopped being
+        // true. Both programs produce byte-identical views (they differ only
+        // by a dead `const 0` value), so no receiver built from the view can
+        // decide which one it is looking at: `var t = a*b` needs the
+        // un-truncated product and `var t = (a*b)|0` needs its ToInt32, and
+        // the guard only ever fires for values where the two differ.
+        //
+        // So a corridor PC is published for *admission*, never as an answer:
+        // refusing here is fail-closed. `jx_deopt_transfer` then reports
+        // `Declined`, and the driver answers from the JX-VM, which executes
+        // the program's own bytecode — the artifact with the `| 0` in it —
+        // and is byte-identical to `--tier=vm-only`. A guard that never fires
+        // is untouched by this: the unit still runs natively, which is the
+        // whole reason a guarded admission exists.
+        //
+        // The test is the receiver's *identity*, not its PCs: a program's own
+        // bytecode uses the same PC encoding (`Pc { block, offset }` packs as
+        // `block << 32 | offset`), so no PC range distinguishes a corridor
+        // from a real instruction in block 1. The JX-Metal v2 dispatcher
+        // publishes the program's own module, so its records keep resuming.
+        // Remove this gate when the bridge carries the truncation into the
+        // view (an explicit `Convert{I64 -> I32}` where the `I32Wrap` is
+        // dropped today): the corridor's re-execution is faithful from that
+        // point on, and `lower::bytecode_to_pcssa::lower_op` lowers that
+        // conversion to the VM's own `| 0`.
+        if crate::lower::bytecode_to_pcssa::is_aligned_receiver_module(&receiver.module) {
+            return Err(format!(
+                "record PC {:#x} resumes a synthetic aligned-receiver corridor, not the \
+                 program's own bytecode: the view cannot express the source `| 0` \
+                 (`ToInt32`) the bridge folded away, so this exit declines to the JX-VM \
+                 instead of answering from a lossy reconstruction",
+                rec.bytecode_pc
+            ));
+        }
 
         // ---- 0. The wire vocabulary, before a single word is read --------
         //
@@ -4938,7 +5420,7 @@ impl MetalDispatcher {
         use inkwell::targets::TargetMachine;
 
         // PC-SSA → JX-MSSA.
-        let mfunc = MssaBuilder::lower_function(view);
+        let mut mfunc = MssaBuilder::lower_function(view);
 
         // The image's shapes, recovered from what was just lowered.
         //
@@ -4987,6 +5469,30 @@ impl MetalDispatcher {
         // Anything missing means no records — and an exit with no record keeps
         // its generic runtime trap, which is always correct.
         let transfer_records = build_transfer_records(&mfunc, func_id);
+
+        // Root-handle lifetime: end each one at its last use.
+        //
+        // Every analysis above read the producer's own form, and the records
+        // name exits rather than helper call sites, so the releases are a pure
+        // addition to what is lowered: they cannot change an exit's state map,
+        // the image's shapes, the unwind info or the C1 eligibility verdict.
+        // They are inserted before lowering because the builder is what emits
+        // the call, and they are what stops a region's pinned root set from
+        // growing with the number of objects the guest has already dropped.
+        let released_roots = if root_release_enabled() {
+            let mut n = insert_root_releases(&mut mfunc);
+            for (_, companion) in &mut mfunc.companions {
+                n += insert_root_releases(companion);
+            }
+            n
+        } else {
+            0
+        };
+        if std::env::var_os("JX_METAL_ROOTS").is_some() {
+            eprintln!(
+                "JX-METAL-ROOTS: func={func_id} emitted_releases={released_roots}"
+            );
+        }
 
         // JX-MSSA → LLVM IR → optimized IR.
         let context = Context::create();
@@ -6170,13 +6676,34 @@ mod tests {
         let selector = ProfileGuidedSelector::new();
         let mut dispatcher = MetalDispatcher::new(cache, selector);
 
-        // A unit built for a machine with a feature this host lacks.
+        // A unit built for a machine with a feature this host lacks — and the
+        // absence is *checked*, not assumed.
+        //
+        // The premise is the whole test, and naming one feature unconditionally
+        // turns the test into a description of the machine rather than of the
+        // refusal: on an AVX-512 host `avx512f` is present, so a unit requiring
+        // it is a unit this host *can* run, and installing it is the correct
+        // behaviour — the assertion below would then be demanding a refusal of
+        // something runnable. That is exactly how this test went red on an
+        // AVX-512 CI runner while passing on an AVX2 one, with no code change
+        // in between. Ask the host instead, and keep a name no host reports as
+        // the last candidate, so the premise holds on every machine.
+        let absent = ["avx512vbmi2", "avx512bitalg", "jx-absent-feature"]
+            .into_iter()
+            .find(|f| {
+                dispatcher
+                    .host_capabilities()
+                    .supports(&[(*f).to_string()])
+                    .is_err()
+            })
+            .expect("no candidate feature is absent, so no unit can be shown unrunnable")
+            .to_string();
         let mut fancy = dispatcher.host_capabilities().clone();
         fancy.cpu_features = fancy
             .cpu_features
             .iter()
             .cloned()
-            .chain(["avx512f".to_string()])
+            .chain([absent.clone()])
             .collect();
         {
             let mut cache = dispatcher.artifact_cache.lock().unwrap();
@@ -6189,7 +6716,10 @@ mod tests {
             .get_or_compile(8)
             .expect_err("an unrunnable unit must not be installed");
         assert!(err.contains("func_id 8"), "{err}");
-        assert!(err.contains("avx512f"), "the refusal must name the missing feature: {err}");
+        assert!(
+            err.contains(&absent),
+            "the refusal must name the missing feature `{absent}`: {err}"
+        );
         assert!(err.contains("JX-VM bytecode"), "the fallback must be named: {err}");
         assert!(!dispatcher.has_native_variant(8));
     }
