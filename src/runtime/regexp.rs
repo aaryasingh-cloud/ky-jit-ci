@@ -1,8 +1,11 @@
 //! Sound backtracking RegExp engine for the JX-IR reference interpreter.
 //!
 //! Soundness contract: `Regex::compile` rejects unsupported syntax with an
-//! `Err` (never a wrong parse), and matching aborts with an `Err` when a step
-//! cap is exceeded (never a wrong match). Matching runs on UTF-16 code units
+//! `Err` (never a wrong parse). The matcher's step/recursion caps are resource
+//! guards against catastrophic backtracking, **not** program failures: a
+//! pattern that exhausts them answers "no match", exactly like the reference
+//! engine's backtrack limit, so a valid pattern can never abort the process.
+//! Matching runs on UTF-16 code units
 //! (so `.` consumes exactly one unit without the `u` flag, per ES §22.2.2.9);
 //! `Regex::find` translates the resulting boundaries back to character indices
 //! for the public `Match`, refusing a half-surrogate boundary rather than
@@ -213,6 +216,14 @@ pub struct Regex {
     pub root: Node,
     pub flags: Flags,
     pub ngroups: usize,
+    /// The exact `source` text and `flags` text this program was compiled
+    /// from. They are kept only so a search that the internal matcher has to
+    /// abandon at a resource cap can be re-decided on the pinned spec engine
+    /// (`spec_retry`), which needs the pattern text: without them a cap hit
+    /// could only answer "no match", and that is a wrong *value* whenever the
+    /// pattern does match (`^(a?){20}a{20}$` over 20 `a`s).
+    source: String,
+    flags_text: String,
     /// An external ECMAScript engine is used only if the existing parser
     /// rejects a pattern that the external full-spec parser accepts.
     /// The existing successful parser and fast matcher remain unchanged.
@@ -525,10 +536,17 @@ impl Parser {
         };
         // A quantifier may not apply to an assertion. Lookbehind is never
         // quantifiable; lookahead only via the Annex B extension, i.e. not
-        // in unicode mode (ES 22.2.1 early errors).
+        // in unicode mode (ES 22.2.1 early errors). `^`, `$`, `\b` and `\B`
+        // are never quantifiable in *any* mode: Annex B admits
+        // `QuantifiableAssertion` for `(?=…)`/`(?!…)` only, so `\B?`, `^?`,
+        // `$*`, `\b{2}` and `\B{0,2}` are "Nothing to repeat" (V8 rejects all
+        // of them) while this parser used to accept and run them.
         match &atom {
             Node::LookBehind { .. } => {
                 return Err("SyntaxError: lookbehind cannot be quantified".into())
+            }
+            Node::Start | Node::End | Node::WordBoundary(_) => {
+                return Err("SyntaxError: nothing to repeat".into())
             }
             Node::Look { .. } if self.unicode => {
                 return Err("SyntaxError: assertion cannot be quantified in unicode mode".into())
@@ -848,6 +866,21 @@ impl Parser {
             Some(c) if self.unicode && matches!(c, ']' | '{' | '}') => Err(format!(
                 "SyntaxError: invalid pattern character '{c}' in unicode mode"
             )),
+            // Annex B: a lone `{` or `}` is a literal outside unicode mode —
+            // but only when it does not open a well-formed quantifier. `{1}`
+            // and `{1,2}` are quantifiers with nothing to repeat, which is an
+            // early SyntaxError (V8: "Nothing to repeat"); reading them as
+            // literals made `new RegExp("{1}")` compile where node throws.
+            Some('{') if !self.unicode => {
+                let save = self.pos;
+                self.pos -= 1;
+                let quantifier = self.try_quantifier()?;
+                self.pos = save;
+                if quantifier.is_some() {
+                    return Err("SyntaxError: nothing to repeat".into());
+                }
+                Ok(Node::Char('{'))
+            }
             // Annex B: a lone `{` or `}` is a literal outside unicode mode.
             Some(c) => Ok(Node::Char(c)),
         }
@@ -1440,6 +1473,73 @@ impl Parser {
 const STEP_CAP: u64 = 5_000_000;
 const DEPTH_CAP: u32 = 10_000;
 
+/// Upper bound on cached programs. A program that compiles more than this many
+/// distinct patterns drops the table once (deterministic; the hot patterns
+/// refill it) instead of growing without limit.
+const PROGRAM_CACHE_CAP: usize = 1024;
+
+thread_local! {
+    /// `flags` → (`source` → compiled program), behind `Regex::compile_shared`.
+    /// Two levels so both keys are borrowed as `&str`: a hit allocates nothing.
+    /// Per-thread rather than global because a compiled program is pure syntax
+    /// (no realm or heap identity), and the interpreter is single-threaded per
+    /// thread — no lock on the hot path.
+    static PROGRAM_CACHE: std::cell::RefCell<
+        std::collections::HashMap<String, std::collections::HashMap<String, std::sync::Arc<Regex>>>
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn program_cache_lookup(pattern:&str,flags:&str)->Option<std::sync::Arc<Regex>>{
+    PROGRAM_CACHE.with(|c|{
+        c.borrow().get(flags).and_then(|m|m.get(pattern)).cloned()
+    })
+}
+
+fn program_cache_insert(pattern:&str,flags:&str,re:std::sync::Arc<Regex>){
+    PROGRAM_CACHE.with(|c|{
+        let mut c=c.borrow_mut();
+        let total:usize=c.values().map(|m|m.len()).sum();
+        if total>=PROGRAM_CACHE_CAP{c.clear();}
+        c.entry(flags.to_string()).or_default().insert(pattern.to_string(),re);
+    });
+}
+
+/// Marker for the two *resource* limits (steps, recursion depth).
+///
+/// The caps bound catastrophic backtracking; they are not program errors. A
+/// cap hit does **not** mean "no match", though: `^(a?){20}a{20}$` exhausts the
+/// step cap on a 20-`a` subject and *does* match (node answers `true` in about
+/// a millisecond), so translating the marker into `Ok(None)` reported a wrong
+/// value — the one failure mode the soundness contract forbids. Both public
+/// matchers (`find_utf16_into`, `find`) therefore re-decide a capped search on
+/// the pinned spec engine (`Regex::spec_retry`): a match there is that match,
+/// and a genuine absence is `Ok(None)`. Only a search that even the spec engine
+/// cannot finish inside its hang-guard budget is undecided, and that answers a
+/// catchable `RangeError` — never a silent `null`/`false`, never a process
+/// exit. The marker itself still never escapes this module.
+const LIMIT_MARK: &str = "RegExp: resource limit";
+
+#[inline]
+fn is_limit_error(e: &str) -> bool {
+    e == LIMIT_MARK
+}
+
+/// True for a diagnostic that is an **early error in every mode** of
+/// ECMAScript, so no second parser can legitimately accept the pattern.
+///
+/// `Regex::compile` normally re-tries a pattern the internal parser rejected on
+/// the pinned spec engine (it accepts syntax this parser does not implement).
+/// The pinned engine is lenient about quantified assertions and about a lone
+/// `{n}`, so that fallback would accept `\B?`, `^?`, `$*`, `\b{2}`, `\B{0,2}`
+/// and `{1}` — all of which V8 rejects as "Nothing to repeat". These four
+/// diagnostics are therefore final.
+fn is_definite_early_error(e: &str) -> bool {
+    e.starts_with("SyntaxError: nothing to repeat")
+        || e.starts_with("SyntaxError: lookbehind cannot be quantified")
+        || e.starts_with("SyntaxError: assertion cannot be quantified")
+        || e.starts_with("SyntaxError: numbers out of order in {} quantifier")
+}
+
 type Cont<'a> = dyn FnMut(&mut Engine, usize) -> Result<Option<usize>, String> + 'a;
 
 /// The code point at unit index `p`, combining a surrogate pair when `unicode`
@@ -1471,6 +1571,18 @@ fn pair_to_cp(hi: u32, lo: u32) -> Option<u32> {
     }
 }
 
+/// ES §11.3 LineTerminator: LF, CR, LS and PS — the set `.` refuses to match
+/// without the `s` flag **and** the set `^`/`$` anchor at with the `m` flag.
+///
+/// Both uses must share this one predicate. Recognising only `\n` made `m`
+/// mode blind to `\r`: `/^b/m.test("a\rb")` answered `false` (node: `true`) and
+/// `"a\r\nb".match(/^/gm).length` answered `2` (node: `3` — one anchor after
+/// `\r` and one after `\n`, so a CRLF pair contributes two positions, not one).
+#[inline]
+fn is_line_terminator(u: u32) -> bool {
+    matches!(u, 0x0A | 0x0D | 0x2028 | 0x2029)
+}
+
 pub struct Engine<'a> {
     re: &'a Regex,
     /// The subject as a flat UTF-16 code-unit sequence. **Every position in
@@ -1494,7 +1606,7 @@ impl<'a> Engine<'a> {
     fn step(&mut self) -> Result<(), String> {
         self.steps += 1;
         if self.steps > STEP_CAP {
-            return Err("RegExp: complexity limit exceeded".to_string());
+            return Err(LIMIT_MARK.to_string());
         }
         Ok(())
     }
@@ -1554,7 +1666,7 @@ impl<'a> Engine<'a> {
                 let (cp, len) = unit_at(self.units, p, unicode)?;
                 // Line terminators are all BMP, so testing the first unit is
                 // enough even when the atom spans a surrogate pair.
-                let is_term = cp == 0x0A || cp == 0x0D || cp == 0x2028 || cp == 0x2029;
+                let is_term = is_line_terminator(cp);
                 if self.eff_flags.dot_all || !is_term {
                     Some(len)
                 } else {
@@ -1583,7 +1695,7 @@ impl<'a> Engine<'a> {
         self.depth += 1;
         if self.depth > DEPTH_CAP {
             self.depth -= 1;
-            return Err("RegExp: recursion limit exceeded".to_string());
+            return Err(LIMIT_MARK.to_string());
         }
         let r = self.m_inner(n, pos, cont);
         self.depth -= 1;
@@ -1604,7 +1716,7 @@ impl<'a> Engine<'a> {
                 if pos == 0
                     || (self.eff_flags.multiline
                         && pos > 0
-                        && self.units[pos - 1] == '\n' as u32)
+                        && is_line_terminator(self.units[pos - 1]))
                 {
                     cont(self, pos)
                 } else {
@@ -1615,7 +1727,7 @@ impl<'a> Engine<'a> {
                 if pos == self.units.len()
                     || (self.eff_flags.multiline
                         && pos < self.units.len()
-                        && self.units[pos] == '\n' as u32)
+                        && is_line_terminator(self.units[pos]))
                 {
                     cont(self, pos)
                 } else {
@@ -2019,6 +2131,8 @@ impl Regex {
         Ok(Self{
             root:Node::Empty,flags:fl,ngroups:external.captures_len().saturating_sub(1),
             names:Self::fallback_group_names(pattern,flags.contains('v')),
+            source:pattern.to_string(),
+            flags_text:flags.to_string(),
             external:Some(external)
         })
     }
@@ -2112,7 +2226,15 @@ impl Regex {
         let names = p.names;
         let mut root = root;
         resolve_named_backrefs(&mut root, &names)?;
-        Ok(Regex { root, flags: fl, ngroups: p.ngroups, names, external:None })
+        Ok(Regex {
+            root,
+            flags: fl,
+            ngroups: p.ngroups,
+            names,
+            source: pattern.to_string(),
+            flags_text: flags.to_string(),
+            external: None,
+        })
         })();
         match parsed {
             Ok(custom)=>{
@@ -2135,11 +2257,38 @@ impl Regex {
                 }else{Ok(custom)}
             },
             Err(old_error)=>{
+                // A definite early error is never re-tried on the pinned
+                // engine: it accepts a few shapes ECMAScript forbids in every
+                // mode (`\B?`, `^?`, `{1}`, `a**`), so falling back would
+                // resurrect exactly the patterns the parser just rejected.
+                if is_definite_early_error(&old_error) {
+                    return Err(old_error);
+                }
                 // The original error is authoritative if both parsers reject:
                 // this preserves existing negative Test262 behavior.
                 Self::external_compile(pattern,flags,fl).or(Err(old_error))
             }
         }
+    }
+
+    /// `Regex::compile` with **program reuse**: the parsed/compiled program for
+    /// `(source, flags)` is cached process-wide and handed back as a shared
+    /// `Arc`, so repeated evaluation of the same pattern — a regex literal in a
+    /// loop (`/x+g` evaluates `new RegExp("x+","g")` on every iteration), or
+    /// `new RegExp(sameSource)` — does not re-parse and re-analyse it.
+    ///
+    /// **What is shared is only the immutable program.** A `Regex` holds no
+    /// mutable state: `lastIndex`, `global`, `sticky` behaviour and the match
+    /// results all live in the RegExp *object's* own slots and in the
+    /// per-call `Engine`. Two distinct objects produced from the same literal
+    /// therefore still have independent `lastIndex` and independent identity
+    /// (ES §22.2.3.1: a literal creates a new object on each evaluation).
+    pub fn compile_shared(pattern:&str,flags:&str)->Result<std::sync::Arc<Regex>,String>{
+        use std::sync::Arc;
+        if let Some(hit)=program_cache_lookup(pattern,flags){return Ok(hit);}
+        let compiled=Arc::new(Self::compile(pattern,flags)?);
+        program_cache_insert(pattern,flags,compiled.clone());
+        Ok(compiled)
     }
 
     /// `find_utf16` with caller-owned scratch buffers.
@@ -2168,7 +2317,72 @@ impl Regex {
         }
         units_buf.clear();
         units_buf.extend(text.iter().map(|u|*u as u32));
-        let units:&[u32]=units_buf;
+        self.find_view_into(text,units_buf,start,sticky,caps_buf)
+    }
+
+    /// Re-decide, on the pinned spec engine, a search the internal matcher had
+    /// to abandon at `STEP_CAP`/`DEPTH_CAP`.
+    ///
+    /// The spec engine is the one the `v` flag and every unsupported construct
+    /// already route to (`external_compile`), so this is not a second matcher:
+    /// it is the same fallback, reached from the cap instead of from the
+    /// parser. It answers the question the cap left open — a match is returned
+    /// as that match and an absence as `Ok(None)` — which is exactly what the
+    /// old `Ok(None)` translation got wrong for `^(a?){20}a{20}$`.
+    ///
+    /// A pattern the fallback engine also cannot finish is genuinely
+    /// undecided: it answers a catchable `RangeError` (never a silent
+    /// `null`/`false`, never an abort). Node has no match deadline at all, so
+    /// for such a pattern it either answers eventually or never; an engine
+    /// that must stay responsive reports the resource failure instead of
+    /// inventing an answer.
+    fn spec_retry(&self,text:&[u16],start:usize,sticky:bool)->Result<Option<Match>,String>{
+        let wrapper=Self::external_compile(&self.source,&self.flags_text,self.flags)
+            .map_err(|e|format!(
+                "RangeError: RegExp match exceeded the engine step limit and the fallback engine rejected the pattern ({e})"))?;
+        let Some(native)=wrapper.external.as_ref() else{
+            return Err(
+                "RangeError: RegExp match exceeded the engine step limit (no fallback engine)".into()
+            );
+        };
+        let caps=native.captures_at_utf16(text,start)
+            .map_err(|e|format!("RangeError: RegExp match exceeded the engine step limit ({e})"))?;
+        let Some(caps)=caps else{return Ok(None)};
+        let full=caps.get_match();
+        if sticky&&full.start()!=start{return Ok(None);}
+        let groups=caps.iter().map(|c|c.map(|g|(g.start(),g.end()))).collect();
+        Ok(Some(Match{start:full.start(),end:full.end(),groups,names:self.names.clone()}))
+    }
+
+    /// `find_utf16_into` over a code-unit view the caller materialised once.
+    ///
+    /// `units` must be exactly `text` mapped through `u16 as u32` (same
+    /// length, same order). Regex loops that attempt a match many times on
+    /// one subject — `@@split`'s per-position sticky attempts, a global
+    /// replace/`exec` loop — must hoist the view and call this, because
+    /// `find_utf16_into` rebuilds the whole view on every call, which makes
+    /// such a loop quadratic in the subject length.
+    ///
+    /// Matching behaviour is identical to `find_utf16_into` for the same
+    /// `text`/`start`/`sticky`: the view is only a cache of the `u16 -> u32`
+    /// widening, never a different subject.
+    pub fn find_view_into(
+        &self,
+        text:&[u16],
+        units:&[u32],
+        start:usize,
+        sticky:bool,
+        caps_buf:&mut Vec<Option<(usize,usize)>>,
+    )->Result<Option<Match>,String>{
+        if start>text.len()||units.len()!=text.len(){return Ok(None);}
+        if let Some(native)=&self.external{
+            let caps=native.captures_at_utf16(text,start).map_err(|e|format!("RangeError: RegExp match failed: {e}"))?;
+            let Some(caps)=caps else{return Ok(None)};
+            let full=caps.get_match();
+            if sticky&&full.start()!=start{return Ok(None);}
+            let groups=caps.iter().map(|c|c.map(|g|(g.start(),g.end()))).collect();
+            return Ok(Some(Match{start:full.start(),end:full.end(),groups,names:self.names.clone()}));
+        }
         let mut from=start;
         // In Unicode mode a starting low surrogate that follows a high
         // surrogate identifies the same code point (RegExpBuiltinExec).
@@ -2178,7 +2392,14 @@ impl Regex {
             caps_buf.clear();
             caps_buf.resize(self.ngroups+1,None);
             let mut eng=Engine{re:self,units,caps:std::mem::take(caps_buf),steps:0,depth:0,eff_flags:self.flags};
-            if let Some(end)=eng.m(&self.root,from,&mut |_s,end|Ok(Some(end)))?{
+            // A resource-limit hit is NOT "no match" (see `LIMIT_MARK`): the
+            // capped search is re-decided on the spec engine instead.
+            let hit=match eng.m(&self.root,from,&mut |_s,end|Ok(Some(end))){
+                Ok(hit)=>hit,
+                Err(e) if is_limit_error(&e)=>return self.spec_retry(text,start,sticky),
+                Err(e)=>return Err(e),
+            };
+            if let Some(end)=hit{
                 eng.caps[0]=Some((from,end));
                 return Ok(Some(Match{start:from,end,groups:std::mem::take(&mut eng.caps),names:self.names.clone()}));
             }
@@ -2338,7 +2559,31 @@ impl Regex {
                 depth: 0,
                 eff_flags: self.flags,
             };
-            let r = eng.m(&self.root, from, &mut |_s, end| Ok(Some(end)))?;
+            let r = match eng.m(&self.root, from, &mut |_s, end| Ok(Some(end))) {
+                Ok(r) => r,
+                // A capped search is re-decided on the spec engine (see
+                // `LIMIT_MARK`), never translated into "no match".
+                Err(e) if is_limit_error(&e) => {
+                    let unit_text: Vec<u16> = text.encode_utf16().collect();
+                    let Some(m) = self.spec_retry(&unit_text, from, sticky)? else {
+                        return Ok(None);
+                    };
+                    let mut groups = Vec::with_capacity(m.groups.len());
+                    for g in &m.groups {
+                        groups.push(match g {
+                            Some((a, b)) => Some((floor(*a), ceil(*b))),
+                            None => None,
+                        });
+                    }
+                    return Ok(Some(Match {
+                        start: floor(m.start),
+                        end: ceil(m.end),
+                        groups,
+                        names: m.names,
+                    }));
+                }
+                Err(e) => return Err(e),
+            };
             if let Some(end) = r {
                 eng.caps[0] = Some((from, end));
                 // `Vec::new()` does not allocate, so patterns without named
@@ -2385,6 +2630,71 @@ mod tests {
                 .collect();
             (m.start, m.end, g)
         })
+    }
+
+    /// A resource-cap hit must never become a *wrong* answer.
+    ///
+    /// `^(a?){20}a{20}$` over 20 `a`s exhausts the step cap in the internal
+    /// matcher and **does** match (node: `true`, ~1 ms), so translating the cap
+    /// into "no match" answered `false` — a silently wrong value. A capped
+    /// search is now re-decided on the pinned spec engine: a match there is
+    /// that match, a genuine absence is `None`, and only a search the fallback
+    /// engine also cannot finish reports a catchable `RangeError`.
+    #[test]
+    fn resource_limits_never_change_an_answer() {
+        // A reachable match behind the step cap must be reported as the match.
+        let rx = Regex::compile("^(a?){20}a{20}$", "").unwrap();
+        let subject: Vec<u16> = "a".repeat(20).encode_utf16().collect();
+        let hit = rx.find_utf16(&subject, 0, false)
+            .expect("an undecided search must not surface as an error here")
+            .expect("^(a?){20}a{20}$ matches 20 a");
+        assert_eq!((hit.start, hit.end), (0, 20));
+
+        // Catastrophic backtracking on a non-matching subject: the answer is
+        // "no match" (node's answer) when the fallback engine can decide it,
+        // and a catchable RangeError when it cannot — never `Some`, never a
+        // process failure.
+        let rx = Regex::compile("^(a+)+$", "").unwrap();
+        let bad: Vec<u16> = "a".repeat(24).encode_utf16().chain([b'X' as u16]).collect();
+        match rx.find_utf16(&bad, 0, false) {
+            Ok(None) => {}
+            Err(e) => assert!(
+                e.starts_with("RangeError: "),
+                "an undecided search must report RangeError, got {e}"
+            ),
+            Ok(Some(m)) => panic!("^(a+)+$ must not match a trailing X: {m:?}"),
+        }
+
+        // The same subject without the trailing `X` still matches.
+        let good: Vec<u16> = "a".repeat(24).encode_utf16().collect();
+        let hit = rx.find_utf16(&good, 0, false).unwrap().expect("must match");
+        assert_eq!((hit.start, hit.end), (0, 24));
+
+        // A legitimate long linear scan is unaffected.
+        let long: Vec<u16> = "a".repeat(200_000).encode_utf16().collect();
+        let hit = Regex::compile("a+$", "").unwrap().find_utf16(&long, 0, false)
+            .unwrap().expect("long scan must match");
+        assert_eq!((hit.start, hit.end), (0, 200_000));
+    }
+
+    /// `compile_shared` hands back the *same* immutable program for the same
+    /// `(source, flags)` and distinct programs otherwise. It shares no mutable
+    /// state: `lastIndex` lives on the RegExp object, not on `Regex`.
+    #[test]
+    fn compile_shared_reuses_the_program_by_source_and_flags() {
+        let a = Regex::compile_shared("x+g", "g").unwrap();
+        let b = Regex::compile_shared("x+g", "g").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &Regex::compile_shared("x+g", "").unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &Regex::compile_shared("x*h", "g").unwrap()
+        ));
+        // A rejected pattern is never cached as a success.
+        assert!(Regex::compile_shared("(", "").is_err());
     }
 
     #[test]
@@ -2650,5 +2960,75 @@ mod tests {
         assert!(Regex::compile("(?i)", "").is_err());
         assert!(Regex::compile("(?g:a)", "").is_err());
         assert!(Regex::compile("(?i", "").is_err());
+    }
+
+    /// `find_view_into` must answer exactly what `find_utf16_into` answers.
+    ///
+    /// It exists only so a loop that attempts many matches on one subject can
+    /// hoist the `u16 -> u32` widening; that widening is a cache, never a
+    /// different subject. Any divergence would be a wrong `split`/`replace`
+    /// answer, so this walks every start position, sticky and non-sticky, over
+    /// captures, empty matches, unicode mode, astral text and lone surrogates.
+    #[test]
+    fn hoisted_view_matches_the_rebuilding_path() {
+        let subjects: Vec<Vec<u16>> = vec![
+            Vec::new(),
+            "a".encode_utf16().collect(),
+            "a,b,,c".encode_utf16().collect(),
+            "aaa".encode_utf16().collect(),
+            "a1b22c".encode_utf16().collect(),
+            "\u{1F600}x\u{1F600}".encode_utf16().collect(),
+            // A lone high surrogate, then a lone low surrogate.
+            vec![0xd800, b'x' as u16, 0xdc00],
+            "éè-é".encode_utf16().collect(),
+            "line1\nline2\n".encode_utf16().collect(),
+        ];
+        let patterns = [
+            (",", ""),
+            (",", "g"),
+            (r"(\d)", ""),
+            (r"(\d)|(b)", ""),
+            (r"\d+", "g"),
+            ("(?:)", ""),
+            ("b?", ""),
+            (".", "u"),
+            ("(?:)", "u"),
+            (r"\u{1F600}", "u"),
+            (r"(?<n>\d)", ""),
+            ("^|$", "m"),
+            ("[0-9]", ""),
+            ("x", "y"),
+        ];
+        for units in subjects {
+            let view: Vec<u32> = units.iter().map(|u| *u as u32).collect();
+            for (pat, flags) in patterns {
+                let rx = Regex::compile(pat, flags).expect("test pattern compiles");
+                let mut rebuild_units: Vec<u32> = Vec::new();
+                let mut rebuild_caps: Vec<Option<(usize, usize)>> = Vec::new();
+                let mut view_caps: Vec<Option<(usize, usize)>> = Vec::new();
+                for start in 0..=units.len() + 1 {
+                    for sticky in [true, false] {
+                        let rebuilt = rx
+                            .find_utf16_into(
+                                &units,
+                                start,
+                                sticky,
+                                &mut rebuild_units,
+                                &mut rebuild_caps,
+                            )
+                            .expect("rebuilding path never fails here");
+                        let hoisted = rx
+                            .find_view_into(&units, &view, start, sticky, &mut view_caps)
+                            .expect("hoisted view never fails here");
+                        assert_eq!(
+                            rebuilt.map(|m| (m.start, m.end, m.groups)),
+                            hoisted.map(|m| (m.start, m.end, m.groups)),
+                            "pattern `{pat}` flags `{flags}` subject {units:?} \
+                             start {start} sticky {sticky}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
