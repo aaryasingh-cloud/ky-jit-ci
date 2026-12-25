@@ -120,6 +120,173 @@ pub fn js_number_to_string(f: f64) -> String {
     buffer.format(f).to_owned()
 }
 
+// ---------------------------------------------------------------------------
+// Number::toString(x, radix) for radix != 10 (ES §6.1.6.1.20 radix form).
+//
+// Exact by construction, so no digit string can ever lose the value:
+//   * the integer digits are the exact base-r expansion of floor(|x|) computed
+//     with big integers (no `as u128` saturation, no quotient shortcut), and
+//   * the fraction digits are the shortest string whose value, added to that
+//     exact integer part, still rounds (round-to-nearest-even) back to the
+//     original binary64 — the spec's minimality requirement.
+//
+// The rounding interval of a binary64 is exact in integers, so the shortest
+// fraction is found by scanning digit counts j = 1, 2, … and asking whether the
+// interval, scaled by r^j, contains an integer with at most j base-r digits.
+// The answer always exists by j = 1074 (the widest case, radix 2 subnormals).
+// Radix 10 never reaches this function: the shortest-decimal path above is
+// unchanged. The positional shape matches V8/node; where node's own digit loop
+// is lossy (large magnitudes in non-power-of-two radixes) these digits differ
+// from node on purpose, because matching a lossy string would emit a wrong
+// value.
+// ---------------------------------------------------------------------------
+
+/// Exact value of a non-negative finite binary64 as `num / 2^den_exp`.
+fn binary64_ratio(v: f64) -> (num_bigint::BigUint, num_bigint::BigUint) {
+    use num_bigint::BigUint;
+    use num_traits::One;
+    if v == 0.0 { return (BigUint::from(0u8), BigUint::one()); }
+    let bits = v.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (m, e2) = if biased == 0 {
+        (BigUint::from(frac), -1074i32)
+    } else {
+        (BigUint::from(frac | (1u64 << 52)), biased - 1075)
+    };
+    if e2 >= 0 { (m << (e2 as usize), BigUint::one()) }
+    else { (m, BigUint::one() << ((-e2) as usize)) }
+}
+
+fn ceil_div_big(a: &num_bigint::BigUint, b: &num_bigint::BigUint) -> num_bigint::BigUint {
+    use num_bigint::BigUint;
+    use num_traits::{One, Zero};
+    let q = a / b;
+    if (a % b).is_zero() { q } else { q + BigUint::one() }
+}
+
+/// Round a/b to the nearest integer, ties to even (IEEE default rounding).
+fn round_half_even_big(a: &num_bigint::BigUint, b: &num_bigint::BigUint) -> num_bigint::BigUint {
+    use num_bigint::BigUint;
+    use num_traits::{One, Zero};
+    let q = a / b;
+    let twice = (a % b) << 1usize;
+    match twice.cmp(b) {
+        std::cmp::Ordering::Greater => q + BigUint::one(),
+        std::cmp::Ordering::Equal => {
+            if (&q % BigUint::from(2u8)).is_zero() { q } else { q + BigUint::one() }
+        }
+        std::cmp::Ordering::Less => q,
+    }
+}
+
+pub fn js_number_to_string_radix(n: f64, radix: u32) -> String {
+    use num_bigint::BigUint;
+    use num_traits::{One, Zero};
+    if n.is_nan() { return "NaN".into(); }
+    if !n.is_finite() {
+        return if n < 0.0 { "-Infinity".into() } else { "Infinity".into() };
+    }
+    if n == 0.0 { return "0".into(); }
+    // Fail closed: only the integer radixes this formatter implements, and
+    // radix 10 stays on the shared shortest-decimal path.
+    if !(2..=36).contains(&radix) || radix == 10 { return js_number_to_string(n); }
+    let neg = n.is_sign_negative();
+    let a = n.abs();
+    let bits = a.to_bits();
+    // Exact a = m * 2^e2.
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (m, e2) = if biased == 0 {
+        (BigUint::from(frac), -1074i32)
+    } else {
+        (BigUint::from(frac | (1u64 << 52)), biased - 1075)
+    };
+    let one = BigUint::one();
+    // Exact a = xn / xd.
+    let (xn, xd) = if e2 >= 0 {
+        (m << (e2 as usize), one.clone())
+    } else {
+        (m, one.clone() << ((-e2) as usize))
+    };
+    // Rounding interval: every real in [ml, mu] round-trips to `a`. Endpoints
+    // are included exactly when the significand is even (an odd significand
+    // loses the midpoint tie to its even neighbour). The significand integer is
+    // even iff the low bit of the encoding is clear, for normals and
+    // subnormals alike.
+    let closed = bits & 1 == 0;
+    let (pn, pd) = if bits > 1 { binary64_ratio(f64::from_bits(bits - 1)) }
+        else { (BigUint::from(0u8), one.clone()) };
+    let (sn, sd) = if bits + 1 == 0x7ff0_0000_0000_0000 {
+        (one.clone() << 1024usize, one.clone())
+    } else {
+        binary64_ratio(f64::from_bits(bits + 1))
+    };
+    let ml_num = &xn * &pd + &pn * &xd;
+    let ml_den = (&xd * &pd) << 1usize;
+    let mu_num = &xn * &sd + &sn * &xd;
+    let mu_den = (&xd * &sd) << 1usize;
+    // Exact integer part.
+    let ip = &xn / &xd;
+    let mut out = String::new();
+    if neg { out.push('-'); }
+    out.push_str(&ip.to_str_radix(radix));
+    let xf_num = &xn - &ip * &xd;
+    if xf_num.is_zero() { return out; }
+    // Fraction window in units of 1/r^j: (fl, fu) offset by the exact integer
+    // part. This branch only runs when a fraction exists, in which case
+    // fl > 0 and fu < 1 hold for every binary64 (the fraction is a multiple of
+    // the ulp), so both are non-negative big integers over 1/2^k.
+    let ip_ml = &ip * &ml_den;
+    let (fl_num, fl_den) = if ml_num > ip_ml { (ml_num - ip_ml, ml_den) }
+        else { (BigUint::from(0u8), one.clone()) };
+    let ip_mu = &ip * &mu_den;
+    let (fu_num, fu_den) = if mu_num > ip_mu { (mu_num - ip_mu, mu_den) }
+        else { (BigUint::from(0u8), one.clone()) };
+    let base = BigUint::from(radix);
+    let mut rj = one.clone();
+    let mut chosen: Option<(usize, BigUint)> = None;
+    for j in 1..=1200usize {
+        rj *= &base;
+        let scaled_low = &fl_num * &rj;
+        let smin = if closed { ceil_div_big(&scaled_low, &fl_den) }
+            else { &scaled_low / &fl_den + &one };
+        let scaled_high = &fu_num * &rj;
+        let smax = if closed {
+            Some(&scaled_high / &fu_den)
+        } else {
+            let t = ceil_div_big(&scaled_high, &fu_den);
+            if t.is_zero() { None } else { Some(&t - &one) }
+        };
+        if let Some(mut smax) = smax {
+            let top = &rj - &one;
+            if smax > top { smax = top; }
+            if &smin <= &smax {
+                let nearest = round_half_even_big(&(&xf_num * &rj), &xd);
+                let mut s = nearest;
+                if s < smin { s = smin.clone(); }
+                if s > smax { s = smax; }
+                chosen = Some((j, s));
+                break;
+            }
+        }
+    }
+    // Unreachable for binary64 (radix 2 subnormals terminate at j = 1074);
+    // kept so the formatter can never fall through without digits.
+    let (j, s) = match chosen {
+        Some(v) => v,
+        None => (1200usize, round_half_even_big(&(&xf_num * base.pow(1200u32)), &xd)),
+    };
+    let digits = s.to_str_radix(radix);
+    out.push('.');
+    if digits.len() < j {
+        out.push_str(&format!("{:0>width$}", digits, width = j));
+    } else {
+        out.push_str(&digits);
+    }
+    out
+}
+
 
 /// ParseInt uses ToInt32(radix) and recognizes 0x only for radix 0/16.
 /// Accumulate in a native integer first; use exact BigUint for long inputs.
