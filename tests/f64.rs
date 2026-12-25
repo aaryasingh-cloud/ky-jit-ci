@@ -42,6 +42,12 @@ enum Expect {
     /// stdout, lines joined by one space, must equal this string.
     Out(&'static str),
     /// A clean non-zero exit: no panic, no signal.
+    ///
+    /// No case in this file uses it any more — the last one was the stale
+    /// "float `%` must error" case, which the `Op::F64Mod` hook turned into a
+    /// value — but the harness keeps the outcome wired so a case that *must*
+    /// fail can be written without re-deriving it.
+    #[allow(dead_code)]
     Err,
     /// Exit 0 and nothing crashed or hung; the value is not pinned.
     Clean,
@@ -686,11 +692,43 @@ fn f64_mod_through_call() {
                     "function m(a,b){return a%b;} print(m(10,3));",
                     Expect::Value(1),
                 ),
-                // A provably non-integer operand must still be rejected loudly.
+                // A fractional operand is answered exactly, not rejected: the
+                // lowering emits `Op::F64Mod` for a double `%` (the IEEE-754
+                // remainder, truncated toward zero — JS `%` semantics), so the
+                // native tier and the VM both agree with node. This case used
+                // to assert a clean error, which went stale the day that hook
+                // landed; it now pins the value node answers.
                 case(
-                    "mod_on_a_float_still_errors",
+                    "mod_on_a_float_is_exact",
                     "let a=1.5; return a%2;",
-                    Expect::Err,
+                    Expect::Float(1.5),
+                ),
+                // The sign of the dividend is kept (`-7.5 % 2` is `-1.5`, not
+                // `0.5`): a remainder that took the absolute value would pass
+                // the case above and still be wrong.
+                case(
+                    "mod_negative_fractional_dividend",
+                    "let a=-7.5; return a%2;",
+                    Expect::Float(-1.5),
+                ),
+                // A fractional *divisor* on a whole dividend.
+                case(
+                    "mod_fractional_divisor",
+                    "let a=5; let b=1.5; return a%b;",
+                    Expect::Float(0.5),
+                ),
+                // Both operands fractional: the result is the exact double
+                // node prints, not a rounded decimal.
+                case(
+                    "mod_both_fractional",
+                    "let a=0.5; let b=0.1; return a%b;",
+                    Expect::Float(0.09999999999999998),
+                ),
+                // A zero divisor is `NaN` (never a trap, never `Infinity`).
+                case(
+                    "mod_float_by_zero",
+                    "let a=1.5; return a%0;",
+                    Expect::Out("NaN"),
                 ),
             ],
         );
