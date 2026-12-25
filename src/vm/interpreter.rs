@@ -359,6 +359,16 @@ pub(crate) struct SuspendedAsync {
 /// a resuming `next(v)` binds nothing (spec §25.2 `GeneratorStart`).
 pub const GEN_START: Reg = u32::MAX;
 
+/// Resource stop for `Function.prototype.bind` chain unwrapping.
+///
+/// A bound chain is unwrapped iteratively (see `Interpreter::unwrap_bound`) —
+/// a bound function's `«target»` is fixed at creation, so the chain cannot
+/// cycle and no Rust stack grows with it. This cap only bounds the work an
+/// adversarial chain can ask for; it is far above anything a program builds
+/// (node answers a 50 000-layer chain; measured) and reports the ordinary
+/// catchable `RangeError` rather than a host error.
+pub(crate) const MAX_BOUND_UNWRAP: usize = 1_000_000;
+
 /// Optional host-side Promise rejection evidence. Handled identities are
 /// weak; unhandled rejections remain rooted until the host checkpoint.
 #[derive(Default)]
@@ -381,10 +391,50 @@ pub struct AsyncAuditSnapshot {
 /// No VM ObjectRefs or other GC roots live here; successful matching is the
 /// only operation updating the captures. Writing RegExp.input updates its
 /// independent input value without changing the previous match.
+///
+/// The subject is stored as an `Rc<Vec<u16>>` shared with the identity-keyed
+/// subject cache (`ops_classes::regexp_subject_view`), never as an owned copy.
+/// That makes "the state already holds exactly this subject" an **O(1)
+/// allocation-identity** test (`Rc::ptr_eq`) instead of an O(len) unit compare,
+/// which was the residual O(matches · len) term of a global
+/// `while (re.exec(s))` / `replace(/X/g, fn)` loop. `Rc` contents are
+/// immutable, so the same allocation is exactly the same code units; a guest
+/// `RegExp.input = …` write (or a match on a different subject) installs a
+/// *different* allocation, so a stale or guest-written state can never be
+/// mistaken for the current subject. No GC roots: these are plain Rust `Vec`s.
 #[derive(Debug,Clone,Default)]
 pub(crate) struct LegacyRegExpState {
-    pub input:Vec<u16>,
-    pub last:Option<(Vec<u16>,usize,usize,Vec<Option<(usize,usize)>>)>,
+    pub input:Rc<Vec<u16>>,
+    pub last:Option<(Rc<Vec<u16>>,usize,usize,Vec<Option<(usize,usize)>>)>,
+}
+
+impl LegacyRegExpState {
+    /// True iff `input` and `last.0` are the **same allocation** as `subject`.
+    /// `Rc` contents are immutable, so allocation identity is content
+    /// identity — an exact test, not a length or partial guess. Every other
+    /// writer stores a different allocation, so this is never true for stale
+    /// or guest-written units (fail-closed: false ⇒ full install).
+    #[inline]
+    pub(crate) fn holds(&self,subject:&Rc<Vec<u16>>)->bool{
+        self.last.as_ref().is_some_and(|(t,_,_,_)|Rc::ptr_eq(t,subject))
+            &&Rc::ptr_eq(&self.input,subject)
+    }
+    /// Install `subject` as the current legacy subject and record the match.
+    /// Both the `input` slot and `last.0` keep the `Rc` alive (a refcount
+    /// bump, O(1) — never a copy of the units).
+    pub(crate) fn install(&mut self,subject:&Rc<Vec<u16>>,start:usize,end:usize,
+        groups:&[Option<(usize,usize)>]){
+        self.input=subject.clone();
+        self.last=Some((subject.clone(),start,end,groups.to_vec()));
+    }
+    /// Keep the installed subject (same allocation) and replace only the match
+    /// range/groups. Only valid after `holds` answered true.
+    pub(crate) fn update_match(&mut self,start:usize,end:usize,
+        groups:&[Option<(usize,usize)>]){
+        if let Some(last)=&mut self.last{
+            last.1=start;last.2=end;last.3=groups.to_vec();
+        }
+    }
 }
 
 /// Per-function inline-cache sidecar: the precomputed flat-PC site index plus
@@ -456,10 +506,50 @@ fn host_entry_script_from_argv() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// The outcome of a bounded tail-handoff sub-run
+/// ([`Interpreter::resume_baseline_tail_to`]).
+///
+/// A *bottom-frame* handoff (`stop_depth == 0`) runs an activation's last frame
+/// to its completion and reports that completion; a *callee* handoff
+/// (`stop_depth >= 1`, the depth-`>= 2` park) runs one nested frame to its
+/// completion, stops with the caller's frame back on top, and reports the
+/// callee's completion so the native caller can deliver it at its own call
+/// site — exactly once.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BaselineTail {
+    /// `stop_depth == 0`: the activation is over (the frame stack is empty).
+    /// Unchanged contract — the historical bottom-frame handoff.
+    Activation(Result<Value, String>),
+    /// `stop_depth >= 1`: the parked frame completed and `frames.len()` is back
+    /// at `stop_depth` (the caller's frame is still live and its PC was never
+    /// touched). `Ok` = the value the callee returned, `Err` = the value it
+    /// threw — a `Value`, not a rendered `String`, so the caller's own
+    /// `try`/`catch` still sees the original thrown value.
+    Frame(Result<Value, Value>),
+    /// The sub-run returned without reaching the stop depth, or reached it on a
+    /// frame shape the stop point may not capture. Unreachable by construction
+    /// (the caller re-checks every precondition before anything runs); fails
+    /// closed to an error — never to a value, never to a SIGSEGV.
+    Engine(String),
+}
+
 /// The bytecode interpreter. Owns the call stack of frames and the heap the
 /// object/array/closure opcodes allocate into (Phase 2).
 pub struct Interpreter {
     pub frames: Vec<Frame>,
+    /// Builtin → (guest | builtin) re-entries currently live on the Rust
+    /// stack. See `Interpreter::MAX_BUILTIN_REENTRY` in `vm/ops_async.rs`.
+    ///
+    /// `frames.len()` bounds *guest→guest* recursion only. A builtin whose
+    /// Rust body re-enters guest/builtin execution inline (an iterator
+    /// helper driving its callback, `IteratorHelper.*` chaining, a generator
+    /// `next()` that resumes a body which calls `next()` again) adds Rust
+    /// frames without pushing a guest frame, so the 8000-frame guard in
+    /// `ops_calls::prepare_*_frame` is structurally unreachable from those
+    /// cycles and the cycle ends by exhausting the native stack (SIGABRT).
+    /// `call_builtin` is the one boundary every such re-entry passes through
+    /// (both proven cycles pass it once per level), so it owns this counter.
+    pub(crate) builtin_reentry: u32,
     // Recycled guest call buffers contain NO live Values: each Vec is cleared
     // before it leaves a completed frame. These are capacity-only caches,
     // never GC roots, objects, continuations or speculative frames.
@@ -520,6 +610,17 @@ pub struct Interpreter {
     /// scheduler once the frame stack unwinds, exactly as
     /// `run_script_with_imports` does for a top-level dynamic import.
     plain_dynamic_drain: bool,
+    /// A Tier-1 (baseline native) PARKED OPERATION is running its resumed
+    /// bytecode body. Such an operation is one step of a synchronous program
+    /// that is still executing, so its `exec` must NOT take the promise-job
+    /// checkpoint: ES `HostEnqueuePromiseJob` ordering says a queued reaction
+    /// runs when the running script/job completes, not between two statements
+    /// of it. While this is set the checkpoint hands the operation's
+    /// completion value straight back to the native caller and leaves
+    /// `promise_jobs` untouched; the driver's script boundary drains it
+    /// through [`Interpreter::drain_microtasks_at_script_end`], and the outer
+    /// top-level `exec` keeps its own checkpoint unchanged.
+    in_baseline_op: bool,
     module_awaiting: std::collections::BTreeMap<crate::vm::opcodes::FuncIdx,crate::vm::modules::ModuleId>,
     module_fulfilled: std::collections::BTreeSet<crate::vm::modules::ModuleId>,
     module_graph_result: Option<Value>,
@@ -530,6 +631,20 @@ pub struct Interpreter {
     /// Depth checkpoints for synchronous deferred-namespace evaluation.
     /// Only numeric frame counts; all GC roots remain on the real VM stack.
     deferred_eval_depth: Vec<usize>,
+    /// Frame depth at which a *callee* (nested-frame) tail-handoff sub-run must
+    /// stop: `Some(D-1)` while such a sub-run is in flight, `None` otherwise.
+    ///
+    /// `None` is the one load-and-test each stop hook pays, so an interpreter
+    /// that never armed a sub-run is byte-identical to the pre-primitive one:
+    /// the primitive is a no-op until [`Interpreter::resume_baseline_tail_to`]
+    /// arms it, and that entry is only reachable from the Tier-1 park path.
+    baseline_stop_depth: Option<usize>,
+    /// The completion captured at that stop: `Ok` = the callee's return value,
+    /// `Err` = the value it threw. Taken exactly once by
+    /// [`Interpreter::resume_baseline_tail_to`]; rooted while held
+    /// ([`Interpreter::gc_hidden_roots`]) so a collection inside the sub-run
+    /// can never drop or move it out from under the capture.
+    baseline_stop_result: Option<Result<Value, Value>>,
     module_source_paths: std::collections::BTreeMap<crate::vm::modules::ModuleId,std::path::PathBuf>,
     module_identity_paths: std::collections::BTreeMap<std::path::PathBuf,crate::vm::modules::ModuleId>,
     module_cycle_group: std::collections::BTreeMap<crate::vm::modules::ModuleId,crate::vm::modules::ModuleId>,
@@ -627,6 +742,36 @@ pub struct Interpreter {
     pub(crate) call_flags: Vec<Option<crate::vm::ops_calls::CallFlags>>,
     /// Identity of the module arena `call_flags` was built for.
     pub(crate) call_flags_mod: usize,
+    /// Per-`fid` "this frame must retain its argument list" bit: 0 unknown,
+    /// 1 needs, 2 does not. A body "needs" its argument list when it contains
+    /// `RestArgs`/`MakeArguments`. Pure function of the immutable bytecode,
+    /// cached for the same reason as `call_flags`: the register-call fast path
+    /// decides argument retention once per (module arena, fid) instead of
+    /// rescanning the callee body on every call.
+    pub(crate) arg_retention: Vec<u8>,
+    /// Identity of the module arena `arg_retention` was built for.
+    pub(crate) arg_retention_mod: usize,
+    /// One-entry memo for the plain-return fast path: `(arena, fid)` →
+    /// "this body is neither a generator nor an async function, so an
+    /// ordinary `Ret` delivers its value to the call site unchanged".
+    ///
+    /// Derived from the SAME per-`fid` `CallFlags` the general
+    /// `pop_return` reads (name markers, arena-guarded), so a miss
+    /// re-derives the identical predicate; the memo only spares the hot
+    /// return path the `call_flags_for` lookup. Reset with `arg_retention`
+    /// whenever the installed module arena changes identity.
+    pub(crate) ret_plain_mod: usize,
+    pub(crate) ret_plain_fid: u32,
+    pub(crate) ret_plain: bool,
+    /// Plain-return fast path enabled (default ON). `JX_VM_CALLFAST=0`
+    /// routes every return through the canonical `completion_transfer` /
+    /// `pop_return` chain, so ONE artifact A/Bs against itself.
+    pub(crate) call_fast_on: bool,
+    /// How many returns took the plain-return lane. Test builds only: it
+    /// exists so a unit test can prove the lane is REACHABLE (a lane that
+    /// never fires is a silent no-op), and costs nothing in a release build.
+    #[cfg(test)]
+    pub(crate) fast_return_hits: u64,
     /// Per-bytecode-site own-DATA inline-cache sidecar, parallel to
     /// `module.functions`.
     ///
@@ -755,6 +900,13 @@ pub struct Interpreter {
     /// the value to raise at the `next()`/`throw()` call site (the frame
     /// stack is already back to the parked caller).
     gen_escape: Option<Value>,
+    /// The one `{value, done}` iterator-result record a `for-of` STEP over a
+    /// guest-visible Map/Set iterator rewrites in place instead of allocating
+    /// (see `ops_iter::vm_collection_iterator_next`). Only a `for-of` step can
+    /// name it — the record never reaches guest code — so reuse is
+    /// unobservable. Held between steps, therefore a hidden GC root
+    /// (`gc_hidden_roots`) and relocated by `remap_promise_jobs`.
+    pub(crate) iter_step_result: Option<Value>,
     /// Memoized constant-pool method keys for `CallMethodConst`, one
     /// direct-mapped slot per hashed (function, constant) pair.
     ///
@@ -773,6 +925,14 @@ pub struct Interpreter {
     /// hit is validated against the live pool, so a rebuilt module can never
     /// serve a stale key; a collision simply re-materializes.
     method_key_memo: Vec<Option<(u32, ConstIdx, std::rc::Rc<Value>)>>,
+    /// Direct-mapped memo of const-pool *property-key* `Value`s (see
+    /// `const_key_value`). A `SharedString` clone is one refcount bump, so a
+    /// hot `GetPropConst`/`SetPropConst` site that misses the own-data IC no
+    /// longer re-materializes its key on every execution. A hit is validated
+    /// against the live pool (the caller hands over the constant it just read),
+    /// so a rebuilt module arena can never be served a stale key; a collision
+    /// simply re-materializes.
+    const_key_memo: Vec<Option<(u32, ConstIdx, crate::runtime::shared_string::SharedString)>>,
     /// Env-gated opcode-family execution census (`JX_VM_OPCOUNTS`). Read once
     /// per interpreter so the hot loop pays one plain bool load instead of an
     /// environment lookup per instruction. Off by default: the branch is
@@ -818,6 +978,20 @@ pub struct Interpreter {
     pub(crate) feedback_key_fid: u32,
     pub(crate) feedback_key_mod: usize,
     pub(crate) feedback_idx: usize,
+    /// The same one-entry memo for the FUNCTION-ENTRY counter, kept separate
+    /// from the backedge memo above.
+    ///
+    /// Both counters live in the same per-`fid` sidecar, but they are noted
+    /// from different points of a call: the backedge memo is refreshed while
+    /// the CALLER's body runs (its loop branches), the entry memo when a
+    /// callee is pushed. Sharing one memo made an ordinary `loop { f() }`
+    /// alternate `fid` between the caller and the callee on every iteration,
+    /// so both notes missed and re-resolved the sidecar — two out-of-line
+    /// `feedback_resolve` walks per call. One memo each turns that into two
+    /// memo hits.
+    pub(crate) fb_entry_key_fid: u32,
+    pub(crate) fb_entry_key_mod: usize,
+    pub(crate) fb_entry_idx: usize,
     /// Kill switch for the whole feedback sidecar (`JX_VM_FEEDBACK=0`).
     ///
     /// The defined fallback of the freeze rule: with it off, no counter is
@@ -826,6 +1000,18 @@ pub struct Interpreter {
     /// existed. Read once at construction, so the hot path pays one
     /// predictable branch rather than an environment lookup.
     pub(crate) feedback_on: bool,
+    /// Kill switch for the SECOND generation of decoded-epoch lanes
+    /// (`JX_VM_EPOCH_LANES2=0`).
+    ///
+    /// The four shapes it covers — primitive ToBoolean, the
+    /// already-canonical `Int`/`String` property key, the exact-`Int32`
+    /// arithmetic leaf, and the inlined backedge note — all answer exactly
+    /// what the canonical helper answers, and this switch routes every one of
+    /// them back through that helper. One artifact can therefore A/B itself:
+    /// both arms are the same binary and the same guards, differing only in
+    /// this register-resident predicate. Read once at construction and once
+    /// per epoch entry, never per instruction.
+    pub(crate) epoch_lanes2: bool,
     /// Direct-mapped memo for `builtin_method_uses_this_arg`.
     ///
     /// Every builtin-method call resolves its this-arg rule before it
@@ -846,6 +1032,12 @@ pub struct Interpreter {
 /// few KiB and makes collisions vanishingly rare; a collision costs one
 /// re-materialization, never a wrong answer.
 const METHOD_KEY_MEMO_SLOTS: usize = 256;
+
+/// Number of direct-mapped const-pool property-key slots (see
+/// `const_key_value`). Property sites outnumber method-call sites by an order
+/// of magnitude, so this table is four times `METHOD_KEY_MEMO_SLOTS`; a
+/// collision costs one re-materialization, never a wrong answer.
+const CONST_KEY_MEMO_SLOTS: usize = 1024;
 
 /// Direct-mapped `builtin_method_uses_this_arg` memo slots. A power of two
 /// so the slot is a mask, not a modulo. 512 keeps the small fixed builtin
@@ -1117,6 +1309,7 @@ impl Interpreter {
         ));
         Interpreter {
             frames: Vec::new(),
+            builtin_reentry: 0,
             reusable_guest_regs: Vec::new(),
             reusable_guest_args: Vec::new(),
             done: None,
@@ -1140,12 +1333,15 @@ impl Interpreter {
             module_graph_stepping:false,
             active_script_path:None,
             plain_dynamic_drain:false,
+            in_baseline_op:false,
             module_awaiting:Default::default(),
             module_fulfilled:Default::default(),
             module_graph_result:None,
             module_namespaces:Default::default(),
             module_deferred_namespaces:Default::default(),
             deferred_eval_depth:Vec::new(),
+            baseline_stop_depth:None,
+            baseline_stop_result:None,
             module_source_paths:Default::default(),
             module_identity_paths:Default::default(),
             module_cycle_group:Default::default(),
@@ -1181,6 +1377,14 @@ impl Interpreter {
             closure_meta_mod: 0,
             call_flags: Vec::new(),
             call_flags_mod: 0,
+            arg_retention: Vec::new(),
+            arg_retention_mod: 0,
+            ret_plain_mod: 0,
+            ret_plain_fid: u32::MAX,
+            ret_plain: false,
+            call_fast_on: call_fast_enabled(),
+            #[cfg(test)]
+            fast_return_hits: 0,
             ic_sites: Vec::new(),
             ic_sites_mod: 0,
             decoded: crate::vm::bytecode::DecodedArena::default(),
@@ -1218,6 +1422,7 @@ impl Interpreter {
             #[cfg(feature="llvm-backend")]
             verified_spp_source: None,
             gen_escape: None,
+            iter_step_result: None,
             shadowrealm_pending: Vec::new(),
             shadowrealm_stub_fid: None,
             shadowrealm_helpers: std::collections::HashMap::new(),
@@ -1228,12 +1433,18 @@ impl Interpreter {
             feedback_key_fid: u32::MAX,
             feedback_key_mod: 0,
             feedback_idx: usize::MAX,
+            fb_entry_key_fid: u32::MAX,
+            fb_entry_key_mod: 0,
+            fb_entry_idx: usize::MAX,
             feedback_on: std::env::var_os("JX_VM_FEEDBACK")
                 .map(|v| v != "0" && !v.is_empty())
                 .unwrap_or(true),
+            epoch_lanes2: std::env::var_os("JX_VM_EPOCH_LANES2").as_deref()
+                != Some(std::ffi::OsStr::new("0")),
             vm_decode_cache_hits: 0,
             vm_decode_cache_misses: 0,
             method_key_memo: vec![None; METHOD_KEY_MEMO_SLOTS],
+            const_key_memo: vec![None; CONST_KEY_MEMO_SLOTS],
             builtin_this_memo: [BuiltinThisEntry::default(); BUILTIN_THIS_MEMO_SLOTS],
         }
     }
@@ -1620,7 +1831,268 @@ impl Interpreter {
         if self.native_execution_observed {
             return Err("native program already entered: script-entry replay is forbidden".into());
         }
-        self.run_verified_module(Rc::clone(&module.0), None)
+        // A parked operation is ONE step of a program that is still running
+        // synchronously, so its resumed body must return its completion
+        // without draining the microtask queue (`in_baseline_op` explains
+        // why). The previous value is restored rather than cleared, so a
+        // future nested entry cannot lift the outer suppression.
+        let outer = std::mem::replace(&mut self.in_baseline_op, true);
+        let ran = self.run_verified_module(Rc::clone(&module.0), None);
+        self.in_baseline_op = outer;
+        ran
+    }
+
+    /// Hand the **rest** of a Tier-1 (baseline native) activation's execution
+    /// to the VM.
+    ///
+    /// A Tier-1 frame *is* a live VM [`Frame`]: `NativeCtx::regs` is
+    /// `frame.regs`, the emitter writes registers in place, and every call it
+    /// makes goes through `prepare_call`. When the *bottom* frame of a
+    /// single-activation program parks — the JX-VM is asked to perform one
+    /// bytecode operation — the sound answer for a body whose parks dominate
+    /// its work is to let the VM run the remainder of that frame: no transfer
+    /// object, no register copy, no pin/unpin pass, no synthetic resume
+    /// module, and no second interpreter activation per operation.
+    ///
+    /// `pc` is the parked operation's own PC. It has **not** executed yet (the
+    /// park *is* its execution), so the frame is placed back at it and the VM
+    /// performs it exactly once before continuing to the frame's completion.
+    ///
+    /// Returns `None` when a precondition fails *before anything runs* — the
+    /// caller then takes the historical per-operation park, so a refusal can
+    /// never be observed as a wrong answer. `Some(_)` means the VM has run:
+    /// the outcome is terminal (the parked frame is gone; the activation is
+    /// over), so the caller must report it and must not continue natively.
+    ///
+    /// The caller checks [`Interpreter::baseline_tail_idle`] and the frame
+    /// identity first; the checks repeated here are the ones that make this
+    /// entry self-defending.
+    pub(crate) fn resume_baseline_tail(
+        &mut self,
+        module: Rc<BytecodeModule>,
+        pc: Pc,
+    ) -> Option<Result<Value, String>> {
+        match self.resume_baseline_tail_to(module, pc, 0)? {
+            BaselineTail::Activation(outcome) => Some(outcome),
+            BaselineTail::Frame(_) => Some(Err(
+                "Tier-1 tail handoff: a bottom-frame handoff cannot stop at a nested frame"
+                    .into(),
+            )),
+            BaselineTail::Engine(e) => Some(Err(e)),
+        }
+    }
+
+    /// Run a tail-handoff sub-run **bounded to `stop_depth`**: resume the top
+    /// frame at `pc` and let the VM run until the frame stack is back at
+    /// `stop_depth`, capturing that frame's completion on the way out.
+    ///
+    /// * `stop_depth == 0` — the historical bottom-frame handoff: the frame
+    ///   stack must hold exactly the one parked frame, and the sub-run ends
+    ///   when the activation is over. Returns
+    ///   [`BaselineTail::Activation`], byte for byte what
+    ///   [`Interpreter::resume_baseline_tail`] always returned.
+    /// * `stop_depth >= 1` — a *callee* handoff. The stack must hold
+    ///   `stop_depth + 1` frames: the caller's (unchanged, its PC never
+    ///   written) and the parked frame on top. The VM runs the parked frame to
+    ///   completion — normally or abruptly — stops with the caller's frame back
+    ///   on top, and returns [`BaselineTail::Frame`] carrying the callee's
+    ///   completion. The caller delivers it at its own call site.
+    ///
+    /// Why this is sound for every `D >= 2` without per-depth state: at a park
+    /// the parked frame is `frames.last()` and it is a Tier-1 activation, so
+    /// `pending_native.len() == frames.len()` holds by construction and the
+    /// frame at `D-2` is *always* the `call_inner` Rust frame that entered the
+    /// parked activation. The delivery point is therefore identical for every
+    /// depth; nothing is reconstructed.
+    ///
+    /// Returns `None` when a precondition fails *before anything runs* — the
+    /// caller then takes the historical per-operation park, so a refusal can
+    /// never be observed as a wrong answer. `Some(_)` means the VM has run and
+    /// the outcome is terminal.
+    ///
+    /// The caller checks [`Interpreter::baseline_tail_idle`] and the frame
+    /// identity first; the checks repeated here are the ones that make this
+    /// entry self-defending.
+    pub(crate) fn resume_baseline_tail_to(
+        &mut self,
+        module: Rc<BytecodeModule>,
+        pc: Pc,
+        stop_depth: usize,
+    ) -> Option<BaselineTail> {
+        if self.frames.len() != stop_depth.checked_add(1)? {
+            return None;
+        }
+        // The arena the frame's `func` indexes must be the installed one, and
+        // the caller must have handed us that very arena: a different module
+        // would resolve the frame's PC against another program's bytecode.
+        if !self.module.as_ref().is_some_and(|m| Rc::ptr_eq(m, &module)) {
+            return None;
+        }
+        if self.done.is_some() || self.root_awaiting || self.native_continuation_ready {
+            return None;
+        }
+        let frame = self.frames.last_mut()?;
+        // The parked operation has not run: resume AT it. The frame's PC is
+        // not maintained by native code (the emitter tracks it in the
+        // instruction stream), so it must be written here.
+        frame.pc = pc;
+        // The synchronous program this frame belongs to is still running, so
+        // the promise-job checkpoint stays suppressed exactly as it is for a
+        // per-operation park (`in_baseline_op` explains why); the driver
+        // drains the queue at the script boundary
+        // (`drain_microtasks_at_script_end`).
+        let outer = std::mem::replace(&mut self.in_baseline_op, true);
+        // Arm the stop BEFORE anything runs. This is the only place the
+        // primitive becomes reachable; `replace`/`take` keep a (never
+        // exercised) nested arming from lifting an outer one.
+        //
+        // A bottom-frame handoff (`stop_depth == 0`) is deliberately NOT armed:
+        // its completion is the VM's own `done`/job checkpoint, so leaving the
+        // stop depth `None` for the whole sub-run keeps that path byte-identical
+        // to the pre-primitive code (every hook is inert on `None`).
+        let armed = if stop_depth == 0 { None } else { Some(stop_depth) };
+        let outer_stop = std::mem::replace(&mut self.baseline_stop_depth, armed);
+        let outer_result = self.baseline_stop_result.take();
+        let ran = self.exec_inner();
+        // Cleared on EVERY exit: a stale stop depth would silently truncate a
+        // later, unrelated run.
+        self.baseline_stop_depth = outer_stop;
+        let stop = self.baseline_stop_result.take();
+        self.baseline_stop_result = outer_result;
+        self.in_baseline_op = outer;
+        if stop_depth == 0 {
+            // The VM unwinds a frame that completes, normally or abruptly, so a
+            // live stack here means the loop returned for a reason this entry
+            // did not authorize. That is not a decline (work has already
+            // happened): report it instead of guessing.
+            if !self.frames.is_empty() {
+                return Some(BaselineTail::Engine(
+                    "Tier-1 tail handoff: the VM returned with a live frame".into(),
+                ));
+            }
+            return Some(BaselineTail::Activation(ran));
+        }
+        // A callee sub-run must stop with the caller's frame back on top AND a
+        // captured completion. Anything else happened after work was already
+        // done: report it, never guess a value.
+        match (stop, self.frames.len() == stop_depth) {
+            (Some(outcome), true) => Some(BaselineTail::Frame(outcome)),
+            (None, _) => Some(BaselineTail::Engine(match ran {
+                Ok(_) => "Tier-1 callee handoff: the sub-run ended without reaching the stop depth"
+                    .into(),
+                Err(e) => format!(
+                    "Tier-1 callee handoff: the sub-run failed before the stop depth: {e}"
+                ),
+            })),
+            (Some(_), false) => Some(BaselineTail::Engine(
+                "Tier-1 callee handoff: the sub-run stopped at the wrong frame depth".into(),
+            )),
+        }
+    }
+
+    /// May a callee tail-handoff sub-run **capture** this frame's completion?
+    ///
+    /// Only a PLAIN call frame may: every special shape below re-derives its
+    /// completion from state the stop point deliberately has not reached yet
+    /// (`ctor_this` / `ctor_class` substitute the constructed instance,
+    /// `is_super_ctor_call` binds `this`, the generator/async markers wrap the
+    /// value, `ret_promise` continues a promise protocol, the parked-builtin
+    /// vectors own a live continuation). Each of those keeps the historical
+    /// per-operation park, which is why the Tier-1 trigger refuses the same
+    /// shapes. A frame that slips through here is *not* captured: the sub-run
+    /// still stops (it must — the caller's native frame is below it) and the
+    /// entry reports [`BaselineTail::Engine`], i.e. fails closed.
+    fn subrun_stop_is_plain(&mut self, frame: &Frame) -> bool {
+        if frame.ctor_this.is_some()
+            || frame.ctor_class.is_some()
+            || frame.is_super_ctor_call
+            || frame.gen_obj.is_some()
+            || frame.is_gen_resume
+            || frame.is_iter_close
+            || frame.ret_promise.is_some()
+            || frame.tpk_obj.is_some()
+            || frame.pending_mcall.is_some()
+            || frame.pending_iter_proto.is_some()
+            || !frame.pending_collection.is_empty()
+            || !frame.pending_reflect.is_empty()
+        {
+            return false;
+        }
+        // The `«gen»`/`«async»` markers live in the function NAME; the per-fid
+        // `CallFlags` memo is exactly the predicate `pop_return` reads below.
+        // It reads the installed arena, which the entry point has already
+        // proven identical (`Rc::ptr_eq`) to the caller's.
+        let flags = self.call_flags_for(frame.func as usize);
+        !flags.is_gen && !flags.is_async
+    }
+
+    /// Is the interpreter in the state the bottom-frame tail handoff requires?
+    ///
+    /// Every clause is a piece of VM state a per-operation park leaves alone
+    /// but that the VM's own entry points assume: a completion already
+    /// published, a suspended top-level `await`, a native-continuation
+    /// receipt, an active module-graph step, an instantiation boundary, a
+    /// deferred-eval checkpoint, an in-flight promise job, a suspended abrupt
+    /// completion, or a `with`/`@@unscopables` lookup that names a frame
+    /// depth. Any of them means this is not simply "the program is running
+    /// its bottom frame", so the historical per-operation park is used.
+    pub(crate) fn baseline_tail_idle(&self) -> bool {
+        !self.native_execution_observed
+            && self.done.is_none()
+            && !self.root_awaiting
+            && !self.native_continuation_ready
+            && self.active_module_unit.is_none()
+            && !self.module_graph_stepping
+            && !self.module_instantiating
+            && !self.module_boundary_reached
+            && self.deferred_eval_depth.is_empty()
+            && self.active_promise_job.is_none()
+            && self.gen_run.is_none()
+            && self.pending_with_unscopables.is_empty()
+            && self.pending_stack.iter().all(|p| p.is_none())
+    }
+
+    /// The driver's script boundary: run the pending promise-job checkpoint
+    /// exactly where the VM's own top-level `exec` would run it.
+    ///
+    /// A Tier-1 (baseline native) program executes its body natively and hands
+    /// single operations to [`Interpreter::run_baseline_operation`], which
+    /// suppresses the checkpoint so a queued reaction cannot run between two
+    /// statements of the same program. The queue must still be drained once
+    /// that program completes — the driver calls this at exactly that point.
+    /// It is a no-op on an empty queue and never runs while a frame is live, so
+    /// a mid-script caller cannot steal a checkpoint.
+    pub(crate) fn drain_microtasks_at_script_end(&mut self) -> Result<(), String> {
+        // A live frame means a synchronous program is still on the stack: this
+        // is not a script boundary, so no checkpoint is owed here (and none may
+        // be stolen from the real boundary).
+        if !self.frames.is_empty() {
+            return Ok(());
+        }
+        // A module graph run owns its own scheduler drain; never interleave.
+        if self.module_graph_stepping || self.active_module_unit.is_some() {
+            return Ok(());
+        }
+        // Nothing queued: no checkpoint is owed. (Atomics waiters alone cannot
+        // make progress here, and waiting for one is the outer `exec`
+        // checkpoint's job, not a script-boundary drain's.)
+        if self.promise_jobs.is_empty() && self.finalization_pending.is_empty() {
+            return Ok(());
+        }
+        // A job needs the arena it runs against; without one there is nothing
+        // this boundary could soundly run, and the queue is left for a caller
+        // that has an arena (never a wrong answer, never a silent drop).
+        if self.module.is_none() {
+            return Ok(());
+        }
+        // Reuse the ONE canonical checkpoint: publish a completion so the
+        // checkpoint can fire, let it drain the queue, then restore the
+        // caller's completion state exactly as it was.
+        let saved_done = self.done.take();
+        self.done = Some(saved_done.clone().unwrap_or(Value::Undefined));
+        let drained = self.exec();
+        self.done = saved_done;
+        drained.map(|_| ())
     }
 
     fn run_verified_module(&mut self, module: Rc<BytecodeModule>, entry_env: Option<Value>) -> Result<Value, String> {
@@ -1682,6 +2154,15 @@ impl Interpreter {
             self.decoded_span_cache = [None; 8];
             self.ic_sites.clear();
             self.ic_sites_mod = 0;
+            // A reused arena address must not serve a stale per-`fid`
+            // argument-retention bit (it drives whether the register-call
+            // fast path keeps the callee's argument list on the frame).
+            self.arg_retention.clear();
+            self.arg_retention_mod = 0;
+            // Same reasoning for the plain-return classification memo.
+            self.ret_plain_mod = 0;
+            self.ret_plain_fid = u32::MAX;
+            self.ret_plain = false;
         }
         self.module = Some(module);
         self.frames.push(frame);
@@ -2821,6 +3302,21 @@ impl Interpreter {
         if let Some(v) = &self.gen_escape {
             hidden.push(v.clone());
         }
+        // The recyclable `for-of` step result (see `iter_step_result`): it is
+        // held between two steps of a loop, so a collection inside the body
+        // must keep it alive.
+        if let Some(v) = &self.iter_step_result {
+            hidden.push(v.clone());
+        }
+        // A callee tail-handoff sub-run's captured completion is held between
+        // the stop hook and `resume_baseline_tail_to`'s `take()`. Nothing
+        // allocates in that window today, but rooting it makes the capture
+        // safe by construction rather than by argument.
+        if let Some(outcome) = &self.baseline_stop_result {
+            hidden.push(match outcome {
+                Ok(v) | Err(v) => v.clone(),
+            });
+        }
         if let Some(v) = &self.agent_broadcast_callback {
             hidden.push(v.clone());
         }
@@ -2860,7 +3356,10 @@ impl Interpreter {
         let a=self.rejection_audit.as_ref()?;
         Some(AsyncAuditSnapshot{
             unhandled_rejections:a.unhandled.len(),runnable_jobs:self.promise_jobs.len(),
-            pending_reactions:self.promise_waiters.len(),active_job:self.active_promise_job.is_some(),
+            // Reactions live on their promise (`vm_pending_reaction_count`
+            // counts those plus the flat waiter list); the flat list alone
+            // would report zero for a reaction parked on a pending promise.
+            pending_reactions:self.vm_pending_reaction_count(),active_job:self.active_promise_job.is_some(),
             active_frames:self.frames.len(),root_awaiting:self.root_awaiting,
         })
     }
@@ -2934,6 +3433,16 @@ impl Interpreter {
             crate::vm::helpers::remap_opt_value_mut(p.value.as_mut(), remap);
         }
         crate::vm::helpers::remap_opt_value_mut(self.gen_escape.as_mut(), remap);
+        crate::vm::helpers::remap_opt_value_mut(self.iter_step_result.as_mut(), remap);
+        // The captured callee completion is a live root while a sub-run is
+        // stopping (`gc_hidden_roots` lists it), so a moving collection must
+        // relocate it like every other hidden root.
+        if let Some(outcome) = self.baseline_stop_result.as_mut() {
+            let v = match outcome {
+                Ok(v) | Err(v) => v,
+            };
+            crate::vm::helpers::remap_opt_value_mut(Some(v), remap);
+        }
         if let Some(old)=self.gen_run {
             let next=remap.get(old).copied().filter(|&id|id!=usize::MAX)
                 .expect("running generator identity must be a moving-GC root");
@@ -2987,6 +3496,16 @@ impl Interpreter {
             // returns to its caller depth, before executing any caller op.
             if self.deferred_eval_depth.last().is_some_and(|limit|
                 self.frames.len()==*limit){return Ok(Value::Undefined);}
+            // A callee tail-handoff sub-run is over the moment the stack is back
+            // at the depth its caller asked for — a capture hook below already
+            // recorded the completion, and the frame now on top is the caller's
+            // (a native Tier-1 frame) which must NOT run a bytecode op. `<=` is
+            // the fail-closed form: an over-popped stack stops here too instead
+            // of running the caller's caller. Inert (`None`) on every run that
+            // never armed a sub-run.
+            if self.baseline_stop_depth.is_some_and(|d| self.frames.len()<=d) {
+                return Ok(Value::Undefined);
+            }
             if self.module_boundary_reached {
                 self.module_boundary_reached=false;
                 let id=self.active_module_unit.ok_or("missing instantiating module id")?;
@@ -3021,6 +3540,20 @@ impl Interpreter {
             // A job checkpoint runs only after the current script/job's
             // frame stack has unwound, never during a nested guest call.
             if frames_empty && (self.done.is_some() || self.root_awaiting) {
+                // A PARKED Tier-1 operation just returned to its native
+                // caller. The synchronous program it belongs to is still
+                // running, so the promise-job checkpoint is not owed here: a
+                // reaction queued earlier must not run between two statements
+                // of the same script (`HostEnqueuePromiseJob` ordering). Hand
+                // the operation's completion value back with `promise_jobs`
+                // untouched; the driver's script boundary drains the queue
+                // (`drain_microtasks_at_script_end`), and a top-level `exec`
+                // keeps this checkpoint unchanged. `root_awaiting` is NOT
+                // short-circuited: that operation is itself suspended and can
+                // only make progress through the checkpoint below.
+                if self.in_baseline_op && self.done.is_some() && !self.root_awaiting {
+                    return self.done.take().ok_or("missing operation completion".into());
+                }
                 // Resolve notified or timed-out waitAsync Promises in VM job
                 // order. A non-observed Promise does not retain the process.
                 if self.vm_atomics_async_poll()? {continue;}
@@ -3100,7 +3633,10 @@ impl Interpreter {
             let stepped = if self.predecode_on {
                 self.decoded_epoch(dispatch_module.as_deref().unwrap())
             } else {
+                // The single-step path has no pure batch to keep alive, so the
+                // "was this a fused leaf" answer is dropped here.
                 self.step_instr_cached(dispatch_module.as_deref().unwrap(), true)
+                    .map(|_| ())
             };
             match stepped {
                 Ok(()) => {}
@@ -3151,7 +3687,7 @@ impl Interpreter {
         // Nested generator continuation uses this conservative single-step
         // entry; the main loop goes through step_instr_cached instead.
         let module = self.module.clone().ok_or("interpreter: no module installed")?;
-        self.step_instr_cached(&module, true)
+        self.step_instr_cached(&module, true).map(|_| ())
     }
 
     /// True when [`Self::step_instr_cached`] executes `op` in its OWN inline
@@ -3211,8 +3747,37 @@ impl Interpreter {
     /// every instruction it dispatches itself (inline or delegated), so it
     /// passes `false` here; every other caller passes `true`. Either way the
     /// census sees exactly one increment per executed instruction.
-    #[inline(always)]
-    fn step_instr_cached(&mut self, module: &BytecodeModule, count: bool) -> Result<(), String> {
+    ///
+    /// Returns `true` only when the instruction was a FUSED NUMERIC LEAF call,
+    /// which writes one register, advances the PC and provably touches nothing
+    /// else (no frame push/pop, no VM-heap allocation, no module/realm change,
+    /// no generator start, no deferred-eval or module boundary), so the
+    /// predecoded epoch may continue its pure batch. Every other path returns
+    /// `false` and the epoch re-runs its re-resolution checks.
+    ///
+    /// # Why this is `#[inline(never)]` (code layout, not logic)
+    ///
+    /// `decoded_epoch` delegates to this function on EVERY path that leaves
+    /// the pure batch — a per-arm lane miss, the whole `_` fallback, and the
+    /// constant/register guard failures — which is 17 distinct
+    /// call sites inside one 1 000-line loop. With `#[inline(always)]` the
+    /// optimiser duplicated this ~390-line instruction executor at ALL 17 of
+    /// them, and `decoded_epoch` grew to **198 KB** of machine code (measured
+    /// with `nm --size-sort` on the CI artifact: 0x30585 bytes) — six times the
+    /// whole 32 KB L1 instruction cache, for a function whose actually-executed
+    /// working set is ~19 KB. The copies also duplicated ~21 error-`format!`
+    /// sites, ~40 `Value` drop-glue blocks and ~12 panic landing pads apiece.
+    ///
+    /// Outlining it gives ONE shared body plus one `call` per *delegated*
+    /// instruction. A delegated instruction is by definition one that runs real
+    /// work (a call, an allocation, a property store, a throw), so a call frame
+    /// there is noise; and the opcodes that stay on the pure path never touch
+    /// this function at all, so the hot dispatch loop gets strictly tighter.
+    ///
+    /// The body, the guards, the order, the error text, the PC advance and the
+    /// returned flag are byte-identical — only the physical code layout moves.
+    #[inline(never)]
+    fn step_instr_cached(&mut self, module: &BytecodeModule, count: bool) -> Result<bool, String> {
         {
             let (func_idx, pc) = {
                 let f = self.frames.last().ok_or("interpreter: empty frame stack")?;
@@ -3246,12 +3811,12 @@ impl Interpreter {
                     if let crate::vm::bytecode::Constant::Str(s) = c {
                         let f = self.frames.last_mut().ok_or("empty frame stack")?;
                         let slot = f.regs.get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{dst} out of range"))?;
+                            .ok_or_else(|| Self::reg_oob(dst))?;
                         if !matches!(slot, Value::String(cur) if cur == s) {
                             *slot = Value::String(s.clone().into());
                         }
                         f.pc = Pc::new(pc.block, pc.offset + 1);
-                        return Ok(());
+                        return Ok(false);
                     }
                     self.set_reg_step(dst, c.to_value(), pc)?;
                 }
@@ -3261,12 +3826,18 @@ impl Interpreter {
                     // destination write: get_reg + set_reg_step each
                     // re-resolved the top frame (a length load, a bounds
                     // check and a pointer computation apiece).
+                    //
+                    // The source register stays live after a `Mov` (registers
+                    // are read-many), so this read MUST copy; it uses the
+                    // inlined clone so a scalar move never pays the outlined
+                    // `Value::clone` call.
                     let f = self.frames.last_mut().ok_or("empty frame stack")?;
-                    let v = f.regs.get(src as usize).cloned()
-                        .ok_or_else(|| format!("register r{src} out of range"))?;
+                    let v = f.regs.get(src as usize)
+                        .map(crate::vm::ops_objects::clone_value)
+                        .ok_or_else(|| Self::reg_oob(src))?;
                     let slot = f.regs.get_mut(dst as usize)
-                        .ok_or_else(|| format!("register r{dst} out of range"))?;
-                    *slot = v;
+                        .ok_or_else(|| Self::reg_oob(dst))?;
+                    Self::store_value(slot, v);
                     f.pc = Pc::new(pc.block, pc.offset + 1);
                 }
                 Instr::Undef { dst } => {
@@ -3296,7 +3867,7 @@ impl Interpreter {
                     let tdz = matches!(
                         f.regs
                             .get(src as usize)
-                            .ok_or_else(|| format!("register r{src} out of range"))?,
+                            .ok_or_else(|| Self::reg_oob(src))?,
                         Value::TdzSentinel
                     );
                     if tdz {
@@ -3314,13 +3885,13 @@ impl Interpreter {
                         let v = f
                             .regs
                             .get(src as usize)
-                            .cloned()
-                            .ok_or_else(|| format!("register r{src} out of range"))?;
+                            .map(crate::vm::ops_objects::clone_value)
+                            .ok_or_else(|| Self::reg_oob(src))?;
                         let slot = f
                             .regs
                             .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{dst} out of range"))?;
-                        *slot = v;
+                            .ok_or_else(|| Self::reg_oob(dst))?;
+                        Self::store_value(slot, v);
                     }
                     f.pc = Pc::new(pc.block, pc.offset + 1);
                 }
@@ -3340,7 +3911,7 @@ impl Interpreter {
                             // cycle. Same recipe as the `Const` arm above.
                             let f = self.frames.last_mut().ok_or("empty frame stack")?;
                             let slot = f.regs.get_mut(dst as usize)
-                                .ok_or_else(|| format!("register r{dst} out of range"))?;
+                                .ok_or_else(|| Self::reg_oob(dst))?;
                             if !matches!(slot, Value::String(cur) if cur == s) {
                                 *slot = Value::String(s.clone().into());
                             }
@@ -3353,7 +3924,7 @@ impl Interpreter {
                             // equal the constant's.
                             let f = self.frames.last_mut().ok_or("empty frame stack")?;
                             let slot = f.regs.get_mut(dst as usize)
-                                .ok_or_else(|| format!("register r{dst} out of range"))?;
+                                .ok_or_else(|| Self::reg_oob(dst))?;
                             if !matches!(slot, Value::Utf16String(cur) if cur == u) {
                                 *slot = Value::from_utf16_units(u.clone());
                             }
@@ -3475,33 +4046,70 @@ impl Interpreter {
                     self.set_reg_step(*dst, Value::Closure { func: *fid as usize, env: 0 }, pc)?;
                 }
                 Instr::Call { dst, callee, args } => {
-                    let f=self.get_reg(*callee)?;
                     // A verified leaf containing ONLY non-allocating scalar
                     // bytecode may execute as one fused VM Call. It never
                     // installs an AST interpreter, guest callback or native
                     // engine; all other calls use the exact existing path.
-                    let inline_fid=match &f {
-                        Value::Closure{func,..}=>Some(*func),
-                        Value::Object(o) if crate::vm::helpers::is_closure(&self.heap,*o)=>{
-                            crate::vm::helpers::heap_get(&self.heap,*o).ok().and_then(|h|{
-                                match h.fields.first() {
-                                    Some(Value::Int(n)) if *n>=0=>Some(*n as usize),
-                                    Some(Value::Float(n)) if n.is_finite() && *n>=0.0
-                                        && n.fract()==0.0=>Some(*n as usize),
-                                    _=>None,
-                                }
-                            })
+                    //
+                    // The callee is read through ONE frame resolution, and the
+                    // owned copy `exec_call` needs is taken only when the callee
+                    // cannot possibly be a fused leaf — so a non-leaf call pays
+                    // exactly what it paid before, while a fused call skips the
+                    // `Value` clone (and its `Drop`) entirely.
+                    let mut callee_owned: Option<Value> = None;
+                    let inline_fid = {
+                        let f = self.frames.last().ok_or("empty frame stack")?;
+                        let v = f.regs.get(*callee as usize)
+                            .ok_or_else(|| Self::reg_oob(*callee))?;
+                        let fid = match v {
+                            Value::Closure{func,..}=>Some(*func),
+                            Value::Object(o) if crate::vm::helpers::is_closure(&self.heap,*o)=>{
+                                crate::vm::helpers::heap_get(&self.heap,*o).ok().and_then(|h|{
+                                    match h.fields.first() {
+                                        Some(Value::Int(n)) if *n>=0=>Some(*n as usize),
+                                        Some(Value::Float(n)) if n.is_finite() && *n>=0.0
+                                            && n.fract()==0.0=>Some(*n as usize),
+                                        _=>None,
+                                    }
+                                })
+                            }
+                            _=>None,
+                        };
+                        if fid.is_none() {
+                            callee_owned = Some(v.clone());
                         }
-                        _=>None,
+                        fid
                     };
                     if let Some(fid)=inline_fid {
-                        if let Some(v)=self.try_inline_numeric_leaf(module,fid,args) {
-                            self.set_reg_step(*dst,v, pc)?;
-                            return Ok(());
+                        // `true` = the call was fused into this instruction and
+                        // left the world exactly as it found it (register write
+                        // + PC advance only), so a predecoded epoch may keep
+                        // dispatching without re-running its re-resolution
+                        // checks. Every other path reports `false`.
+                        if self.try_inline_numeric_leaf_step(module,fid,args,*dst,pc)? {
+                            return Ok(true);
                         }
                     }
-                    let argv=self.collect_args(args)?;
-                    self.exec_call(module,pc,*dst,f,Value::Undefined,argv)?;
+                    // A leaf-shaped callee that could not be fused (non-numeric
+                    // operand, GC due, parked continuation, depth, second
+                    // realm) takes the canonical call, which needs the owned
+                    // value: re-read it, exactly as `get_reg` would.
+                    let f = match callee_owned {
+                        Some(v) => v,
+                        None => self.get_reg(*callee)?,
+                    };
+                    // Register-source fast path: a plain guest closure fills
+                    // its frame straight from the caller's argument registers
+                    // (one clone per argument, no argument Vec). Any other
+                    // callee — builtin, bound function, Proxy, the verified
+                    // fill-pairs target — takes the canonical dispatcher,
+                    // which collects the argument Vec exactly as before.
+                    if let Some((f, this_v)) =
+                        self.try_prepare_register_call(module, f, Value::Undefined, args)?
+                    {
+                        let argv=self.collect_args(args)?;
+                        self.exec_call(module,pc,*dst,f,this_v,argv)?;
+                    }
                 }
                 Instr::Ret { val } => {
                     let v=self.get_reg(*val)?;
@@ -3509,7 +4117,7 @@ impl Interpreter {
                 }
                 _ => self.exec_rest(&module, instr)?,
             }
-            Ok(())
+            Ok(false)
         }
     }
 
@@ -3738,6 +4346,18 @@ impl Interpreter {
             {
                 return Ok(());
             }
+            // A callee tail-handoff sub-run is over the moment the stack is back
+            // at the depth its caller asked for — a capture hook already
+            // recorded the completion, and the frame now on top is the caller's
+            // (a native Tier-1 frame) whose `pc` the native code does not
+            // maintain. Dispatching it here would re-execute a stale caller op
+            // and re-enter the callee forever, so the epoch must yield exactly
+            // where `exec_inner` does. `<=` is the fail-closed form (an
+            // over-popped stack stops too), and `None` — the never-armed
+            // sentinel — can never take this branch.
+            if self.baseline_stop_depth.is_some_and(|d| frames_len <= d) {
+                return Ok(());
+            }
             if self.module_boundary_reached {
                 return Ok(());
             }
@@ -3777,6 +4397,18 @@ impl Interpreter {
             // change. Validate the sidecar once per active function, lazily
             // at its first decoded property site.
             let mut ic_ready_fid = None;
+            // Resolved once per epoch, not per instruction: the pure scalar
+            // lanes below (`CheckBase`, primitive `ToPropKey`, scalar
+            // `ToNumeric`, dense element `GetProp`) are each gated on this
+            // register-resident flag so one artifact can measure them on and
+            // off (see [`epoch_lanes_enabled`]).
+            let lanes = epoch_lanes_enabled();
+            // Second-generation lane register (primitive ToBoolean, the
+            // canonical `Int`/`String` property key, the exact-`Int32`
+            // arithmetic leaf). Same discipline: resolved once per epoch,
+            // never re-read per instruction, and `JX_VM_EPOCH_LANES2=0`
+            // restores the canonical helper for every one of those shapes.
+            let lanes2 = self.epoch_lanes2;
             'inner: loop {
                 let (fid, pc) = {
                     let f = self.frames.last().ok_or("interpreter: empty frame stack")?;
@@ -3836,17 +4468,17 @@ impl Interpreter {
                         let slot = f
                             .regs
                             .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
+                            .ok_or_else(|| Self::reg_oob(dst))?;
                         // A string constant is re-materialized into its register
                         // on EVERY execution; when the register already holds an
                         // equal String, keep it (JS strings compare by value).
                         // Same recipe as `step_instr_cached`'s `Const` arm.
                         if let crate::vm::bytecode::Constant::Str(s) = c {
                             if !matches!(slot, Value::String(cur) if cur == s) {
-                                *slot = Value::String(s.clone().into());
+                                Self::store_value(slot, Value::String(s.clone().into()));
                             }
                         } else {
-                            *slot = c.to_value();
+                            Self::store_value(slot, c.to_value());
                         }
                         f.pc = Pc::new(pc.block, pc.offset + 1);
                     }
@@ -3866,7 +4498,7 @@ impl Interpreter {
                         let slot = f
                             .regs
                             .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
+                            .ok_or_else(|| Self::reg_oob(dst))?;
                         match c {
                             crate::vm::bytecode::Constant::Str(s) => {
                                 if !matches!(slot, Value::String(cur) if cur == s) {
@@ -3885,16 +4517,20 @@ impl Interpreter {
                     }
                     Opcode::Mov => {
                         let f = self.frames.last_mut().ok_or("empty frame stack")?;
+                        // Registers are read-many, so a `Mov` source is live
+                        // after the copy and this read must clone; it clones
+                        // inline (scalar variants are a plain bit copy) rather
+                        // than through the outlined `Value::clone`.
                         let v = f
                             .regs
                             .get(a as usize)
-                            .cloned()
-                            .ok_or_else(|| format!("register r{} out of range", a))?;
+                            .map(crate::vm::ops_objects::clone_value)
+                            .ok_or_else(|| Self::reg_oob(a))?;
                         let slot = f
                             .regs
                             .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
-                        *slot = v;
+                            .ok_or_else(|| Self::reg_oob(dst))?;
+                        Self::store_value(slot, v);
                         f.pc = Pc::new(pc.block, pc.offset + 1);
                     }
                     // Proven ordinary own-DATA reads are pure: no getter, Proxy,
@@ -3907,8 +4543,8 @@ impl Interpreter {
                         if let Some(value) = self.vm_plain_lexical_head(a) {
                             let f = self.frames.last_mut().ok_or("empty frame stack")?;
                             let slot = f.regs.get_mut(dst as usize)
-                                .ok_or_else(|| format!("register r{dst} out of range"))?;
-                            *slot = value;
+                                .ok_or_else(|| Self::reg_oob(dst))?;
+                            Self::store_value(slot, value);
                             f.pc = Pc::new(pc.block, pc.offset + 1);
                         } else {
                             self.step_instr_cached(module, false)?;
@@ -3920,14 +4556,35 @@ impl Interpreter {
                             match (frame.regs.get(a as usize), frame.regs.get(self.decoded.b_at(flat) as usize)) {
                                 (Some(Value::Object(o)), Some(Value::String(n))) =>
                                     self.try_fast_ordinary_own_load_name(*o, n),
+                                // Dense element read: `array[index]` lowers to
+                                // `GetProp` (never `GetElem`). The canonical
+                                // path reaches the identical backing-store read
+                                // from `get_prop_dispatch`, but only after two
+                                // more dispatch levels (this epoch's fetch, then
+                                // `step_instr_cached`, then `exec_rest`).
+                                // `vm_try_dense_array_read` is the SAME guard
+                                // set that call site uses — ordinary `FLAG_ARRAY`
+                                // shape, no `PROXY_INSTANCE`, no length override,
+                                // no named-property or indexed-descriptor
+                                // sidecar, in-range non-hole slot — and it is a
+                                // pure heap read (no guest code, no allocation,
+                                // no frame or module change), so a hit answers
+                                // exactly the value the canonical path would and
+                                // every other shape declines to the unchanged
+                                // delegated path. The `PROXY_INSTANCE` bit that
+                                // `get_prop_dispatch` tests first is one of the
+                                // guards here, so skipping that test cannot
+                                // change an answer: a Proxy always declines.
+                                (Some(recv), Some(key)) if lanes =>
+                                    self.vm_try_dense_array_read(recv, key),
                                 _ => None,
                             }
                         });
                         if let Some(value) = own {
                             let f = self.frames.last_mut().ok_or("empty frame stack")?;
                             let slot = f.regs.get_mut(dst as usize)
-                                .ok_or_else(|| format!("register r{} out of range", dst))?;
-                            *slot = value;
+                                .ok_or_else(|| Self::reg_oob(dst))?;
+                            Self::store_value(slot, value);
                             f.pc = Pc::new(pc.block, pc.offset + 1);
                         } else {
                             self.step_instr_cached(module, false)?;
@@ -3981,8 +4638,8 @@ impl Interpreter {
                         if let Some(value) = own {
                             let f = self.frames.last_mut().ok_or("empty frame stack")?;
                             let slot = f.regs.get_mut(dst as usize)
-                                .ok_or_else(|| format!("register r{} out of range", dst))?;
-                            *slot = value;
+                                .ok_or_else(|| Self::reg_oob(dst))?;
+                            Self::store_value(slot, value);
                             f.pc = Pc::new(pc.block, pc.offset + 1);
                         } else {
                             self.step_instr_cached(module, false)?;
@@ -4040,9 +4697,7 @@ impl Interpreter {
                             let f = self.frames.last_mut()
                                 .ok_or("empty frame stack")?;
                             let dst = f.regs.get_mut(dst as usize)
-                                .ok_or_else(|| format!(
-                                    "register r{} out of range", dst
-                                ))?;
+                                .ok_or_else(|| Self::reg_oob(dst))?;
                             *dst = Value::Bool(true);
                             f.pc = Pc::new(pc.block, pc.offset + 1);
                         } else {
@@ -4050,89 +4705,24 @@ impl Interpreter {
                             break 'inner;
                         }
                     }
+                    // Literal definitions and TDZ checks: cold (0.000 % of
+                    // dispatched opcodes on every VM benchmark) and outlined,
+                    // so the hot arms stay adjacent. Body verbatim in
+                    // `epoch_cold_def_const` / `epoch_cold_check_tdz`.
                     Opcode::Undef | Opcode::Null | Opcode::Bool | Opcode::Tdz => {
-                        let v = match op {
-                            Opcode::Undef => Value::Undefined,
-                            Opcode::Null => Value::Null,
-                            Opcode::Bool => Value::Bool(aux != 0),
-                            _ => Value::TdzSentinel,
-                        };
-                        let f = self.frames.last_mut().ok_or("empty frame stack")?;
-                        let slot = f
-                            .regs
-                            .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
-                        *slot = v;
-                        f.pc = Pc::new(pc.block, pc.offset + 1);
+                        self.epoch_cold_def_const(op, pc, dst, aux)?;
                     }
                     Opcode::CheckTDZ => {
-                        let f = self.frames.last_mut().ok_or("empty frame stack")?;
-                        let tdz = matches!(
-                            f.regs
-                                .get(a as usize)
-                                .ok_or_else(|| format!("register r{} out of range", a))?,
-                            Value::TdzSentinel
-                        );
-                        if tdz {
-                            // pc_ssa.md §5.3 erratum E, exceptional continuation:
-                            // a read of an uninitialized let/const binding is a
-                            // ReferenceError abrupt completion, raised through the
-                            // same handler mechanism as `Throw` (never a panic).
-                            return Err(
-                                "ReferenceError: Cannot access variable before initialization".into(),
-                            );
-                        }
-                        if dst != a {
-                            let v = f
-                                .regs
-                                .get(a as usize)
-                                .cloned()
-                                .ok_or_else(|| format!("register r{} out of range", a))?;
-                            let slot = f
-                                .regs
-                                .get_mut(dst as usize)
-                                .ok_or_else(|| format!("register r{} out of range", dst))?;
-                            *slot = v;
-                        }
-                        f.pc = Pc::new(pc.block, pc.offset + 1);
+                        self.epoch_cold_check_tdz(pc, dst, a)?;
                     }
                     Opcode::GetThis => {
-                        let v = self.vm_get_this()?;
-                        let f = self.frames.last_mut().ok_or("empty frame stack")?;
-                        let slot = f
-                            .regs
-                            .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
-                        *slot = v;
-                        f.pc = Pc::new(pc.block, pc.offset + 1);
+                        self.epoch_cold_get_this(pc, dst)?;
                     }
                     Opcode::GetSelfClosure => {
-                        let v = self.vm_get_self_closure()?;
-                        let f = self.frames.last_mut().ok_or("empty frame stack")?;
-                        let slot = f
-                            .regs
-                            .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
-                        *slot = v;
-                        f.pc = Pc::new(pc.block, pc.offset + 1);
+                        self.epoch_cold_get_self_closure(pc, dst)?;
                     }
                     Opcode::GetCurEnv => {
-                        // One frame resolution for the read AND the write, with
-                        // the same disjoint-field split `step_instr_cached` uses.
-                        let Interpreter { frames, global_env, .. } = self;
-                        let f = frames.last_mut().ok_or("empty frame stack")?;
-                        let v = match &f.env {
-                            Some(v) => v.clone(),
-                            None => global_env
-                                .clone()
-                                .ok_or("get_cur_env: no environment installed")?,
-                        };
-                        let slot = f
-                            .regs
-                            .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
-                        *slot = v;
-                        f.pc = Pc::new(pc.block, pc.offset + 1);
+                        self.epoch_cold_get_cur_env(pc, dst)?;
                     }
                     Opcode::Jmp | Opcode::LoopPoll => {
                         // Saturating backedge counter (advisory). A branch to
@@ -4153,8 +4743,14 @@ impl Interpreter {
                             let cond = f
                                 .regs
                                 .get(a as usize)
-                                .ok_or_else(|| format!("register r{} out of range", a))?;
-                            crate::vm::helpers::to_boolean_heap(&self.heap, cond)
+                                .ok_or_else(|| Self::reg_oob(a))?;
+                            // A primitive's truth is the exact identity of the
+                            // canonical heap-aware ToBoolean (see
+                            // [`scalar_truth`]); every other shape keeps it.
+                            match if lanes2 { scalar_truth(cond) } else { None } {
+                                Some(b) => b,
+                                None => crate::vm::helpers::to_boolean_heap(&self.heap, cond),
+                            }
                         };
                         if b && self.feedback_on {
                             self.feedback_note_backedge(module, fid, pc.block, aux);
@@ -4166,13 +4762,7 @@ impl Interpreter {
                         }
                     }
                     Opcode::Closure => {
-                        let f = self.frames.last_mut().ok_or("empty frame stack")?;
-                        let slot = f
-                            .regs
-                            .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
-                        *slot = Value::Closure { func: aux as usize, env: 0 };
-                        f.pc = Pc::new(pc.block, pc.offset + 1);
+                        self.epoch_cold_closure(pc, dst, aux)?;
                     }
                     Opcode::Not => {
                         let b = {
@@ -4180,8 +4770,13 @@ impl Interpreter {
                             let a = f
                                 .regs
                                 .get(a as usize)
-                                .ok_or_else(|| format!("register r{} out of range", a))?;
-                            !crate::vm::helpers::to_boolean_heap(&self.heap, a)
+                                .ok_or_else(|| Self::reg_oob(a))?;
+                            // Same identity as the `Jcc` arm: a primitive's
+                            // truth is exactly `to_boolean_heap`'s answer.
+                            match if lanes2 { scalar_truth(a) } else { None } {
+                                Some(b) => !b,
+                                None => !crate::vm::helpers::to_boolean_heap(&self.heap, a),
+                            }
                         };
                         // Fuse `Not dst, src; Jcc dst, target`: the branch
                         // consumes the Boolean just produced here, so perform
@@ -4205,8 +4800,8 @@ impl Interpreter {
                                 let slot = f
                                     .regs
                                     .get_mut(dst as usize)
-                                    .ok_or_else(|| format!("register r{} out of range", dst))?;
-                                *slot = Value::Bool(b);
+                                    .ok_or_else(|| Self::reg_oob(dst))?;
+                                Self::store_value(slot, Value::Bool(b));
                                 f.pc = if b {
                                     Pc::new(branch.aux, 0)
                                 } else {
@@ -4226,138 +4821,163 @@ impl Interpreter {
                             let slot = f
                                 .regs
                                 .get_mut(dst as usize)
-                                .ok_or_else(|| format!("register r{} out of range", dst))?;
-                            *slot = Value::Bool(b);
+                                .ok_or_else(|| Self::reg_oob(dst))?;
+                            Self::store_value(slot, Value::Bool(b));
                             f.pc = Pc::new(pc.block, pc.offset + 1);
                         }
                     }
+                    // Explicit `ToBoolean` and `typeof`: cold opcodes, outlined
+                    // (body verbatim in `epoch_cold_to_boolean` /
+                    // `epoch_cold_typeof`). `Jcc`/`Not` — the truthiness shapes
+                    // that actually dominate — stay inline above/below.
                     Opcode::ToBoolean => {
-                        let b = {
-                            let f = self.frames.last().ok_or("empty frame stack")?;
-                            let a = f
-                                .regs
-                                .get(a as usize)
-                                .ok_or_else(|| format!("register r{} out of range", a))?;
-                            crate::vm::helpers::to_boolean_heap(&self.heap, a)
-                        };
-                        let f = self.frames.last_mut().ok_or("empty frame stack")?;
-                        let slot = f
-                            .regs
-                            .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
-                        *slot = Value::Bool(b);
-                        f.pc = Pc::new(pc.block, pc.offset + 1);
+                        self.epoch_cold_to_boolean(pc, dst, a, lanes2)?;
                     }
                     Opcode::TypeOf => {
-                        // `typeof` of an uninitialized let/const binding throws
-                        // ReferenceError (spec), same as a read.
-                        let s = {
-                            let f = self.frames.last().ok_or("empty frame stack")?;
-                            let a = f
-                                .regs
-                                .get(a as usize)
-                                .ok_or_else(|| format!("register r{} out of range", a))?;
-                            if matches!(a, Value::TdzSentinel) {
-                                return Err(
-                                    "ReferenceError: Cannot access variable before initialization"
-                                        .into(),
-                                );
-                            }
-                            // %Function.prototype% is callable even though it has
-                            // a canonical heap object, not a closure fid.
-                            if matches!(a, Value::Object(o) if self.vm_is_function_prototype(*o)) {
-                                Some("function".to_owned())
-                            } else {
-                                Some(crate::vm::helpers::type_of(a, &self.heap))
-                            }
-                        };
-                        let f = self.frames.last_mut().ok_or("empty frame stack")?;
-                        let slot = f
-                            .regs
-                            .get_mut(dst as usize)
-                            .ok_or_else(|| format!("register r{} out of range", dst))?;
-                        *slot = Value::String(s.unwrap_or_default().into());
-                        f.pc = Pc::new(pc.block, pc.offset + 1);
+                        self.epoch_cold_typeof(pc, dst, a)?;
                     }
                     // Primitive-only numeric lanes: no observable ToPrimitive,
                     // conversion callbacks, BigInt, allocation or GC checkpoint.
                     // Any other operand shape falls through to the canonical arm,
                     // which keeps the full interpreter path and its exception
-                    // boundaries.
+                    // boundaries. Both are cold opcodes (0.000 % census) and are
+                    // outlined; the helper returns the arm's own `pure` verdict.
                     Opcode::Neg => {
-                        let (done, neg_pure) = {
+                        pure = self.epoch_cold_neg(module, pc, dst, a)?;
+                    }
+                    // `ToNumeric` itself is handled by the scalar lane below:
+                    // it fuses nothing there and delegates whenever the
+                    // canonical arm would (an adjacent `NumericStep`, or a
+                    // source that needs coercion), so the opcode census is
+                    // unchanged.
+                    Opcode::ToNumber => {
+                        pure = self.epoch_cold_to_number(module, pc, dst, a)?;
+                    }
+                    // RequireObjectCoercible on a register, before the
+                    // computed key's ToPropertyKey runs (node's order). No
+                    // guest code, no allocation, no frame push, no module or
+                    // generator change: pure, so it runs in this single
+                    // dispatch instead of `step_instr_cached` → `exec_rest`.
+                    // The refusal text and the un-advanced PC on the error
+                    // path are the canonical arm's exactly.
+                    Opcode::CheckBase => {
+                        let bad = {
                             let f = self.frames.last().ok_or("empty frame stack")?;
-                            let a = f
+                            let o = f
                                 .regs
                                 .get(a as usize)
-                                .ok_or_else(|| format!("register r{} out of range", a))?
-                                .clone();
-                            if crate::vm::coerce::needs_coercion(&self.heap, &a) {
-                                (None, false)
-                            } else if let Some(n) =
-                                crate::vm::helpers::bigint_value(&self.heap, &a)
-                            {
-                                // A BigInt result allocates a VM-heap object, so
-                                // the GC budget can come due here: leave the pure
-                                // region and let the outer loop re-poll.
-                                (Some(self.vm_make_bigint((-n).to_string())), false)
-                            } else {
-                                (Some(neg(a)?), true)
+                                .ok_or_else(|| Self::reg_oob(a))?;
+                            match o {
+                                Value::Null => Some("null"),
+                                Value::Undefined => Some("undefined"),
+                                _ => None,
                             }
                         };
-                        match done {
-                            Some(v) => {
-                                pure = neg_pure;
-                                let f = self.frames.last_mut().ok_or("empty frame stack")?;
-                                let slot = f
-                                    .regs
-                                    .get_mut(dst as usize)
-                                    .ok_or_else(|| format!("register r{} out of range", dst))?;
-                                *slot = v;
-                                f.pc = Pc::new(pc.block, pc.offset + 1);
+                        match bad {
+                            Some(what) => {
+                                return Err(format!(
+                                    "TypeError: Cannot read properties of {what}"
+                                ))
                             }
                             None => {
-                                self.step_instr_cached(module, false)?;
-                                break 'inner;
+                                let f = self.frames.last_mut().ok_or("empty frame stack")?;
+                                f.pc = Pc::new(pc.block, pc.offset + 1);
                             }
                         }
                     }
-                    // `ToNumeric` is deliberately NOT inlined: its canonical arm
-                    // fuses an immediately adjacent `NumericStep` (and that
-                    // step's trailing `Mov`) into one dispatch, so running it
-                    // here would change the instruction count the opcode census
-                    // reports. It always delegates.
-                    Opcode::ToNumber => {
-                        let done = {
-                            let f = self.frames.last().ok_or("empty frame stack")?;
-                            let a = f
-                                .regs
-                                .get(a as usize)
-                                .ok_or_else(|| format!("register r{} out of range", a))?
-                                .clone();
-                            // Unwrap a Number/String/Boolean wrapper object first,
-                            // exactly like the canonical arm's `to_prim_wrapper`.
-                            let v = crate::vm::helpers::wrapper_prim(Some(&self.heap), &a)
-                                .unwrap_or(a);
-                            if crate::vm::coerce::needs_coercion(&self.heap, &v) {
-                                None
+                    // ToPropertyKey on a NON-object source. `to_prop_key` is a
+                    // pure helper for a primitive (no `@@toPrimitive`, no
+                    // toString/valueOf, no allocation, no frame), so the whole
+                    // instruction is one register write. The canonical arm's
+                    // frame-chain reset runs first and identically, and an
+                    // Object source — the reentrant ToPrimitive chain — still
+                    // delegates. When the NEXT instruction is a `SetElem` the
+                    // canonical arm may fuse the pair into one dispatch (and
+                    // under-counts the `SetElem` in the opcode census), so that
+                    // shape delegates too and both the fusion and the census
+                    // are unchanged.
+                    Opcode::ToPropKey => {
+                        let next_setelem = pc.offset + 1 < self.decoded_block_span.1
+                            && self
+                                .decoded
+                                .hot_at(flat + 1)
+                                .is_some_and(|h| h.op == Opcode::SetElem);
+                        // One frame resolution for the canonical stage reset
+                        // and both operand reads. `canonical_key` (see
+                        // [`canonical_prop_key`]) is only computed on the
+                        // shape that stays in the lane, so a delegating
+                        // instruction clones nothing it will not use.
+                        let (object_src, canonical_key) = {
+                            let f = self.frames.last_mut().ok_or("empty frame stack")?;
+                            f.tpk_stage = Some(0);
+                            f.tpk_obj = None;
+                            let src = f.regs.get(a as usize);
+                            let object_src = matches!(src, Some(Value::Object(_)));
+                            let key = if lanes && lanes2 && !next_setelem && !object_src {
+                                src.and_then(canonical_prop_key)
                             } else {
-                                // ToNumber: Int stays Int, everything else
-                                // becomes Float.
-                                Some(match v {
-                                    Value::Int(i) => Value::Int(i),
-                                    other => Value::Float(as_f64(&other)?),
-                                })
+                                None
+                            };
+                            (object_src, key)
+                        };
+                        if object_src || !lanes || next_setelem {
+                            self.step_instr_cached(module, false)?;
+                            break 'inner;
+                        }
+                        // An already-canonical primitive key: `primitive_key`
+                        // is the identity for `String` and `Int`, and
+                        // `to_prop_key` only rewrites a `Symbol` (and rejects
+                        // `Utf16String`) — neither is admitted here. So the
+                        // canonical answer for these two shapes is exactly
+                        // this value, and the pair of outlined helper calls it
+                        // elides cannot allocate or throw.
+                        let v = match canonical_key {
+                            Some(v) => v,
+                            None => {
+                                let s = self.get_reg(a)?;
+                                crate::vm::helpers::to_prop_key(s)?
                             }
                         };
-                        match done {
+                        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+                        let slot = f
+                            .regs
+                            .get_mut(dst as usize)
+                            .ok_or_else(|| Self::reg_oob(dst))?;
+                        Self::store_value(slot, v);
+                        f.pc = Pc::new(pc.block, pc.offset + 1);
+                    }
+                    // ToNumeric on an already-numeric source: ToPrimitive is
+                    // the identity, `needs_coercion` is false and no BigInt is
+                    // involved, so the canonical arm ends in exactly one
+                    // register copy. Pure, hence one dispatch. A source that
+                    // needs coercion delegates, and so does the `NumericStep`
+                    // adjacency the canonical arm fuses into one dispatch
+                    // (keeping that fusion and its census unchanged).
+                    Opcode::ToNumeric => {
+                        let next_step = pc.offset + 1 < self.decoded_block_span.1
+                            && self
+                                .decoded
+                                .hot_at(flat + 1)
+                                .is_some_and(|h| h.op == Opcode::NumericStep);
+                        let v = if lanes && !next_step {
+                            let f = self.frames.last().ok_or("empty frame stack")?;
+                            match f.regs.get(a as usize) {
+                                Some(
+                                    v @ (Value::Int(_) | Value::Float(_) | Value::Number(_)),
+                                ) => Some(crate::vm::ops_objects::clone_value(v)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        match v {
                             Some(v) => {
                                 let f = self.frames.last_mut().ok_or("empty frame stack")?;
                                 let slot = f
                                     .regs
                                     .get_mut(dst as usize)
-                                    .ok_or_else(|| format!("register r{} out of range", dst))?;
-                                *slot = v;
+                                    .ok_or_else(|| Self::reg_oob(dst))?;
+                                Self::store_value(slot, v);
                                 f.pc = Pc::new(pc.block, pc.offset + 1);
                             }
                             None => {
@@ -4384,6 +5004,16 @@ impl Interpreter {
                         let outcome = {
                             let f = self.frames.last_mut().ok_or("empty frame stack")?;
                             match (f.regs.get(a as usize), f.regs.get(self.decoded.b_at(flat) as usize)) {
+                                // Exact-`Int32` pair: the whole arm is a pure
+                                // function of two i32s, so it runs inline with
+                                // no `num_binop` call, no `Value` clone and no
+                                // coercion probe. `int_num_binop` is the
+                                // canonical helper's `(Int, Int)` answer
+                                // whatever the result is, so this cannot
+                                // change any value, exception or widening.
+                                (Some(Value::Int(x)), Some(Value::Int(y))) if lanes2 => {
+                                    Some(Ok(int_num_binop(op, *x, *y)))
+                                }
                                 (Some(sx), Some(sy)) => match (scalar_num(sx), scalar_num(sy)) {
                                     (Some(x), Some(y)) => {
                                         Some(crate::vm::helpers::num_binop(op, x, y))
@@ -4399,8 +5029,8 @@ impl Interpreter {
                                 let slot = f
                                     .regs
                                     .get_mut(dst as usize)
-                                    .ok_or_else(|| format!("register r{} out of range", dst))?;
-                                *slot = v;
+                                    .ok_or_else(|| Self::reg_oob(dst))?;
+                                Self::store_value(slot, v);
                                 f.pc = Pc::new(pc.block, pc.offset + 1);
                             }
                             Some(Err(e)) => return Err(e),
@@ -4442,8 +5072,8 @@ impl Interpreter {
                                 let slot = f
                                     .regs
                                     .get_mut(dst as usize)
-                                    .ok_or_else(|| format!("register r{} out of range", dst))?;
-                                *slot = v;
+                                    .ok_or_else(|| Self::reg_oob(dst))?;
+                                Self::store_value(slot, v);
                                 f.pc = Pc::new(pc.block, pc.offset + 1);
                             }
                             None => {
@@ -4458,12 +5088,10 @@ impl Interpreter {
                     // never executes inside the pure batch. Leaving the inner
                     // loop without executing it hands control to the outer loop's
                     // park check; when no park applies the marker is a no-op step
-                    // and the loop simply re-enters.
+                    // and the loop simply re-enters. Cold in the census, so the
+                    // body lives in `epoch_cold_gen_param_bound`.
                     Opcode::GenParamBound => {
-                        if self.frames.last().is_some_and(|f| f.gen_start) {
-                            break 'inner;
-                        }
-                        self.step_instr_cached(module, false)?;
+                        self.epoch_cold_gen_param_bound(module)?;
                         pure = false;
                     }
                     // Return. Not a pure opcode — it pops the frame — so the
@@ -4494,7 +5122,17 @@ impl Interpreter {
                         // not pay a fetch here only for `step_instr_cached` to
                         // repeat it.
                         if Self::step_inline_lane(op) {
-                            self.step_instr_cached(module, false)?;
+                            // A fused numeric-leaf `Call` is the ONE lane
+                            // opcode that provably leaves every re-resolution
+                            // invariant untouched (one register write and a PC
+                            // advance; no frame, heap, realm, module or
+                            // generator change), and `step_instr_cached` says
+                            // so by answering `true`. Staying in the pure batch
+                            // saves the fused call a second full dispatch plus
+                            // this loop's re-resolution checks. Every other lane
+                            // opcode answers `false`, so behaviour is exactly
+                            // what it was before the return value existed.
+                            pure = self.step_instr_cached(module, false)?;
                         } else {
                             match module
                                 .functions
@@ -4505,10 +5143,12 @@ impl Interpreter {
                                 // Unreachable in practice (`decoded_locate`
                                 // already resolved this PC); the canonical
                                 // dispatcher owns the error text.
-                                None => self.step_instr_cached(module, false)?,
+                                None => {
+                                    self.step_instr_cached(module, false)?;
+                                }
                             }
+                            pure = false;
                         }
-                        pure = false;
                     }
                 }
                 // A pure opcode leaves the world exactly as it found it, so
@@ -4522,18 +5162,393 @@ impl Interpreter {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Outlined COLD arms of [`Self::decoded_epoch`] (code layout only)
+    // ------------------------------------------------------------------
+    //
+    // `decoded_epoch` is the VM's hot dispatch loop: one 1 000-line function
+    // that runs a whole batch of provably-pure instructions per re-resolution.
+    // Its *executed* working set on the dense-array-read / call / for-of
+    // benchmarks is the branch arms, the property arms and the arithmetic arms
+    // (measured with `perf` + `JX_VM_OPCOUNTS`: `Lt`/`Jcc`/`LoopPoll`/
+    // `ToNumeric`/`ToPropKey`/`GetProp`/`Add`/`CheckBase` account for ~99 % of
+    // dispatched opcodes). Everything below is the OPPOSITE: arms whose opcode
+    // census is 0.000 % on every VM benchmark — literal definitions of the
+    // rarer kinds, TDZ checks, environment/`this`/self-closure reads, closure
+    // creation, explicit `ToBoolean`, `typeof`, unary `-`, `ToNumber` and the
+    // generator park marker.
+    //
+    // Each body is the arm's body VERBATIM — same guards in the same order,
+    // same helpers, same error text, same `store_value`, same PC advance,
+    // same delegation to `step_instr_cached` — moved behind `#[inline(never)]`
+    // so it cannot be inlined back into the loop. Behaviour is identical by
+    // construction; only the physical code layout changes, which keeps the
+    // hot arms of `decoded_epoch` physically adjacent (I-cache density).
+    //
+    // Return value convention: `Ok(())` means "the arm finished and the epoch
+    // may keep the pure batch" (the arm did not touch `pure`); `Ok(true)` /
+    // `Ok(false)` is the arm's own `pure` verdict, exactly as the arm assigned
+    // it inline. An `Err` is the arm's `return Err(...)`, propagated unchecked
+    // by `?` at the call site.
+
+    /// `register r{n} out of range` — the register bounds-check message.
+    ///
+    /// Outlined because it is the ONE message the dispatch loop can raise at
+    /// ~40 register accesses (each `get_reg`/`set_reg`/arm slot read): inlined,
+    /// every one of those sites carried its own `format!` machinery —
+    /// `Arguments` setup, a heap allocation and the `fmt` call — inside the
+    /// hot function, for a path that never runs. One outlined body answers all
+    /// of them with the identical string.
+    #[inline(never)]
+    fn reg_oob(r: Reg) -> String {
+        format!("register r{r} out of range")
+    }
+
+    /// Cold `Undef` / `Null` / `Bool` / `Tdz` arm: write the literal, advance.
+    #[inline(never)]
+    fn epoch_cold_def_const(
+        &mut self,
+        op: Opcode,
+        pc: Pc,
+        dst: Reg,
+        aux: u32,
+    ) -> Result<(), String> {
+        let v = match op {
+            Opcode::Undef => Value::Undefined,
+            Opcode::Null => Value::Null,
+            Opcode::Bool => Value::Bool(aux != 0),
+            _ => Value::TdzSentinel,
+        };
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let slot = f
+            .regs
+            .get_mut(dst as usize)
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        Self::store_value(slot, v);
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(())
+    }
+
+    /// Cold `CheckTDZ` arm: the sentinel test and the copy, with the exact
+    /// ReferenceError text and the un-advanced PC of the canonical arm.
+    #[inline(never)]
+    fn epoch_cold_check_tdz(&mut self, pc: Pc, dst: Reg, src: Reg) -> Result<(), String> {
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let tdz = matches!(
+            f.regs
+                .get(src as usize)
+                .ok_or_else(|| Self::reg_oob(src))?,
+            Value::TdzSentinel
+        );
+        if tdz {
+            // pc_ssa.md §5.3 erratum E, exceptional continuation: a read of an
+            // uninitialized let/const binding is a ReferenceError abrupt
+            // completion, raised through the same handler mechanism as `Throw`
+            // (never a panic). Returned as an Err string; the exec loop
+            // materialises it as a real ReferenceError object and unwinds.
+            return Err(
+                "ReferenceError: Cannot access variable before initialization".into(),
+            );
+        }
+        if dst != src {
+            let v = f
+                .regs
+                .get(src as usize)
+                .map(crate::vm::ops_objects::clone_value)
+                .ok_or_else(|| Self::reg_oob(src))?;
+            let slot = f
+                .regs
+                .get_mut(dst as usize)
+                .ok_or_else(|| Self::reg_oob(dst))?;
+            Self::store_value(slot, v);
+        }
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(())
+    }
+
+    /// Cold `GetThis` arm.
+    #[inline(never)]
+    fn epoch_cold_get_this(&mut self, pc: Pc, dst: Reg) -> Result<(), String> {
+        let v = self.vm_get_this()?;
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let slot = f
+            .regs
+            .get_mut(dst as usize)
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        Self::store_value(slot, v);
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(())
+    }
+
+    /// Cold `GetSelfClosure` arm.
+    #[inline(never)]
+    fn epoch_cold_get_self_closure(&mut self, pc: Pc, dst: Reg) -> Result<(), String> {
+        let v = self.vm_get_self_closure()?;
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let slot = f
+            .regs
+            .get_mut(dst as usize)
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        Self::store_value(slot, v);
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(())
+    }
+
+    /// Cold `GetCurEnv` arm: one frame resolution for the read AND the write,
+    /// with the same disjoint-field split `step_instr_cached` uses.
+    #[inline(never)]
+    fn epoch_cold_get_cur_env(&mut self, pc: Pc, dst: Reg) -> Result<(), String> {
+        let Interpreter { frames, global_env, .. } = self;
+        let f = frames.last_mut().ok_or("empty frame stack")?;
+        let v = match &f.env {
+            Some(v) => v.clone(),
+            None => global_env
+                .clone()
+                .ok_or("get_cur_env: no environment installed")?,
+        };
+        let slot = f
+            .regs
+            .get_mut(dst as usize)
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        Self::store_value(slot, v);
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(())
+    }
+
+    /// Cold `Closure` arm: materialise the closure record into the register.
+    #[inline(never)]
+    fn epoch_cold_closure(&mut self, pc: Pc, dst: Reg, aux: u32) -> Result<(), String> {
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let slot = f
+            .regs
+            .get_mut(dst as usize)
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        Self::store_value(slot, Value::Closure { func: aux as usize, env: 0 });
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(())
+    }
+
+    /// Cold `ToBoolean` arm: the scalar truth lane first (identical to the
+    /// `Jcc`/`Not` arms), then the heap-aware canonical answer.
+    #[inline(never)]
+    fn epoch_cold_to_boolean(
+        &mut self,
+        pc: Pc,
+        dst: Reg,
+        src: Reg,
+        lanes2: bool,
+    ) -> Result<(), String> {
+        let b = {
+            let f = self.frames.last().ok_or("empty frame stack")?;
+            let a = f
+                .regs
+                .get(src as usize)
+                .ok_or_else(|| Self::reg_oob(src))?;
+            match if lanes2 { scalar_truth(a) } else { None } {
+                Some(b) => b,
+                None => crate::vm::helpers::to_boolean_heap(&self.heap, a),
+            }
+        };
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let slot = f
+            .regs
+            .get_mut(dst as usize)
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        Self::store_value(slot, Value::Bool(b));
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(())
+    }
+
+    /// Cold `TypeOf` arm. `typeof` of an uninitialized let/const binding throws
+    /// ReferenceError (spec), same as a read.
+    #[inline(never)]
+    fn epoch_cold_typeof(&mut self, pc: Pc, dst: Reg, src: Reg) -> Result<(), String> {
+        let s = {
+            let f = self.frames.last().ok_or("empty frame stack")?;
+            let a = f
+                .regs
+                .get(src as usize)
+                .ok_or_else(|| Self::reg_oob(src))?;
+            if matches!(a, Value::TdzSentinel) {
+                return Err(
+                    "ReferenceError: Cannot access variable before initialization".into(),
+                );
+            }
+            // %Function.prototype% is callable even though it has a canonical
+            // heap object, not a closure fid.
+            if matches!(a, Value::Object(o) if self.vm_is_function_prototype(*o)) {
+                Some("function".to_owned())
+            } else {
+                Some(crate::vm::helpers::type_of(a, &self.heap))
+            }
+        };
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let slot = f
+            .regs
+            .get_mut(dst as usize)
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        *slot = Value::String(s.unwrap_or_default().into());
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(())
+    }
+
+    /// Cold `Neg` arm. Primitive-only numeric lane: no observable
+    /// ToPrimitive, conversion callbacks, BigInt allocation... any other
+    /// operand shape delegates to the canonical arm. Returns the arm's own
+    /// `pure` verdict: `false` when a BigInt result was allocated on the VM
+    /// heap (the GC budget can come due), `true` otherwise.
+    #[inline(never)]
+    fn epoch_cold_neg(
+        &mut self,
+        module: &BytecodeModule,
+        pc: Pc,
+        dst: Reg,
+        src: Reg,
+    ) -> Result<bool, String> {
+        let (done, neg_pure) = {
+            let f = self.frames.last().ok_or("empty frame stack")?;
+            // The operand register stays live across `Neg`, so this read
+            // copies; `clone_value` keeps the copy inline for the scalars.
+            let a = crate::vm::ops_objects::clone_value(
+                f.regs
+                    .get(src as usize)
+                    .ok_or_else(|| Self::reg_oob(src))?,
+            );
+            // `-x` is ToNumeric(ToPrimitive(x, number)): unwrap a primitive
+            // wrapper FIRST, exactly like `epoch_cold_to_number` below and the
+            // canonical `Instr::Neg` arm. This lane is the one the fast
+            // dispatch actually runs for `Opcode::Neg`, so without it
+            // `-Object(1n)` never reached the canonical arm: the wrapper
+            // failed `needs_coercion` (a wrapper is not an ordinary object),
+            // missed the BigInt arm (a wrapper is not the `«digits»` box) and
+            // fell to `neg`'s heap-free `as_f64` → "Cannot convert object to
+            // primitive value" where node answers the bigint `-1n`.
+            let a = crate::vm::helpers::wrapper_prim(Some(&self.heap), &a).unwrap_or(a);
+            if crate::vm::coerce::needs_coercion(&self.heap, &a) {
+                (None, false)
+            } else if let Some(n) = crate::vm::helpers::bigint_value(&self.heap, &a) {
+                // A BigInt result allocates a VM-heap object, so the GC budget
+                // can come due here: leave the pure region and let the outer
+                // loop re-poll.
+                (Some(self.vm_make_bigint((-n).to_string())), false)
+            } else {
+                (Some(neg(a)?), true)
+            }
+        };
+        match done {
+            Some(v) => {
+                let f = self.frames.last_mut().ok_or("empty frame stack")?;
+                let slot = f
+                    .regs
+                    .get_mut(dst as usize)
+                    .ok_or_else(|| Self::reg_oob(dst))?;
+                Self::store_value(slot, v);
+                f.pc = Pc::new(pc.block, pc.offset + 1);
+                Ok(neg_pure)
+            }
+            None => {
+                self.step_instr_cached(module, false)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Cold `ToNumber` arm: wrapper unwrap, coercion test, then Int stays Int
+    /// and everything else becomes Float; a coercing source delegates.
+    #[inline(never)]
+    fn epoch_cold_to_number(
+        &mut self,
+        module: &BytecodeModule,
+        pc: Pc,
+        dst: Reg,
+        src: Reg,
+    ) -> Result<bool, String> {
+        let done = {
+            let f = self.frames.last().ok_or("empty frame stack")?;
+            let a = crate::vm::ops_objects::clone_value(
+                f.regs
+                    .get(src as usize)
+                    .ok_or_else(|| Self::reg_oob(src))?,
+            );
+            // Unwrap a Number/String/Boolean wrapper object first, exactly
+            // like the canonical arm's `to_prim_wrapper`.
+            let v = crate::vm::helpers::wrapper_prim(Some(&self.heap), &a).unwrap_or(a);
+            if crate::vm::coerce::needs_coercion(&self.heap, &v) {
+                None
+            } else {
+                // ToNumber: Int stays Int, everything else becomes Float.
+                Some(match v {
+                    Value::Int(i) => Value::Int(i),
+                    other => Value::Float(as_f64(&other)?),
+                })
+            }
+        };
+        match done {
+            Some(v) => {
+                let f = self.frames.last_mut().ok_or("empty frame stack")?;
+                let slot = f
+                    .regs
+                    .get_mut(dst as usize)
+                    .ok_or_else(|| Self::reg_oob(dst))?;
+                Self::store_value(slot, v);
+                f.pc = Pc::new(pc.block, pc.offset + 1);
+                Ok(true)
+            }
+            None => {
+                self.step_instr_cached(module, false)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Cold `GenParamBound` arm — the generator park marker.
+    ///
+    /// `park_gen_start_if_needed` must run while the PC is still ON this
+    /// instruction — it parks a just-called generator body exactly here
+    /// (spec §25.2) — so the marker never executes inside the pure batch:
+    /// when the frame is a generator start the arm returns without executing
+    /// it and the outer loop's park check handles it; otherwise the canonical
+    /// step runs it as a no-op marker.
+    #[inline(never)]
+    fn epoch_cold_gen_param_bound(&mut self, module: &BytecodeModule) -> Result<(), String> {
+        if self.frames.last().is_some_and(|f| f.gen_start) {
+            return Ok(());
+        }
+        self.step_instr_cached(module, false)?;
+        Ok(())
+    }
+
     /// A verified, three-op numeric leaf is fused into its Call instruction.
     /// Exactly Const(op), numeric binop, Ret: no dynamic effects, suspension,
     /// nonnumeric conversion, allocation, handler, observable callback or
     /// hidden user-code execution. A compiler-generated unreachable second
     /// block is accepted but never executed. All guards run before changes
     /// to guest registers/PC; a miss executes the canonical VM call.
+    ///
+    /// Returns `true` when the call was fused (the destination register holds
+    /// the result and the PC has advanced by one instruction), `false` when
+    /// nothing was touched and the caller must run the canonical VM call.
+    ///
+    /// The guards are ordered by cost, so the monomorphic fast case touches
+    /// the fewest objects:
+    ///
+    /// 1. the argument count — two register-only loads, no memory;
+    /// 2. the cached body shape — a non-leaf body bails here, before the heap
+    ///    budget, the realm stack or the caller frame's four parked-continuation
+    ///    slots are read at all;
+    /// 3. the dynamic preconditions that only a fused call needs;
+    /// 4. the operand's numeric test, which is also the register read.
+    ///
+    /// The result is written straight into the destination register and the
+    /// PC advanced in the SAME frame resolution, so a fused call costs no
+    /// `Option<Value>` round trip, no second `frames.last_mut()` and no frame
+    /// push.
     #[inline]
-    fn try_inline_numeric_leaf(
-        &mut self, _module:&BytecodeModule, fid:usize, call_args:&[Reg]
-    )->Option<Value>{
-        if self.heap.collection_due() || self.frames.len()>=8000
-            || self.realms.len()>1 || call_args.len()!=1 {return None;}
+    fn try_inline_numeric_leaf_step(
+        &mut self, _module:&BytecodeModule, fid:usize, call_args:&[Reg],
+        dst:Reg, pc:Pc,
+    )->Result<bool,String>{
+        if call_args.len()!=1 {return Ok(false);}
         // The body shape is a pure function of the (module arena, fid) pair
         // and `call_flags_for` decodes it once, so a call that is NOT a leaf
         // pays one cache read instead of re-matching the whole body — the
@@ -4541,26 +5556,55 @@ impl Interpreter {
         // Every static guard the fused path needs (register count, parameter
         // count, handler table, block layout, marker, constant kind, operand
         // order, generator/async) is re-checked nowhere: `numeric_leaf_of`
-        // applies the identical tests and `flags.leaf` is `None` otherwise.
-        let leaf = self.call_flags_for(fid).leaf?;
-        let caller=self.frames.last()?;
+        // applies the identical tests and `leaf` is `None` otherwise.
+        let leaf = match self.leaf_of(fid) { Some(l)=>l, None=>return Ok(false) };
+        // Dynamic preconditions: a collection must not be due (a fused call
+        // allocates nothing, so it may not defer one), the frame stack must
+        // have room for the call this replaces, and a second realm would make
+        // the operand's realm observable.
+        if self.heap.collection_due() || self.frames.len()>=8000
+            || self.realms.len()>1 {return Ok(false);}
+        // A parked continuation on the caller means the value this call
+        // returns is consumed by that continuation (collection callback,
+        // reflect, chained method call, iterator protocol, ShadowRealm), not
+        // written to `dst` — the fused store would be unobservable garbage.
+        let caller=self.frames.last().ok_or("empty frame stack")?;
         if !caller.pending_collection.is_empty() || !caller.pending_reflect.is_empty()
             || caller.pending_mcall.is_some() || caller.pending_iter_proto.is_some()
-            || self.sr_has_pending(){return None;}
-        let original=caller.regs.get(call_args[0] as usize)?;
-        if !matches!(original,Value::Int(_)|Value::Float(_)|Value::Number(_)){
-            return None;
-        }
+            || self.sr_has_pending(){return Ok(false);}
+        // The one argument must already be a numeric primitive: a string,
+        // BigInt, object, boolean, undefined, null or symbol operand keeps the
+        // canonical call (which owns ToPrimitive, `Symbol.toPrimitive`,
+        // BigInt mixing errors and the throwing conversions). `_` also covers
+        // an out-of-range argument register, exactly as before.
+        let arg = match caller.regs.get(call_args[0] as usize) {
+            Some(Value::Int(x)) => Value::Int(*x),
+            Some(Value::Float(x)) => Value::Float(*x),
+            Some(Value::Number(x)) => Value::Number(*x),
+            _ => return Ok(false),
+        };
         let num = if leaf.is_float {
             Value::Float(leaf.kfloat)
         } else {
             Value::Int(leaf.kint as i32)
         };
-        if leaf.const_left {
-            crate::vm::helpers::num_binop(leaf.op,num,original.clone()).ok()
-        } else {
-            crate::vm::helpers::num_binop(leaf.op,original.clone(),num).ok()
-        }
+        let (a, b) = if leaf.const_left { (&num, &arg) } else { (&arg, &num) };
+        // `leaf_binop` is `num_binop` restricted to the operand set proved
+        // above, and answers `None` for anything else — so a miss here falls
+        // back to the canonical call rather than inventing a result.
+        let v = match crate::vm::ops_calls::leaf_binop(leaf.op, a, b) {
+            Some(v) => v,
+            None => return Ok(false),
+        };
+        // One frame resolution for the register write and the PC advance.
+        // Same body (and same error text) as `set_reg_step`, which would
+        // re-resolve the top frame a second time.
+        let f = self.frames.last_mut().ok_or("empty frame stack")?;
+        let slot = f.regs.get_mut(dst as usize)
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        Self::store_value(slot, v);
+        f.pc = Pc::new(pc.block, pc.offset + 1);
+        Ok(true)
     }
 
     /// Fused scalar-int binary op with ONE frame resolution: reads both
@@ -4585,8 +5629,8 @@ impl Interpreter {
         };
         let v = op(x, y);
         let slot = f.regs.get_mut(dst as usize)
-            .ok_or_else(|| format!("register r{dst} out of range"))?;
-        *slot = v;
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        Self::store_value(slot, v);
         f.pc = Pc::new(pc.block, pc.offset + 1);
         Ok(true)
     }
@@ -4623,8 +5667,8 @@ impl Interpreter {
         };
         let v = crate::vm::helpers::num_binop(op, x, y)?;
         let slot = f.regs.get_mut(dst as usize)
-            .ok_or_else(|| format!("register r{dst} out of range"))?;
-        *slot = v;
+            .ok_or_else(|| Self::reg_oob(dst))?;
+        Self::store_value(slot, v);
         f.pc = Pc::new(pc.block, pc.offset + 1);
         Ok(true)
     }
@@ -4678,14 +5722,17 @@ impl Interpreter {
                     // vector for both operands (no per-operand vectors).
                     crate::vm::helpers::concat_units(&x, &y, |v| self.render_val(v))
                 } else if matches!(x, Value::String(_)) || matches!(y, Value::String(_)) {
-                    // ONE result allocation: the buffer is reserved at the
-                    // exact rendered length and both operands are pushed into
-                    // it. A string operand is copied straight out of its
-                    // storage; `render_val` is consulted only for the
-                    // heap-rendered operands (BigInt, error objects).
-                    Value::String(
-                        crate::vm::helpers::concat_text(&x, &y, |v| self.render_val(v)).into(),
-                    )
+                    // When BOTH operands are well-formed strings, build a lazy
+                    // rope (O(1), flatten-on-read) so a chained `s = s + a + b`
+                    // never re-copies the running prefix. Content is identical
+                    // to the eager copy. Any non-string operand (Int/Bool/
+                    // BigInt/error object) falls back to the one-allocation
+                    // eager render below.
+                    crate::vm::ops_strings::concat_string_values(&x, &y).unwrap_or_else(|| {
+                        Value::String(
+                            crate::vm::helpers::concat_text(&x, &y, |v| self.render_val(v)).into(),
+                        )
+                    })
                 } else if let Some(v)=self.vm_bigint_bin(crate::runtime::bigint::Binary::Add,&x,&y)?{
                     v
                 } else {
@@ -4727,7 +5774,23 @@ impl Interpreter {
             }
             Instr::Neg { dst, a } => {
                 let (dst, a) = (*dst, *a);
-                let x=self.get_reg(a)?;
+                // `-x` is ToNumeric(ToPrimitive(x, number)). Unwrap a
+                // primitive wrapper FIRST, exactly like `ToNumber`,
+                // `ToNumeric` and `Add` above: without this, `-Object(1n)`
+                // saw the BigInt *wrapper* (not the BigInt it wraps), missed
+                // the BigInt arm below and fell through to `neg`'s heap-free
+                // `as_f64`, which answers "Cannot convert object to primitive
+                // value". node answers the bigint `-1n` (typeof "bigint").
+                let x = self.to_prim_wrapper(self.get_reg(a)?);
+                // Exact BigInt negation, before the re-entrant coercion
+                // machinery: a BigInt box is a primitive (§6.1.6.2), so its
+                // negation is another bigint and never a Number (a Float here
+                // would print `-1` with typeof "number").
+                if let Some(n) = crate::vm::helpers::bigint_value(&self.heap, &x) {
+                    let v = self.vm_make_bigint((-n).to_string());
+                    self.set_reg_step(dst, v, pc)?;
+                    return Ok(());
+                }
                 if crate::vm::coerce::needs_coercion(&self.heap,&x){
                     match crate::vm::coerce::coerce_start(self,&module,
                         crate::vm::coerce::CoerceKind::Neg,dst,x,Value::Undefined)?
@@ -4738,9 +5801,7 @@ impl Interpreter {
                     }
                     return Ok(());
                 }
-                let v=if let Some(n)=crate::vm::helpers::bigint_value(&self.heap,&x){
-                    self.vm_make_bigint((-n).to_string())
-                }else{neg(x)?};
+                let v=neg(x)?;
                 self.set_reg_step(dst, v, pc)?;
             }
             Instr::Not { dst, a } => {
@@ -4750,7 +5811,17 @@ impl Interpreter {
             }
             Instr::BitNot { dst, a } => {
                 let (dst, a) = (*dst, *a);
-                let v = self.get_reg(a)?;
+                // `~x` is ToNumeric(ToPrimitive(x, number)) complemented.
+                // Unwrap a primitive wrapper first, exactly as in `Neg`
+                // above: `~Object(1n)` must complement the wrapped BigInt
+                // (`-2n`), not refuse the wrapper object.
+                let v = self.to_prim_wrapper(self.get_reg(a)?);
+                // Exact BigInt complement: `~1n` is the bigint `-2n`.
+                if let Some(n) = crate::vm::helpers::bigint_value(&self.heap, &v) {
+                    let r = self.vm_make_bigint((!n).to_string());
+                    self.set_reg_step(dst,r, pc)?;
+                    return Ok(());
+                }
                 if crate::vm::coerce::needs_coercion(&self.heap,&v){
                     // `~x` needs ToInt32(ToNumber(ToPrimitive(x, number)));
                     // the parked kind applies the complement itself.
@@ -4765,9 +5836,7 @@ impl Interpreter {
                     }
                     return Ok(());
                 }
-                let r=if let Some(n)=crate::vm::helpers::bigint_value(&self.heap,&v){
-                    self.vm_make_bigint((!n).to_string())
-                }else{Value::Int(!crate::vm::helpers::to_int32(&v)?)};
+                let r=Value::Int(!crate::vm::helpers::to_int32(&v)?);
                 self.set_reg_step(dst,r, pc)?;
             }
             Instr::ToNumeric { dst, src } => {
@@ -5075,8 +6144,12 @@ impl Interpreter {
             Instr::Call { dst, callee, args } => {
                 let (dst, callee) = (*dst, *callee);
                 let f = self.get_reg(callee)?;
-                let argv = self.collect_args(&args)?;
-                self.exec_call(module, pc, dst, f, Value::Undefined, argv)?;
+                if let Some((f, this_v)) =
+                    self.try_prepare_register_call(module, f, Value::Undefined, &args)?
+                {
+                    let argv = self.collect_args(&args)?;
+                    self.exec_call(module, pc, dst, f, this_v, argv)?;
+                }
             }
             // `call_this` — the callee was already fetched (the for-of head
             // fetches `next` once at GetIterator time, per spec
@@ -5085,15 +6158,19 @@ impl Interpreter {
                 let (dst, callee, this) = (*dst, *callee, *this);
                 let f = self.get_reg(callee)?;
                 let t = self.get_reg(this)?;
-                let argv = self.collect_args(&args)?;
-                self.exec_call(module, pc, dst, f, t, argv)?;
+                // `t` is handed to the register-call lane BY VALUE; the lane
+                // gives it straight back when it cannot take the call, so the
+                // former `t.clone()` is gone (one clone + drop per call).
+                if let Some((f, t)) = self.try_prepare_register_call(module, f, t, &args)? {
+                    let argv = self.collect_args(&args)?;
+                    self.exec_call(module, pc, dst, f, t, argv)?;
+                }
             }
             Instr::CallMethod { dst, obj, key, args } => {
                 let (dst, obj, key) = (*dst, *obj, *key);
                 let o = self.get_reg(obj)?;
                 let k = self.get_reg(key)?;
-                let argv = self.collect_args(&args)?;
-                self.exec_call_method(module, pc, dst, o, &k, argv)?;
+                self.exec_call_method(module, pc, dst, o, &k, &args)?;
             }
             // `call_method_const rd, ro, K, args[]` — the `CallMethod` twin of
             // `GetPropConst`: the method key is the constant-pool string at
@@ -5106,12 +6183,11 @@ impl Interpreter {
             Instr::CallMethodConst { dst, obj, method, args } => {
                 let (dst, obj, method) = (*dst, *obj, *method);
                 let o = self.get_reg(obj)?;
-                let argv = self.collect_args(&args)?;
                 let func_idx = self.frames.last().ok_or("empty frame stack")?.func;
                 // Memoized per (function, constant): a hit is one refcount
                 // bump, so the key costs no allocation on a hot path.
                 let k = self.const_method_key(module, func_idx, method)?;
-                self.exec_call_method(module, pc, dst, o, &k, argv)?;
+                self.exec_call_method(module, pc, dst, o, &k, &args)?;
             }
             Instr::New { dst, ctor, args } => {
                 let (dst, ctor) = (*dst, *ctor);
@@ -5706,7 +6782,12 @@ impl Interpreter {
                             return Ok(());
                         }
                         let o = self.get_reg(obj)?;
-                        self.get_prop_dispatch(module, dst, o, Value::String(s.clone().into()), pc)?;
+                        // Memoized per (function, constant): a hit is one
+                        // refcount bump, so the key costs no allocation on a
+                        // site that misses the own-data IC (array `length`,
+                        // prototype methods, accessors, inherited slots).
+                        let k = self.const_key_value(func_idx, key, s);
+                        self.get_prop_dispatch(module, dst, o, k, pc)?;
                     }
                     Some(crate::vm::bytecode::Constant::Utf16(u)) => {
                         // Ill-formed (lone-surrogate) key: no `&str` fast lane,
@@ -5790,7 +6871,11 @@ impl Interpreter {
                         }
                         let o = self.get_reg(obj)?;
                         let v = self.get_reg(val)?;
-                        self.set_prop_dispatch(module, dst, o, Value::String(s.clone().into()), v, pc)?;
+                        // SetPropConst twin of the GetPropConst key memo: the
+                        // pool key is materialized once per site instead of on
+                        // every execution that misses the own-store IC.
+                        let k = self.const_key_value(func_idx, key, s);
+                        self.set_prop_dispatch(module, dst, o, k, v, pc)?;
                     }
                     Some(crate::vm::bytecode::Constant::Utf16(u)) => {
                         let o = self.get_reg(obj)?;
@@ -5898,7 +6983,100 @@ impl Interpreter {
             Instr::GetElem { dst, arr, idx } => {
                 let (dst, arr, idx) = (*dst, *arr, *idx);
                 let (a, i) = (self.get_reg(arr)?, self.get_reg(idx)?);
-                if self.vm_is_proxy(&a){
+                // ---- ONE receiver resolution for the whole element preamble ----
+                // The guards below ask seven independent questions about the
+                // receiver: Proxy?, indexed descriptors?, Array?, length
+                // override?, Arguments?, ordinary object?, own-slot miss?
+                // (plus the exotic receivers — TypedArray and the StringObj
+                // wrapper — classified here so they need no second probe).
+                // Each used to re-resolve the receiver, i.e. seven
+                // `Heap::object_at` two-level chases per element read, and
+                // `vm_get_elem` then added an eighth. The marginal cost of one
+                // element read is ~170 ns — essentially one chase — so every
+                // fact is now read from ONE header borrow plus ONE interned
+                // shape borrow and copied into plain `Copy`/owned locals. No
+                // borrow of `self.heap` survives this block, so every
+                // `&mut self` call below may allocate, move objects or collect.
+                let mut is_proxy = false;
+                let mut indexed = false;
+                let mut named_array = false;
+                let mut sparse = false;
+                let mut arguments = false;
+                let mut ordinary = false;
+                let mut hole = false;
+                // Present, non-hole own dense element of a plain Array. This is
+                // the exact value `vm_get_elem`'s packed path would return, so
+                // the arm can consume it without the second resolution.
+                let mut packed: Option<Value> = None;
+                if let Value::Object(o) = &a {
+                    let o = *o;
+                    // `heap_get` is the range-guarded read the canonical body
+                    // uses. An unresolvable reference leaves every fact false
+                    // and falls through to `vm_get_elem`, which reports it —
+                    // never a silent read of a stale slot.
+                    if let Ok(h) = crate::vm::helpers::heap_get(&self.heap, o) {
+                        let obj_flags = h.flags;
+                        let shape = self.heap.get_shape(h.shape_id);
+                        let shape_flags = shape.map(|s| s.flags).unwrap_or(0);
+                        let array = shape_flags & crate::vm::helpers::FLAG_ARRAY != 0;
+                        let typed = shape
+                            .is_some_and(|s| crate::vm::helpers::is_typed_array_name(&s.name));
+                        let desc = crate::runtime::object::has_indexed_descriptors(h);
+                        let override_bit =
+                            obj_flags & crate::runtime::object::ARRAY_LENGTH_OVERRIDE != 0;
+                        // One key→index computation feeds both the
+                        // indexed-descriptor probe and the own-slot probe. The
+                        // `Int >= 0` lane is exactly what `prop_key` would
+                        // canonicalise to (`PropKey::Index`), so it is the same
+                        // answer without the key-string round trip.
+                        let index: Option<usize> = match &i {
+                            Value::Int(n) if *n >= 0 => Some(*n as usize),
+                            _ => crate::vm::helpers::prop_key(&i).ok().and_then(|k|
+                                    crate::runtime::property_key::canonical_index(
+                                        &crate::vm::helpers::prop_key_name(&k))),
+                        };
+                        // Own dense slot, read under the same borrow. A hole
+                        // (`TdzSentinel`) or an out-of-range index is NOT a hit
+                        // — those keep the canonical miss behaviour (prototype
+                        // walk through `hole`).
+                        let slot = index.and_then(|ix| h.fields.get(ix)).and_then(|v| match v {
+                            Value::TdzSentinel => None,
+                            other => Some(other.clone()),
+                        });
+                        is_proxy = obj_flags & crate::runtime::object::PROXY_INSTANCE != 0;
+                        arguments = shape.is_some_and(|s| s.name == "Arguments");
+                        // TypedArray views and the StringObj wrapper carry
+                        // `FLAG_ARRAY == 0`; both are excluded from the
+                        // ordinary-object walk exactly as before (a TypedArray
+                        // declines here and is served by `vm_get_elem`, a
+                        // StringObj is an ordinary exotic receiver). An
+                        // unresolvable shape is NOT ordinary: the original
+                        // guard was `get_shape(..).is_some_and(..)`, so a
+                        // missing shape keeps the canonical reader.
+                        ordinary = shape.is_some() && !array && !typed;
+                        // A set override bit still consults the canonical
+                        // accessor, so a hypothetical stale bit can only route
+                        // this read down the ordered path (fail closed).
+                        sparse = override_bit && self.heap.array_length_override(o).is_some();
+                        indexed = desc
+                            && index.is_some_and(|ix| self.heap.indexed_accessor(o, ix).is_some());
+                        hole = array && index.is_some() && slot.is_none();
+                        named_array = array && !crate::vm::helpers::key_is_canonical_index(&i);
+                        // Packed lane: exactly the predicate set
+                        // `vm_get_elem` uses to return `fields[i]` directly
+                        // (no length override, no indexed descriptor), plus the
+                        // fact that no earlier guard diverts this read.
+                        if array
+                            && matches!(&i, Value::Int(n) if *n >= 0)
+                            && !override_bit
+                            && !desc
+                            && !arguments
+                        {
+                            packed = slot;
+                        }
+                    }
+                }
+                if is_proxy {
                     let strict=self.cur_strict();
                     let outcome=self.vm_proxy_opcode(module,"Reflect.get",vec![a,i],strict)?;
                     match outcome{
@@ -5911,23 +7089,12 @@ impl Interpreter {
                     return Ok(());
                 }
 
-                let indexed=match &a {
-                    Value::Object(o) if crate::runtime::object::has_indexed_descriptors(self.heap.get(*o))=>{
-                        crate::vm::helpers::prop_key(&i).ok().and_then(|k|
-                            crate::runtime::property_key::canonical_index(&crate::vm::helpers::prop_key_name(&k)))
-                            .is_some_and(|index|self.heap.indexed_accessor(*o,index).is_some())
-                    }
-                    _=>false,
-                };
-                let named_array=matches!(&a,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o)) &&
-                    !crate::vm::helpers::key_is_canonical_index(&i);
-                let sparse=matches!(&a,Value::Object(o) if self.heap.array_length_override(*o).is_some());
-                let arguments = matches!(&a,Value::Object(o) if self.heap.get_shape(self.heap.get(*o).shape_id).is_some_and(|s|s.name=="Arguments"));
-                let ordinary=matches!(&a,Value::Object(o) if
-                    self.heap.get_shape(self.heap.get(*o).shape_id).is_some_and(|sh|
-                        sh.flags&crate::vm::helpers::FLAG_ARRAY==0 && !crate::vm::helpers::is_typed_array_name(&sh.name)));
-                let hole=matches!(&a,Value::Object(o) if crate::vm::helpers::is_array(&self.heap,*o) && self.vm_array_index_miss(*o,&i));
-                if indexed || named_array || sparse || arguments || ordinary || hole {
+                if let Some(v) = packed {
+                    // Plain Array, canonical index, own present element, no
+                    // override/descriptor: the identical value `vm_get_elem`
+                    // would return, without re-resolving the receiver.
+                    self.set_reg_step(dst, v, pc)?;
+                } else if indexed || named_array || sparse || arguments || ordinary || hole {
                     let outcome=match self.vm_get_until_proxy(a.clone(),&i,a.clone())?{
                         Ok(v)=>v,
                         Err(p)=>{
@@ -6085,8 +7252,34 @@ impl Interpreter {
             Instr::GetEnv { dst, name } => {
                 let (dst, name) = (*dst, *name);
                 let n = self.get_reg(name)?;
-                let v = self.vm_get_env(n)?;
-                self.set_reg_step(dst, v, pc)?;
+                // `«…»` names are compiler-private sentinels resolved by
+                // `vm_get_env` BEFORE any environment walk (builtin handles,
+                // `new.target`, the lexical `«this»` TDZ wording), so that path
+                // stays byte-identical. Every other name takes the resumable
+                // walk: a global accessor binding and a `with`-object's getter /
+                // Proxy trap / `@@unscopables` accessor are guest code that must
+                // run (and may throw) instead of being refused, and the shared
+                // `Instr::GetEnvStrict` continuation cannot be used because a
+                // missing name answers `undefined` here, not ReferenceError.
+                if matches!(&n, Value::String(s) if s.starts_with('«')) {
+                    let v = self.vm_get_env(n)?;
+                    self.set_reg_step(dst, v, pc)?;
+                } else {
+                    match self.vm_get_env_dyn(module, dst, n, false)? {
+                        crate::vm::ops_calls::EnvGet::Value(v) => {
+                            self.set_reg_step(dst, v, pc)?;
+                        }
+                        // A getter / Proxy trap on a `with`-object: `dst` is
+                        // written when it returns, and a parked `with` check
+                        // resumes through `resume_with_unscopables`.
+                        crate::vm::ops_calls::EnvGet::Pushed => {}
+                        // Sloppy read of an unbound name (`GetEnv`, not
+                        // `GetEnvStrict`): `undefined`, never ReferenceError.
+                        crate::vm::ops_calls::EnvGet::NotFound => {
+                            self.set_reg_step(dst, Value::Undefined, pc)?;
+                        }
+                    }
+                }
             }
             Instr::SetEnv { name, src } => {
                 let (name, src) = (*name, *src);
@@ -6570,8 +7763,8 @@ impl Interpreter {
                 let slot = f
                     .regs
                     .get_mut(dst as usize)
-                    .ok_or_else(|| format!("register r{dst} out of range"))?;
-                *slot = v;
+                    .ok_or_else(|| Self::reg_oob(dst))?;
+                Self::store_value(slot, v);
                 f.pc = Pc::new(pc.block, pc.offset + 1);
             }
             Instr::PushEnv { env } => {
@@ -6583,7 +7776,7 @@ impl Interpreter {
                 let v = f
                     .regs
                     .get(env as usize)
-                    .ok_or_else(|| format!("register r{env} out of range"))?;
+                    .ok_or_else(|| Self::reg_oob(env))?;
                 if !matches!(v, Value::Object(_)) {
                     return Err(format!("push_env: env must be an object, got {v:?}"));
                 }
@@ -6671,7 +7864,21 @@ impl Interpreter {
         argv: Vec<Value>,
     ) -> Result<(Value, Value, Vec<Value>), String> {
         let (mut f, mut this_val, mut argv) = (f, this_val, argv);
-        for _ in 0..16 {
+        // Every bound layer is unwrapped, not just the first 16.
+        //
+        // `Function.prototype.bind` is the one callable whose dispatch is a
+        // loop, not a recursion: a bound function's `«target»` is fixed at
+        // creation (it is the value being bound), so a chain can never cycle
+        // and unwrapping it iteratively costs one header probe per layer and
+        // no Rust stack. The former 16-layer cap left the 17th bound object
+        // as the callee, which `prepare_call` then rejected with
+        // `TypeError: Object(ObjectRef(n)) is not a function`: a legitimate
+        // 100-deep chain (node answers it) failed, and the 50 000-deep case
+        // spun in the retry path instead of answering. The cap below is a
+        // resource stop, not a semantics stop, and it reports the ordinary
+        // catchable `RangeError` like every other depth guard in the VM.
+        let mut layers = 0usize;
+        loop {
             let is_bound = match &f {
                 Value::Object(o) => crate::vm::helpers::is_bound_function_object(&self.heap, *o),
                 _ => false,
@@ -6694,6 +7901,10 @@ impl Interpreter {
             f = target;
             this_val = bthis;
             argv = combined;
+            layers += 1;
+            if layers >= MAX_BOUND_UNWRAP {
+                return Err("RangeError: Maximum call stack size exceeded".into());
+            }
         }
         Ok((f, this_val, argv))
     }
@@ -7030,6 +8241,46 @@ impl Interpreter {
         }
     }
 
+    /// Direct-mapped memo slot for a const-pool *property key*. Same mixing as
+    /// `method_key_slot`, but a separate table: property sites are far more
+    /// numerous than method-call sites and would evict every method key.
+    #[inline]
+    fn const_key_slot(func_idx: u32, kidx: ConstIdx) -> usize {
+        let h = (func_idx as u64).wrapping_mul(0x9E3779B97F4A7C15)
+            ^ (kidx as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
+        ((h >> 32) as usize) % CONST_KEY_MEMO_SLOTS
+    }
+
+    /// The `Value::String` for the const-pool key `s` at `kidx` in
+    /// `func_idx`'s pool, materialized ONCE per (function, constant) site.
+    ///
+    /// `GetPropConst` and `SetPropConst` evaluated
+    /// `Value::String(s.clone().into())` on every execution that missed the
+    /// own-data IC — a `String` clone plus the `SharedString` allocation, two
+    /// mallocs per access to an array `length`, a prototype method, an
+    /// accessor or any inherited slot. (A register key, `a[k]`, paid none:
+    /// the key already lives in the register.) The key is a pure function of
+    /// the immutable bytecode, so it is memoized here and a hit costs one
+    /// refcount bump.
+    ///
+    /// `s` is the constant the caller just read from the LIVE pool, so
+    /// `cached == s` proves the entry still names THIS site's key — a rebuilt
+    /// module arena can never be served a stale key, and a collision only
+    /// costs one re-materialization. Same discipline as `const_method_key`,
+    /// with a content compare instead of a second pool read.
+    #[inline]
+    fn const_key_value(&mut self, func_idx: u32, kidx: ConstIdx, s: &str) -> Value {
+        let slot = Self::const_key_slot(func_idx, kidx);
+        if let Some((f, k, v)) = &self.const_key_memo[slot] {
+            if *f == func_idx && *k == kidx && v.as_str() == s {
+                return Value::String(v.clone());
+            }
+        }
+        let v: crate::runtime::shared_string::SharedString = s.into();
+        self.const_key_memo[slot] = Some((func_idx, kidx, v.clone()));
+        Value::String(v)
+    }
+
     /// The shared method-call path for `CallMethod` and `CallMethodConst`.
     ///
     /// Both opcodes differ ONLY in where the key `Value` comes from (a
@@ -7043,7 +8294,9 @@ impl Interpreter {
     ///     what makes builtin receiver substitution (`builtin_method_uses_this_arg`)
     ///     observe the real object.
     /// `o` is the receiver, `key` the resolved key (borrowed — the caller
-    /// owns it), `argv` the already-collected argument values.
+    /// owns it), `sources` the caller's argument registers (borrowed; the
+    /// argument `Vec` is materialized only on the paths that genuinely need
+    /// one).
     fn exec_call_method(
         &mut self,
         module: &BytecodeModule,
@@ -7051,9 +8304,10 @@ impl Interpreter {
         dst: Reg,
         o: Value,
         key: &Value,
-        argv: Vec<Value>,
+        sources: &[Reg],
     ) -> Result<(), String> {
         if self.vm_is_proxy(&o){
+            let argv = self.collect_args(sources)?;
             let caller=self.frames.len().checked_sub(1).ok_or("missing proxy method caller")?;
             match self.vm_proxy_opcode(module,"Reflect.get",vec![o.clone(),key.clone()],false)?{
                 crate::vm::ops_async::BuiltinOutcome::Direct(f)=>self.exec_call(module,pc,dst,f,o,argv)?,
@@ -7069,6 +8323,7 @@ impl Interpreter {
         let outcome=match self.vm_get_until_proxy(o.clone(),key,o.clone())?{
             Ok(outcome)=>outcome,
             Err(p)=>{
+                let argv = self.collect_args(sources)?;
                 let caller=self.frames.len().checked_sub(1).ok_or("missing inherited proxy method caller")?;
                 match self.vm_proxy_opcode(module,"Reflect.get",vec![Value::Object(p),key.clone(),o.clone()],false)?{
                     crate::vm::ops_async::BuiltinOutcome::Direct(f)=>self.exec_call(module,pc,dst,f,o,argv)?,
@@ -7080,7 +8335,20 @@ impl Interpreter {
         };
         match outcome {
             crate::vm::ops_classes::PropOutcome::Value(f) => {
-                self.exec_call(module, pc, dst, f, o, argv)?;
+                // Register-source fast path: when the resolved method is a
+                // plain guest closure, fill its frame straight from the
+                // caller's argument registers (one clone per argument, no
+                // argument Vec). Everything else — builtins, bound
+                // functions, Proxies, ShadowRealm wrappers, the verified-SPP
+                // fill-pairs target — falls back to the generic dispatcher,
+                // which collects the argument Vec exactly as before.
+                // `o` (the method receiver) is handed to the register-call
+                // lane BY VALUE and returned untouched when the lane cannot
+                // take the call, so the former `o.clone()` is gone.
+                if let Some((f, o)) = self.try_prepare_register_call(module, f, o, sources)? {
+                    let argv = self.collect_args(sources)?;
+                    self.exec_call(module, pc, dst, f, o, argv)?;
+                }
             }
             crate::vm::ops_classes::PropOutcome::Getter(f, recv) => {
                 // A getter may itself be a native ECMA-402 intrinsic,
@@ -7088,6 +8356,7 @@ impl Interpreter {
                 // direct results are then called with the original
                 // method receiver, while suspended guest getters park
                 // the existing method-call continuation.
+                let argv = self.collect_args(sources)?;
                 let caller=self.frames.len().checked_sub(1).ok_or("empty frame stack")?;
                 match self.call_function_value(module,f,recv,Vec::new())? {
                     crate::vm::ops_async::BuiltinOutcome::Direct(got) =>
@@ -7101,6 +8370,194 @@ impl Interpreter {
         Ok(())
     }
 
+    /// `true` when `fid`'s body reads its argument list (`RestArgs` /
+    /// `MakeArguments`), i.e. the frame must retain the supplied argument
+    /// values. A pure function of the immutable bytecode; cached per (module
+    /// arena, fid) so the register-call fast path pays one indexed load on a
+    /// hit instead of rescanning the callee body on every call.
+    fn frame_retains_args(&mut self, module: &BytecodeModule, fid: usize) -> bool {
+        let mod_id = module as *const BytecodeModule as usize;
+        if self.arg_retention_mod != mod_id {
+            self.arg_retention.clear();
+            self.arg_retention_mod = mod_id;
+        }
+        if self.arg_retention.len() <= fid {
+            self.arg_retention.resize(fid + 1, 0);
+        }
+        match self.arg_retention[fid] {
+            1 => true,
+            2 => false,
+            _ => {
+                let needs = module
+                    .functions
+                    .get(fid)
+                    .map(Self::frame_needs_arguments)
+                    .unwrap_or(false);
+                self.arg_retention[fid] = if needs { 1 } else { 2 };
+                needs
+            }
+        }
+    }
+
+    /// Register-source fast path for the direct call opcodes (`Call`,
+    /// `CallThis`, and the resolved-callee `CallMethod`/`CallMethodConst`).
+    ///
+    /// When `callee` is a plain guest closure — a `Value::Closure`, or an
+    /// ordinary closure-shaped heap object that is not a Proxy instance —
+    /// fill the callee frame's parameter registers DIRECTLY from the
+    /// caller's argument registers. That is one `Value` clone per argument,
+    /// exactly as many as the old `collect_args` + `prepare_call` path paid
+    /// twice (register→Vec, then Vec→frame), and it allocates no per-call
+    /// argument `Vec` at all.
+    ///
+    /// Returns `Ok(true)` when it pushed the callee frame (the caller is
+    /// parked at this instruction, exactly like the generic `Pushed`
+    /// outcome). Returns `Ok(false)` when the caller must fall back to
+    /// `collect_args` + `exec_call`: builtins, bound functions, Proxies,
+    /// revokers, ShadowRealm wrappers, a corrupt closure slot, a callee the
+    /// generic dispatcher would reject, or the verified-SPP fill-pairs
+    /// target (whose native body inspects the argument `Vec` directly).
+    ///
+    /// Semantics are identical to the generic path: `prepare_register_call`
+    /// runs the SAME `prepare_guest_frame` (strict `this` binding, sloppy
+    /// primitive boxing, call-depth limit, generator park, argument
+    /// retention for `RestArgs`/`MakeArguments`) that `prepare_call` runs;
+    /// only the source of the argument values differs. The caller's
+    /// registers are read while the caller frame is still on top (no frame
+    /// has been pushed yet); `sources` is a borrow of the immutable bytecode
+    /// operand list, never a GC-managed reference, so it may be held across
+    /// the frame-fill allocations. The cloned argument values are written into
+    /// the callee frame's register file exactly as the generic path writes
+    /// them, so GC rooting is unchanged.
+    ///
+    /// `callee` and `this_val` are taken BY VALUE and handed straight back
+    /// (still owned — no clone) when the call is not eligible for this lane,
+    /// so the caller can run the canonical dispatcher with the values it
+    /// already has. The previous `&Value` + `callee.clone()` form paid one
+    /// `Value` clone and its `Drop` on EVERY call, including the ones this
+    /// lane then rejected.
+    fn try_prepare_register_call(
+        &mut self,
+        module: &BytecodeModule,
+        callee: Value,
+        this_val: Value,
+        sources: &[Reg],
+    ) -> Result<Option<(Value, Value)>, String> {
+        // The verified-SPP fill-pairs target runs a native body over the
+        // collected argument slice; keep it on the generic dispatch so that
+        // acceleration is never bypassed. The binding only exists in the
+        // LLVM-enabled build (`try_verified_fill_pairs_call` is likewise
+        // `cfg(feature="llvm-backend")`-gated in `exec_call`).
+        #[cfg(feature="llvm-backend")]
+        if self.verified_spp_source.is_some() {
+            return Ok(Some((callee, this_val)));
+        }
+        let (fid, env) = match self.register_call_target(module, &callee) {
+            Some(target) => target,
+            // Not a plain guest closure: hand both values back untouched.
+            None => return Ok(Some((callee, this_val))),
+        };
+        // Argument-list retention is a pure function of the callee body,
+        // cached per (module arena, fid): a hit is one indexed load rather
+        // than a per-call scan of the callee's instructions.
+        let keep = self.frame_retains_args(module, fid);
+        self.prepare_register_call(module, callee, this_val, fid, env, sources, Some(keep))?;
+        // Mirror the shared dispatcher's advisory function-entry feedback so
+        // OSR / adaptive entry counting is byte-for-byte unchanged.
+        //
+        // The memo HIT is inlined here: this runs on every register-lane guest
+        // call, and the outlined helper's call + prologue cost more than the
+        // two loads and the saturating increment it wraps (the same trade the
+        // `call_flags_for` hit path in `prepare_guest_frame` makes). A miss, a
+        // fresh arena or a disabled sidecar still goes through the full
+        // helper, so the counting itself is unchanged.
+        if self.feedback_on {
+            if let Some(fr) = self.frames.last() {
+                let fid_now = fr.func;
+                let id = module as *const BytecodeModule as usize;
+                if self.fb_entry_key_fid == fid_now && self.fb_entry_key_mod == id {
+                    let idx = self.fb_entry_idx;
+                    if let Some(Some(fb)) = self.feedbacks.get_mut(idx) {
+                        fb.note_entry();
+                    }
+                } else {
+                    self.feedback_note_entry(module, fid_now);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Classify `callee` for the register-source call lane.
+    ///
+    /// `Some((fid, env))` only for a plain guest closure; `None` for every
+    /// other callable brand, which keeps the canonical dispatcher in charge.
+    /// Pure: reads the heap, allocates nothing, runs no guest code.
+    fn register_call_target(
+        &self,
+        module: &BytecodeModule,
+        callee: &Value,
+    ) -> Option<(usize, Option<Value>)> {
+        let (fid, env) = match callee {
+            // `Value::Closure` always carries `env = 0` in the VM; a captured
+            // environment is a `Value::Object` closure, handled below.
+            Value::Closure { func, .. } => (*func, None),
+            Value::Object(o) => {
+                let h = match crate::vm::helpers::heap_get(&self.heap, *o) {
+                    Ok(h) => h,
+                    Err(_) => return None,
+                };
+                // A plain guest closure carries the canonical `["fid", "env"]`
+                // shape prefix (both the 2-field base and the learned 4-field
+                // `[fid, env, name, length]` variant, and any later user
+                // properties, preserve fields 0 and 1). Every other callable
+                // brand is excluded by that prefix:
+                //   * BoundFunction      -> fields ["«target»","«this»","«args»"]
+                //   * Proxy instance     -> fields ["«proxyTarget»","«proxyHandler»"]
+                //   * ShadowRealm ctor / method / wrapped
+                //                        -> field 1 is "«env»" (guillemets),
+                //                           NOT "env", even though field 0 is
+                //                           an integer fid — so the FIELD NAME,
+                //                           not the field type, discriminates it.
+                // The `FLAG_CLOSURE` bit cannot be used: it aliases
+                // `PROXY_INSTANCE` (both 0x20).
+                let is_plain_closure = self
+                    .heap
+                    .get_shape(h.shape_id)
+                    .map(|s| {
+                        s.field_names.len() >= 2
+                            && s.field_names[0] == "fid"
+                            && s.field_names[1] == "env"
+                    })
+                    .unwrap_or(false);
+                if !is_plain_closure {
+                    return None;
+                }
+                let fid = match h.fields.first() {
+                    Some(Value::Int(i)) if *i >= 0 => *i as usize,
+                    Some(Value::Float(f))
+                        if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 =>
+                    {
+                        *f as usize
+                    }
+                    // A corrupt fid slot: let the generic path produce the
+                    // exact diagnostic it always produced.
+                    _ => return None,
+                };
+                if fid >= module.functions.len() {
+                    return None;
+                }
+                let env = match h.fields.get(1) {
+                    Some(Value::Object(e)) => Some(Value::Object(*e)),
+                    _ => None,
+                };
+                (fid, env)
+            }
+            _ => return None,
+        };
+        Some((fid, env))
+    }
+
     fn collect_args(&mut self, args: &[Reg]) -> Result<Vec<Value>, String> {
         let mut v = self.reusable_guest_args.pop().unwrap_or_default();
         v.reserve(args.len());
@@ -7108,8 +8565,9 @@ impl Interpreter {
         // checking the top frame again for every argument.
         let f = self.frames.last().ok_or("empty frame stack")?;
         for &r in args {
-            v.push(f.regs.get(r as usize).cloned()
-                .ok_or_else(|| format!("register r{r} out of range"))?);
+            v.push(f.regs.get(r as usize)
+                .map(crate::vm::ops_objects::clone_value)
+                .ok_or_else(|| Self::reg_oob(r))?);
         }
         Ok(v)
     }
@@ -7137,16 +8595,20 @@ impl Interpreter {
             // The cached index belongs to the dropped table.
             self.feedback_key_fid = u32::MAX;
             self.feedback_idx = usize::MAX;
+            self.fb_entry_key_fid = u32::MAX;
+            self.fb_entry_idx = usize::MAX;
         }
     }
 
     /// Resolve (and cache) `fid`'s feedback sidecar: build it on first use,
     /// rebuild it when the structural fingerprint no longer describes the live
     /// function, and drop the whole table when the arena changed identity.
+    ///
+    /// Does NOT publish a memo — [`Self::feedback_resolve`] and
+    /// [`Self::feedback_resolve_entry`] own the two independent memos.
     #[inline(never)]
-    fn feedback_resolve(&mut self, module: &BytecodeModule, fid: u32) -> Option<usize> {
+    fn feedback_slot(&mut self, module: &BytecodeModule, fid: u32) -> Option<usize> {
         self.feedback_sync(module);
-        let id = module as *const BytecodeModule as usize;
         let func = module.functions.get(fid as usize)?;
         if self.feedbacks.len() <= fid as usize {
             self.feedbacks.resize_with(fid as usize + 1, || None);
@@ -7160,12 +8622,32 @@ impl Interpreter {
         if slot.is_none() || stale {
             *slot = Some(Box::new(crate::vm::bytecode::FunctionFeedback::build(func)));
         }
-        // Publish the cache only after the table is settled, so the cached
-        // index can never name a slot that is about to be replaced.
-        self.feedback_key_fid = fid;
-        self.feedback_key_mod = id;
-        self.feedback_idx = fid as usize;
         Some(fid as usize)
+    }
+
+    /// Publish a resolved slot in the backedge memo and answer it.
+    ///
+    /// The memo is published only after the table is settled, so the cached
+    /// index can never name a slot that is about to be replaced.
+    #[inline(never)]
+    fn feedback_resolve(&mut self, module: &BytecodeModule, fid: u32) -> Option<usize> {
+        let idx = self.feedback_slot(module, fid)?;
+        self.feedback_key_fid = fid;
+        self.feedback_key_mod = module as *const BytecodeModule as usize;
+        self.feedback_idx = idx;
+        Some(idx)
+    }
+
+    /// Publish a resolved slot in the ENTRY memo instead (same reasoning as
+    /// [`Self::feedback_resolve`]; the memo is a different one so a call does
+    /// not evict the caller's backedge entry).
+    #[inline(never)]
+    fn feedback_resolve_entry(&mut self, module: &BytecodeModule, fid: u32) -> Option<usize> {
+        let idx = self.feedback_slot(module, fid)?;
+        self.fb_entry_key_fid = fid;
+        self.fb_entry_key_mod = module as *const BytecodeModule as usize;
+        self.fb_entry_idx = idx;
+        Some(idx)
     }
 
     /// Record one entry into function `fid`'s body.
@@ -7177,10 +8659,10 @@ impl Interpreter {
     #[inline(never)]
     fn feedback_note_entry(&mut self, module: &BytecodeModule, fid: u32) {
         let id = module as *const BytecodeModule as usize;
-        let idx = if self.feedback_key_fid == fid && self.feedback_key_mod == id {
-            self.feedback_idx
+        let idx = if self.fb_entry_key_fid == fid && self.fb_entry_key_mod == id {
+            self.fb_entry_idx
         } else {
-            let Some(i) = self.feedback_resolve(module, fid) else {
+            let Some(i) = self.feedback_resolve_entry(module, fid) else {
                 return;
             };
             i
@@ -7190,20 +8672,27 @@ impl Interpreter {
         }
     }
 
-    /// Record the backedge into `target`, if that branch closes a cycle in
-    /// `fid`.
+    // History: this helper used to be ONE `#[inline(never)]` body, on the
+    // grounds that inlining the whole thing (including its out-of-line
+    // `feedback_resolve` call and the spill code that call forces) measured
+    // ~16 extra instructions per dispatched bytecode instruction on
+    // richards-5k — far more than the counter costs. That reasoning applies
+    // to the COLD half only. 2026-12-23: the body was split so the hot half
+    // (two integer compares against the resident `(fid, arena)` key, the
+    // backedge test, the saturating bump) is inlined and the cold half
+    // (`feedback_resolve`) stays `#[inline(never)]`. Call sites and the
+    // `feedback_on` guard are unchanged.
+    /// Record one taken branch into the per-function feedback sidecar.
     ///
-    /// Out of line ON PURPOSE.
-    ///
-    /// The dispatch loop's branch arms run millions of times, and this helper
-    /// contains an out-of-line call of its own (`feedback_resolve`). Inlining
-    /// it into `decoded_epoch`/`step_instr_cached` forces those functions to
-    /// carry the spill code for that call, which measured ~16 extra
-    /// instructions per dispatched bytecode instruction on richards-5k — far
-    /// more than the counter costs. So the body lives here, every call site
-    /// guards it with the `feedback_on` load, and a disabled sidecar pays one
-    /// bool load and one predicted branch with no call at all.
-    #[inline(never)]
+    /// Advisory bookkeeping only: nothing in the interpreter's *answers*
+    /// depends on it, so the split below is a pure hot/cold scheduling
+    /// decision and cannot change behaviour. The three callers are the
+    /// hottest instructions in a scalar loop (`Jmp`/`LoopPoll`, `Jcc`, and
+    /// the fused `Not; Jcc`), so the whole hot path — two integer compares
+    /// against the resident `(fid, arena)` key, the backedge test and the
+    /// counter bump — is emitted in line, and only the cold re-resolution
+    /// (`feedback_resolve`, an out-of-line fingerprint walk) stays a call.
+    #[inline]
     fn feedback_note_backedge(
         &mut self,
         module: &BytecodeModule,
@@ -7212,26 +8701,44 @@ impl Interpreter {
         target: u32,
     ) {
         let id = module as *const BytecodeModule as usize;
-        // Fast path: the same function in the same arena as the last lookup.
-        // Two integer compares and one bounds check — no allocation, no
-        // fingerprint walk, no constant-pool touch, no call.
-        let idx = if self.feedback_key_fid == fid && self.feedback_key_mod == id {
-            self.feedback_idx
-        } else {
-            // Cold: resolve (and cache) the sidecar. Out of line, so the spill
-            // code around it never sits on the hot path.
-            let Some(i) = self.feedback_resolve(module, fid) else {
-                return;
-            };
-            i
+        if self.feedback_key_fid != fid || self.feedback_key_mod != id {
+            return self.feedback_note_backedge_cold(module, fid, from, target);
+        }
+        // Same guard pair and the same saturating bump the canonical body
+        // runs, with the already-resolved index.
+        if target <= from {
+            if let Some(Some(fb)) = self.feedbacks.get_mut(self.feedback_idx) {
+                if fb.is_loop_header(target) {
+                    fb.note_backedge(target);
+                }
+            }
+        }
+    }
+
+    /// Cold half of [`Self::feedback_note_backedge`]: resolve (and cache)
+    /// the sidecar for a `(module, fid)` pair the fast path has not seen.
+    #[inline(never)]
+    fn feedback_note_backedge_cold(
+        &mut self,
+        module: &BytecodeModule,
+        fid: u32,
+        from: u32,
+        target: u32,
+    ) {
+        // Cold: resolve (and cache) the sidecar. Out of line, so the spill
+        // code around it never sits on the hot path.
+        let Some(idx) = self.feedback_resolve(module, fid) else {
+            return;
         };
-        if let Some(Some(fb)) = self.feedbacks.get_mut(idx) {
-            // A backedge CLOSES a cycle: the branch must go to a block at or
-            // before its own. Without that test, the initial jump INTO a loop
-            // header counts as a backedge too, and every loop reads one
-            // iteration hot.
-            if target <= from && fb.is_loop_header(target) {
-                fb.note_backedge(target);
+        if target <= from {
+            if let Some(Some(fb)) = self.feedbacks.get_mut(idx) {
+                // A backedge CLOSES a cycle: the branch must go to a block at or
+                // before its own. Without that test, the initial jump INTO a loop
+                // header counts as a backedge too, and every loop reads one
+                // iteration hot.
+                if fb.is_loop_header(target) {
+                    fb.note_backedge(target);
+                }
             }
         }
     }
@@ -7309,6 +8816,46 @@ impl Interpreter {
         }
     }
 
+    /// Is `o` an **environment record** — the object whose own data fields
+    /// *are* the bindings of a scope?
+    ///
+    /// This is the one authoritative answer in the VM. `ops_calls::env_is_record`
+    /// answers it by the record's leading marker, and its global arm requires
+    /// that marker to be `«this»` **and** the object to be `global_env`. That
+    /// arm can never fire for the primary global record: `init_standard_builtins`
+    /// seeds the builtins into the record *before* the lowerer's `«this»` seed
+    /// (`semantic_to_bytecode.rs:3575`), so the record's first field is a
+    /// builtin `Function` (measured: `JX_ENV_STORE_PROBE=1` prints
+    /// `obj=0 … first=Some("Function")`). Every compiler-built *lexical* record
+    /// is `«outer»`-first by construction (`new_env_object`), so the global
+    /// record is the only record `env_is_record` misses — and every consumer
+    /// that needs it has had to add `|| global_env == o` by hand.
+    ///
+    /// The authoritative test for the global record is therefore object
+    /// **identity** with `global_env`: the object `SetGlobalEnv` installs from
+    /// the prologue's own `NewObject`, which nothing in the engine replaces.
+    /// Asking identity first makes the predicate true for the object it names
+    /// without widening it to anything else.
+    ///
+    /// It can never admit an ordinary object that merely carries a `Function`
+    /// (or any other) first field: no guest-created object is ever `global_env`,
+    /// and a marker-first field alone is still not enough — a record must be
+    /// `«outer»`-first, or `«this»`-first *and* `global_env`.
+    ///
+    /// Consumers must still decide *what they need*: a lane that must serve the
+    /// global record (the store floor, the site-IC learn admission, the native
+    /// binding chain) wants this predicate; a lane whose global semantics differ
+    /// from a lexical record's (`ops_calls::env_plain_bind`'s
+    /// `SetMutableBinding`) must keep excluding the global explicitly rather
+    /// than widening on this answer.
+    #[inline]
+    pub(crate) fn env_record(
+        &self, o: ObjectRef, shape: &crate::runtime::value::Shape,
+    ) -> bool {
+        matches!(self.global_env, Some(Value::Object(g)) if g == o)
+            || self.env_is_record(o, shape)
+    }
+
     /// Read a binding in the current plain declarative record. A refusal
     /// leaves the full dynamic resolver responsible for all observable cases.
     #[inline]
@@ -7319,6 +8866,10 @@ impl Interpreter {
             return None;
         }
         let Some(Value::Object(o)) = f.env.as_ref() else { return None };
+        // The global record has its own read lane (`tier1_plain_env_read` /
+        // the global slot IC) and its own `this`/`delete` semantics, so this
+        // lexical-record lane keeps excluding it by identity — the exclusion is
+        // about *which lane* serves the binding, not about record-ness.
         if matches!(self.global_env.as_ref(), Some(Value::Object(g)) if g == o) {
             return None;
         }
@@ -7326,7 +8877,7 @@ impl Interpreter {
         let shape = self.heap.get_shape(h.shape_id)?;
         if h.flags != 0 || shape.flags != 0
             || !(shape.name == "Object" || shape.name.starts_with("shape+"))
-            || !self.env_is_record(*o, shape)
+            || !self.env_record(*o, shape)
             || self.buffers.get(o.0).is_some()
             || self.heap.arguments_map(*o).is_some()
         {
@@ -7409,6 +8960,42 @@ impl Interpreter {
     /// `lookup` answers `None`, `can_learn`/`learn` refuse, and
     /// `note_fruitless_miss` is a no-op — the generic lane runs unchanged,
     /// which is exactly what the pre-sidecar early exit achieved.
+    ///
+    /// ## Why the hit guard no longer probes the two per-object side tables
+    ///
+    /// `BufferTable` (typed-array / ArrayBuffer backing stores) and
+    /// `Heap::arguments_maps` (mapped arguments) are keyed by *object id*, so a
+    /// shape id alone cannot prove them absent — they used to be hash-probed on
+    /// every hit. The guard is instead the cached entry itself:
+    ///
+    /// * An entry can only exist because [`Self::ic_learn_own_load`] (or
+    ///   [`Self::ic_learn_own_store`]) admitted its `shape_id`, and both
+    ///   admissions require `shape.flags == 0`, an ordinary name
+    ///   (`"Object"` / `"shape+*"`) and a first field that is not an engine
+    ///   `«…»` marker. No other code writes a site slot.
+    /// * Shape descriptors are interned and immutable, and `next_shape_id` is
+    ///   monotone (`checked_add`, never reissued), so `entry.shape_id` naming an
+    ///   admitted shape is a permanent property of that id — `lookup` matching
+    ///   the receiver's `shape_id` therefore re-proves it on every hit.
+    /// * For such a shape no object can be registered in either table:
+    ///   `BufferTable` entries are installed only for objects whose shape was
+    ///   *created* with the exotic's name (`"ArrayBuffer"`,
+    ///   `"SharedArrayBuffer"`, a TypedArray constructor, `"DataView"`) — a
+    ///   TypedArray *view* is not in the table at all, and `rekey` in
+    ///   `adopt_builtin_instance` copies the *source* shape onto its target, so
+    ///   a rekeyed object stays non-ordinary; and `arguments_maps` entries are
+    ///   installed only by `vm_make_arguments`, whose `"Arguments"` name every
+    ///   rename path preserves (add and delete keep the brand, and the one
+    ///   unconditional rename in `materialize_index_object` runs only for
+    ///   `«idx:N»` shapes).
+    ///
+    /// This is the same admission the correctness floor
+    /// (`ops_objects::try_fast_ordinary_own_load_name`) already applies when it
+    /// answers an ordinary-shaped own load without consulting either table, so
+    /// the fast path can only return the value that floor returns. Every
+    /// receiver that is not provably plain — a typed array, a mapped
+    /// `arguments`, a Proxy, a string exotic, a namespace — misses the entry
+    /// and runs the unchanged generic lane, which keeps the original probes.
     #[inline]
     fn ic_own_load_core(
         &mut self, fid: u32, pc: Pc, site: usize, obj_reg: Reg, key: &str,
@@ -7419,8 +9006,11 @@ impl Interpreter {
         // Phase A + B — ONE heap resolution serves the shape guard and the
         // direct-offset terminal. A cached entry is used only when its full
         // guard triple `(heap owner, immutable shape id, exact key)` matches
-        // AND the per-object predicates a shape cannot prove still hold.
-        // Every other outcome falls through to the unchanged generic lane.
+        // AND the receiver is not a Proxy instance. The two per-object side
+        // tables are no longer probed here: the entry's own provenance proves
+        // the shape ordinary (see this method's docs). Every other outcome
+        // falls through to the unchanged generic lane, which keeps both
+        // probes.
         let hit: Option<Value> = match crate::vm::helpers::heap_get(&self.heap, o) {
             Ok(h) => {
                 let entry = self
@@ -7430,12 +9020,12 @@ impl Interpreter {
                     .and_then(|fic| fic.slots.get(site))
                     .and_then(|slot| slot.lookup(owner, h.shape_id, key));
                 match entry {
-                    Some(e)
-                        if h.flags & crate::runtime::object::PROXY_INSTANCE == 0
-                            && self.buffers.get(o.0).is_none()
-                            && self.heap.arguments_map(o).is_none() =>
-                    {
-                        h.fields.get(e.slot as usize).cloned()
+                    Some(e) if h.flags & crate::runtime::object::PROXY_INSTANCE == 0 => {
+                        // The field stays live in the object, so the load must
+                        // copy; `clone_value` keeps the copy inline.
+                        h.fields
+                            .get(e.slot as usize)
+                            .map(crate::vm::ops_objects::clone_value)
                     }
                     _ => None,
                 }
@@ -7616,9 +9206,12 @@ impl Interpreter {
                             .get(&crate::vm::fast_hash::attr_key(o.0, key))
                             .is_none_or(|a| a.0)
                     {
+                        // The stored value's register stays live, so this read
+                        // copies; `clone_value` keeps the copy inline.
                         let value = self.frames.last().ok_or("empty frame stack")?
-                            .regs.get(val_reg as usize).cloned()
-                            .ok_or_else(|| format!("register r{val_reg} out of range"))?;
+                            .regs.get(val_reg as usize)
+                            .map(crate::vm::ops_objects::clone_value)
+                            .ok_or_else(|| Self::reg_oob(val_reg))?;
                         h.fields[slot] = value;
                         if self.ic_stats_on {
                             self.ic_site_hits += 1;
@@ -7669,9 +9262,35 @@ impl Interpreter {
                 Some(s) => s,
                 None => return false,
             };
+            // The learn admission must be **exactly** the one the store floor
+            // (`ops_classes::vm_fast_ordinary_own_store_slot`) applies, or the
+            // site can never keep a fact the floor just proved and retires
+            // after `FRUITLESS_MISS_LIMIT` fruitless probes instead of
+            // learning. Two clauses of that floor are mirrored here:
+            //
+            //  * an environment record is admitted even though its first field
+            //    is an engine marker (`«this»` for the global record, `«outer»`
+            //    for a lexical one). `Interpreter::env_record` is the one
+            //    authoritative test — identity with the live `global_env`
+            //    first, because the primary global record's first field is a
+            //    seeded builtin `Function`, not `«this»`;
+            //  * a **delete-derived** resting descriptor (`shape-…`, which is
+            //    what the engine's own park holder delete leaves on the global
+            //    record, `backend::baseline::PLAIN_SHAPE_NAME`) is an ordinary
+            //    shape and is admitted for a live environment record only.
+            //
+            // Both are name/marker filters, not new semantics: the slot still
+            // comes from the immutable shape's own field list, and the hit
+            // path re-guards the exact shape id, the object flags, the
+            // per-object descriptor and both side tables on every store.
+            let name_ok = shape.name == "Object" || shape.name.starts_with("shape+");
+            let marker_first =
+                shape.field_names.first().is_some_and(|f| f.starts_with('«'));
+            let live_env = (!name_ok || marker_first) && self.env_record(o, shape);
+            let resting_env = !name_ok && live_env && shape.name.starts_with("shape-");
             if shape.flags != 0
-                || !(shape.name == "Object" || shape.name.starts_with("shape+"))
-                || shape.field_names.first().is_some_and(|f| f.starts_with('«'))
+                || !(name_ok || resting_env)
+                || (!live_env && marker_first)
             {
                 return false;
             }
@@ -8085,17 +9704,37 @@ impl Interpreter {
                 discard_close_error = matches!(frame.pending_iter_proto.take(),
                     Some(PendingIterProto::ReturnGetter { throwing: true, .. } | PendingIterProto::CloseMethod { throwing: true }));
             }
+            // A `with` binding consultation parks a stack-global entry for the
+            // one guest call it waits for (a Proxy `has`/`get` trap, a getter,
+            // an `@@unscopables` accessor). When that call throws, the entry can
+            // never be resumed — but its recorded depth (`frames.len()` once
+            // that callee returns) becomes true again the moment the handler
+            // pops back to the parked frame, so the NEXT unrelated call's return
+            // would consume it and settle a lookup that no longer exists. That
+            // turned a caught guest `RangeError` from an `@@unscopables` getter
+            // into a hard host exit on the following Proxy `with` read
+            // (measured). Drop every entry whose callee is being unwound;
+            // entries parked by frames BELOW this one are still live because
+            // their callee is still on the stack.
+            if !self.pending_with_unscopables.is_empty() {
+                let depth = self.frames.len();
+                self.pending_with_unscopables.retain(|e| e.0 < depth);
+            }
             if discard_close_error {
                 let pc = self.frames.last().ok_or("missing iterator close caller")?.pc;
                 self.step(pc);
                 return Ok(());
             }
 
-            let (pc, handlers) = {
+            let plan = {
+                // `plan_unwind` only reads the handler table, so borrow it in
+                // place: a clone here allocated a fresh `Vec<Handler>` on
+                // every propagated throw. The borrow is released before the
+                // `last_mut()` frame update below.
                 let f = self.frames.last().ok_or_else(|| self.uncaught_err(&v))?;
-                (f.pc, f.handlers.clone())
+                exceptions::plan_unwind(&f.handlers, f.pc, Completion::Throw)
             };
-            if let Some(plan) = exceptions::plan_unwind(&handlers, pc, Completion::Throw) {
+            if let Some(plan) = plan {
                 let frame = self.frames.last_mut().ok_or("empty frame stack")?;
                 frame.pc = plan.target_pc;
                 frame.pending = Some(v.clone());
@@ -8115,7 +9754,7 @@ impl Interpreter {
             }
             // No handler in this frame: pop and propagate to the caller, whose
             // PC is the call site (protected by the caller's own handlers).
-            let popped = self.frames.pop().ok_or("empty frame stack")?;
+            let mut popped = self.frames.pop().ok_or("empty frame stack")?;
             self.sync_pending();
             // A ShadowRealm `evaluate` frame completed abruptly: the spec wraps
             // every non-parse abrupt completion from the other realm into a
@@ -8125,6 +9764,23 @@ impl Interpreter {
                 self.sr_take_unwound()
             {
                 v = self.sr_unwind_convert(v)?;
+            }
+            // A callee (depth >= 2) tail-handoff sub-run stops here: the frame
+            // that threw is gone, the stack is back at the caller's depth, and
+            // the thrown value is captured as a `Value` (not a rendered
+            // `String`) so the caller's own `try`/`catch` still sees it. Placed
+            // after the ShadowRealm conversion above so the captured value is
+            // the converted one. This MUST stop here — continuing the loop would
+            // let `plan_unwind` jump the *native* caller frame's PC, which is
+            // exactly the double-apply this primitive exists to avoid — so a
+            // non-plain frame stops without a value and the entry fails closed
+            // to `BaselineTail::Engine`. Inert (`None`) on every run that never
+            // armed a sub-run.
+            if self.baseline_stop_depth.is_some_and(|d| self.frames.len()==d){
+                let plain = self.subrun_stop_is_plain(&popped);
+                self.recycle_guest_buffers(&mut popped);
+                if plain { self.baseline_stop_result=Some(Err(v)); }
+                return Ok(());
             }
             // A generator body that throws out is completed (spec §25.2):
             // drop its snapshot so a later `next()` answers `{done: true}`.
@@ -8599,7 +10255,19 @@ impl Interpreter {
         match(a,b){
             (None,None)=>Ok(None),
             (Some(a),Some(b))=>Ok(Some(self.vm_make_bigint(crate::runtime::bigint::binary(op,a,b)?.to_string()))),
-            _=>Err("TypeError: Cannot mix BigInt and other types".into()),
+            // Exactly one operand is a BigInt: the operator's ToNumeric on the
+            // OTHER operand is what throws. A Symbol fails ToNumber with its
+            // own message first (node: `1n * Symbol()` →
+            // "Cannot convert a Symbol value to a number"); every other mix
+            // uses node v22.24.0's exact text, including the
+            // ", use explicit conversions" suffix. A wrong message is a
+            // visible divergence in every `try`/`catch` diagnostic; the
+            // error TYPE (TypeError) is unchanged either way.
+            _=>Err(if matches!(x,Value::Symbol(_))||matches!(y,Value::Symbol(_)){
+                "TypeError: Cannot convert a Symbol value to a number".into()
+            }else{
+                "TypeError: Cannot mix BigInt and other types, use explicit conversions".into()
+            }),
         }
     }
 
@@ -8645,8 +10313,15 @@ impl Interpreter {
                     }else{
                         if depth>2{return "[Object]".into();}
                         if shape.field_names.is_empty(){return "{}".into();}
+                        // Internal slots (`«state»`, `«value»`, `«reactions»`,
+                        // `«queue»`, closure `fid`/`env`, …) are never guest
+                        // properties and must never be rendered: a completion
+                        // dump that printed them leaked a Promise's whole
+                        // internal state to stdout.
                         let fields=shape.field_names.iter().zip(&obj.fields)
+                            .filter(|(k,_)|!k.starts_with('«'))
                             .map(|(k,f)|format!("{k}: {}",show(heap,f,depth+1,true))).collect::<Vec<_>>();
+                        if fields.is_empty(){return "{}".into();}
                         format!("{{ {} }}",fields.join(", "))
                     }
                 }
@@ -8722,7 +10397,141 @@ impl Interpreter {
     /// finishes, the suspended return resumes outward (see the `Throw`
     /// arm). Otherwise pop the frame and deliver `v` to the caller.
     fn return_completion(&mut self, module: &BytecodeModule, v: Value) -> Result<(), String> {
+        if self.call_fast_on && self.fast_plain_return_applies(module) {
+            return self.fast_plain_return(module, v);
+        }
         self.completion_transfer(module, Completion::Return, Some(v), None)
+    }
+
+    /// Does the ORDINARY return completion apply, i.e. is the top frame's
+    /// `Ret` one that the canonical `completion_transfer` → `pop_return` chain
+    /// drives to the trailing `finish_call(v)` arm *without touching `v`*?
+    ///
+    /// Every test below is the negation of one branch in that chain, read
+    /// from the same frame fields it reads:
+    ///
+    /// * `handlers.is_empty()` — `plan_unwind` cannot cover the return PC, so
+    ///   no finally block runs and the completion takes its final action now
+    ///   (`plan_unwind` is asked with `Completion::Return` and answers `None`
+    ///   for an empty table).
+    /// * `pending_stack` — the returning frame has either no slot yet (the
+    ///   stack is padded lazily; `sync_pending` pads with `None`, which is the
+    ///   same "no suspended completion") or a present slot that is empty.
+    ///   A `Some` slot means this frame is running a covering finally block,
+    ///   which already forces a non-empty handler table.
+    /// * `ctor_class`/`ctor_this` — `false` skips the derived-constructor and
+    ///   base-constructor return-value substitution.
+    /// * `ret_promise` — `None` skips all thirteen promise/collection/import
+    ///   continuations, including the trailing reaction catch-all.
+    /// * `is_super_ctor_call` — `false` skips the `BindThisValue` arm.
+    /// * `is_gen_resume`/`gen_start`/`gen_obj` — `false`/`None` means this is
+    ///   not a parked generator body, so the suspension arms are unreachable.
+    /// * `deferred_eval_depth` — empty skips the parked-namespace-GET exit.
+    /// * `ret_is_plain` — the body has neither the `«gen»` nor the `«async»`
+    ///   marker, so `pop_return`'s generator/async block leaves `v` alone.
+    ///
+    /// With all of them false the chain is exactly: pop the frame, keep
+    /// `pending_stack` parallel, run `finish_call(v)`, recycle the frame's
+    /// empty buffers — which is what [`Self::fast_plain_return`] does.
+    #[inline]
+    fn fast_plain_return_applies(&mut self, module: &BytecodeModule) -> bool {
+        // A callee tail-handoff sub-run must observe the return through
+        // `pop_return`'s stop hook, which this fast path bypasses by calling
+        // `finish_call` directly. Disarm it for the duration of a sub-run (the
+        // canonical chain reaches the same `finish_call` with the hook in
+        // front). Never armed outside a sub-run, so the hot path is unchanged.
+        if self.baseline_stop_depth.is_some() {
+            return false;
+        }
+        let fid = match self.frames.last() {
+            Some(f) => {
+                if !f.handlers.is_empty()
+                    || f.ctor_class.is_some()
+                    || f.ctor_this.is_some()
+                    || f.ret_promise.is_some()
+                    || f.is_super_ctor_call
+                    || f.is_gen_resume
+                    || f.gen_start
+                    || f.gen_obj.is_some()
+                {
+                    return false;
+                }
+                f.func
+            }
+            None => return false,
+        };
+        // `pending_stack` is kept *at most* one slot per frame and padded
+        // lazily, so a shorter stack means this frame has no suspended
+        // completion (what `sync_pending` would pad it with).
+        let frames = self.frames.len();
+        let pending = self.pending_stack.len();
+        if pending > frames
+            || (pending == frames && self.pending_stack.last().is_some_and(|slot| slot.is_some()))
+            || !self.deferred_eval_depth.is_empty()
+        {
+            return false;
+        }
+        self.ret_is_plain(module, fid)
+    }
+
+    /// `true` when function `fid` of `module` is neither a generator nor an
+    /// async function: the exact predicate `pop_return` derives from
+    /// `call_flags_for` before it decides whether a return value is adopted
+    /// into a Generator/Promise. Misses re-derive it through the SAME
+    /// `call_flags_for` lookup, so the memo cannot disagree with the general
+    /// path. A `fid` the arena does not know is `true`: `pop_return` skips its
+    /// generator/async block in that case too, leaving `v` unchanged.
+    #[inline]
+    fn ret_is_plain(&mut self, module: &BytecodeModule, fid: u32) -> bool {
+        let mid = module as *const BytecodeModule as usize;
+        // The memo is trusted only while `call_flags_for`'s own per-arena
+        // table is live for this same arena: a miss re-derives through that
+        // table, so the memo can never outlive the ground truth it encodes
+        // (fail-closed — a mismatch only costs the lookup).
+        if self.ret_plain_mod == mid && self.ret_plain_fid == fid && self.call_flags_mod == mid {
+            return self.ret_plain;
+        }
+        let plain = match module.functions.get(fid as usize) {
+            Some(_) => {
+                let flags = self.call_flags_for(fid as usize);
+                !flags.is_gen && !flags.is_async
+            }
+            None => true,
+        };
+        self.ret_plain_mod = mid;
+        self.ret_plain_fid = fid;
+        self.ret_plain = plain;
+        plain
+    }
+
+    /// The ordinary return completion, fast-forwarded: the same four steps the
+    /// canonical chain performs once every branch in
+    /// [`Self::fast_plain_return_applies`] has been ruled out — pop, truncate
+    /// `pending_stack` to the caller's depth, deliver `v` through
+    /// `finish_call` (which owns every call-site continuation: getter-chained
+    /// method calls, iterator protocol, Reflect/collection/ShadowRealm
+    /// continuations, promise reactions), then recycle the completed frame's
+    /// empty register/argument buffers. Same order as `pop_return`, so buffer
+    /// reuse and the "recycle only after the frame is no longer visible to
+    /// callbacks" rule are unchanged.
+    fn fast_plain_return(&mut self, module: &BytecodeModule, v: Value) -> Result<(), String> {
+        let mut popped = self.frames.pop();
+        // The exact bookkeeping `pop_return` performs, with the documented
+        // invariant ("`pending_stack` runs parallel to `frames`") restored the
+        // same lazy way `sync_pending` always restores it. In steady state the
+        // popped frame carried no slot and the stack is already the caller's
+        // depth, so this is two integer compares and neither a push nor a
+        // truncate.
+        self.sync_pending();
+        #[cfg(test)]
+        {
+            self.fast_return_hits += 1;
+        }
+        let outcome = self.finish_call(module, v);
+        if let Some(mut completed) = popped.take() {
+            self.recycle_guest_buffers(&mut completed);
+        }
+        outcome
     }
 
     /// Generic abrupt-completion transfer at the current PC (spec §1.8):
@@ -8809,6 +10618,23 @@ impl Interpreter {
         if self.deferred_eval_depth.last().is_some_and(|limit|
             self.frames.len()==*limit){
             if let Some(mut finished)=popped.take(){self.recycle_guest_buffers(&mut finished);}
+            return Ok(());
+        }
+        // A callee (depth >= 2) tail-handoff sub-run stops the moment the stack
+        // is back at the depth its caller asked for: capture the returned value
+        // and stop BEFORE `finish_call`, which would read the *native* caller's
+        // `frame.pc` and `step()` it — applying this completion a second time.
+        // The capture is only taken for a plain frame; any other shape stops
+        // the sub-run without a value and the entry fails closed to
+        // `BaselineTail::Engine` (never to a guessed value). Inert (`None`) on
+        // every run that never armed a sub-run.
+        if self.baseline_stop_depth.is_some_and(|d| self.frames.len()==d){
+            let plain = match popped.as_ref() {
+                Some(f) => self.subrun_stop_is_plain(f),
+                None => false,
+            };
+            if let Some(mut finished)=popped.take(){self.recycle_guest_buffers(&mut finished);}
+            if plain { self.baseline_stop_result=Some(Ok(v)); }
             return Ok(());
         }
         // A frame pushed by `SuperCall` marks its caller super-initialized.
@@ -9470,6 +11296,28 @@ impl Interpreter {
     /// already completed, or an async generator on the eager model. Returns
     /// `Some(v)` when an exception escaped the body: the caller raises it at
     /// the `next()` call site.
+    /// Generator-resume frame budget (see `MAX_BUILTIN_REENTRY`'s sibling
+    /// `prepare_register_frame` guard).
+    ///
+    /// The four resume paths below install the parked body frame directly
+    /// instead of going through `prepare_register_frame`, so a chain of
+    /// generators that each `next()` the previous one grew `frames` without
+    /// ever consulting the 8000-frame budget — the Rust stack died first
+    /// (measured SIGABRT at ~28 000 levels; the guest-call guard is only in
+    /// `ops_calls`). Consult the same budget here so such a chain ends in the
+    /// ordinary catchable `RangeError` with the same text the guest-call
+    /// guard uses.
+    ///
+    /// Every call site runs this **before** the parked frame is taken out of
+    /// `suspended_gens`, so a refused resume leaves the generator exactly as
+    /// it parked (a retry after the stack unwinds still works).
+    fn gen_resume_budget(&self) -> Result<(), String> {
+        if self.frames.len() >= 8000 {
+            return Err("RangeError: Maximum call stack size exceeded".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn generator_is_running(&self, id: usize) -> bool {
         if self.gen_run == Some(id) { return true; }
         if self.gen_run.is_none() { return false; }
@@ -9496,6 +11344,7 @@ impl Interpreter {
         if !self.suspended_gens.contains_key(&id) {
             return Ok(None);
         }
+        self.gen_resume_budget()?;
         let mut s = self
             .suspended_gens
             .remove(&id)
@@ -9582,6 +11431,7 @@ impl Interpreter {
         if !self.suspended_gens.contains_key(&id) {
             return Ok(None);
         }
+        self.gen_resume_budget()?;
         let mut s = self
             .suspended_gens
             .remove(&id)
@@ -9660,6 +11510,7 @@ impl Interpreter {
         if !self.suspended_gens.contains_key(&id) {
             return Ok(None);
         }
+        self.gen_resume_budget()?;
         let mut s = self
             .suspended_gens
             .remove(&id)
@@ -9825,6 +11676,7 @@ impl Interpreter {
 
     fn async_gen_resume_request(&mut self,gen:&Value,kind:&str,value:Value) -> Result<(),String> {
         let id = crate::vm::ops_async::generator_object_id(gen)?;
+        self.gen_resume_budget()?;
         let mut s = self.suspended_gens.remove(&id).ok_or("missing suspended async generator")?;
         if s.yield_dst==GEN_START && kind!="next" {
             return self.async_gen_settle_head(gen,kind=="throw",value,true);
@@ -9934,12 +11786,18 @@ impl Interpreter {
         match func.instr_at(f.pc) {
             // A dynamic-scope lookup: the register receives the lookup's
             // RESULT (the binding's value, or a ReferenceError).
-            Some(Instr::GetEnvStrict { dst, .. }) => Ok((*dst, true)),
+            Some(Instr::GetEnvStrict { dst, .. }) | Some(Instr::GetEnv { dst, .. }) => {
+                Ok((*dst, true))
+            }
             // The lowerer's presence check for a register local inside a
             // `with` body: the register receives a Bool.
             Some(Instr::Call { dst, .. }) => Ok((*dst, false)),
+            // Everything below is an engine invariant, not a guest-level
+            // error: an entry whose parked call was unwound and whose depth
+            // happens to match again must never end the process, so the text
+            // is kind-prefixed and therefore catchable.
             other => Err(format!(
-                "with unscopables resume at an unexpected instruction: {other:?}"
+                "TypeError: internal with-statement resume at an unexpected instruction: {other:?}"
             )),
         }
     }
@@ -9964,6 +11822,23 @@ impl Interpreter {
             Some(Instr::SetEnvStrict { src, .. }) => Some(self.get_reg(*src)?),
             _ => None,
         })
+    }
+
+    /// True when the instruction that parked a `with` consultation is the
+    /// SLOPPY `Instr::GetEnv` — the only parked site whose miss answers
+    /// `undefined` instead of raising ReferenceError (`typeof x`, an
+    /// undeclared global read). `GetEnvStrict` keeps ReferenceError, the
+    /// `«with-allows-binding»` call answers presence only, and the
+    /// `SetEnvStrict` write site has no result register.
+    fn with_parked_site_is_sloppy(&self, module: &BytecodeModule) -> bool {
+        let Some(f) = self.frames.last() else {
+            return false;
+        };
+        module
+            .functions
+            .get(f.func as usize)
+            .and_then(|func| func.instr_at(f.pc))
+            .is_some_and(|i| matches!(i, Instr::GetEnv { .. }))
     }
 
     /// True when the top frame has nothing parked that `finish_call` would
@@ -10003,6 +11878,7 @@ impl Interpreter {
             | Instr::CallThisSpread { dst, .. }
             | Instr::NewSpread { dst, .. }
             | Instr::GetEnvStrict { dst, .. }
+            | Instr::GetEnv { dst, .. }
             | Instr::HasProp { dst, .. }
             | Instr::DelProp { dst, .. }
             | Instr::Eval { dst, .. }
@@ -10042,17 +11918,19 @@ impl Interpreter {
         // identical `regs[dst] = v; step` arm, so this is a pure fast-forward
         // of the same semantics, not an alternative one.
         if self.no_parked_continuation() {
-            let ret_pc = self.frames.last().map(|f| f.pc);
-            let target = ret_pc.and_then(|pc| {
-                self.frames
-                    .last()
-                    .and_then(|f| Self::plain_return_dst(module, f.func, pc).map(|dst| (dst, pc)))
+            // ONE frame resolution: the fast-forward needs the caller's PC and
+            // its call-site destination, and asking `frames.last()` three
+            // times (twice for the PC, once for the instruction) was three
+            // bounds checks and three pointer walks per return.
+            let target = self.frames.last().and_then(|f| {
+                let ret_pc = f.pc;
+                Self::plain_return_dst(module, f.func, ret_pc).map(|dst| (dst, ret_pc))
             });
             if let Some((dst, ret_pc)) = target {
                 let stored = match self.frames.last_mut() {
                     Some(caller) => match caller.regs.get_mut(dst as usize) {
                         Some(slot) => {
-                            *slot = v;
+                            Self::store_value(slot, v);
                             true
                         }
                         None => false,
@@ -10125,13 +12003,47 @@ impl Interpreter {
         // resumed check must advance past it exactly like the generic return
         // path below does.
         let with_ret_pc = self.frames.last().map(|f| f.pc);
-        if self
+        let with_parked = self
             .pending_with_unscopables
             .last()
-            .map_or(false, |e| e.0 == self.frames.len())
-            && self.resume_with_unscopables(module, v.clone(), with_ret_pc)?
-        {
-            return Ok(());
+            .map_or(false, |e| e.0 == self.frames.len());
+        if with_parked {
+            // A SLOPPY `GetEnv` site (`typeof x`, an undeclared global read)
+            // answers `undefined` when no environment carries the name, while
+            // `GetEnvStrict` raises ReferenceError. The resume path reads the
+            // parked instruction only for its destination register, so it can
+            // only raise the strict form; convert that one case back here.
+            let sloppy = self.with_parked_site_is_sloppy(module);
+            match self.resume_with_unscopables(module, v.clone(), with_ret_pc) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    let undefined_miss = e.starts_with("ReferenceError: ")
+                        && e.ends_with(" is not defined");
+                    if !(sloppy && undefined_miss) {
+                        return Err(e);
+                    }
+                    // `resume_with_unscopables` already popped the entry and
+                    // performed the outer walk, so the site is exactly where
+                    // the `NotFound` arm of `Instr::GetEnv` leaves it.
+                    if let Some(f) = self.frames.last() {
+                        let dst = match module
+                            .functions
+                            .get(f.func as usize)
+                            .and_then(|func| func.instr_at(f.pc))
+                        {
+                            Some(Instr::GetEnv { dst, .. }) => *dst,
+                            _ => return Err(e),
+                        };
+                        self.set_reg(dst, Value::Undefined)?;
+                        if let Some(pc) = with_ret_pc {
+                            self.step(pc);
+                        }
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+            }
         }
         match self.frames.last_mut() {
             None => {
@@ -10387,7 +12299,13 @@ impl Interpreter {
     #[inline(always)]
     pub(crate) fn get_reg(&self, r: Reg) -> Result<Value, String> {
         let f = self.frames.last().ok_or("empty frame stack")?;
-        f.regs.get(r as usize).cloned().ok_or_else(|| format!("register r{r} out of range"))
+        // `clone_value` is the same clone with the trivial variants inlined:
+        // `Value::clone` is outlined, so every scalar register read paid a
+        // call plus an sret copy for a value that is a plain bit copy.
+        f.regs
+            .get(r as usize)
+            .map(crate::vm::ops_objects::clone_value)
+            .ok_or_else(|| Self::reg_oob(r))
     }
 
     /// Borrowed register read for opcodes that only *inspect* the operand
@@ -10399,14 +12317,14 @@ impl Interpreter {
     #[inline(always)]
     pub(crate) fn get_reg_ref(&self, r: Reg) -> Result<&Value, String> {
         let f = self.frames.last().ok_or("empty frame stack")?;
-        f.regs.get(r as usize).ok_or_else(|| format!("register r{r} out of range"))
+        f.regs.get(r as usize).ok_or_else(|| Self::reg_oob(r))
     }
 
     #[inline(always)]
     pub(crate) fn set_reg(&mut self, r: Reg, v: Value) -> Result<(), String> {
         let f = self.frames.last_mut().ok_or("empty frame stack")?;
-        let slot = f.regs.get_mut(r as usize).ok_or_else(|| format!("register r{r} out of range"))?;
-        *slot = v;
+        let slot = f.regs.get_mut(r as usize).ok_or_else(|| Self::reg_oob(r))?;
+        Self::store_value(slot, v);
         Ok(())
     }
 
@@ -10419,10 +12337,43 @@ impl Interpreter {
     #[inline(always)]
     pub(crate) fn set_reg_step(&mut self, r: Reg, v: Value, pc: Pc) -> Result<(), String> {
         let f = self.frames.last_mut().ok_or("empty frame stack")?;
-        let slot = f.regs.get_mut(r as usize).ok_or_else(|| format!("register r{r} out of range"))?;
-        *slot = v;
+        let slot = f.regs.get_mut(r as usize).ok_or_else(|| Self::reg_oob(r))?;
+        Self::store_value(slot, v);
         f.pc = Pc::new(pc.block, pc.offset + 1);
         Ok(())
+    }
+
+    /// Does `v` own a Rust allocation (an `Arc` or a `String`/`Box`)?
+    ///
+    /// Exactly the variants `ops_objects::clone_value` treats as non-trivial:
+    /// every other `Value` is a plain scalar or an arena index (`Object`,
+    /// `Symbol`, `Closure`), whose `Drop` is a no-op. `Value` has no manual
+    /// `Drop` impl, so this discrimination is the whole of its drop glue.
+    #[inline(always)]
+    fn value_owns_allocation(v: &Value) -> bool {
+        matches!(
+            v,
+            Value::String(_) | Value::Utf16String(_) | Value::BuiltinMethod { .. }
+        )
+    }
+
+    /// Overwrite a register slot with `v` without paying the outlined
+    /// `drop_glue::<Value>` call when the value being replaced owns nothing.
+    ///
+    /// The slot holds the same bytes either way; the only difference is that a
+    /// replaced scalar (the overwhelmingly common case in a numeric or
+    /// call-heavy loop) no longer costs an outlined call that reads one
+    /// discriminant and returns. A replaced `String`/`Utf16String`/
+    /// `BuiltinMethod` still runs its real `Drop`, so nothing leaks.
+    #[inline(always)]
+    fn store_value(slot: &mut Value, v: Value) {
+        let old = std::mem::replace(slot, v);
+        if Self::value_owns_allocation(&old) {
+            drop(old);
+        } else {
+            // Provably a no-op drop: the replaced value owns no allocation.
+            std::mem::forget(old);
+        }
     }
 
     /// Advance to the next instruction; if the current block is exhausted,
@@ -10469,7 +12420,44 @@ impl Interpreter {
     /// the heap. That lets the hot comparison opcodes borrow both register
     /// operands in place instead of cloning two `Value`s per dispatch step.
     pub(crate) fn vm_compare_primitive_values(&self,op:CmpOp,x:&Value,y:&Value)->Result<bool,String>{
-        let r=match (crate::vm::helpers::bigint_digits(&self.heap,&x),crate::vm::helpers::bigint_digits(&self.heap,&y)){
+        // `bigint_digits` is also this VM's "is a BigInt primitive" test: a
+        // BigInt box is an `Object` in the value model but a BigInt in ES.
+        let dx=crate::vm::helpers::bigint_digits(&self.heap,x);
+        let dy=crate::vm::helpers::bigint_digits(&self.heap,y);
+        // ES §7.2.15 IsLooselyEqual steps 8–12 (and §7.2.13 step 2 for the
+        // relational operators): when exactly ONE operand is an Object it is
+        // converted with ToPrimitive and the comparison retried. Step 1
+        // (`Type(x) is Type(y) and both are Objects` → IsStrictlyEqual) is
+        // what makes the "exactly one" restriction mandatory — unwrapping both
+        // sides would turn `Object(1n) == Object(1n)` (node: `false`,
+        // identity) into `true`.
+        //
+        // The unwrap MUST use the heap: the heap-free `helpers::abstract_eq`
+        // adapter reads the legacy wrapper registry and, for a BigInt wrapper,
+        // answers the inner BigInt box — itself an `Object` here — so it falls
+        // into its own still-an-object identity arm and `Object(1n) == 1` came
+        // out `false` (node: `true`). A wrapper the heap does not know keeps
+        // its previous answer: an ordinary object operand never reaches this
+        // function (the opcode routes it through `vm::coerce`'s re-entrant
+        // ToPrimitive), and a function's ToPrimitive is its own source text,
+        // which no comparison here consumes.
+        let x_is_obj=dx.is_none()&&self.reflect_object(x);
+        let y_is_obj=dy.is_none()&&self.reflect_object(y);
+        // `===`/`!==` never convert (§7.2.16 IsStrictlyEqual), so the unwrap
+        // is limited to the converting operators: `Object(1n) === 1n` must stay
+        // `false` (a wrapper and a BigInt are different types).
+        let unwrap=x_is_obj!=y_is_obj
+            &&!matches!(op,CmpOp::StrictEq|CmpOp::StrictNe);
+        let xu=if unwrap&&x_is_obj{crate::vm::helpers::wrapper_prim(Some(&self.heap),x)}else{None};
+        let yu=if unwrap&&y_is_obj{crate::vm::helpers::wrapper_prim(Some(&self.heap),y)}else{None};
+        let (x,y)=(xu.as_ref().unwrap_or(x),yu.as_ref().unwrap_or(y));
+        // The wrapped primitive can itself be a BigInt box, so the digits test
+        // is re-run on the unwrapped operand. Without that, `Object(1n) == 1`
+        // would hand the box to the heap-free `compare`/`abstract_eq`, whose
+        // BigInt answer is an `Object` there and compares by identity (`false`).
+        let dx=if unwrap&&x_is_obj{crate::vm::helpers::bigint_digits(&self.heap,x)}else{dx};
+        let dy=if unwrap&&y_is_obj{crate::vm::helpers::bigint_digits(&self.heap,y)}else{dy};
+        let r=match (dx,dy){
             (Some(a),Some(b))=>{
                 match op{
                     CmpOp::Eq|CmpOp::StrictEq=>a==b,
@@ -10484,7 +12472,7 @@ impl Interpreter {
             (Some(_),None)|(None,Some(_)) if matches!(op,CmpOp::StrictEq|CmpOp::StrictNe)=>matches!(op,CmpOp::StrictNe),
             (Some(d),None)|(None,Some(d))=>{
                 use std::cmp::Ordering::*;
-                let left=crate::vm::helpers::bigint_digits(&self.heap,&x).is_some();
+                let left=dx.is_some();
                 let n=num_bigint::BigInt::parse_bytes(d.as_bytes(),10).ok_or("invalid BigInt")?;
                 let other=self.to_prim_wrapper(if left{y.clone()}else{x.clone()});
                 let eq=matches!(op,CmpOp::Eq|CmpOp::Ne);
@@ -10609,6 +12597,10 @@ impl Interpreter {
         }
         self.vm_set_prop(host.clone(),Value::String("agent".into()),agents)?;
         self.vm_set_prop(global_env.clone(),Value::String("$262".into()),host)?;
+
+        // Host globals (`console`, `queueMicrotask`) are installed at the END
+        // of this function, after `set_value` exists — see the
+        // "Host globals (node's host object surface)" block there.
 
         // ECMA-402 Intl namespace is a real non-callable object.
         self.vm_install_intl_global(global_env.clone())?;
@@ -10736,6 +12728,72 @@ impl Interpreter {
         self.property_attrs.insert((genv.0,"globalThis".into()),(true,false,true));
         set_value(self, "this", global_env)?;
 
+        // --- Host globals (node's host object surface) ---
+        //
+        // Installed LAST, through the same `set_value`/`set_builtin` helpers as
+        // every other global, so a prelude that already bound one of these
+        // names is UPDATED in place (never duplicated):
+        //
+        //   * `console` — a namespace object holding exactly the Console
+        //     members the VM implements: `log`/`info`/`debug` write to stdout
+        //     and `warn`/`error` to stderr, each argument rendered by the same
+        //     node-inspect renderer `print` uses
+        //     (`ops_async::call_builtin`). node's `console` global is
+        //     {writable, NON-enumerable, configurable} while its members are
+        //     enumerable; the `property_attrs` rows below record exactly that
+        //     (the tuple is (writable, enumerable, configurable)).
+        //   * `queueMicrotask` — `HostEnqueuePromiseJob` on the VM's own
+        //     promise job FIFO (`ops_async::call_builtin`), enumerable like
+        //     node's.
+        //
+        // DECLINED, deliberately (documented in
+        // /tmp/opencode/writer-hostenv/STATUS.md): `setTimeout`,
+        // `clearTimeout`, `setInterval`, `clearInterval` and `setImmediate`
+        // need a real event loop over wall-clock time (node also keeps the
+        // process alive for a live interval), and `structuredClone` needs
+        // node's exactly-specified clone graph. A timer that fires out of
+        // order or a clone that shares a reference is a WRONG ANSWER, so those
+        // names stay `undefined` rather than being approximated. The rest of
+        // node's Console members (`dir`, `table`, `group*`, `time*`, `count*`,
+        // `trace`, `assert`, `clear`) are likewise left undefined instead of
+        // half-implemented.
+        //
+        // `print` stays a bare host binding and is NOT installed on
+        // globalThis: node has no `print` at all, so `typeof globalThis.print`
+        // is `"undefined"` there, and matching node's global object is what
+        // keeps `Object.keys(globalThis)` comparable.
+        let console_obj = self.vm_new_object()?;
+        let Value::Object(co) = console_obj else { unreachable!() };
+        for name in ["log", "info", "debug", "warn", "error"] {
+            self.shape_transition_add(
+                co,
+                name,
+                Value::BuiltinMethod {
+                    receiver: Box::new(Value::Null),
+                    method: format!("console.{name}"),
+                },
+            )?;
+            self.property_attrs
+                .insert((co.0, name.into()), (true, true, true));
+        }
+        // node's `console[Symbol.toStringTag]` is "console"
+        // ({writable:false, enumerable:false, configurable:true}), which is
+        // what makes `Object.prototype.toString.call(console)` answer
+        // "[object console]".
+        let console_tag = format!(
+            "@@symbol:{}",
+            crate::runtime::symbol::well_known_symbol("toStringTag").unwrap()
+        );
+        self.shape_transition_add(co, &console_tag, Value::String("console".into()))?;
+        self.property_attrs
+            .insert((co.0, console_tag), (false, false, true));
+        set_value(self, "console", Value::Object(co))?;
+        self.property_attrs
+            .insert((genv.0, "console".into()), (true, false, true));
+        set_builtin(self, "queueMicrotask", "queueMicrotask")?;
+        self.property_attrs
+            .insert((genv.0, "queueMicrotask".into()), (true, true, true));
+
         Ok(())
     }
 }
@@ -10862,6 +12920,155 @@ pub fn to_boolean(v: &Value) -> bool {
 /// `+` semantics: string concat if either side is a string, else numeric add.
 fn add(a: Value, b: Value) -> Result<Value, String> {
     crate::vm::helpers::add(a, b)
+}
+
+/// Diagnostic kill switch for the decoded epoch's pure scalar lanes
+/// (`CheckBase`, primitive `ToPropKey`, scalar `ToNumeric`, dense element
+/// `GetProp`).
+///
+/// Default ON. `JX_VM_EPOCH_LANES=0` routes those four opcodes back to the
+/// canonical delegated path, so ONE artifact can be A/B'd against itself: the
+/// two arms differ only in a predictable register test, and the measured
+/// delta is exactly the cost of the extra dispatches the lanes remove.
+/// Resolved once per epoch entry, never per instruction.
+#[inline]
+fn epoch_lanes_enabled() -> bool {
+    static LANES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LANES.get_or_init(|| {
+        std::env::var_os("JX_VM_EPOCH_LANES").as_deref()
+            != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+/// Diagnostic kill switch for the plain-return call-path lane.
+///
+/// Default ON. `JX_VM_CALLFAST=0` routes every `Ret` through the canonical
+/// `completion_transfer` → `pop_return` chain, so ONE artifact can be A/B'd
+/// against itself: the two arms differ only in the plain-frame predicate of
+/// [`Interpreter::fast_plain_return_applies`], and the measured delta is
+/// exactly the cost of that chain on the ordinary return path.
+/// Resolved once, never per instruction.
+#[inline]
+fn call_fast_enabled() -> bool {
+    static CALLFAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CALLFAST.get_or_init(|| {
+        std::env::var_os("JX_VM_CALLFAST").as_deref()
+            != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+/// ToBoolean for every value shape whose answer needs no heap access, or
+/// `None` for the shapes that do.
+///
+/// `helpers::to_boolean_heap` answers exactly `coercion::to_boolean` for every
+/// non-`Object` value — its `BigInt` probe (`bigint_digits`) returns `None`
+/// for anything that is not a `Value::Object` — and `to_boolean`'s only extra
+/// step is the `$262.IsHTMLDDA` case, which matches only a
+/// `Value::BuiltinMethod`. So for the primitive shapes below this table is
+/// literally the canonical function, and the `Object` / `Symbol` / `Closure` /
+/// `BuiltinMethod` / `TdzSentinel` shapes keep the canonical helper. It never
+/// throws and never touches the heap.
+#[inline(always)]
+fn scalar_truth(v: &Value) -> Option<bool> {
+    let truth = match v {
+        Value::Bool(b) => Some(*b),
+        Value::Int(i) => Some(*i != 0),
+        Value::Float(f) | Value::Number(f) => Some(*f != 0.0 && !f.is_nan()),
+        Value::Undefined | Value::Null => Some(false),
+        Value::String(s) => Some(!s.is_empty()),
+        Value::Utf16String(u) => Some(!u.is_empty()),
+        Value::Object(_) | Value::Symbol(_) | Value::Closure { .. }
+        | Value::BuiltinMethod { .. } | Value::TdzSentinel => None,
+    };
+    #[cfg(test)]
+    if truth.is_some() {
+        note_lane2_hit();
+    }
+    truth
+}
+
+/// The property key that is already canonical, or `None`.
+///
+/// `property_key::primitive_key` is the identity for `String` and `Int`, and
+/// `helpers::to_prop_key` only rewrites a `Symbol` (and rejects
+/// `Utf16String`) on top of it — so for these two shapes the canonical
+/// `ToPropKey` answer is exactly this value, and the pair of outlined helper
+/// calls it elides can neither allocate nor throw. Every other shape
+/// declines to the unchanged canonical path.
+#[inline(always)]
+fn canonical_prop_key(v: &Value) -> Option<Value> {
+    match v {
+        v @ (Value::Int(_) | Value::String(_)) => {
+            #[cfg(test)]
+            note_lane2_hit();
+            Some(crate::vm::ops_objects::clone_value(v))
+        }
+        _ => None,
+    }
+}
+
+/// Test-only reachability proof for the `JX_VM_EPOCH_LANES2` lanes: a lane
+/// that silently never fires would make an A/B comparison vacuous. Counted
+/// per thread (each test runs on its own), and compiled out of every
+/// non-test build, so the release hot path carries no counter at all.
+#[cfg(test)]
+thread_local! {
+    static LANE2_HITS: std::cell::Cell<u64> = std::cell::Cell::new(0);
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn note_lane2_hit() {
+    LANE2_HITS.with(|c| c.set(c.get() + 1));
+}
+
+/// Lane hits observed on THIS thread (tests only).
+#[cfg(test)]
+pub(crate) fn lane2_hits() -> u64 {
+    LANE2_HITS.with(|c| c.get())
+}
+
+/// Exact-`Int32` leaf of `num_binop` for a pair of `Value::Int` operands.
+///
+/// Bit-identical to `vm::helpers::num_binop`'s `(Int, Int)` arm — same
+/// `int_or_float` widening, the same `Mul`/`Mod` negative-zero rules, and
+/// the same `y == 0` `Div`/`Mod` cases (`x as f64 / 0.0`, `NaN`) — which the
+/// differential test `int_lane_matches_num_binop` pins against the canonical
+/// helper over the i32 corner set. It is never reached for any other operand
+/// shape, so no ToPrimitive, BigInt, string, allocation or throwing path is
+/// reachable from it, and the canonical arm's error set is unchanged.
+#[inline]
+fn int_num_binop(op: NumOp, x: i32, y: i32) -> Value {
+    #[cfg(test)]
+    note_lane2_hit();
+    #[inline(always)]
+    fn widen(i: i64) -> Value {
+        if i >= i32::MIN as i64 && i <= i32::MAX as i64 {
+            Value::Int(i as i32)
+        } else {
+            Value::Float(i as f64)
+        }
+    }
+    // Widen to i64 first: every i32 product/sum/difference is exact there, so
+    // the `wrapping_*` the canonical helper uses can never wrap differently.
+    let (x, y) = (x as i64, y as i64);
+    match op {
+        NumOp::Add => widen(x + y),
+        NumOp::Sub => widen(x - y),
+        NumOp::Mul if (x == 0 && y < 0) || (y == 0 && x < 0) => Value::Float(-0.0),
+        NumOp::Mul => widen(x * y),
+        NumOp::Div if y == 0 => Value::Float(x as f64 / 0.0),
+        NumOp::Div => Value::Float(x as f64 / y as f64),
+        NumOp::Mod if y == 0 => Value::Float(f64::NAN),
+        NumOp::Mod => {
+            let rem = x % y;
+            if rem == 0 && x < 0 {
+                Value::Float(-0.0)
+            } else {
+                widen(rem)
+            }
+        }
+    }
 }
 
 /// The scalar-numeric operand set the generic arithmetic arm admits.
@@ -11032,6 +13239,682 @@ mod agent3_template_site_gc_tests {
             Value::String("site-1".into()),new_cooked,new_raw
         ]).unwrap();
         assert_eq!(after,another);
+    }
+}
+
+#[cfg(test)]
+mod callmach_fast_tests {
+    use super::*;
+
+    /// Parse + lower + verify one program, so the tests below run against the
+    /// real bytecode arena the driver builds.
+    fn module(src: &str) -> BytecodeModule {
+        let prog = crate::frontend::parse(src).expect("parse");
+        let lowered =
+            crate::lower::semantic_to_bytecode::BytecodeLowerer::lower_program(&prog).expect("lower");
+        crate::vm::verify_module(&lowered.module).expect("verify");
+        lowered.module
+    }
+
+    /// The plain-return predicate must agree with the generator/async markers
+    /// `call_flags_for` reads, for EVERY function of a program that contains
+    /// both kinds — and it must keep agreeing when the one-entry memo is
+    /// thrashed by alternating function ids (the memo is keyed, so a stale
+    /// answer is impossible).
+    #[test]
+    fn ret_is_plain_agrees_with_call_flags_for_every_function() {
+        // The arena MUST be installed on the interpreter: `call_flags_for`
+        // derives the generator/async flags from `self.module` (its own cache
+        // key and its own name-marker lookup), while `ret_is_plain` takes the
+        // arena it is handed. With `self.module == None` every function looked
+        // ordinary to BOTH sides, so this test compared `true` with `true` for
+        // every function and never touched a generator — the vacuous agreement
+        // this version pins down instead.
+        let m = Rc::new(module(
+            "function plain(a){return a+1;} \
+             function* gen(){yield 1;} \
+             async function asy(){return 2;} \
+             const arrow = x => x*2; \
+             class K { m(){return 3;} } \
+             plain(1); [...gen()].length; asy(); arrow(2); new K().m();",
+        ));
+        let mut vm = Interpreter::new();
+        vm.module = Some(Rc::clone(&m));
+        let mut plain = 0;
+        let mut special = 0;
+        for _ in 0..3 {
+            for (i, f) in m.functions.iter().enumerate() {
+                let flags = vm.call_flags_for(i);
+                let want = !flags.is_gen && !flags.is_async;
+                assert_eq!(
+                    vm.ret_is_plain(m.as_ref(), i as u32),
+                    want,
+                    "function {i} ({}) classified wrongly",
+                    f.name
+                );
+                if want {
+                    plain += 1;
+                } else {
+                    special += 1;
+                }
+            }
+        }
+        assert!(plain > 0, "program must contain an ordinary body");
+        assert!(special > 0, "program must contain a generator/async body");
+        // The markers must be seen through the SOURCE-visible kinds, not by
+        // accident: `gen` is a generator and `asy` an async function.
+        let marked = |needle: &str| {
+            m.functions.iter().any(|f| f.name.contains(needle))
+        };
+        assert!(marked("«gen»"), "the generator's name marker is missing");
+        assert!(marked("«async»"), "the async function's name marker is missing");
+    }
+
+    /// Running the same program with the lane ON and OFF must give the same
+    /// result and leave the same frame/pending-stack state: the lane keeps
+    /// `pending_stack` parallel to `frames` exactly like `sync_pending` does.
+    ///
+    /// It also proves the lane is REACHABLE — `push` never pads
+    /// `pending_stack` (padding is lazy), so a predicate that demanded
+    /// one-slot-per-frame equality would silently never fire; the hit counter
+    /// pins that it does fire, and that the canonical arm fires it zero times.
+    #[test]
+    fn both_arms_run_identically_and_leave_lockstep_state() {
+        let m = module(
+            "function f(n){ if(n===0) return 0; return 1+f(n-1); } \
+             function tidy(n){ try { return f(n); } finally { } } \
+             function* g(n){ yield n; return n+1; } \
+             var s=0; for(var i=0;i<20;i++){ s+=tidy(i); const it=g(i); s+=it.next().value; } s;",
+        );
+        let mut results = Vec::new();
+        for fast in [true, false] {
+            let mut vm = Interpreter::new();
+            vm.call_fast_on = fast;
+            let value = vm.run(&m).expect("run");
+            assert!(vm.frames.is_empty(), "frame stack must be empty after the run");
+            assert!(
+                vm.pending_stack.is_empty(),
+                "suspended-completion stack must be empty after the run (fast={fast})"
+            );
+            if fast {
+                assert!(
+                    vm.fast_return_hits > 40,
+                    "the plain-return lane never fired ({} hits): the predicate is \
+                     unreachable, so the lane is a silent no-op",
+                    vm.fast_return_hits
+                );
+            } else {
+                assert_eq!(vm.fast_return_hits, 0, "the canonical arm took the lane");
+            }
+            results.push(format!("{value:?}"));
+        }
+        assert_eq!(results[0], results[1], "the two arms disagreed");
+    }
+}
+
+#[cfg(test)]
+mod dispatch2_lane_tests {
+    use super::*;
+
+    /// Parse + lower + verify one program, so the tests below run against the
+    /// real bytecode arena the driver builds (same harness as
+    /// `callmach_fast_tests`).
+    fn module(src: &str) -> BytecodeModule {
+        let prog = crate::frontend::parse(src).expect("parse");
+        let lowered =
+            crate::lower::semantic_to_bytecode::BytecodeLowerer::lower_program(&prog).expect("lower");
+        crate::vm::verify_module(&lowered.module).expect("verify");
+        lowered.module
+    }
+
+    /// Canonical textual form of a value, so `-0` and `0`, and `NaN` and
+    /// `NaN`, compare the way the spec does rather than the way `PartialEq`
+    /// does (`Float(-0.0) == Float(0.0)` and `NaN != NaN`).
+    fn canon(v: &Value) -> String {
+        match v {
+            Value::Float(f) if f.is_nan() => "float:nan".to_string(),
+            Value::Float(f) if *f == 0.0 => {
+                format!("float:zero(sign_negative={})", f.is_sign_negative())
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// The exact-`Int32` lane must answer exactly what the canonical helper
+    /// answers for EVERY i32 corner pair and every operator — including the
+    /// `Div`/`Mod` zero cases and the two negative-zero rules that `PartialEq`
+    /// cannot see.
+    #[test]
+    fn int_lane_matches_num_binop() {
+        let corners = [
+            i32::MIN,
+            i32::MIN + 1,
+            -65536,
+            -1000,
+            -7,
+            -3,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            7,
+            1000,
+            65536,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let mut checked = 0usize;
+        for &x in &corners {
+            for &y in &corners {
+                for op in [
+                    crate::vm::helpers::NumOp::Add,
+                    crate::vm::helpers::NumOp::Sub,
+                    crate::vm::helpers::NumOp::Mul,
+                    crate::vm::helpers::NumOp::Div,
+                    crate::vm::helpers::NumOp::Mod,
+                ] {
+                    let want = crate::vm::helpers::num_binop(op, Value::Int(x), Value::Int(y))
+                        .expect("the (Int, Int) arm never throws");
+                    let got = int_num_binop(op, x, y);
+                    assert_eq!(
+                        canon(&got),
+                        canon(&want),
+                        "int lane disagreed with num_binop for {op:?}({x}, {y})"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, corners.len() * corners.len() * 5);
+        // The two rules a value-equality assertion would hide.
+        assert!(matches!(int_num_binop(crate::vm::helpers::NumOp::Mul, 0, -5),
+                         Value::Float(f) if f == 0.0 && f.is_sign_negative()));
+        assert!(matches!(int_num_binop(crate::vm::helpers::NumOp::Mod, -4, 2),
+                         Value::Float(f) if f == 0.0 && f.is_sign_negative()));
+        assert!(matches!(int_num_binop(crate::vm::helpers::NumOp::Div, 1, 0),
+                         Value::Float(f) if f == f64::INFINITY));
+    }
+
+    /// The scalar truth lane must equal the canonical heap-aware ToBoolean on
+    /// every shape it admits, and must decline exactly the shapes that can need
+    /// the heap (`Object`/`Symbol`/`Closure`/`BuiltinMethod`) or the HTMLDDA
+    /// test.
+    #[test]
+    fn truth_lane_matches_to_boolean_heap() {
+        let vm = Interpreter::new();
+        for v in [
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(-1),
+            Value::Int(i32::MIN),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(f64::NAN),
+            Value::Float(2.5),
+            Value::Number(0.0),
+            Value::Number(-1.5),
+            Value::Null,
+            Value::Undefined,
+            Value::String("".into()),
+            Value::String("x".into()),
+            Value::Utf16String(vec![0x41u16].into()),
+            Value::Utf16String(Vec::new().into()),
+        ] {
+            let want = crate::vm::helpers::to_boolean_heap(&vm.heap, &v);
+            assert_eq!(
+                scalar_truth(&v),
+                Some(want),
+                "truth lane disagreed with to_boolean_heap for {v:?}"
+            );
+        }
+        // Declined shapes: the lane must leave them to the canonical helper.
+        for v in [Value::TdzSentinel, Value::Symbol(2)] {
+            assert!(
+                scalar_truth(&v).is_none(),
+                "truth lane admitted a shape it must decline: {v:?}"
+            );
+        }
+    }
+
+    /// The property-key lane must equal the canonical `ToPropKey` on the two
+    /// admitted shapes and decline everything else (notably `Symbol`, which
+    /// the canonical helper rewrites, and `Utf16String`, which it rejects).
+    #[test]
+    fn key_lane_matches_to_prop_key() {
+        for v in [
+            Value::Int(0),
+            Value::Int(-7),
+            Value::Int(i32::MAX),
+            Value::String("".into()),
+            Value::String("length".into()),
+            Value::String("0".into()),
+            Value::Symbol(3),
+            Value::Bool(true),
+            Value::Null,
+            Value::Undefined,
+            Value::Float(1.5),
+            Value::Float(2.0),
+        ] {
+            let want = crate::vm::helpers::to_prop_key(v.clone());
+            match canonical_prop_key(&v) {
+                Some(got) => {
+                    let want = want.expect("the admitted shapes never throw");
+                    assert_eq!(canon(&got), canon(&want), "key lane disagreed for {v:?}");
+                }
+                None => assert!(
+                    !matches!(v, Value::Int(_) | Value::String(_)),
+                    "key lane declined a shape it claims to admit: {v:?}"
+                ),
+            }
+        }
+    }
+
+    /// The whole point: running the SAME program with `JX_VM_EPOCH_LANES2` on
+    /// and off must produce the same answer (or the same error text), and the
+    /// lane must actually fire on the on arm and never on the off arm — a
+    /// lane that silently never fires would make the A/B vacuous.
+    #[test]
+    fn both_arms_agree_and_the_lane_fires() {
+        let m = module(
+            // Int arithmetic (all five ops), Int/Bool ToBoolean through `if`,
+            // Int and String property keys through `o[k]` and `a[i]`, and the
+            // negative-zero / division-by-zero edges the lane re-derives.
+            "function f(){ \
+               var o = { 0: 'zero', 1: 'one', x: 'ex' }; \
+               var a = [10, 20, 30]; \
+               var s = 0, str = ''; \
+               for (var i = 0; i < 6; i++) { s = (s + i) % 7; str += o[i % 3]; } \
+               for (var j = 0; j < 3; j++) { s += a[j]; } \
+               var k = 'x'; str += o[k]; \
+               if (s) { str += 'T'; } else { str += 'F'; } \
+               if (0) { str += 'Y'; } else { str += 'N'; } \
+               var z = 0 * -1; if (1 / z === -Infinity) { str += 'Z'; } \
+               var d = 1 / 0; if (d === Infinity) { str += 'I'; } \
+               var n = 5 % 0; if (n !== n) { str += 'Q'; } \
+               return str + ':' + s; \
+             } \
+             f();",
+        );
+        let mut arms = Vec::new();
+        for fast in [true, false] {
+            let before = lane2_hits();
+            let mut vm = Interpreter::new();
+            vm.epoch_lanes2 = fast;
+            let result = vm.run(&m);
+            let after = lane2_hits();
+            assert!(vm.frames.is_empty(), "frame stack must be empty after the run");
+            if fast {
+                assert!(
+                    after > before,
+                    "the lanes2 arm never fired ({} hits): the A/B would be vacuous",
+                    after - before
+                );
+            } else {
+                assert_eq!(
+                    after, before,
+                    "the canonical arm took a lanes2 lane ({} hits)",
+                    after - before
+                );
+            }
+            arms.push(match result {
+                Ok(v) => canon(&v),
+                Err(e) => format!("Err({e})"),
+            });
+        }
+        assert_eq!(arms[0], arms[1], "the two arms disagreed");
+        assert!(arms[0].contains("zero"), "unexpected result: {}", arms[0]);
+    }
+
+    /// Epoch purity: the lanes must never be able to see a stale decode. The
+    /// program below mutates a live object, throws and catches, and runs a
+    /// `Proxy` read — every one of which must leave the result identical to
+    /// the canonical arm, because the lanes decline anything but a pure
+    /// scalar/proven-own-data shape.
+    #[test]
+    fn exotic_shapes_decline_identically() {
+        let m = module(
+            "function f(){ \
+               var hits = 0; \
+               var target = { p: 1, q: 2 }; \
+               var p = new Proxy(target, { get: function (t, k) { hits++; return t[k]; } }); \
+               var s = 0; \
+               for (var i = 0; i < 4; i++) { s += p.p; } \
+               try { null.x; } catch (e) { s += 1; } \
+               var key = { toString: function () { return 'p'; } }; \
+               s += p[key]; \
+               return s + ':' + hits; \
+             } \
+             f();",
+        );
+        let mut arms = Vec::new();
+        for fast in [true, false] {
+            let mut vm = Interpreter::new();
+            vm.epoch_lanes2 = fast;
+            arms.push(match vm.run(&m) {
+                Ok(v) => canon(&v),
+                Err(e) => format!("Err({e})"),
+            });
+        }
+        assert_eq!(arms[0], arms[1], "the two arms disagreed on exotic shapes");
+    }
+}
+
+/// The bounded callee tail-handoff primitive
+/// ([`Interpreter::resume_baseline_tail_to`]): a sub-run that starts at a
+/// parked nested frame, runs it to completion on the VM, and stops with the
+/// caller's frame back on top, reporting the callee's completion.
+///
+/// These tests build the exact state a depth-`>= 2` park leaves behind — a
+/// caller frame and the parked callee frame on top of it — and drive the
+/// primitive directly, so they pin the primitive's contract without needing
+/// Tier-1 native code (whose trigger is a separate change).
+#[cfg(test)]
+mod deepframe_subrun_tests {
+    use super::*;
+
+    /// Parse + lower + verify one program, so the tests run against the real
+    /// bytecode arena the driver builds.
+    fn module(src: &str) -> BytecodeModule {
+        let prog = crate::frontend::parse(src).expect("parse");
+        let lowered = crate::lower::semantic_to_bytecode::BytecodeLowerer::lower_program(&prog)
+            .expect("lower");
+        crate::vm::verify_module(&lowered.module).expect("verify");
+        lowered.module
+    }
+
+    /// A frame shaped exactly like the ones `run_verified_module` /
+    /// `prepare_call` push, placed at `pc` with no suspension state.
+    fn frame_for(m: &BytecodeModule, func: u32, pc: Pc) -> Frame {
+        let f = &m.functions[func as usize];
+        Frame {
+            func,
+            regs: vec![Value::Undefined; f.register_count as usize],
+            pc,
+            handlers: f.handlers.clone(),
+            pending: None,
+            this_val: Value::Undefined,
+            env: None,
+            ctor_this: None,
+            self_closure: None,
+            yields: Vec::new(),
+            args: Vec::new(),
+            ctor_class: None,
+            new_target_override: None,
+            super_initialized: false,
+            is_super_ctor_call: false,
+            env_stack: Vec::new(),
+            tpk_obj: None,
+            tpk_stage: None,
+            pending_mcall: None,
+            pending_iter_proto: None,
+            pending_collection: Vec::new(),
+            pending_reflect: Vec::new(),
+            is_iter_close: false,
+            iter_close_throwing: false,
+            ret_promise: None,
+            gen_obj: None,
+            is_gen_resume: false,
+            gen_start: false,
+        }
+    }
+
+    /// The display name of a bytecode function: its `«meta:…;»` prefix decoded
+    /// away, then any leading `«…»` marker (`«gen»`, `«async»`,
+    /// `«home-method»`, `«arrow»`, class-member, mapped-args).
+    ///
+    /// `BytecodeFunction::name` is NOT the guest-visible name: the lowerer
+    /// stamps that metadata prefix onto every real function (it carries the
+    /// closure's `name`/`length`/strictness and the marker set), so an exact
+    /// `f.name == "g"` compare could never match a lowered `g` — which is why
+    /// this module used to panic with `no function named g` on every run and
+    /// its six assertions never executed.
+    fn display_name(name: &str) -> &str {
+        let mut n = name;
+        if let Some((_, _, _, plen)) = crate::vm::helpers::decode_fn_meta(n) {
+            n = &n[plen..];
+        }
+        while let Some(rest) = n.strip_prefix('«') {
+            match rest.find('»') {
+                Some(i) => n = &rest[i + '»'.len_utf8()..],
+                None => break,
+            }
+        }
+        n
+    }
+
+    fn callee_fid(m: &BytecodeModule, name: &str) -> u32 {
+        m.functions
+            .iter()
+            .position(|f| display_name(&f.name) == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "no function named {name}; module functions are {:?}",
+                    m.functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+                )
+            }) as u32
+    }
+
+    /// Install the arena and the caller frames below the parked callee frame,
+    /// which sits at its own PC 0 (the parked operation has not run). `callers`
+    /// names the caller chain from the outermost frame inwards; the parked
+    /// callee is pushed on top of it.
+    fn arm(
+        vm: &mut Interpreter,
+        m: &BytecodeModule,
+        callers: &[&str],
+        callee: &str,
+    ) -> (Rc<BytecodeModule>, Pc) {
+        let rc = Rc::new(m.clone());
+        vm.module = Some(Rc::clone(&rc));
+        for name in callers {
+            let fid = if *name == "«entry»" {
+                rc.entry
+            } else {
+                callee_fid(m, *name)
+            };
+            vm.frames.push(frame_for(&rc, fid, Pc::new(0, 0)));
+        }
+        let fid = callee_fid(m, callee);
+        vm.frames.push(frame_for(&rc, fid, Pc::new(0, 0)));
+        (rc, Pc::new(0, 0))
+    }
+
+    /// Depth 2: the callee's `return` is captured and the sub-run stops with
+    /// the caller's frame back on top — the caller's PC is never written and
+    /// `finish_call` never runs (which is what would double-apply it).
+    #[test]
+    fn subrun_stops_at_the_caller_depth_and_captures_the_return() {
+        let m = module("function g(){ return 41+1; } g();");
+        let mut vm = Interpreter::new();
+        let (rc, pc) = arm(&mut vm, &m, &["«entry»"], "g");
+        assert_eq!(vm.frames.len(), 2, "one caller frame + the parked callee");
+        let caller_pc_before = vm.frames[0].pc;
+        let out = vm
+            .resume_baseline_tail_to(Rc::clone(&rc), pc, 1)
+            .expect("the primitive must accept a well-formed depth-2 park");
+        assert_eq!(
+            out,
+            BaselineTail::Frame(Ok(Value::Int(42))),
+            "the callee's completion must be captured, not delivered"
+        );
+        assert_eq!(vm.frames.len(), 1, "the caller frame must still be live");
+        assert_eq!(
+            vm.frames[0].pc, caller_pc_before,
+            "the caller's PC must never be written by a callee handoff"
+        );
+        assert!(
+            vm.baseline_stop_depth.is_none(),
+            "the stop depth must be cleared on every exit"
+        );
+        assert!(
+            vm.baseline_stop_result.is_none(),
+            "the capture must be taken exactly once"
+        );
+    }
+
+    /// A thrown completion is captured as a `Value` (not a rendered string) so
+    /// the caller's own `try`/`catch` still sees the original thrown value.
+    #[test]
+    fn subrun_captures_a_thrown_completion_as_a_value() {
+        let m = module("function g(){ throw 7; } g();");
+        let mut vm = Interpreter::new();
+        let (rc, pc) = arm(&mut vm, &m, &["«entry»"], "g");
+        let out = vm
+            .resume_baseline_tail_to(Rc::clone(&rc), pc, 1)
+            .expect("the primitive must accept a well-formed depth-2 park");
+        assert_eq!(
+            out,
+            BaselineTail::Frame(Err(Value::Int(7))),
+            "a throw must be captured as the thrown value"
+        );
+        assert_eq!(vm.frames.len(), 1);
+        assert!(vm.baseline_stop_depth.is_none());
+        assert!(vm.baseline_stop_result.is_none());
+    }
+
+    /// Depth 3 behaves identically with `stop_depth = 2`: the mechanism is
+    /// depth-uniform, not a depth-2 special case.
+    #[test]
+    fn subrun_is_depth_uniform() {
+        let m = module("function f(){ return g(); } function g(){ return 41+1; } f();");
+        let mut vm = Interpreter::new();
+        let (rc, pc) = arm(&mut vm, &m, &["«entry»", "f"], "g");
+        assert_eq!(vm.frames.len(), 3, "<main> + f + the parked callee");
+        let out = vm
+            .resume_baseline_tail_to(Rc::clone(&rc), pc, 2)
+            .expect("the primitive must accept a well-formed depth-3 park");
+        assert_eq!(out, BaselineTail::Frame(Ok(Value::Int(42))));
+        assert_eq!(vm.frames.len(), 2, "only the callee frame is consumed");
+    }
+
+    /// Fail-closed precondition: a stop depth that does not describe the live
+    /// stack is refused BEFORE anything runs, and leaves the stack untouched.
+    #[test]
+    fn subrun_refuses_a_stop_depth_that_does_not_match_the_stack() {
+        let m = module("function g(){ return 41+1; } g();");
+        let mut vm = Interpreter::new();
+        let (rc, pc) = arm(&mut vm, &m, &["«entry»"], "g");
+        for wrong in [0usize, 2, 5] {
+            assert!(
+                vm.resume_baseline_tail_to(Rc::clone(&rc), pc, wrong).is_none(),
+                "stop depth {wrong} does not describe a 2-frame stack"
+            );
+            assert_eq!(vm.frames.len(), 2, "a refusal must run nothing");
+            assert!(vm.baseline_stop_depth.is_none());
+            assert!(vm.baseline_stop_result.is_none());
+        }
+    }
+
+    /// The historical bottom-frame entry point is unchanged: `stop_depth == 0`
+    /// still runs the single parked frame to the end of its activation.
+    #[test]
+    fn legacy_entry_point_is_unchanged_at_depth_one() {
+        let m = module("function g(){ return 41+1; } g();");
+        let mut vm = Interpreter::new();
+        let rc = Rc::new(m.clone());
+        vm.module = Some(Rc::clone(&rc));
+        vm.frames.push(frame_for(&rc, rc.entry, Pc::new(0, 0)));
+        let out = vm
+            .resume_baseline_tail(Rc::clone(&rc), Pc::new(0, 0))
+            .expect("the entry tail must be accepted");
+        assert!(out.is_ok(), "the activation must complete normally: {out:?}");
+        assert!(vm.frames.is_empty(), "the activation is over");
+        assert!(vm.baseline_stop_depth.is_none());
+        assert!(vm.baseline_stop_result.is_none());
+    }
+
+    /// REGRESSION for the latent epoch hang: once the capture hook has recorded
+    /// the callee's completion and the stack is back at the stop depth, the
+    /// frame on top is the CALLER — a native Tier-1 frame whose `pc` the native
+    /// code does not maintain. `decoded_epoch` must YIELD there exactly like
+    /// `exec_inner` does; without that yield it dispatched the caller's stale
+    /// op and re-entered the callee forever.
+    ///
+    /// The state is constructed directly (no native tier needed): two frames,
+    /// then pop the callee so only the caller remains at the armed depth.
+    #[test]
+    fn epoch_yields_at_the_armed_stop_depth_instead_of_running_the_caller() {
+        let m = module("function g(){ return 41+1; } g();");
+        let mut vm = Interpreter::new();
+        let (rc, _pc) = arm(&mut vm, &m, &["«entry»"], "g");
+        // The capture already happened: the callee frame is gone and the
+        // caller is on top, at the depth the sub-run armed.
+        vm.frames.pop();
+        assert_eq!(vm.frames.len(), 1);
+        vm.baseline_stop_depth = Some(1);
+        let pc_before = vm.frames[0].pc;
+        vm.decoded_epoch(&rc)
+            .expect("the epoch must yield, never fail, at the stop depth");
+        assert_eq!(vm.frames.len(), 1, "the epoch must not pop the caller");
+        assert_eq!(
+            vm.frames[0].pc, pc_before,
+            "the epoch must not execute a caller opcode after the capture"
+        );
+        assert!(
+            vm.baseline_stop_depth.is_some(),
+            "the stop depth belongs to the enclosing sub-run"
+        );
+        vm.baseline_stop_depth = None;
+    }
+
+    /// A callee whose body is 100 STRAIGHT-LINE operations and no loop — the
+    /// shape that hung: the epoch dispatches all 100, the `return` captures,
+    /// and the epoch must stop instead of running the caller. Completing (and
+    /// answering 5050) is the proof; the value also proves every operation ran
+    /// exactly once, so a premature stop or a re-executed op cannot pass.
+    #[test]
+    fn a_straight_line_callee_with_a_hundred_ops_completes_at_the_stop_depth() {
+        let mut src = String::from("function g(){ var s = 0;");
+        for i in 1..=100 {
+            src.push_str(&format!(" s = s + {i};"));
+        }
+        src.push_str(" return s; } g();");
+        let m = module(&src);
+        let mut vm = Interpreter::new();
+        let (rc, pc) = arm(&mut vm, &m, &["«entry»"], "g");
+        let caller_pc_before = vm.frames[0].pc;
+        let out = vm
+            .resume_baseline_tail_to(Rc::clone(&rc), pc, 1)
+            .expect("the primitive must accept a well-formed depth-2 park");
+        assert_eq!(
+            out,
+            BaselineTail::Frame(Ok(Value::Int(5050))),
+            "100 straight-line operations then a return must be captured once"
+        );
+        assert_eq!(vm.frames.len(), 1, "the caller frame must still be live");
+        assert_eq!(
+            vm.frames[0].pc, caller_pc_before,
+            "the caller's PC must never be written by a callee handoff"
+        );
+        assert!(vm.baseline_stop_depth.is_none(), "cleared on exit");
+        assert!(vm.baseline_stop_result.is_none(), "captured exactly once");
+    }
+
+    /// The no-op proof: an interpreter that never arms a sub-run behaves
+    /// exactly as before — the hooks are `false` for every frame shape and no
+    /// capture state is ever created.
+    #[test]
+    fn unarmed_interpreter_never_stops_and_leaves_no_capture_state() {
+        let m = module(
+            "function g(n){ var s = 0; try { if (n > 3) { throw 1; } s = n + 1; } \
+             catch (e) { s = e + 40; } finally { s = s + 0; } return s; } \
+             g(1); g(9);",
+        );
+        let mut vm = Interpreter::new();
+        assert!(vm.baseline_stop_depth.is_none(), "default is unarmed");
+        assert!(vm.baseline_stop_result.is_none(), "default is unarmed");
+        let first = vm.run(&m).expect("unarmed run must complete");
+        assert!(vm.frames.is_empty());
+        assert!(vm.baseline_stop_depth.is_none());
+        assert!(vm.baseline_stop_result.is_none());
+        // Same program, fresh interpreter: identical completion (deterministic,
+        // no state leaks between runs).
+        let mut again = Interpreter::new();
+        assert_eq!(again.run(&m).expect("second unarmed run"), first);
     }
 }
 
