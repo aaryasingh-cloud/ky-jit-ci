@@ -29,7 +29,7 @@
 
 use std::rc::Rc;
 
-use super::bytecode::{BytecodeModule, Pc};
+use super::bytecode::{BytecodeFunction, BytecodeModule, Pc};
 use super::interpreter::Frame;
 use super::opcodes::Instr;
 use super::verify::{verify_module, VerifyError};
@@ -58,6 +58,11 @@ struct CacheEntry {
     /// is a SyntaxError outside a class that declares `#m`.
     private_names: Vec<String>,
     module: BytecodeModule,
+    /// `Function.prototype.toString` [[SourceText]] for this module's
+    /// functions, index-aligned with `module.functions` (see
+    /// `vm::fn_source`). Retained here so a cache HIT still publishes the
+    /// texts when the module is merged into a running arena.
+    fn_sources: Vec<Option<Rc<str>>>,
     /// Logical access clock; ties break by position (insertion order), so
     /// eviction is fully deterministic.
     last_access: u64,
@@ -72,6 +77,12 @@ pub struct EvalCache {
     /// way, so a source compiled as a program and as an eval body never
     /// collide.
     dynamic_entries: Vec<CacheEntry>,
+    /// `fid -> [[SourceText]]` for `Function.prototype.toString`
+    /// (`vm::fn_source`). Lives here rather than in a new `Interpreter`
+    /// field so the bytecode arena's lifetime is unchanged; entries are
+    /// validated against the function they were registered for, so a stale
+    /// table can only fall back, never answer with another function's text.
+    fn_sources: crate::vm::fn_source::FnSourceTable,
 }
 
 impl EvalCache {
@@ -81,6 +92,7 @@ impl EvalCache {
             entries: Vec::new(),
             access_counter: 0,
             dynamic_entries: Vec::new(),
+            fn_sources: crate::vm::fn_source::FnSourceTable::new(),
         }
     }
 
@@ -94,6 +106,36 @@ impl EvalCache {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Install `Function.prototype.toString` source text for the function
+    /// arena that is about to become current: `texts[i]` describes
+    /// `funcs[i]`. Entries are validated against `funcs`, so a later arena
+    /// swap can only fall back, never answer with stale text.
+    pub fn set_fn_sources(&mut self, texts: &[Option<Rc<str>>], funcs: &[BytecodeFunction]) {
+        self.fn_sources.set(texts, funcs);
+    }
+
+    /// Register source text for functions APPENDED at `offset` by a runtime
+    /// compile. Merges only append, so earlier `fid`s keep their meaning.
+    pub fn extend_fn_sources(
+        &mut self,
+        offset: usize,
+        texts: &[Option<Rc<str>>],
+        funcs: &[BytecodeFunction],
+    ) {
+        self.fn_sources.extend(offset, texts, funcs);
+    }
+
+    /// The retained source text for `fid`, but only when the entry still
+    /// describes `func`.
+    pub fn fn_source(&self, fid: u32, func: &BytecodeFunction) -> Option<Rc<str>> {
+        self.fn_sources.get(fid, func)
+    }
+
+    /// Number of retained source texts (diagnostics/tests).
+    pub fn fn_source_count(&self) -> usize {
+        self.fn_sources.len()
     }
 
     /// Cache lookup by exact source text; a hit refreshes the entry's LRU
@@ -134,6 +176,11 @@ impl EvalCache {
             global_script: false,
             private_names: Vec::new(),
             module,
+            // `compile` (the standalone `eval_source`/`eval_and_run` API)
+            // publishes no [[SourceText]]: it runs on a throwaway interpreter
+            // that is never told which function is which, and a table it did
+            // not validate is worse than none.
+            fn_sources: Vec::new(),
             last_access: now,
         });
         // Evict the least-recently-used entry (smallest access clock; ties →
@@ -154,9 +201,10 @@ impl EvalCache {
     /// separately from program compiles.
     pub fn compile_dynamic(&mut self, source: &str, strict: bool) -> Result<BytecodeModule, String> {
         self.compile_dynamic_context(source, strict, false, crate::vm::helpers::SUPER_ROUTE_NONE, false, &[])
+            .map(|(module, _texts)| module)
     }
 
-    fn compile_dynamic_context(&mut self, source: &str, strict: bool, new_target_ok: bool, super_route: u8, global_script: bool, private_names: &[String]) -> Result<BytecodeModule, String> {
+    fn compile_dynamic_context(&mut self, source: &str, strict: bool, new_target_ok: bool, super_route: u8, global_script: bool, private_names: &[String]) -> Result<(BytecodeModule, Vec<Option<Rc<str>>>), String> {
         if let Some(i) = self
             .dynamic_entries
             .iter()
@@ -166,16 +214,18 @@ impl EvalCache {
             let now = self.access_counter;
             self.dynamic_entries[i].last_access = now;
             let e = self.dynamic_entries.remove(i);
+            let out = (e.module.clone(), e.fn_sources.clone());
             self.dynamic_entries.push(e);
-            return Ok(self.dynamic_entries[self.dynamic_entries.len() - 1].module.clone());
+            return Ok(out);
         }
-        let module = if global_script {
+        let lowered = if global_script {
             BytecodeLowerer::lower_global_script_source_context(source, strict)
         } else {
             BytecodeLowerer::lower_eval_source_context(source, strict, new_target_ok, super_route, private_names)
         }
             .map_err(|e| format!("eval lower: {e}"))?;
-        let module = module.module;
+        let fn_sources = lowered.fn_sources;
+        let module = lowered.module;
         verify_module(&module).map_err(|errs: Vec<VerifyError>| {
             let mut s = String::from("eval: compiled module failed verification:");
             for e in &errs {
@@ -193,6 +243,7 @@ impl EvalCache {
             global_script,
             private_names: private_names.to_vec(),
             module: module.clone(),
+            fn_sources: fn_sources.clone(),
             last_access: now,
         });
         while self.dynamic_entries.len() > self.capacity {
@@ -204,7 +255,7 @@ impl EvalCache {
             }
             self.dynamic_entries.remove(min_i);
         }
-        Ok(module)
+        Ok((module, fn_sources))
     }
 
     /// Compile a program source WITHOUT the eval-body wrap (used by the
@@ -229,6 +280,7 @@ impl EvalCache {
         // Function constructor input must never use file-goal auto-detection.
         let prog = frontend::parse_script_only(source).map_err(|e| format!("parse: {e}"))?;
         let lowered = BytecodeLowerer::lower_program(&prog).map_err(|e| format!("lower: {e}"))?;
+        let fn_sources = lowered.fn_sources;
         let module = lowered.module;
         verify_module(&module).map_err(|errs: Vec<VerifyError>| {
             let mut s = String::from("Function: compiled module failed verification:");
@@ -250,6 +302,10 @@ impl EvalCache {
             // A `Function` body is a fresh scope: no private name is visible.
             private_names: Vec::new(),
             module: module.clone(),
+            // Retained so a caller that merges this module can publish them;
+            // the `Function` constructor registers its own synthesized
+            // `anonymous` text for fid 0 (see `ops_async`).
+            fn_sources,
             last_access: now,
         });
         while self.dynamic_entries.len() > self.capacity {
@@ -350,8 +406,8 @@ impl super::interpreter::Interpreter {
         // class env by the lowering (`«privnames»`), so the union over the
         // caller's env chain is exactly the set the parser must accept.
         let private_names = self.vm_eval_private_names();
-        let eval_mod = match self.eval_cache.compile_dynamic_context(src, strict, new_target.is_some(), super_route, global_script, &private_names) {
-            Ok(m) => m,
+        let (eval_mod, eval_fn_sources) = match self.eval_cache.compile_dynamic_context(src, strict, new_target.is_some(), super_route, global_script, &private_names) {
+            Ok(pair) => pair,
             Err(e) => return Err(self.eval_syntax_error(realm, &e)),
         };
         let base = match self.module.clone() {
@@ -363,6 +419,13 @@ impl super::interpreter::Interpreter {
         if let Err(errs) = verify_module(&merged) {
             return Err(self.eval_syntax_error(realm, &format!("eval verify failed: {errs:?}")));
         }
+        // `Function.prototype.toString` (ES §20.2.4.6 [[SourceText]]): the
+        // eval text's own functions keep the exact span the parser recorded
+        // when it was parsed, at the `fid`s the merge just appended. Entries
+        // are validated against `merged.functions`, so a later arena swap can
+        // only fall back — never answer with another function's text.
+        self.eval_cache
+            .extend_fn_sources(offset, &eval_fn_sources, &merged.functions);
         let end=u32::try_from(merged.functions.len()).map_err(|_|self.eval_syntax_error(realm, "eval function arena overflow"))?;
         let start=u32::try_from(offset).map_err(|_|self.eval_syntax_error(realm, "eval function offset overflow"))?;
         if let Err(reason)=self.vm_register_realm_functions(realm,start,end){
@@ -591,5 +654,65 @@ mod tests {
         let m = eval_source("1 + 2", &mut cache).unwrap();
         assert!(verify_module(&m).is_ok());
         assert_eq!(cache.len(), 3);
+    }
+
+    /// The lowerer's `fn_sources` is index-aligned with `module.functions`,
+    /// and the published table is validated against the function it was
+    /// registered for. A MIS-ALIGNED table (a different program occupying the
+    /// same function ids) must therefore answer nothing at all — answering
+    /// another function's source text would be a wrong answer, which is worse
+    /// than the spec's NativeFunction fallback.
+    #[test]
+    fn a_misaligned_fn_source_table_can_only_fall_back() {
+        let a = BytecodeLowerer::lower_program(
+            &frontend::parse("function f(){return 1} function g(){return 2}").expect("parse a"),
+        )
+        .expect("lower a");
+        let b = BytecodeLowerer::lower_program(
+            &frontend::parse("function h(){return 3} function k(){return 4}").expect("parse b"),
+        )
+        .expect("lower b");
+        assert_eq!(
+            a.module.functions.len(),
+            b.module.functions.len(),
+            "the two programs occupy the same function ids"
+        );
+        // The alignment contract itself: `fn_sources[i]` describes
+        // `module.functions[i]` for the program's own function nodes, in
+        // order; the synthesized harness stubs and `<main>` appended after
+        // them are simply not described (a shorter slice).
+        assert_eq!(a.fn_sources.len(), 2, "one slot per collected function node");
+        assert!(
+            a.fn_sources.iter().all(|t| t.is_some()),
+            "a declaration carries the span the parser recorded"
+        );
+        let mut cache = EvalCache::new(4);
+        cache.set_fn_sources(&a.fn_sources, &a.module.functions);
+        assert!(cache.fn_source_count() >= 2, "both declarations registered");
+        let mut checked = 0;
+        for (i, text) in a.fn_sources.iter().enumerate() {
+            let Some(text) = text else { continue };
+            let own = &a.module.functions[i];
+            let other = &b.module.functions[i];
+            assert_eq!(
+                cache.fn_source(i as u32, own).as_deref(),
+                Some(&**text),
+                "fid {i} answers its own registered text"
+            );
+            assert_eq!(
+                cache.fn_source(i as u32, other),
+                None,
+                "a DIFFERENT function at fid {i} falls back instead of inheriting the text"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 2, "the program's own declarations carry spans");
+        let last = a.module.functions.len() - 1; // `<main>`, pushed last
+        assert!(
+            cache
+                .fn_source(last as u32, &a.module.functions[last])
+                .is_none(),
+            "a synthesized function (<main>) has no source text and falls back"
+        );
     }
 }
