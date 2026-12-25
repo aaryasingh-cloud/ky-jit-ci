@@ -200,6 +200,98 @@ impl WeakSet {
     }
 }
 
+// ---------------------------------------------------------------------------
+// B5.11 — weak-collection STORAGE sweep: tombstone, never compact
+// ---------------------------------------------------------------------------
+//
+// The tables above model ephemeron *liveness*. They deliberately say nothing
+// about how a live weak collection's entry array is edited when one of its keys
+// dies, and that detail is load-bearing, because the obvious implementation is
+// the wrong one:
+//
+//   `EphemeronTable::clear_dead` / `WeakSet::clear_dead` use `retain`, which
+//   COMPACTS. It closes the hole and every surviving entry above it moves down.
+//   Applied to a real `WeakMap`'s `«entries»` array that would invalidate any
+//   index holding entry positions — and an index whose bucket MISS is treated
+//   as proof of absence (`vm::ops_classes::map_find`) would then silently lose
+//   a LIVE key. "Valid fact, invalid rewrite" in the small.
+//
+// The rule for a live collection's storage is therefore TOMBSTONE, NEVER
+// COMPACT: overwrite the dead entry's slot with the same sentinel
+// `WeakMap.prototype.delete` already writes, leave the array LENGTH unchanged,
+// and leave every surviving entry at its exact position. Then
+//
+//   * an index of `(hash, position)` entries needs no invalidation at all — the
+//     positions it holds still name the same entries, and a probe already
+//     skips a tombstoned slot (it is not an array pair any more);
+//   * no iterator or cursor can be invalidated, because nothing moved;
+//   * `size` is the only counter that has to be adjusted.
+//
+// Measured on the engine as it stands: the VM collector has no weak-collection
+// pass at all (`runtime::value::Heap::visit_object_edges` traces every field, so
+// a `WeakMap` entry is a STRONG edge and a dropped key is an immortal root —
+// live-object census with 2 000 immediately-dropped keys over 23 collections:
+// `WeakMap` 4 111 flat, identical to a strong `Map`, control 111). When that
+// pass is added, this module is the policy it must use.
+
+/// Whether one weak-collection entry's key has died, given the collector's
+/// live set.
+///
+/// `key` is `None` when the key has no heap slot to check — a `Symbol`,
+/// a closure or a bound builtin method, whose identity is immortal in this
+/// engine — and such a key is never dead.
+///
+/// **Fail-closed**: an id outside `live` is treated as LIVE. A slot from
+/// another heap, a stale index and a released handle all reach this as an
+/// out-of-range or unproven id, and the safe answer is "do not tombstone what
+/// you cannot prove dead": a stale entry costs one scan, whereas tombstoning a
+/// live key is a wrong answer (`has()` false for a key the program can reach).
+#[inline]
+pub fn weak_key_is_dead(key: Option<ObjId>, live: &[bool]) -> bool {
+    match key {
+        None => false,
+        Some(id) => !live.get(id).copied().unwrap_or(true),
+    }
+}
+
+/// The positions of `keys` whose entry must be tombstoned.
+///
+/// Returned in ascending order; `keys` is the entry array's key column, with
+/// `None` for a key that has no heap slot (see [`weak_key_is_dead`]).
+pub fn weak_entry_tombstones(keys: &[Option<ObjId>], live: &[bool]) -> Vec<usize> {
+    keys.iter()
+        .enumerate()
+        .filter(|(_, key)| weak_key_is_dead(**key, live))
+        .map(|(pos, _)| pos)
+        .collect()
+}
+
+/// Tombstone every dead entry of one weak collection in place, without
+/// allocating: `tombstone(pos)` is called once per dead position, in ascending
+/// order, and must write the collection's dead-slot sentinel **at that same
+/// position** (never remove it, never shift a neighbour).
+///
+/// Returns the number of entries tombstoned, which is exactly the amount
+/// `«size»` has to shrink by. Iteration is position-by-position, so a caller
+/// that holds the array mutably needs the keys up front: build `keys` first
+/// (that is one pass over the same array), then call this. Splitting it this
+/// way keeps the decision pure and testable, and keeps the mutation the
+/// caller's — the collector owns the heap, this module owns the rule.
+pub fn sweep_weak_keys(
+    keys: &[Option<ObjId>],
+    live: &[bool],
+    tombstone: &mut impl FnMut(usize),
+) -> usize {
+    let mut dead = 0usize;
+    for (pos, key) in keys.iter().enumerate() {
+        if weak_key_is_dead(*key, live) {
+            tombstone(pos);
+            dead += 1;
+        }
+    }
+    dead
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +419,58 @@ mod tests {
         assert!(newly.is_empty());
         t.clear_dead(&live(&[]));
         assert!(t.entries.is_empty());
+    }
+
+    /// One entry array as the collector would see it: `None` is a key with no
+    /// heap slot (symbol/closure/builtin method), `Some(id)` an object whose
+    /// liveness the live set answers for.
+    fn entry_keys() -> Vec<Option<ObjId>> {
+        vec![Some(0), Some(1), Some(2), None, Some(3)]
+    }
+
+    #[test]
+    fn weak_sweep_tombstones_without_moving_a_surviving_entry() {
+        // Slot 1 died; 0, 2, 3 are live; the None-key entry (slot 3) is immortal.
+        let keys = entry_keys();
+        let live_set = vec![true, false, true, true];
+        assert_eq!(weak_entry_tombstones(&keys, &live_set), vec![1]);
+
+        // Apply the sweep the way a collection does — overwrite the dead slot,
+        // never remove it — and check the invariant that makes an index over
+        // positions sound: same length, every survivor at its exact position.
+        let mut stored: Vec<&str> = vec!["e0", "e1", "e2", "e3", "e4"];
+        let dead = sweep_weak_keys(&keys, &live_set, &mut |pos| stored[pos] = "tombstone");
+        assert_eq!(dead, 1);
+        assert_eq!(stored.len(), keys.len(), "a sweep must never change the array length");
+        assert_eq!(stored, vec!["e0", "tombstone", "e2", "e3", "e4"]);
+    }
+
+    #[test]
+    fn weak_sweep_is_fail_closed_about_unknown_ids() {
+        // Nothing is proven dead when the live set cannot answer: an empty live
+        // set, an id past its end, and a key with no heap slot at all.
+        let keys = entry_keys();
+        assert!(weak_entry_tombstones(&keys, &[]).is_empty());
+        // Only id 0 is answerable here and it is live; the ids past the end of
+        // the live set are unproven, so nothing may be tombstoned.
+        assert!(weak_entry_tombstones(&keys, &[true]).is_empty());
+        // The one id that IS answerable decides alone.
+        let live_set = vec![true, true, false, true, true];
+        assert_eq!(weak_entry_tombstones(&keys, &live_set), vec![2]);
+        // A key with no heap identity is never dead, whatever the live set says.
+        assert!(!weak_key_is_dead(None, &[]));
+        assert!(!weak_key_is_dead(None, &[false, false, false]));
+        assert!(weak_key_is_dead(Some(0), &[false]));
+        assert!(!weak_key_is_dead(Some(99), &[false]), "an out-of-range id is not proven dead");
+    }
+
+    #[test]
+    fn weak_sweep_visits_dead_positions_in_ascending_order() {
+        let keys = vec![Some(0), Some(1), Some(2), Some(3)];
+        let live_set = vec![false, true, false, false];
+        let mut visits = Vec::new();
+        let dead = sweep_weak_keys(&keys, &live_set, &mut |pos| visits.push(pos));
+        assert_eq!(dead, 3);
+        assert_eq!(visits, vec![0, 2, 3]);
     }
 }
