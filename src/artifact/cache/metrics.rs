@@ -968,8 +968,22 @@ mod tests {
         assert_eq!(m.retired_objects, 4, "both processes' retirements are counted");
         assert_eq!(m.reclaimed_objects, 4);
         assert_eq!(m.refused_bytes, 2);
-        assert_eq!(m.selection_plans, 2, "the plan the first process recorded is still there");
-        assert_eq!(m.selection_selected, 2);
+        // `second` recorded NO selection of its own (`with_events` records
+        // refusals/evictions/retirements/reclamations only), so the fold
+        // contributes exactly the first process's one plan — 1, not 2. The
+        // plan is still there, which is what this asserts.
+        assert_eq!(m.selection_plans, 1, "the plan the first process recorded is still there");
+        assert_eq!(m.selection_selected, 1);
+
+        // …and the counting really *continues*: give the second process a plan
+        // of its own before folding the first one in, and the two add up.
+        let mut third = with_events();
+        third.record_selection(&selection_plan());
+        third.adopt(&decode_persisted(&bytes, None).unwrap());
+        let t = third.snapshot();
+        assert_eq!(t.selection_plans, 2, "this process's plan plus the adopted one");
+        assert_eq!(t.selection_selected, 2);
+        assert_eq!(t.retired_objects, 4);
     }
 
     #[test]
