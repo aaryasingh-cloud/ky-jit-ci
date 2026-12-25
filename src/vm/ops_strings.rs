@@ -17,6 +17,113 @@ pub fn vm_str_len(s: &str) -> i64 {
     utf16_len(s) as i64
 }
 
+/// Longest string the VM will build, in UTF-16 code units.
+///
+/// This is node/V8's own `String::kMaxLength` (2**29 - 24), measured on node
+/// v22.24.0 for every operation that grows a string: `repeat`, `padStart`,
+/// `padEnd`, `replace`/`replaceAll`, `concat` and the case mappings all accept
+/// a 536870888-code-unit result and throw
+/// `RangeError: Invalid string length` at 536870889. The bound is on code
+/// units, not bytes, so a two-unit scalar reaches it at half the count.
+pub(crate) const MAX_STRING_UNITS: usize = 536_870_888;
+
+/// node's message for a result that would exceed [`MAX_STRING_UNITS`].
+pub(crate) const TOO_LONG: &str = "RangeError: Invalid string length";
+
+/// Grow `dst` by `additional` units without aborting the process.
+///
+/// `Vec::reserve`, `Vec::extend`, `vec![…]` and `String::with_capacity` call
+/// the *aborting* allocation-error handler, so an out-of-memory result kills
+/// the VM with SIGABRT where node raises a catchable `RangeError`. Every buffer
+/// in this module and in `compat_strings` whose size a guest controls is
+/// therefore reserved through these helpers first and only then filled.
+#[inline]
+pub(crate) fn try_reserve_units(dst: &mut Vec<u16>, additional: usize) -> Result<(), String> {
+    dst.try_reserve(additional).map_err(|_| TOO_LONG.to_string())
+}
+
+#[inline]
+pub(crate) fn try_push_unit(dst: &mut Vec<u16>, unit: u16) -> Result<(), String> {
+    try_reserve_units(dst, 1)?;
+    dst.push(unit);
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn try_extend_units(dst: &mut Vec<u16>, src: &[u16]) -> Result<(), String> {
+    try_reserve_units(dst, src.len())?;
+    dst.extend_from_slice(src);
+    Ok(())
+}
+
+/// Append the UTF-16 units of well-formed UTF-8 `text` to `dst`.
+#[inline]
+pub(crate) fn try_extend_utf8(dst: &mut Vec<u16>, text: &str) -> Result<(), String> {
+    // A UTF-16 unit is never wider than the UTF-8 bytes that encode it.
+    try_reserve_units(dst, text.len())?;
+    dst.extend(text.encode_utf16());
+    Ok(())
+}
+
+/// Exact copy of `src` as a fresh `Vec<u16>`, reserved without aborting.
+#[inline]
+pub(crate) fn try_copy_units(src: &[u16]) -> Result<Vec<u16>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(src.len())
+        .map_err(|_| TOO_LONG.to_string())?;
+    out.extend_from_slice(src);
+    Ok(out)
+}
+
+/// UTF-16 code units of a well-formed UTF-8 string, reserved without aborting.
+pub(crate) fn units_from_str(s: &str) -> Result<Vec<u16>, String> {
+    let mut out = Vec::new();
+    try_reserve_units(&mut out, s.len())?;
+    out.extend(s.encode_utf16());
+    Ok(out)
+}
+
+/// Exact copy of `s` as a fresh `String`, reserved without aborting.
+#[inline]
+pub(crate) fn try_copy_str(s: &str) -> Result<String, String> {
+    let mut out = String::new();
+    out.try_reserve_exact(s.len())
+        .map_err(|_| TOO_LONG.to_string())?;
+    out.push_str(s);
+    Ok(out)
+}
+
+/// Push one value onto a result array, reserving without aborting.
+#[inline]
+pub(crate) fn try_push_value(dst: &mut Vec<Value>, value: Value) -> Result<(), String> {
+    dst.try_reserve(1).map_err(|_| TOO_LONG.to_string())?;
+    dst.push(value);
+    Ok(())
+}
+
+/// `+` string concatenation as a lazy rope.
+///
+/// When both operands are well-formed `Value::String`s, this returns the
+/// O(1) `SharedString::concat` result: short joins are an eager single
+/// allocation (unchanged), long joins share both operands in a rope node that
+/// flattens on first read. Otherwise it returns `None` so the caller keeps its
+/// existing eager paths — `concat_units` for ill-formed UTF-16 and
+/// `concat_text` for the numeric/boolean/BigInt/error-object operands that
+/// need `ToString`.
+///
+/// This is the drop-in for the `Value::String + Value::String` arm of the VM
+/// `Add` opcode: replacing
+/// `Value::String(concat_text(&x, &y, …).into())` with
+/// `concat_string_values(&x, &y).unwrap_or_else(|| …)` makes a chained
+/// `s = s + a + b + …` build a rope instead of re-copying `s` every step.
+/// The result is byte-identical for every code-unit sequence.
+pub fn concat_string_values(a: &Value, b: &Value) -> Option<Value> {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => Some(Value::String(x.concat(y))),
+        _ => None,
+    }
+}
+
 use crate::runtime::string::{slice_range, SliceKind};
 use std::borrow::Cow;
 
@@ -186,32 +293,49 @@ fn ascii_unit_byte(s: &str, i: usize) -> Option<u8> {
     if prefix.is_ascii() { Some(prefix[i]) } else { None }
 }
 
-fn code_units(src: &Value) -> Option<Cow<'_, [u16]>> {
+/// UTF-16 units of a string value, borrowing an ill-formed string and
+/// encoding a well-formed one. `Ok(None)` is "not a string".
+///
+/// The `Value::String` arm allocates, so it reserves without aborting: a
+/// guest-sized receiver must never be able to kill the process here.
+fn code_units(src: &Value) -> Result<Option<Cow<'_, [u16]>>, String> {
     match src {
-        Value::String(s) => Some(Cow::Owned(s.encode_utf16().collect())),
-        Value::Utf16String(u) => Some(Cow::Borrowed(u)),
-        _ => None,
+        Value::String(s) => Ok(Some(Cow::Owned(units_from_str(s.as_str())?))),
+        Value::Utf16String(u) => Ok(Some(Cow::Borrowed(u))),
+        _ => Ok(None),
     }
 }
 
-fn integer(v: &Value) -> Result<i64, String> {
-    // Integral values are the overwhelmingly common index; converting through
-    // f64 and back is identical but strictly more work.
+/// `ToIntegerOrInfinity` of a String-method index argument, as `i64`.
+///
+/// Integral values are the overwhelmingly common index; converting through
+/// f64 and back is identical but strictly more work. Every other value goes
+/// through [`Interpreter::vm_string_arg_integer`], so a BigInt or Symbol index
+/// raises the spec's *catchable* TypeError and an object result arrives
+/// already coerced by the parked guest continuation — this helper never hands
+/// the driver an internal `Err` (which used to kill the process for
+/// `"abc".slice(0, 1n)`).
+///
+/// The f64 → i64 cast is the same clamp the primitive path always used: NaN →
+/// 0, +∞ → `i64::MAX`, −∞ → `i64::MIN`, and `unit_at`/`slice_range` treat the
+/// out-of-range result as "past the end" exactly like the spec's clamp.
+fn string_arg_index(interp: &Interpreter, v: &Value) -> Result<i64, String> {
     match v {
         Value::Int(i) => Ok(*i as i64),
-        _ => crate::runtime::coercion::primitive_to_number(v)
-            .ok_or_else(||"string argument object coercion requires continuation".to_string())?
-            .map(|x|x as i64),
+        _ => Ok(interp.vm_string_arg_integer(v)? as i64),
     }
 }
 
 fn primitive_units(v:&Value)->Result<Vec<u16>,String>{
-    if let Some(u)=code_units(v){return Ok(u.into_owned());}
-    match v{
-        Value::Symbol(_)=>Err("TypeError: Cannot convert a Symbol value to a string".into()),
-        Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}|Value::TdzSentinel=>
-            Err("string argument object coercion requires continuation".into()),
-        _=>Ok(crate::vm::helpers::render(v).encode_utf16().collect()),
+    match code_units(v)?{
+        Some(Cow::Owned(u))=>Ok(u),
+        Some(Cow::Borrowed(u))=>try_copy_units(u),
+        None=>match v{
+            Value::Symbol(_)=>Err("TypeError: Cannot convert a Symbol value to a string".into()),
+            Value::Object(_)|Value::Closure{..}|Value::BuiltinMethod{..}|Value::TdzSentinel=>
+                Err("TypeError: String argument conversion requires a continuation".into()),
+            _=>units_from_str(&crate::vm::helpers::render(v)),
+        }
     }
 }
 
@@ -226,18 +350,29 @@ fn string_value_len(src: &Value) -> usize {
     }
 }
 
-fn slice_string_value(src: &Value, range: std::ops::Range<usize>) -> Value {
+fn slice_string_value(src: &Value, range: std::ops::Range<usize>) -> Result<Value, String> {
     if range.start == 0 && range.end == string_value_len(src) {
-        return src.clone();
+        return Ok(src.clone());
     }
-    match src {
+    Ok(match src {
+        // `slice_range` clamps to the unit length, and for ASCII the unit index
+        // *is* the byte index, so the copy is made here with a non-aborting
+        // reservation instead of `SharedString::slice_units`'s aborting one.
+        Value::String(s) if s.is_ascii() => {
+            // Clamp exactly as `SharedString::slice_units` does, so this arm is
+            // equivalent for every range `slice_range` can produce.
+            let end = range.end.min(s.len());
+            let start = range.start.min(end);
+            Value::String(try_copy_str(&s.as_str()[start..end])?.into())
+        }
         Value::String(s) => match s.slice_units(range) {
             Ok(s) => Value::String(s),
             Err(u) => Value::Utf16String(u),
         },
-        Value::Utf16String(u) => Value::from_utf16_units(u[range].to_vec()),
+        // The copy of a guest-sized range reserves without aborting.
+        Value::Utf16String(u) => Value::from_utf16_units(try_copy_units(&u[range])?),
         _ => unreachable!("string_receiver returns a string"),
-    }
+    })
 }
 
 fn string_receiver(src: Value) -> Result<Value, String> {
@@ -344,7 +479,8 @@ fn advance_index(units:&[u16], i:usize, unicode:bool)->usize{
 impl Interpreter {
     pub(crate) fn vm_symbol_key_units(&self,input:&Value)->Result<Vec<u16>,String>{
         if let Some(digits)=crate::vm::helpers::bigint_digits(&self.heap,input){
-            return Ok(digits.encode_utf16().collect());
+            // A BigInt's digit string is guest-sized: reserve without aborting.
+            return units_from_str(digits);
         }
         primitive_units(input)
     }
@@ -387,7 +523,7 @@ impl Interpreter {
         let input = match input {
             v @ (Value::String(_) | Value::Utf16String(_)) => v,
             v => if let Some(digits) = crate::vm::helpers::bigint_digits(&self.heap, &v) {
-                Value::String(digits.to_owned().into())
+                Value::String(try_copy_str(digits)?.into())
             } else {
                 Value::from_utf16_units(primitive_units(&v)?)
             }
@@ -408,7 +544,7 @@ impl Interpreter {
             },
             "escape" => Ok(Value::String(shared::legacy_escape(&primitive_units(&input)?).into())),
             "unescape" => Ok(Value::from_utf16_units(shared::legacy_unescape(&primitive_units(&input)?))),
-            _ => Err("unknown URI string built-in".into()),
+            _ => Err(format!("TypeError: URI built-in {method} is not supported by this path")),
         }
     }
 
@@ -417,7 +553,8 @@ impl Interpreter {
             // Reuse exact cached UTF-16 metadata when available.
             Value::String(s) => Ok(Value::Int(s.len_units() as i32)),
             Value::Utf16String(u) => Ok(Value::Int(u.len() as i32)),
-            Value::Null | Value::Undefined => Err(format!("TypeError: str_len of {src:?}")),
+            Value::Null => Err("TypeError: Cannot read properties of null (reading 'length')".into()),
+            Value::Undefined => Err("TypeError: Cannot read properties of undefined (reading 'length')".into()),
             other => Ok(Value::Int(crate::vm::helpers::render(other).encode_utf16().count() as i32)),
         }
     }
@@ -429,7 +566,7 @@ impl Interpreter {
     }
     pub fn vm_string_char_at(&mut self, src: Value, idx: Value) -> Result<Value, String> {
         let src=string_receiver(src)?;
-        let i=integer(&idx)?;
+        let i=string_arg_index(self,&idx)?;
         Ok(match unit_at(&src,i) {
             Some(u)=>unit_string(u),
             None=>Value::String(String::new().into()),
@@ -437,22 +574,22 @@ impl Interpreter {
     }
     pub fn vm_string_char_code_at(&mut self, src: Value, idx: Value) -> Result<Value, String> {
         let src=string_receiver(src)?;
-        let i=integer(&idx)?;
+        let i=string_arg_index(self,&idx)?;
         Ok(match unit_at(&src,i) {Some(u)=>Value::Int(u as i32),None=>Value::Float(f64::NAN)})
     }
     pub fn vm_string_slice(&mut self, src: Value, start: Value, end: Value) -> Result<Value, String> {
         let src=string_receiver(src)?;
         let n=string_value_len(&src);
-        let a=integer(&start)?;
-        let b=if matches!(end,Value::Undefined){n as i64}else{integer(&end)?};
-        Ok(slice_string_value(&src,slice_range(n,a,b,SliceKind::Slice)))
+        let a=string_arg_index(self,&start)?;
+        let b=if matches!(end,Value::Undefined){n as i64}else{string_arg_index(self,&end)?};
+        slice_string_value(&src,slice_range(n,a,b,SliceKind::Slice))
     }
     pub fn vm_string_substring(&mut self, src: Value, start: Value, end: Value) -> Result<Value, String> {
         let src=string_receiver(src)?;
         let n=string_value_len(&src);
-        let a=integer(&start)?;
-        let b=if matches!(end,Value::Undefined){n as i64}else{integer(&end)?};
-        Ok(slice_string_value(&src,slice_range(n,a,b,SliceKind::Substring)))
+        let a=string_arg_index(self,&start)?;
+        let b=if matches!(end,Value::Undefined){n as i64}else{string_arg_index(self,&end)?};
+        slice_string_value(&src,slice_range(n,a,b,SliceKind::Substring))
     }
 
     /// `String.prototype.split(separator, limit)` (ES 22.1.3.20).
@@ -465,8 +602,12 @@ impl Interpreter {
     /// user `@@split` falls back instead of being silently skipped.
     pub(crate) fn vm_string_split(&mut self, src: Value, sep: Value, limit: Value) -> Result<Value, String> {
         let s=string_receiver(src)?;
+        // ES §22.1.3.20 step 7: ToUint32(limit). `vm_string_arg_number`
+        // yields a catchable TypeError for a BigInt/Symbol limit instead of an
+        // internal Err, and objects arrive already coerced by the parked
+        // `«InstantRoundNumber»` continuation.
         let lim:u64=if matches!(limit,Value::Undefined){u32::MAX as u64}
-            else{crate::vm::helpers::to_uint32(&limit)? as u64};
+            else{crate::runtime::number::to_int32(self.vm_string_arg_number(&limit)?) as u32 as u64};
         // Undefined has no observable coercion and cannot be a RegExp.
         // Avoid allocating a UTF-16 copy for the common split() case.
         if matches!(sep,Value::Undefined) {
@@ -474,7 +615,8 @@ impl Interpreter {
         }
         // ES 22.1.3.23: RegExp separator retains its own protocol.
         if matches!(&sep,Value::Object(o) if crate::vm::helpers::shape_name_of(&self.heap,*o).as_deref()==Some("RegExp")) {
-            let units=code_units(&s).expect("string_receiver returns a string");
+            let units=code_units(&s)?
+                .ok_or("InternalError: String split receiver is not a string")?;
             return self.vm_string_split_regexp(&s,&units,sep,lim);
         }
         // In ASCII, UTF-16 units and UTF-8 bytes are identical. Slice
@@ -484,9 +626,13 @@ impl Interpreter {
             if text.is_ascii() && separator.is_ascii() {
                 if lim==0 {return self.vm_array_from_values(Vec::new());}
                 if separator.is_empty() {
+                    // One output value per code unit: reserve the whole result
+                    // once, without the aborting `collect`.
                     let out_len=(lim as usize).min(text.len());
-                    let out:Vec<Value>=text.as_bytes()[..out_len].iter()
-                        .map(|&b|unit_string(b as u16)).collect();
+                    let mut out:Vec<Value>=Vec::new();
+                    out.try_reserve_exact(out_len)
+                        .map_err(|_|TOO_LONG.to_string())?;
+                    for &b in &text.as_bytes()[..out_len] { out.push(unit_string(b as u16)); }
                     return self.vm_array_from_values(out);
                 }
                 if text.is_empty(){return self.vm_array_from_values(vec![s]);}
@@ -494,11 +640,12 @@ impl Interpreter {
                 let mut start=0usize;
                 while let Some(pos)=text[start..].find(separator.as_str()) {
                     let at=start+pos;
-                    out.push(Value::String(text[start..at].to_owned().into()));
+                    try_push_value(&mut out,
+                        Value::String(try_copy_str(&text[start..at])?.into()))?;
                     if out.len() as u64>=lim{return self.vm_array_from_values(out);}
                     start=at+separator.len();
                 }
-                out.push(Value::String(text[start..].to_owned().into()));
+                try_push_value(&mut out,Value::String(try_copy_str(&text[start..])?.into()))?;
                 return self.vm_array_from_values(out);
             }
         }
@@ -506,24 +653,33 @@ impl Interpreter {
         // must throw rather than silently returning an empty array.
         let needle=primitive_units(&sep)?;
         if lim==0 {return self.vm_array_from_values(Vec::new());}
-        let units=code_units(&s).expect("string_receiver returns a string").into_owned();
+        let units=match code_units(&s)?{
+            Some(Cow::Owned(u))=>u,
+            Some(Cow::Borrowed(u))=>try_copy_units(u)?,
+            None=>return Err("InternalError: String split receiver is not a string".into()),
+        };
         if needle.is_empty() {
             // A lone surrogate survives when the UTF-16 separator is empty.
             let out_len=(lim as usize).min(units.len());
-            let out:Vec<Value>=(0..out_len)
-                .map(|i|Value::from_utf16_units(units[i..i+1].to_vec()))
-                .collect();
+            let mut out:Vec<Value>=Vec::new();
+            out.try_reserve_exact(out_len)
+                .map_err(|_|TOO_LONG.to_string())?;
+            for i in 0..out_len {
+                out.push(Value::from_utf16_units(vec![units[i]]));
+            }
             return self.vm_array_from_values(out);
         }
         if units.is_empty() {return self.vm_array_from_values(vec![s]);}
         let mut out:Vec<Value>=Vec::new();
         let mut start=0usize;
         while let Some(at)=crate::runtime::string::search(&units,&needle,start,false) {
-            out.push(Value::from_utf16_units(units[start..at].to_vec()));
+            try_push_value(&mut out,
+                Value::from_utf16_units(try_copy_units(&units[start..at])?))?;
             if out.len() as u64>=lim {return self.vm_array_from_values(out);}
             start=at+needle.len();
         }
-        out.push(Value::from_utf16_units(units[start.min(units.len())..].to_vec()));
+        try_push_value(&mut out,Value::from_utf16_units(
+            try_copy_units(&units[start.min(units.len())..])?))?;
         self.vm_array_from_values(out)
     }
 
@@ -589,7 +745,8 @@ impl Interpreter {
                     search_index=advance_index(units,search_index,unicode);
                     continue;
                 }
-                out.push(Value::from_utf16_units(units[last_match_end..search_index].to_vec()));
+                try_push_value(&mut out,Value::from_utf16_units(
+                    try_copy_units(&units[last_match_end..search_index])?))?;
                 if out.len() as u64>=lim {return self.vm_array_from_values(out);}
                 last_match_end=match_end;
                 let n=match self.vm_array_length(m.clone())?{
@@ -600,13 +757,14 @@ impl Interpreter {
                 let mut full=false;
                 for i in 1..n {
                     let v=self.vm_get_prop(m.clone(),Value::Int(i as i32))?;
-                    out.push(v);
+                    try_push_value(&mut out,v)?;
                     if out.len() as u64>=lim {full=true;break;}
                 }
                 if full {return self.vm_array_from_values(out);}
                 search_index=last_match_end;
             }
-            out.push(Value::from_utf16_units(units[last_match_end..].to_vec()));
+            try_push_value(&mut out,Value::from_utf16_units(
+                try_copy_units(&units[last_match_end..])?))?;
             self.vm_array_from_values(out)
         })();
         set_state(self,Value::String(saved_flags),saved_last)?;
@@ -620,9 +778,9 @@ impl Interpreter {
     pub fn vm_string_substr(&mut self, src:Value, start:Value, length:Value)->Result<Value,String>{
         let src=string_receiver(src)?;
         let n=string_value_len(&src);
-        let a=integer(&start)?;
-        let b=if matches!(length,Value::Undefined){n as i64}else{integer(&length)?};
-        Ok(slice_string_value(&src,slice_range(n,a,b,SliceKind::Substr)))
+        let a=string_arg_index(self,&start)?;
+        let b=if matches!(length,Value::Undefined){n as i64}else{string_arg_index(self,&length)?};
+        slice_string_value(&src,slice_range(n,a,b,SliceKind::Substr))
     }
 
     pub fn vm_string_index_of(&mut self, src:Value, search:Value, from:Value)->Result<Value,String>{
@@ -633,8 +791,11 @@ impl Interpreter {
         // Canonical Strings may search UTF-8 without temporary UTF-16
         // buffers. Ill-formed Utf16String values keep the generic path.
         if let (Value::String(haystack),Value::String(pattern))=(&src,&needle) {
-            let n=crate::runtime::coercion::primitive_to_number(&from)
-                .ok_or("string search position requires object coercion")??;
+            // ToNumber, NOT ToIntegerOrInfinity: node searches
+            // `lastIndexOf` from the END when the position is NaN
+            // (`"abcabc".lastIndexOf("a", NaN)` is 3), so NaN must reach the
+            // branch below unmapped.
+            let n=self.vm_string_arg_number(&from)?;
             // Forward search for an ASCII pattern is exact in UTF-8 byte
             // space: an ASCII code unit is a single byte and can only align
             // with an ASCII character, so a byte miss is a UTF-16 miss (-1),
@@ -677,15 +838,14 @@ impl Interpreter {
         }
         let units=primitive_units(&src)?;
         let needle=primitive_units(&needle)?;
-        let n=crate::runtime::coercion::primitive_to_number(&from)
-            .ok_or("string search position requires object coercion")??;
+        let n=self.vm_string_arg_number(&from)?;
         let pos=if reverse&&n.is_nan(){units.len()}else{(n as i64).clamp(0,units.len() as i64) as usize};
         Ok(crate::vm::helpers::num_value(crate::runtime::string::search(&units,&needle,pos,reverse).map(|i|i as f64).unwrap_or(-1.)))
     }
     pub fn vm_string_code_point_at(&mut self,src:Value,idx:Value)->Result<Value,String>{
         if matches!(src,Value::Null|Value::Undefined){return Err("TypeError: nullish string receiver".into());}
         if let Value::String(s)=&src {
-            let i=integer(&idx)?;
+            let i=string_arg_index(self,&idx)?;
             return Ok(usize::try_from(i).ok()
                 .and_then(|i|s.code_point_at(i))
                 .map(|n|Value::Int(n as i32)).unwrap_or(Value::Undefined));
@@ -694,14 +854,14 @@ impl Interpreter {
             Value::Utf16String(u) => Cow::Borrowed(u.as_slice()),
             _ => Cow::Owned(primitive_units(&src)?),
         };
-        let i=integer(&idx)?;
+        let i=string_arg_index(self,&idx)?;
         Ok(usize::try_from(i).ok().and_then(|i|crate::runtime::string::code_point_at(&u,i))
             .map(|n|Value::Int(n as i32)).unwrap_or(Value::Undefined))
     }
     pub fn vm_string_at(&mut self,src:Value,idx:Value)->Result<Value,String>{
         if matches!(src,Value::Null|Value::Undefined){return Err("TypeError: nullish string receiver".into());}
         if let Value::String(s)=&src {
-            let i=integer(&idx)?;
+            let i=string_arg_index(self,&idx)?;
             let index=if i<0 {(s.len_units() as i64).saturating_add(i)}else{i};
             let unit=usize::try_from(index).ok().and_then(|i|s.unit(i));
             return Ok(unit.map(|x|unit_string(x))
@@ -711,7 +871,7 @@ impl Interpreter {
             Value::Utf16String(u) => Cow::Borrowed(u.as_slice()),
             _ => Cow::Owned(primitive_units(&src)?),
         };
-        let i=integer(&idx)?;
+        let i=string_arg_index(self,&idx)?;
         let i=if i<0{(u.len() as i64).saturating_add(i)}else{i};
         Ok(usize::try_from(i).ok().and_then(|i|u.get(i).copied())
             .map(|x|Value::from_utf16_units(vec![x])).unwrap_or(Value::Undefined))
@@ -742,14 +902,15 @@ impl Interpreter {
                     (c as u32)<=0xffff && crate::runtime::string::js_trim_whitespace(c as u16));
             }
             if part.len()==s.len(){return Ok(receiver);}
-            return Ok(Value::String(part.to_owned().into()));
+            return Ok(Value::String(try_copy_str(part)?.into()));
         }
         // Only potentially ill-formed UTF-16 must take the code-unit path.
-        let units=code_units(&receiver).expect("string_receiver returns a string");
+        let units=code_units(&receiver)?
+            .ok_or("InternalError: String trim receiver is not a string")?;
         let range=crate::runtime::string::trim_units_range(&units,leading,trailing);
         // Preserve canonical representation on the UTF-16 path: an unchanged
         // but well-formed Utf16String must still normalize to Value::String.
-        Ok(Value::from_utf16_units(units[range].to_vec()))
+        Ok(Value::from_utf16_units(try_copy_units(&units[range])?))
     }
 
     /// After ToString/ToLength callbacks settle, execute the same
@@ -764,9 +925,14 @@ impl Interpreter {
             if pattern.is_ascii() && !pattern.is_empty() {
                 let units=utf16_len(text);
                 if target<=units{return Ok(source);}
-                if target>crate::runtime::string::MAX_STRING_CODE_UNITS{
-                    return Err("RangeError: Invalid string length".into());
-                }
+                // node applies `String::kMaxLength` to padStart/padEnd too
+                // (measured on v22.24.0: `"a".padStart(536870888)` is
+                // 536870888 units, `padStart(536870889)` throws
+                // `RangeError: Invalid string length`). The check sits after
+                // the "nothing to pad" exits: §22.1.3.17 returns S unchanged —
+                // with no length error — when the target is already reached or
+                // the fill string is empty.
+                if target>MAX_STRING_UNITS{return Err(TOO_LONG.into());}
                 let count=target-units;
                 let capacity=text.len().checked_add(count)
                     .ok_or("RangeError: Invalid string length")?;
@@ -781,9 +947,23 @@ impl Interpreter {
                 return Ok(Value::String(result.into()));
             }
         }
-        let source=source.string_units().ok_or("InternalError: StringPad source not string")?;
-        let fill=fill.string_units().ok_or("InternalError: StringPad fill not string")?;
-        Ok(Value::from_utf16_units(crate::runtime::string::pad_units(&source,target,&fill,start)?))
+        // Copy the operands without the aborting `Value::string_units`.
+        let source_units=match &source{
+            Value::Utf16String(u)=>Cow::Borrowed(u.as_slice()),
+            Value::String(s)=>Cow::Owned(units_from_str(s.as_str())?),
+            _=>return Err("InternalError: StringPad source not string".into()),
+        };
+        let fill_units=match &fill{
+            Value::Utf16String(u)=>Cow::Borrowed(u.as_slice()),
+            Value::String(s)=>Cow::Owned(units_from_str(s.as_str())?),
+            _=>return Err("InternalError: StringPad fill not string".into()),
+        };
+        // Only a pad that actually happens can exceed node's limit.
+        if target>source_units.len() && !fill_units.is_empty() && target>MAX_STRING_UNITS {
+            return Err(TOO_LONG.into());
+        }
+        Ok(Value::from_utf16_units(crate::runtime::string::pad_units(
+            &source_units,target,&fill_units,start)?))
     }
 
     pub fn vm_string_well_formed(&mut self,src:Value,convert:bool)->Result<Value,String>{
@@ -794,7 +974,20 @@ impl Interpreter {
             return Ok(if convert{src}else{Value::Bool(true)});
         }
         let u=primitive_units(&src)?;
-        Ok(if convert{Value::String(String::from_utf16_lossy(&u).into())}else{Value::Bool(String::from_utf16(&u).is_ok())})
+        if !convert {
+            return Ok(Value::Bool(
+                char::decode_utf16(u.iter().copied()).all(|c|c.is_ok())));
+        }
+        if let Ok(s)=String::from_utf16(&u){return Ok(Value::String(s.into()));}
+        // A lone surrogate becomes U+FFFD (3 UTF-8 bytes per code unit), so the
+        // buffer is reserved once without the aborting allocator.
+        let mut out=String::new();
+        out.try_reserve_exact(u.len().saturating_mul(3))
+            .map_err(|_|TOO_LONG.to_string())?;
+        for c in char::decode_utf16(u.iter().copied()){
+            match c{Ok(c)=>out.push(c),Err(_)=>out.push('\u{FFFD}')}
+        }
+        Ok(Value::String(out.into()))
     }
 
 }
@@ -1122,5 +1315,114 @@ mod tests {
         // Empty search string returns fromIndex
         let result = vm.vm_string_index_of(s.clone(), Value::String("".into()), Value::Int(5)).unwrap();
         assert_eq!(result, Value::Int(5));
+    }
+
+    /// Build the VM's BigInt primitive box (`BigInt` shape, `«digits»` slot),
+    /// the same representation `vm::helpers::bigint_digits` recognises.
+    fn bigint_box(vm: &mut Interpreter, digits: &str) -> Value {
+        let shape = vm.heap.create_shape(
+            "BigInt".into(),
+            vec!["«digits»".into()],
+            vec![],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        let object = vm.heap.allocate(shape, 1);
+        vm.heap.get_mut(object).fields[0] = Value::String(digits.into());
+        Value::Object(object)
+    }
+
+    /// Build a plain-object value for the "no guest ToPrimitive left" arm.
+    fn plain_object(vm: &mut Interpreter) -> Value {
+        let shape = vm.heap.create_shape(
+            "Object".into(),
+            vec![],
+            vec![],
+            0,
+            crate::ir::types::ElemKind::PackedObject,
+        );
+        Value::Object(vm.heap.allocate(shape, 0))
+    }
+
+    /// Every index/count conversion failure must be a GUEST-VISIBLE abrupt
+    /// completion, never an internal `Err` the driver turns into a fatal exit.
+    fn assert_js_error(what: &str, result: Result<Value, String>) {
+        match result {
+            Ok(v) => panic!("{what}: expected a TypeError, got {v:?}"),
+            Err(message) => assert!(
+                message.starts_with("TypeError:") || message.starts_with("RangeError:"),
+                "{what}: not a JS error kind: {message}"
+            ),
+        }
+    }
+
+    /// `ToIntegerOrInfinity`/`ToNumber` of a **BigInt** argument is ES §7.1.4's
+    /// abrupt completion. `try { "abcdef".repeat(1n) } catch (e) {}` used to
+    /// kill the process with "VM continuation required for repeat count
+    /// ToNumber"; it must be a catchable TypeError on every method form.
+    #[test]
+    fn bigint_index_and_count_arguments_raise_a_catchable_type_error() {
+        let mut vm = make_interpreter();
+        let one = bigint_box(&mut vm, "1");
+        let s = Value::String("abcdef".into());
+        let needle = Value::String("c".into());
+        let cases: Vec<(&str, Result<Value, String>)> = vec![
+            ("charAt", vm.vm_string_char_at(s.clone(), one.clone())),
+            ("charCodeAt", vm.vm_string_char_code_at(s.clone(), one.clone())),
+            ("codePointAt", vm.vm_string_code_point_at(s.clone(), one.clone())),
+            ("at", vm.vm_string_at(s.clone(), one.clone())),
+            ("slice-start", vm.vm_string_slice(s.clone(), one.clone(), Value::Undefined)),
+            ("slice-end", vm.vm_string_slice(s.clone(), Value::Int(0), one.clone())),
+            ("substring-start", vm.vm_string_substring(s.clone(), one.clone(), Value::Undefined)),
+            ("substring-end", vm.vm_string_substring(s.clone(), Value::Int(0), one.clone())),
+            ("substr-start", vm.vm_string_substr(s.clone(), one.clone(), Value::Undefined)),
+            ("substr-length", vm.vm_string_substr(s.clone(), Value::Int(1), one.clone())),
+            ("indexOf-from", vm.vm_string_search(s.clone(), needle.clone(), one.clone(), false)),
+            ("lastIndexOf-from", vm.vm_string_search(s.clone(), needle.clone(), one.clone(), true)),
+            ("split-limit", vm.vm_string_split(s.clone(), needle.clone(), one.clone())),
+            ("repeat", vm.vm_ported_string_method("String.repeat", s.clone(), &[one.clone()])),
+        ];
+        for (what, result) in cases {
+            match &result {
+                Err(message) => assert_eq!(
+                    message.as_str(), "TypeError: Cannot convert a BigInt value to a number",
+                    "{what}: wrong message"
+                ),
+                Ok(value) => panic!("{what}: BigInt index produced {value:?}"),
+            }
+        }
+    }
+
+    /// A Symbol and an inert object must also fail closed as catchable
+    /// TypeErrors (an object arriving here has no guest `valueOf` left to
+    /// run), while the documented primitive clamps stay exactly as they were:
+    /// NaN/negative → 0, `undefined` → the method default, "2" → 2.
+    #[test]
+    fn index_conversion_fails_closed_but_keeps_primitive_clamps() {
+        let mut vm = make_interpreter();
+        let s = Value::String("abcdef".into());
+        assert_js_error("charAt(Symbol)", vm.vm_string_char_at(s.clone(), Value::Symbol(1)));
+        assert_js_error("slice(Symbol)", vm.vm_string_slice(s.clone(), Value::Symbol(1), Value::Undefined));
+        let inert = plain_object(&mut vm);
+        let inert_message = match vm.vm_string_char_at(s.clone(), inert) {
+            Err(message) => message,
+            Ok(value) => panic!("object index produced {value:?}"),
+        };
+        assert_eq!(inert_message.as_str(), "TypeError: Cannot convert object to primitive value");
+        // Primitive clamps: NaN → 0, -1 → from the end (at), "2" → 2,
+        // undefined end → length.
+        assert_eq!(vm.vm_string_char_at(s.clone(), Value::Number(f64::NAN)).unwrap(), Value::String("a".into()));
+        assert_eq!(vm.vm_string_at(s.clone(), Value::Int(-1)).unwrap(), Value::String("f".into()));
+        assert_eq!(vm.vm_string_char_at(s.clone(), Value::String("2".into())).unwrap(), Value::String("c".into()));
+        assert_eq!(vm.vm_string_slice(s.clone(), Value::Int(1), Value::Undefined).unwrap(), Value::String("bcdef".into()));
+        assert_eq!(vm.vm_string_slice(s.clone(), Value::Number(f64::INFINITY), Value::Undefined).unwrap(), Value::String("".into()));
+        // node: `lastIndexOf` searches from the END for a NaN position; the
+        // ToNumber (not ToIntegerOrInfinity) funnel above preserves that.
+        assert_eq!(
+            vm.vm_string_search(
+                Value::String("abcabc".into()), Value::String("a".into()),
+                Value::Number(f64::NAN), true).unwrap(),
+            Value::Int(3)
+        );
     }
 }

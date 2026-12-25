@@ -559,15 +559,17 @@ fn backend_signed_div_mod() {
             "backend_signed_div_mod",
             bin,
             &[
+                // `/` is IEEE-754 double division: node gives -2.3333333333333335
+                // for 7 / -3, so these two can no longer be integer-pinned.
                 case(
                     "neg_dividend_via_literal",
                     "let b=0-3;let a=7;return a/b;",
-                    Expect::Value(-2),
+                    Expect::Out("-2.3333333333333335"),
                 ),
                 case(
                     "neg_dividend_via_unary",
                     "let a=0-7;let b=3;return a/b;",
-                    Expect::Value(-2),
+                    Expect::Out("-2.3333333333333335"),
                 ),
                 case(
                     "neg_divisor_mod",
@@ -582,7 +584,7 @@ fn backend_signed_div_mod() {
                 case(
                     "negated_dividend_div",
                     "let a=20;let b=6;return (0-a)/b;",
-                    Expect::Value(-3),
+                    Expect::Out("-3.3333333333333335"),
                 ),
             ],
         );
@@ -596,7 +598,8 @@ fn backend_div_mod() {
             "backend_div_mod",
             bin,
             &[
-                case("div_100_7", "let a=100;let b=7;return a/b;", Expect::Value(14)),
+                // node: 100 / 7 === 14.285714285714286 (not integer 14).
+                case("div_100_7", "let a=100;let b=7;return a/b;", Expect::Out("14.285714285714286")),
                 case("mod_100_7", "let a=100;let b=7;return a%b;", Expect::Value(2)),
             ],
         );
@@ -1033,10 +1036,13 @@ fn inflight_length_on_non_array() {
         run_group(
             "inflight_length_on_non_array",
             bin,
+            // node: a plain object has no `length`, so the read is `undefined`
+            // (not an error). The old clean-error pin was the compiled lane's
+            // missing dynamic get, not a language rule.
             &[case(
                 "object_length",
                 "let o={a:1,b:2}; print(o.length);",
-                Expect::Err,
+                Expect::Out("undefined"),
             )],
         );
     });
