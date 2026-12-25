@@ -149,11 +149,22 @@ fn write_profile(entries: &[(u32, u64)]) -> PathBuf {
 }
 
 /// Run `jx [--profile p] prog.js`.
+/// `--pins` is what asks the driver for the pinned-set report: it is a
+/// diagnostic and the default run must keep stderr empty (node parity), so
+/// every assertion in this file that reads a metric line must request it.
 fn run_jx(jx: &Path, prog: &Path, profile: Option<&Path>) -> Run {
     let mut cmd = Command::new(jx);
     if let Some(p) = profile {
         cmd.arg("--profile").arg(p);
     }
+    cmd.arg("--pins");
+    cmd.arg(prog).stdout(Stdio::piped()).stderr(Stdio::piped());
+    spawn(&mut cmd)
+}
+
+/// The same program with no flags at all: the default run.
+fn run_jx_default(jx: &Path, prog: &Path) -> Run {
+    let mut cmd = Command::new(jx);
     cmd.arg(prog).stdout(Stdio::piped()).stderr(Stdio::piped());
     spawn(&mut cmd)
 }
@@ -361,13 +372,25 @@ fn without_the_profile_the_output_is_byte_identical() {
 
     for src in [OBJ_SRC, LOOP_SRC] {
         let prog = write_src(src);
+        // The DEFAULT run (no `--pins`, no `--profile`) writes nothing to
+        // stderr: the metric is a diagnostic and a program's stderr must match
+        // node's (empty), which AGENTS.md §5.2 requires of every host line.
+        let plain = run_jx_default(&jx, &prog);
+        assert!(plain.signal.is_none(), "must never signal: {}", plain.describe());
+        assert_eq!(plain.code, Some(0), "expected exit 0: {}", plain.describe());
+        assert!(
+            plain.stderr.trim().is_empty(),
+            "a default run must not write to stderr, got `{}`",
+            plain.stderr
+        );
+        // `--pins` is what reports the metric, and stderr then carries metric
+        // lines only.
         let run = run_jx(&jx, &prog, None);
         assert!(run.signal.is_none(), "must never signal: {}", run.describe());
         assert_eq!(run.code, Some(0), "expected exit 0: {}", run.describe());
-        // The metric still prints by default, and stderr carries only metric
-        // lines — the profile flag is not needed for the report itself.
+        assert_eq!(run.stdout, plain.stdout, "--pins must not change stdout");
         let lines = pin_lines(&run.stderr);
-        assert!(!lines.is_empty(), "a default compile reports the metric");
+        assert!(!lines.is_empty(), "`--pins` reports the metric");
         for l in run.stderr.lines().filter(|l| !l.trim().is_empty()) {
             assert!(
                 l.contains("hot_path_pins"),
