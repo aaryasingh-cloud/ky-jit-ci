@@ -190,7 +190,7 @@ impl Interpreter {
                 let o=self.segmenter_this(&recv)?;
                 let value=args.first().cloned().unwrap_or(Value::Undefined);
                 if matches!(value,Value::Symbol(_)){
-                    return Err("TypeError: Cannot convert Symbol to string".into())
+                    return Err(crate::vm::helpers::SYMBOL_TO_STRING_ERROR.into())
                 }
                 let text=match value{Value::String(_)|Value::Utf16String(_)=>value,_=>Value::from_utf16_units(self.intl_to_string_units(&value)?)};
                 self.segmenter_build_segments(text,&self.segmenter_str(o,1))
