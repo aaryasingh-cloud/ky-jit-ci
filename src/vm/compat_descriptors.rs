@@ -6,6 +6,32 @@ use crate::runtime::object::PropertyDesc;
 use crate::vm::interpreter::Interpreter;
 use crate::vm::ops_classes::PropOutcome;
 
+// Fail-closed signals from this bridge. They are **not** guest errors: the
+// caller (`ops_async`'s `Object.defineProperties` / `Object.create` arms)
+// retries through `vm_define_properties_resumable`, which performs the same
+// operation with the resumable Reflect continuation. `vm_define_many_can_resume`
+// recognises exactly the constants below.
+//
+// Every one of them is prefixed with a JS error kind on purpose: an `Err`
+// with no kind prefix is a *hard* error in this engine (`js_exception` returns
+// `None`, no handler runs, the driver exits 1), so a guest-level failure would
+// kill the process and `try/catch` would never see it. With the prefix, even a
+// future reachability change can only surface a catchable `TypeError`.
+pub(crate) const DEFINE_MANY_PROXY_DESCRIPTOR: &str =
+    "TypeError: Object.defineProperties descriptor proxy requires a continuation";
+pub(crate) const DEFINE_MANY_DESCRIPTOR_GETTER: &str =
+    "TypeError: Object.defineProperties descriptor getter requires a continuation";
+pub(crate) const DEFINE_MANY_PROXY: &str =
+    "TypeError: Object.defineProperties proxy requires a continuation";
+pub(crate) const DEFINE_MANY_SYMBOL_KEY: &str =
+    "TypeError: Object.defineProperties symbol key requires a continuation";
+pub(crate) const DEFINE_MANY_PROPERTIES_GETTER: &str =
+    "TypeError: Object.defineProperties properties getter requires a continuation";
+pub(crate) const DEFINE_MANY_ARRAY_LENGTH: &str =
+    "TypeError: Object.defineProperties array length conversion requires a continuation";
+pub(crate) const DEFINE_MANY_EXOTIC_OPERATION: &str =
+    "TypeError: Object.defineProperties target requires a continuation";
+
 impl Interpreter {
     /// ToPropertyDescriptor for ordinary objects without guest callbacks.
     /// Accessors/proxies in the *descriptor chain* are deliberately refused;
@@ -21,12 +47,12 @@ impl Interpreter {
             match present {
                 Ok(false) => continue,
                 Ok(true) => {},
-                Err(_) => return Err("VM continuation required for descriptor proxy".into()),
+                Err(_) => return Err(DEFINE_MANY_PROXY_DESCRIPTOR.into()),
             }
             let value = match self.vm_get_until_proxy(source.clone(), &key, source.clone())? {
                 Ok(PropOutcome::Value(v)) => v,
                 Ok(PropOutcome::Getter(..)) | Err(_) => {
-                    return Err("VM continuation required for descriptor getter".into());
+                    return Err(DEFINE_MANY_DESCRIPTOR_GETTER.into());
                 }
             };
             match field {
@@ -60,13 +86,16 @@ impl Interpreter {
     /// This preserves the spec's two-phase ordering for bad later descriptors.
     pub(crate) fn vm_define_properties_ordinary(&mut self, target: Value, props: Value) -> Result<Value, String> {
         let Value::Object(target_o) = &target else {
-            return Err("VM continuation required for exotic defineProperties target".into());
+            // ES 20.1.2.3.1 step 1. The dispatcher already rejects a
+            // non-object target with this exact wording; keep it node-identical
+            // here so this defensive arm can never surface internal text.
+            return Err("TypeError: Object.defineProperties called on non-object".into());
         };
         let Value::Object(source_o) = &props else {
             return Err("TypeError: properties argument is not an object".into());
         };
         if self.vm_is_proxy(&props) || self.vm_is_proxy(&target) {
-            return Err("VM continuation required for defineProperties proxy".into());
+            return Err(DEFINE_MANY_PROXY.into());
         }
         // This bridge handles the string-keyed ordinary subset. Never silently
         // skip own symbol properties: let the full Reflect continuation handle them.
@@ -74,7 +103,7 @@ impl Interpreter {
         let has_symbols = self.heap.get_shape(source_shape_id).is_some_and(|shape|
             shape.field_names.iter().any(|n| n.starts_with("@@symbol:") || n.starts_with("@@sym:")));
         if has_symbols {
-            return Err("VM continuation required for symbol-keyed defineProperties".into());
+            return Err(DEFINE_MANY_SYMBOL_KEY.into());
         }
         let names = self.own_enumerable_names(*source_o)?;
         let mut definitions = Vec::with_capacity(names.len());
@@ -83,7 +112,7 @@ impl Interpreter {
             let descriptor = match self.vm_get_until_proxy(props.clone(), &key, props.clone())? {
                 Ok(PropOutcome::Value(v)) => v,
                 Ok(PropOutcome::Getter(..)) | Err(_) => {
-                    return Err("VM continuation required for properties getter".into());
+                    return Err(DEFINE_MANY_PROPERTIES_GETTER.into());
                 }
             };
             let normalized = self.vm_read_plain_property_descriptor(descriptor)?;
@@ -95,13 +124,32 @@ impl Interpreter {
         if crate::vm::helpers::is_array(&self.heap, *target_o) &&
             definitions.iter().any(|(key, desc)|key=="length" &&
                 desc.value.as_ref().is_some_and(|v|self.reflect_object(v))) {
-            return Err("VM continuation required for array length ToNumber".into());
+            return Err(DEFINE_MANY_ARRAY_LENGTH.into());
         }
+        // The retry through `vm_define_properties_resumable` re-reads the
+        // source, so it may only be requested while NOTHING has been committed
+        // to the target yet: a replay of an already-applied descriptor would
+        // run the source's getters a second time. `applied` enforces that.
+        let mut applied = 0usize;
         for (key, descriptor) in definitions {
             match self.vm_apply_normalized_descriptor(*target_o, &key, &descriptor)? {
-                Some(true) => {},
-                Some(false) => return Err("TypeError: Cannot define property".into()),
-                None => return Err("VM continuation required for exotic defineProperties operation".into()),
+                Some(true) => applied += 1,
+                Some(false) => {
+                    // Ordinary [[DefineOwnProperty]] refused. node separates
+                    // "property exists but is not configurable" from "object is
+                    // not extensible"; the target's own-property test tells
+                    // them apart.
+                    let own = self.vm_has_own_prop(
+                        Value::Object(*target_o), Value::String(key.clone().into()))?;
+                    return Err(if own {
+                        format!("TypeError: Cannot redefine property: {key}")
+                    } else {
+                        format!("TypeError: Cannot define property {key}, object is not extensible")
+                    });
+                }
+                None if applied == 0 => return Err(DEFINE_MANY_EXOTIC_OPERATION.into()),
+                None => return Err(format!(
+                    "TypeError: Cannot define property {key} on this target")),
             }
         }
         Ok(target)

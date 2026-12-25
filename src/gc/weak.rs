@@ -200,12 +200,280 @@ impl WeakSet {
     }
 }
 
+// ---------------------------------------------------------------------------
+// B5.11 — weak-collection STORAGE sweep: tombstone, never compact
+// ---------------------------------------------------------------------------
+//
+// The tables above model ephemeron *liveness*. They deliberately say nothing
+// about how a live weak collection's entry array is edited when one of its keys
+// dies, and that detail is load-bearing, because the obvious implementation is
+// the wrong one:
+//
+//   `EphemeronTable::clear_dead` / `WeakSet::clear_dead` use `retain`, which
+//   COMPACTS. It closes the hole and every surviving entry above it moves down.
+//   Applied to a real `WeakMap`'s `«entries»` array that would invalidate any
+//   index holding entry positions — and an index whose bucket MISS is treated
+//   as proof of absence (`vm::ops_classes::map_find`) would then silently lose
+//   a LIVE key. "Valid fact, invalid rewrite" in the small.
+//
+// The rule for a live collection's storage is therefore TOMBSTONE, NEVER
+// COMPACT: overwrite the dead entry's slot with the same sentinel
+// `WeakMap.prototype.delete` already writes, leave the array LENGTH unchanged,
+// and leave every surviving entry at its exact position. Then
+//
+//   * an index of `(hash, position)` entries needs no invalidation at all — the
+//     positions it holds still name the same entries, and a probe already
+//     skips a tombstoned slot (it is not an array pair any more);
+//   * no iterator or cursor can be invalidated, because nothing moved;
+//   * `size` is the only counter that has to be adjusted.
+//
+// Measured on the engine as it stands: the VM collector has no weak-collection
+// pass at all (`runtime::value::Heap::visit_object_edges` traces every field, so
+// a `WeakMap` entry is a STRONG edge and a dropped key is an immortal root —
+// live-object census with 2 000 immediately-dropped keys over 23 collections:
+// `WeakMap` 4 111 flat, identical to a strong `Map`, control 111). When that
+// pass is added, this module is the policy it must use.
+
+/// Whether one weak-collection entry's key has died, given the collector's
+/// live set.
+///
+/// `key` is `None` when the key has no heap slot to check — a `Symbol`,
+/// a closure or a bound builtin method, whose identity is immortal in this
+/// engine — and such a key is never dead.
+///
+/// **Fail-closed**: an id outside `live` is treated as LIVE. A slot from
+/// another heap, a stale index and a released handle all reach this as an
+/// out-of-range or unproven id, and the safe answer is "do not tombstone what
+/// you cannot prove dead": a stale entry costs one scan, whereas tombstoning a
+/// live key is a wrong answer (`has()` false for a key the program can reach).
+#[inline]
+pub fn weak_key_is_dead(key: Option<ObjId>, live: &[bool]) -> bool {
+    match key {
+        None => false,
+        Some(id) => !live.get(id).copied().unwrap_or(true),
+    }
+}
+
+/// The positions of `keys` whose entry must be tombstoned.
+///
+/// Returned in ascending order; `keys` is the entry array's key column, with
+/// `None` for a key that has no heap slot (see [`weak_key_is_dead`]).
+pub fn weak_entry_tombstones(keys: &[Option<ObjId>], live: &[bool]) -> Vec<usize> {
+    keys.iter()
+        .enumerate()
+        .filter(|(_, key)| weak_key_is_dead(**key, live))
+        .map(|(pos, _)| pos)
+        .collect()
+}
+
+/// Tombstone every dead entry of one weak collection in place, without
+/// allocating: `tombstone(pos)` is called once per dead position, in ascending
+/// order, and must write the collection's dead-slot sentinel **at that same
+/// position** (never remove it, never shift a neighbour).
+///
+/// Returns the number of entries tombstoned, which is exactly the amount
+/// `«size»` has to shrink by. Iteration is position-by-position, so a caller
+/// that holds the array mutably needs the keys up front: build `keys` first
+/// (that is one pass over the same array), then call this. Splitting it this
+/// way keeps the decision pure and testable, and keeps the mutation the
+/// caller's — the collector owns the heap, this module owns the rule.
+pub fn sweep_weak_keys(
+    keys: &[Option<ObjId>],
+    live: &[bool],
+    tombstone: &mut impl FnMut(usize),
+) -> usize {
+    let mut dead = 0usize;
+    for (pos, key) in keys.iter().enumerate() {
+        if weak_key_is_dead(*key, live) {
+            tombstone(pos);
+            dead += 1;
+        }
+    }
+    dead
+}
+
+// ---------------------------------------------------------------------------
+// B5.12 — the weak-collection registry: which heap objects own weak storage
+// ---------------------------------------------------------------------------
+//
+// The collector cannot find a weak collection by looking at the heap: a weak
+// collection and a strong one are the same 4-field shape with a different
+// `«collectionKind»` string, and only the object's own field says which it is.
+// Scanning the arena for them costs one `heap.get` per allocated object per
+// cycle — the collector would pay the whole allocation rate again, on the pause
+// path, in every program, including the ones that never build a `WeakMap`.
+//
+// So the constructor registers the object once (`vm::ops_classes::
+// vm_construct_map_set`), keyed by the HEAP's `owner_id`, and the collector
+// takes the list for its heap, uses it, and puts back the survivors. Properties
+// that make this safe:
+//
+//   * `owner_id` is a process-unique counter that survives compaction
+//     (`Heap::compact_live` copies it), so an entry can never be read against
+//     the wrong arena — an id from another (dead) heap simply stays in the
+//     registry and is never consulted again;
+//   * the collector TAKES the list, so no borrow of this registry is held while
+//     the heap is mutated, and a nested/aborted collection cannot leave a
+//     half-applied list behind;
+//   * a registration is one `Vec` push of `(u64, usize)` at construction time
+//     and costs nothing per collection for a program with no weak collection
+//     beyond reading an empty vector;
+//   * compaction remaps the remembered ids through the collector's own remap
+//     (`remap_weak_collections`), so a remembered collection's id keeps naming
+//     the same object across moves; a collected one is dropped.
+//
+// Losing a registration can only cost the *sweep* (one collection's leak — the
+// pre-registry behaviour); it can never collect a reachable key.
+
+use std::cell::RefCell;
+
+thread_local! {
+    /// `(heap owner id, collection object id)` — at most one entry per live
+    /// weak collection of every heap in this thread.
+    static WEAK_COLLECTIONS: RefCell<Vec<(u64, ObjId)>> = RefCell::new(Vec::new());
+}
+
+/// Ceiling on remembered registrations before every entry belonging to another
+/// heap is dropped. A single-threaded run with several isolates (host tests,
+/// nested evaluators) would otherwise accumulate one line per weak collection
+/// ever built by a heap that is already gone; ids are never reused, so the
+/// stale lines are harmless, only untidy.
+const WEAK_REGISTRY_MAX: usize = 4096;
+
+/// Remember `o` as a weak collection of `heap_id`. Idempotent.
+pub fn note_weak_collection(heap_id: u64, o: ObjId) {
+    WEAK_COLLECTIONS.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        if reg.iter().any(|(h, e)| *h == heap_id && *e == o) {
+            return;
+        }
+        if reg.len() >= WEAK_REGISTRY_MAX {
+            let keep = heap_id;
+            reg.retain(|(h, _)| *h == keep);
+        }
+        reg.push((heap_id, o));
+    });
+}
+
+/// Take `heap_id`'s weak collections out of the registry. The caller owns them
+/// for the duration of one collection and must hand back the survivors with
+/// [`restore_weak_collections`] (or let compaction remap them first).
+pub fn take_weak_collections(heap_id: u64) -> Vec<ObjId> {
+    WEAK_COLLECTIONS.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        if reg.is_empty() {
+            return Vec::new();
+        }
+        let mut mine = Vec::new();
+        reg.retain(|(h, o)| {
+            if *h == heap_id {
+                mine.push(*o);
+                false
+            } else {
+                true
+            }
+        });
+        mine
+    })
+}
+
+/// Put surviving collections back. `alive` is the collector's live set: an id
+/// it cannot prove live is not remembered again (an object that is unreachable
+/// now can never be reached again, so its storage is dead with it).
+pub fn restore_weak_collections(heap_id: u64, alive: &[ObjId]) {
+    if alive.is_empty() {
+        return;
+    }
+    WEAK_COLLECTIONS.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        for &o in alive {
+            if !reg.iter().any(|(h, e)| *h == heap_id && *e == o) {
+                reg.push((heap_id, o));
+            }
+        }
+    });
+}
+
+/// Relocate `heap_id`'s remembered collections through a compaction's
+/// old→new object-index map (`usize::MAX` = the object did not survive).
+pub fn remap_weak_collections(heap_id: u64, remap: &[usize]) {
+    WEAK_COLLECTIONS.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        let mut i = 0usize;
+        while i < reg.len() {
+            if reg[i].0 == heap_id {
+                match remap.get(reg[i].1).copied() {
+                    Some(new) if new != usize::MAX => {
+                        reg[i].1 = new;
+                        i += 1;
+                    }
+                    // Dead (or unmappable): forget it. `remove`, not
+                    // `swap_remove`, so the sweep stays in registration order.
+                    _ => {
+                        reg.remove(i);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    });
+}
+
+/// How many collections this thread remembers for `heap_id` (test hook;
+/// `#[cfg(test)]` callers only).
+#[cfg(test)]
+pub fn weak_collection_count(heap_id: u64) -> usize {
+    WEAK_COLLECTIONS.with(|cell| {
+        cell.borrow().iter().filter(|(h, _)| *h == heap_id).count()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn live(ids: &[ObjId]) -> BTreeSet<ObjId> {
         ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn weak_registry_is_per_heap_and_idempotent() {
+        let a = 9_000_001u64;
+        let b = 9_000_002u64;
+        note_weak_collection(a, 7);
+        note_weak_collection(a, 7);
+        note_weak_collection(a, 8);
+        note_weak_collection(b, 7);
+        assert_eq!(weak_collection_count(a), 2, "a repeated note must not duplicate");
+        assert_eq!(weak_collection_count(b), 1, "another heap's ids are separate");
+        // Taking one heap leaves the other's registrations in place.
+        let mut mine = take_weak_collections(a);
+        mine.sort_unstable();
+        assert_eq!(mine, vec![7, 8]);
+        assert_eq!(weak_collection_count(a), 0);
+        assert_eq!(weak_collection_count(b), 1);
+        // Restoring brings back only what the caller hands over.
+        restore_weak_collections(a, &[8]);
+        assert_eq!(weak_collection_count(a), 1);
+        assert_eq!(weak_collection_count(b), 1);
+        let _ = take_weak_collections(a);
+        let _ = take_weak_collections(b);
+    }
+
+    #[test]
+    fn weak_registry_remap_moves_survivors_and_drops_the_dead() {
+        let heap = 9_000_003u64;
+        note_weak_collection(heap, 1);
+        note_weak_collection(heap, 2);
+        note_weak_collection(heap, 3);
+        // The remap is indexed by OLD object id: 1 -> 0, 2 -> dead, 3 -> 5.
+        let remap = vec![usize::MAX, 0, usize::MAX, 5];
+        remap_weak_collections(heap, &remap);
+        let mut left = take_weak_collections(heap);
+        left.sort_unstable();
+        assert_eq!(left, vec![0, 5]);
+        assert_eq!(weak_collection_count(heap), 0);
     }
 
     #[test]
@@ -327,5 +595,58 @@ mod tests {
         assert!(newly.is_empty());
         t.clear_dead(&live(&[]));
         assert!(t.entries.is_empty());
+    }
+
+    /// One entry array as the collector would see it: `None` is a key with no
+    /// heap slot (symbol/closure/builtin method), `Some(id)` an object whose
+    /// liveness the live set answers for.
+    fn entry_keys() -> Vec<Option<ObjId>> {
+        vec![Some(0), Some(1), Some(2), None, Some(3)]
+    }
+
+    #[test]
+    fn weak_sweep_tombstones_without_moving_a_surviving_entry() {
+        // Slot 1 died; 0, 2, 3 are live; the None-key entry (slot 3) is immortal.
+        let keys = entry_keys();
+        let live_set = vec![true, false, true, true];
+        assert_eq!(weak_entry_tombstones(&keys, &live_set), vec![1]);
+
+        // Apply the sweep the way a collection does — overwrite the dead slot,
+        // never remove it — and check the invariant that makes an index over
+        // positions sound: same length, every survivor at its exact position.
+        let mut stored: Vec<&str> = vec!["e0", "e1", "e2", "e3", "e4"];
+        let dead = sweep_weak_keys(&keys, &live_set, &mut |pos| stored[pos] = "tombstone");
+        assert_eq!(dead, 1);
+        assert_eq!(stored.len(), keys.len(), "a sweep must never change the array length");
+        assert_eq!(stored, vec!["e0", "tombstone", "e2", "e3", "e4"]);
+    }
+
+    #[test]
+    fn weak_sweep_is_fail_closed_about_unknown_ids() {
+        // Nothing is proven dead when the live set cannot answer: an empty live
+        // set, an id past its end, and a key with no heap slot at all.
+        let keys = entry_keys();
+        assert!(weak_entry_tombstones(&keys, &[]).is_empty());
+        // Only id 0 is answerable here and it is live; the ids past the end of
+        // the live set are unproven, so nothing may be tombstoned.
+        assert!(weak_entry_tombstones(&keys, &[true]).is_empty());
+        // The one id that IS answerable decides alone.
+        let live_set = vec![true, true, false, true, true];
+        assert_eq!(weak_entry_tombstones(&keys, &live_set), vec![2]);
+        // A key with no heap identity is never dead, whatever the live set says.
+        assert!(!weak_key_is_dead(None, &[]));
+        assert!(!weak_key_is_dead(None, &[false, false, false]));
+        assert!(weak_key_is_dead(Some(0), &[false]));
+        assert!(!weak_key_is_dead(Some(99), &[false]), "an out-of-range id is not proven dead");
+    }
+
+    #[test]
+    fn weak_sweep_visits_dead_positions_in_ascending_order() {
+        let keys = vec![Some(0), Some(1), Some(2), Some(3)];
+        let live_set = vec![false, true, false, false];
+        let mut visits = Vec::new();
+        let dead = sweep_weak_keys(&keys, &live_set, &mut |pos| visits.push(pos));
+        assert_eq!(dead, 3);
+        assert_eq!(visits, vec![0, 2, 3]);
     }
 }
