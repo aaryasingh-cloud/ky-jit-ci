@@ -45,7 +45,7 @@ fn js_int(src: &str) -> i64 {
 
 fn js_str(src: &str) -> String {
     match js(src) {
-        Value::String(s) => s,
+        Value::String(s) => s.to_string(),
         other => panic!("expected String, got {other:?}\n{src}"),
     }
 }
