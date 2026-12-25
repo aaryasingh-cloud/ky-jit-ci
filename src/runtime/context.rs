@@ -422,6 +422,82 @@ impl<'gc> NativeOrdinaryContext<'gc> {
         self.heap.store_native_slot(owner, i, value);
         Ok(())
     }
+
+    /// Index-addressed form of [`Self::own_slot`].
+    ///
+    /// A caller that already holds the certified inline slot index (the
+    /// compiled helper ABI carries `(root, index)`) must not pay a name
+    /// round-trip: the name-addressed form built a fresh `String` for the
+    /// field, hashed it, and then searched the layout for the position it had
+    /// just come from. This resolves the same slot with the same layout/mask
+    /// proof and **no allocation**.
+    ///
+    /// Fail-closed on a duplicate field name: the name-addressed path resolves
+    /// the *first* position carrying the name, which for a duplicated name is
+    /// not the index the caller asked for. Rather than silently retarget the
+    /// store/load, refuse (a shape cannot reach this state; a hand-built
+    /// layout that does is declined, never guessed).
+    pub fn own_slot_at(
+        &self, owner: CanonicalPhysicalRoot, index: usize,
+    ) -> Result<(usize, bool), NativeOrdinaryError> {
+        let raw = self.resolve_root(owner)?;
+        let obj = raw.as_ptr();
+        let layout_kind = self.heap.gc().slot_layout(obj);
+        let SlotLayout::Fields { count } = layout_kind else {
+            return Err(NativeOrdinaryError::NonOrdinaryObject);
+        };
+        let id = unsafe { (*obj).shape_id };
+        let layout = self.heap.get_layout(LayoutShapeId(u32::from(id)))
+            .ok_or(NativeOrdinaryError::InvalidShape)?;
+        if layout.fields.len() != count {
+            return Err(NativeOrdinaryError::ShapeMaskMismatch);
+        }
+        let field = layout.fields.get(index)
+            .ok_or(NativeOrdinaryError::MissingOwnSlot)?;
+        if !field.is_fixed_offset || field.size != 8 {
+            return Err(NativeOrdinaryError::OutOfLineStorage);
+        }
+        // Same resolution the name-addressed path performed, kept only as a
+        // uniqueness proof: a name that resolves to another position means the
+        // layout is ambiguous, so the index cannot be trusted.
+        if layout.fields.iter().position(|f| f.name == field.name) != Some(index) {
+            return Err(NativeOrdinaryError::ShapeMaskMismatch);
+        }
+        let mask = self.heap.gc().native_shape_mask(id)
+            .ok_or(NativeOrdinaryError::ShapeMaskMismatch)?;
+        if mask.len() != count || mask.get(index) != Some(&field.is_gc_ref) {
+            return Err(NativeOrdinaryError::ShapeMaskMismatch);
+        }
+        Ok((index, field.is_gc_ref))
+    }
+
+    /// Index-addressed [`Self::load_own_data`]. Same strong-root contract for
+    /// a reference slot; no field-name `String` is built.
+    pub fn load_own_data_at(
+        &mut self, owner: CanonicalPhysicalRoot, index: usize,
+    ) -> Result<NativeField, NativeOrdinaryError> {
+        let (i, _) = self.own_slot_at(owner, index)?;
+        Ok(self.heap.load_native_slot(owner, i))
+    }
+
+    /// Index-addressed [`Self::store_own_data`]. Same typed-slot and
+    /// child-root validation, and the same collector barrier, as the
+    /// name-addressed form.
+    pub fn store_own_data_at(
+        &mut self, owner: CanonicalPhysicalRoot, index: usize, value: NativeField,
+    ) -> Result<(), NativeOrdinaryError> {
+        let (i, is_ref) = self.own_slot_at(owner, index)?;
+        match (is_ref, value) {
+            (false, NativeField::Bits(_)) | (true, NativeField::NullReference) => (),
+            (true, NativeField::Reference(child)) => {
+                self.resolve_root(child)
+                    .map_err(|_| NativeOrdinaryError::UnrootedOrForeignReference)?;
+            }
+            _ => return Err(NativeOrdinaryError::TypeMismatch),
+        }
+        self.heap.store_native_slot(owner, i, value);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

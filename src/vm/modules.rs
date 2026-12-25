@@ -32,6 +32,18 @@ pub enum GraphLoadError {
     // Local host resolution failures reject a dynamic import capability.
     // Keep these distinct from internal/unsupported implementation failures.
     HostResolution(String),
+    /// A module URL the host cannot provide. `code` is node's
+    /// "ERR_MODULE_NOT_FOUND" / "ERR_UNSUPPORTED_DIR_IMPORT". The legacy
+    /// `Display` text keeps the CLI's static-graph diagnostic (which names the
+    /// specifier, the importing module and the resolved path); a *dynamic*
+    /// `import(…)` rebuilds node's wording from these fields and sets the
+    /// `code`, so the guest observes node's error instead of a host one.
+    Unresolvable {
+        spec: String,
+        importer: std::path::PathBuf,
+        resolved: std::path::PathBuf,
+        code: &'static str,
+    },
     Unsupported(String),
 }
 impl From<String> for GraphLoadError {
@@ -42,7 +54,18 @@ impl From<&str> for GraphLoadError {
 }
 impl std::fmt::Display for GraphLoadError {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
-        match self{Self::ResolutionSyntax(s)=>write!(f,"SyntaxError: {s}"),Self::HostResolution(s)=>write!(f,"TypeError: {s}"),Self::Unsupported(s)=>f.write_str(s)}
+        match self{
+            Self::ResolutionSyntax(s)=>write!(f,"SyntaxError: {s}"),
+            Self::HostResolution(s)=>write!(f,"TypeError: {s}"),
+            Self::Unresolvable{spec,importer,resolved,code}=>match *code{
+                "ERR_UNSUPPORTED_DIR_IMPORT"=>write!(f,
+                    "TypeError: directory import {spec} requested by {} is not supported",
+                    importer.display()),
+                _=>write!(f,"TypeError: cannot resolve module {spec} requested by {} (resolved to {})",
+                    importer.display(),resolved.display()),
+            },
+            Self::Unsupported(s)=>f.write_str(s),
+        }
     }
 }
 pub fn load_source_graph(path:&std::path::Path,root_program:&crate::frontend::ast::Program)->Result<(ModuleRegistry,ModuleId),GraphLoadError>{
@@ -139,7 +162,18 @@ pub fn extend_source_graph(registry:&mut ModuleRegistry,path:&std::path::Path,ro
             let target=resolve(&path,source)?;
             let kind=attrs.iter().find(|(k,_)|k=="type")
                 .map(|(_,v)|v.as_str()).unwrap_or("javascript");
-            let physical=target.canonicalize().map_err(|e|GraphLoadError::HostResolution(format!("cannot resolve module {source} requested by {} (resolved to {}): {e}",path.display(),clean_display(&target).display())))?;
+            let physical=target.canonicalize().map_err(|_e|GraphLoadError::Unresolvable{
+                spec:source.clone(),importer:path.clone(),resolved:clean_display(&target),
+                code:"ERR_MODULE_NOT_FOUND"})?;
+            // A resolved directory is its own failure: ES modules have no
+            // directory/index resolution (node: ERR_UNSUPPORTED_DIR_IMPORT).
+            // Reported here rather than at the read, which would only produce a
+            // raw host errno string.
+            if physical.is_dir(){
+                return Err(GraphLoadError::Unresolvable{
+                    spec:source.clone(),importer:path.clone(),resolved:clean_display(&target),
+                    code:"ERR_UNSUPPORTED_DIR_IMPORT"});
+            }
             let identity=if kind=="javascript"{physical}
                 else{PathBuf::from(format!("{}#jx-import-{kind}",physical.display()))};
             let child=if let Some(id)=ids.get(&identity){*id}else{
