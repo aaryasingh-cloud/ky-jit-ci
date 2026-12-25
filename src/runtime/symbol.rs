@@ -23,11 +23,25 @@ pub fn well_known_symbol(name: &str) -> Option<u64> {
 /// The reference registry's forward/reverse identity maps, keyed by exact
 /// UTF-16 code units. The owner supplies the fresh-symbol counter so local
 /// symbols and registered symbols always occupy one identity namespace.
+///
+/// Local descriptions live in ONE packed arena rather than a `Vec<u16>` per
+/// symbol. A local symbol is a bare `u64` id with no GC edge, so nothing can
+/// tell this table when the symbol dies — the engine's symbol identity space
+/// is immortal by design (`gc::generational::intern_symbol` roots every
+/// symbol "never collected"), which means a description must be kept for the
+/// process lifetime and cannot be reclaimed without making symbols
+/// GC-managed values. What CAN be removed is the per-symbol allocation: an
+/// owned `Vec` per described symbol cost ~82 B/symbol measured (20 k vs
+/// 200 k `Symbol("d"+i)`: 18 752 -> 33 100 KiB RSS), and the arena replaces
+/// it with an 8-byte `(offset, len)` pair plus 2 bytes per UTF-16 unit.
 #[derive(Default,Debug)]
 pub struct SymbolRegistry {
     forward: std::collections::HashMap<Vec<u16>,u64>,
     reverse: std::collections::HashMap<u64,Vec<u16>>,
-    local_descriptions: std::collections::HashMap<u64,Vec<u16>>,
+    /// Local symbol id -> `(offset, len)` into `desc_arena`.
+    local_descriptions: std::collections::HashMap<u64,(u32,u32)>,
+    /// One packed UTF-16 buffer shared by every local description.
+    desc_arena: Vec<u16>,
 }
 impl SymbolRegistry {
     pub fn get_or_create(&mut self,key:Vec<u16>,next:&mut u64)->Result<u64,String>{
@@ -42,7 +56,14 @@ impl SymbolRegistry {
     pub fn create_local(&mut self,desc:Option<Vec<u16>>,next:&mut u64)->Result<u64,String>{
         if *next>=u64::MAX-15{return Err("RangeError: symbol identity space exhausted".into());}
         let id=*next;*next+=1;
-        if let Some(desc)=desc{self.local_descriptions.insert(id,desc);}
+        if let Some(desc)=desc{
+            let offset=u32::try_from(self.desc_arena.len())
+                .map_err(|_|"RangeError: symbol description space exhausted".to_owned())?;
+            let len=u32::try_from(desc.len())
+                .map_err(|_|"RangeError: symbol description space exhausted".to_owned())?;
+            self.desc_arena.extend_from_slice(&desc);
+            self.local_descriptions.insert(id,(offset,len));
+        }
         Ok(id)
     }
 
@@ -53,7 +74,10 @@ impl SymbolRegistry {
         if let Some(name)=NAMES.iter().find(|name|well_known_symbol(name)==Some(id)){
             return Some(format!("Symbol.{name}").encode_utf16().collect());
         }
-        self.reverse.get(&id).or_else(||self.local_descriptions.get(&id)).cloned()
+        if let Some(text)=self.reverse.get(&id){return Some(text.clone());}
+        let (offset,len)=*self.local_descriptions.get(&id)?;
+        let start=offset as usize;
+        self.desc_arena.get(start..start.checked_add(len as usize)?).map(<[u16]>::to_vec)
     }
 
     pub fn descriptive_string(&self,id:u64)->Vec<u16>{
@@ -81,6 +105,32 @@ mod tests{
         assert_eq!(r.description(well_known_symbol("iterator").unwrap()),Some("Symbol.iterator".encode_utf16().collect()));
         let mut expect:Vec<u16>="Symbol(".encode_utf16().collect();expect.extend([0xd800,41]);
         assert_eq!(r.descriptive_string(a),expect);
+    }
+
+    /// Descriptions share one packed arena: 2 UTF-16 units per symbol, no
+    /// per-symbol `Vec` allocation, and every description still round-trips.
+    #[test]
+    fn descriptions_share_one_arena(){
+        let mut r=SymbolRegistry::default();let mut next=1;
+        let mut ids=Vec::new();
+        for i in 0..1000u16{ids.push(r.create_local(Some(vec![i,0xfffd]),&mut next).unwrap());}
+        for (i,id) in ids.iter().enumerate(){assert_eq!(r.description(*id),Some(vec![i as u16,0xfffd]));}
+        assert_eq!(r.desc_arena.len(),2000,"one arena, two units per symbol");
+        assert_eq!(r.local_descriptions.len(),1000);
+        // A local symbol and a registered symbol with the same text stay
+        // distinct: the arena is only consulted for local ids.
+        let reg=r.get_or_create(vec![0xfffd],&mut next).unwrap();
+        assert_ne!(reg,ids[0]);
+        assert_eq!(r.description(reg),Some(vec![0xfffd]));
+    }
+
+    /// `Symbol()` (no description) must not grow the description table at all.
+    #[test]
+    fn undescribed_symbols_take_no_arena_space(){
+        let mut r=SymbolRegistry::default();let mut next=1;
+        for _ in 0..1000{r.create_local(None,&mut next).unwrap();}
+        assert!(r.desc_arena.is_empty());
+        assert!(r.local_descriptions.is_empty());
     }
 
     #[test]
