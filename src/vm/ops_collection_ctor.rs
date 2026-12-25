@@ -10,7 +10,7 @@ use crate::vm::helpers::{heap_get,heap_get_mut};
 use crate::vm::interpreter::Interpreter;
 use crate::vm::ops_async::BuiltinOutcome;
 use crate::vm::ops_classes::{CollectionCallback,PropOutcome};
-use crate::vm::ops_set_algebra::coll_hash;
+use crate::vm::ops_set_algebra::coll_hash_heap;
 
 #[derive(Debug,Clone)]
 pub struct CollectionCtorState {
@@ -185,11 +185,12 @@ impl Interpreter {
     }
 
     /// SameValueZero membership over the indexed entries: O(1) expected for
-    /// hashable keys, linear scan for object/BigInt keys — the exact answer
+    /// every key class, objects included (they bucket on their stable identity
+    /// hash), linear scan only for BigInt primitives — the exact answer
     /// `vm_map_method`/`vm_set_method`'s `map_find` gives, at index speed.
     fn vm_ctor_fast_find(&self,s:&CollectionCtorState,entries:ObjectRef,key:&Value)->Result<Option<usize>,String>{
         let Some(idx)=s.fast_idx.as_ref() else{return Ok(None)};
-        match coll_hash(key){
+        match coll_hash_heap(&self.heap,key){
             Some(h)=>{
                 for &slot in idx.bucket_slots(h){
                     let (eh,pos)=idx.slots()[slot as usize];
@@ -237,7 +238,7 @@ impl Interpreter {
             for (pos,slot) in heap_get(&self.heap,entries)?.fields.iter().enumerate(){
                 if let Value::Object(p)=slot{
                     if let Some(k)=heap_get(&self.heap,*p)?.fields.first(){
-                        if let Some(h)=coll_hash(k){idx.insert(h,pos);}
+                        if let Some(h)=coll_hash_heap(&self.heap,k){idx.insert(h,pos);}
                     }
                 }
             }
@@ -268,7 +269,7 @@ impl Interpreter {
         let entries=self.vm_ctor_entries(result_o)?;
         let pos=heap_get(&self.heap,entries)?.fields.len();
         heap_get_mut(&mut self.heap,entries)?.fields.push(pair);
-        if let Some(h)=coll_hash(&key){
+        if let Some(h)=coll_hash_heap(&self.heap,&key){
             if let Some(idx)=s.fast_idx.as_mut(){idx.insert(h,pos);}
         }
         Ok(())

@@ -45,7 +45,16 @@ use crate::ssa::braun::{BraunBuilder, BId, FId, Function, Op, ShapeId, TrapId, V
 // because the `print` path uses the same one.
 use crate::backend::x86_64::js_tostring_f64;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+// Every compiling-time map/set in this lowering is keyed by short strings and
+// small integer ids (`(FId, BId, usize)`, `(u32, String)`, `*const Expr`) and
+// is probed once per SSA node / per binding lookup. std's default SipHash-1-3
+// is a measurable share of compile time on short (compile-bound) kernels, so
+// these maps use the crate's FxHash. The swap is a *hash-quality* change only:
+// each map still compares its key for equality on every probe, so no lookup
+// answer can change. Keys are lowering-internal ids and source identifiers,
+// never attacker-controlled input.
+use crate::vm::fast_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// A shape the lowerer has synthesised for an object literal.
 #[derive(Debug, Clone)]
@@ -78,6 +87,29 @@ pub struct ShapeInfo {
     /// `o.a[0][0]` on a nested array of strings resolves the inner string
     /// instead of loading it as `JxValue`.
     pub field_elem_tys: Vec<Option<ArrayTys>>,
+    /// Whether some store through a value of this shape has given the field a
+    /// value the proofs cannot place at a nullish sentinel, parallel to
+    /// `field_names`. Set by `note_field_store_value` from every field store.
+    ///
+    /// **Diagnostic only.** It is what makes the nullish-receiver rejection
+    /// tell the truth: a field the constructor initialises with `null` and a
+    /// method later assigns an object to has *two* values in one slot, and
+    /// `field_tys` cannot describe that (it holds the constructor's
+    /// initialiser), so a read through the field is genuinely
+    /// possibly-null-at-run-time and needs a runtime check the SSA path does
+    /// not have.
+    ///
+    /// It must never feed a representation decision. Widening `field_tys` to
+    /// the join of every assignment is *not* a sound repair here: `null ⊔
+    /// object` is `JxValue`, an `Unknown` slot accepts the store
+    /// (`store_into_slot`'s untyped-slot arm), and the field then holds a
+    /// tagged null word where every `JxValue` consumer reads an integer — and a
+    /// read that dereferences it (`o.x.v`, `o.x.m()`) loads through the tag
+    /// word (a SIGSEGV). The store side refuses the cross-representation store
+    /// for the same reason ("it holds null and the two have no common
+    /// representation"), so the read is not the only blocker and fixing it
+    /// alone changes nothing.
+    pub field_stored_nonnull: Vec<bool>,
 }
 
 impl ShapeInfo {
@@ -203,7 +235,7 @@ fn return_types(prog: &LoweredProgram, returns: &[(FId, Type)]) -> HashMap<FId, 
     // survives the join: `Undefined.join(F64)` is `JxValue`, which would erase
     // the proof. `returned` distinguishes "no `Return` at all" (Undefined) from
     // "returns Undefined".
-    let mut acc: HashMap<FId, (Type, bool)> = HashMap::new();
+    let mut acc: HashMap<FId, (Type, bool)> = HashMap::default();
     for func in &prog.functions {
         acc.insert(func.id, (Type::Bot, false));
     }
@@ -222,8 +254,8 @@ fn return_types(prog: &LoweredProgram, returns: &[(FId, Type)]) -> HashMap<FId, 
 /// hand back different functions has no single answer, so it is dropped and a
 /// call through it stays the honest `JxValue` rather than guessing.
 fn ret_fn_of(seen: &[(FId, FId)]) -> HashMap<FId, FId> {
-    let mut acc: HashMap<FId, FId> = HashMap::new();
-    let mut ambiguous: HashSet<FId> = HashSet::new();
+    let mut acc: HashMap<FId, FId> = HashMap::default();
+    let mut ambiguous: HashSet<FId> = HashSet::default();
     for (fid, rfid) in seen {
         if ambiguous.contains(fid) {
             continue;
@@ -249,7 +281,7 @@ fn ret_fn_of(seen: &[(FId, FId)]) -> HashMap<FId, FId> {
 /// one would let the callee's body fold `n - 1` to a literal, which turns a
 /// recursive function into an infinite loop.
 fn param_types_of(calls: &[(FId, Vec<Type>)]) -> HashMap<FId, Vec<Type>> {
-    let mut param_types: HashMap<FId, Vec<Type>> = HashMap::new();
+    let mut param_types: HashMap<FId, Vec<Type>> = HashMap::default();
     for (fid, args) in calls {
         let slot = param_types.entry(*fid).or_default();
         for (i, ty) in args.iter().enumerate() {
@@ -273,7 +305,7 @@ fn param_types_of(calls: &[(FId, Vec<Type>)]) -> HashMap<FId, Vec<Type>> {
 /// call site whose argument has no statically-known length makes the whole
 /// parameter unknown (`None`) — that array could be arbitrarily long.
 fn param_array_lens_of(calls: &[(FId, Vec<Option<i32>>)]) -> HashMap<FId, Vec<Option<i32>>> {
-    let mut out: HashMap<FId, Vec<Option<i32>>> = HashMap::new();
+    let mut out: HashMap<FId, Vec<Option<i32>>> = HashMap::default();
     for (fid, lens) in calls {
         let slot = out.entry(*fid).or_default();
         for (i, len) in lens.iter().enumerate() {
@@ -334,15 +366,26 @@ fn join_param_ty(a: &Type, b: &Type) -> Type {
 /// is left untouched; only the genuine mix errors, loudly, rather than
 /// silently miscompiling either side.
 ///
+/// The *settled* proof is checked as well as the arrivals, because the two can
+/// disagree: `param_types`/`ret_types` are joins, and `F64 ⊔ JxValue` (and
+/// `F64 ⊔ ShapeObject`) is `JxValue` — integer-by-default — even though a call
+/// site demonstrably passes a double. A boundary that carries a genuine double
+/// while its settled type is not a double reads the double's raw IEEE-754 bits
+/// as an integer, so it declines (see the two checks below).
+///
 /// `calls`/`returns` are the converged per-probe records (the caller invokes
 /// this only once the fixed point has settled), so the classification is
-/// stable. Iteration is over `BTreeMap`s to keep the reported function
+/// stable; `param_tys`/`ret_tys` are the settled joins the final probe lowered
+/// with.
+/// Iteration is over `BTreeMap`s to keep the reported function
 /// deterministic.
 fn boundary_mix_error(
     prog: &LoweredProgram,
     calls: &[(FId, Vec<Type>)],
     floats: &[(FId, Vec<bool>)],
     returns: &[(FId, Type)],
+    param_tys: &HashMap<FId, Vec<Type>>,
+    ret_tys: &HashMap<FId, Type>,
 ) -> Result<(), String> {
     let name_of = |fid: FId| -> String {
         prog.functions
@@ -526,6 +569,30 @@ fn boundary_mix_error(
             ));
         }
     }
+    // Symmetrically, a function that hands back a genuine double must be typed
+    // as returning one. `ret_types` joins the returned expressions' types, and
+    // `F64 ⊔ JxValue` — and `F64 ⊔ ShapeObject` — is `JxValue`, which the
+    // caller reads as an integer, so the double's bits become the answer:
+    //
+    //     function f(x){ if (x) return -2.5; return {a: 1}; }
+    //     print(f(1));            // native: -4610560118520545280, vm: -2.5
+    //
+    // `F64 ⊔ Undefined` is `JxValue` for the same reason, and that one is not a
+    // mix this architecture can resolve either: the caller has one write, and
+    // it is the double write only when the sentinel can never arrive. So a
+    // float return whose settled return type is not a float declines.
+    for (fid, ty) in returns {
+        if !is_f64_type(ty) {
+            continue;
+        }
+        if ret_tys.get(fid).is_some_and(is_f64_type) {
+            continue;
+        }
+        return Err(format!(
+            "fallback: function `{}` returns a float but is typed to return a non-float; not supported",
+            name_of(*fid)
+        ));
+    }
     // A function whose returns mix a string and a scalar: the return is typed
     // `JxValue`, which is integer-by-default, so the string side's pointer is
     // printed as a large number and the scalar side's bits are dereferenced as
@@ -541,6 +608,56 @@ fn boundary_mix_error(
             return Err(format!(
                 "fallback: function `{}` returns both a string and a non-string value; not supported",
                 name_of(FId(*fid))
+            ));
+        }
+    }
+    // A parameter reached with a genuine double must be *typed* as a double.
+    //
+    // The parameter type is the join of every call site's argument type, and
+    // that join does not always land on the double: `F64 ⊔ JxValue` is
+    // `JxValue` — the integer-by-default top of the object sub-lattice — and so
+    // is `F64 ⊔ ShapeObject`. `JxValue` reads its register as a raw integer, so
+    // a callee whose parameter settled at `JxValue` while a call site passes a
+    // double uses the double's raw IEEE-754 bits as an integer, and a caller
+    // that reads the result back through the same `JxValue` prints those bits
+    // as the answer:
+    //
+    //     function f(x, n){ if (n <= 0) return x; return f(x, n-1); }
+    //     print(f(-2.5, 2));      // native: -4610560118520545280, vm: -2.5
+    //
+    // The recursive call is what does it: it passes the parameter itself, which
+    // is still `JxValue` on the pass that first types it, so the join never
+    // sees the double the outer call site proves and the fixed point stays at
+    // the integer-by-default top instead of climbing to `F64`. A double on
+    // *both* sides of the boundary is the only sound pairing — the callee has
+    // one representation and no tag to tell them apart — so a genuine double at
+    // any call site whose settled parameter type is not a double declines, and
+    // the bytecode VM (the correctness floor) answers the program exactly.
+    //
+    // Only doubles are rejected here. A string or an object pointer that
+    // arrives at an integer-word parameter is a different, pre-existing
+    // question: the word is copied correctly, and the shape that relies on it —
+    // a list node built with `new Node(null, …)` and `new Node(prev, …)`, where
+    // `Null ⊔ ShapeObject` is also `JxValue` — is how the object benchmarks
+    // build their structures. Rejecting it would decline every one of them, so
+    // it is left alone; only the double, whose bits are never a usable integer,
+    // is a miscompile.
+    for (fid, flags) in floats {
+        for (i, &is_float) in flags.iter().enumerate() {
+            if !is_float {
+                continue;
+            }
+            if param_tys
+                .get(fid)
+                .and_then(|p| p.get(i))
+                .is_some_and(is_f64_type)
+            {
+                continue;
+            }
+            return Err(format!(
+                "fallback: function `{}` is called with a float argument (parameter {}) but is typed to read it as a non-float; not supported",
+                name_of(*fid),
+                i
             ));
         }
     }
@@ -1190,6 +1307,346 @@ fn collect_class_prop_stores(stmts: &[Stmt], bind_as: &str, out: &mut Vec<String
     }
 }
 
+/// Whether the host `console` object is provably still node's own logger
+/// everywhere this program calls one of its methods.
+///
+/// `console` is a real host global — the JX-VM installs node's `Console`
+/// subset, and `console.log(x)` there renders exactly what node renders — but
+/// this lowering has no value for it. A `console.<m>(…)` callee is therefore a
+/// member read whose type is `JxValue`, so the call is unproven, `note_type_
+/// unresolved` fires and **the whole unit declines**. Measured on the
+/// 2026-12-25 scoreboard: one `console.log(s)` — even one in the dead arm of
+/// the `typeof print === "function" ? print : function (s) { console.log(s) }`
+/// preamble every ported benchmark carries — moves a body from `compiled` to
+/// the granular helper-per-op path, 12–20× on an array-read loop.
+///
+/// Lowering it as the host writer `print` already lowers to is only sound when
+/// the call really is node's logger, so this asks the whole program, once:
+///
+///   * every occurrence of the identifier `console` is the object of a
+///     non-computed member that is *immediately called* — so nothing can read
+///     the object as a value, replace a method on it (`console.log = f`),
+///     `delete` one, or hand it to `Object.assign`/`Reflect.set`/a function
+///     that does;
+///   * no binding anywhere is named `console` — a `var`/`let`/`const`, a
+///     parameter, a `catch` parameter, a `for-of`/`for-in` binding, a function
+///     or class declaration. (A binding that shadows the host name inside one
+///     function would already make that call site resolve elsewhere; this is
+///     the conservative, whole-program form of the same fact, and it is what
+///     keeps a hoisted `function console(){}` from being ignored.)
+///   * the string literal `"console"` appears nowhere — the only way to reach
+///     the property without writing the identifier, and so the shape of every
+///     `globalThis["console"]`, `Reflect.set(globalThis, "console", …)` and
+///     `Object.defineProperty(globalThis, "console", …)`;
+///   * no `with` body, `eval(…)`/`new Function(…)` call, and no `Program`
+///     the parser marked dynamic. A `with` resolves a free name against an
+///     object's fields at run time, and `eval` can rewrite both the name and
+///     the object, so neither can be reasoned about here. (`eval` of a
+///     compile-time string is lowered *into this unit*, so `eval("console=…")`
+///     would otherwise store the replacement in code this scan never sees.)
+///   * nothing is stored into `globalThis.<any>` or top-level `this.<any>`,
+///     and neither is itself a store target — the remaining way to rebind the
+///     global without the identifier or the literal.
+///
+/// `false` costs nothing: the arm that reads it does nothing and the unit
+/// declines exactly as before.
+fn console_is_pristine(prog: &Program) -> bool {
+    if prog.dynamic {
+        return false;
+    }
+    let mut ok = true;
+    // Walk one expression. `console_here` is true only in the one position the
+    // identifier is allowed — the object of a member that is the callee of a
+    // call — and `in_fn` is true anywhere `this` is a function receiver rather
+    // than the script's global object.
+    fn expr(e: &Expr, console_here: bool, in_fn: bool, ok: &mut bool) {
+        match e {
+            Expr::Var(n) => {
+                if n == "console" && !console_here {
+                    *ok = false;
+                }
+            }
+            Expr::Lit(Literal::Str(s)) => {
+                if s == "console" {
+                    *ok = false;
+                }
+            }
+            // Every other literal (`1`, `1.5`, `null`, …) names nothing.
+            Expr::Lit(_) => {}
+            Expr::Call { callee, args } => {
+                match callee.as_ref() {
+                    Expr::Member { obj, computed: false, .. } => {
+                        expr(obj, true, in_fn, ok)
+                    }
+                    // `console[k](…)`: the method is chosen at run time, so the
+                    // call is not provably a logger call.
+                    other => expr(other, false, in_fn, ok),
+                }
+                for a in args {
+                    expr(a, false, in_fn, ok);
+                }
+                if let Expr::Var(n) = callee.as_ref() {
+                    if n == "eval" || n == "Function" {
+                        *ok = false;
+                    }
+                }
+            }
+            Expr::New { callee, args } => {
+                expr(callee, false, in_fn, ok);
+                for a in args {
+                    expr(a, false, in_fn, ok);
+                }
+                if let Expr::Var(n) = callee.as_ref() {
+                    if n == "Function" {
+                        *ok = false;
+                    }
+                }
+            }
+            Expr::Assign { target, value, .. } => {
+                store_target(target, in_fn, ok);
+                expr(value, false, in_fn, ok);
+            }
+            Expr::Update { arg, .. } => store_target(arg, in_fn, ok),
+            Expr::Binary { left, right, .. } => {
+                expr(left, false, in_fn, ok);
+                expr(right, false, in_fn, ok);
+            }
+            Expr::Unary { op, arg } => {
+                // `delete console.log` / `delete globalThis.console`: either
+                // removes the very method the arm would call.
+                if matches!(op, UnOp::Delete) {
+                    store_target(arg, in_fn, ok);
+                }
+                expr(arg, false, in_fn, ok);
+            }
+            Expr::Member { obj, prop, .. } => {
+                // A member that is not the callee of a call reads the object
+                // as a value (`var f = console.log`, `print(console)`, a
+                // `console.log` passed on), so its object may not be the host
+                // `console` identifier at all. The key is walked even when
+                // computed: `o[console]` reads the host object as a value just
+                // as `print(console)` does.
+                expr(obj, false, in_fn, ok);
+                expr(prop, false, in_fn, ok);
+            }
+            Expr::Ternary { cond, then, else_ } => {
+                expr(cond, false, in_fn, ok);
+                expr(then, false, in_fn, ok);
+                expr(else_, false, in_fn, ok);
+            }
+            Expr::Array(elems) => {
+                for e in elems {
+                    expr(e, false, in_fn, ok);
+                }
+            }
+            Expr::Object(props) => {
+                for p in props {
+                    expr(&p.key, false, in_fn, ok);
+                    expr(&p.value, false, in_fn, ok);
+                }
+            }
+            Expr::Function(f) => fn_expr(f, in_fn, ok),
+        }
+    }
+    // The target of a store, an update or a `delete`. Only the *global* object
+    // is refused: `globalThis.x = …` always, and `this.x = …` only outside any
+    // function, where a script's `this` IS the global object — inside one it is
+    // the receiver, which is every constructor body and so must stay allowed.
+    fn store_target(t: &Expr, in_fn: bool, ok: &mut bool) {
+        match t {
+            Expr::Var(n) => {
+                if n == "console" || n == "globalThis" || (!in_fn && n == "this") {
+                    *ok = false;
+                }
+            }
+            Expr::Member { obj, prop, .. } => {
+                if matches!(obj.as_ref(), Expr::Var(n) if n == "globalThis" || (!in_fn && n == "this"))
+                {
+                    *ok = false;
+                }
+                if let Expr::Lit(Literal::Str(s)) = prop.as_ref() {
+                    if s == "console" {
+                        *ok = false;
+                    }
+                }
+                // The object/keys are still expressions the walk must see.
+                expr(obj, false, in_fn, ok);
+                expr(prop, false, in_fn, ok);
+            }
+            // `console.log = …` reaches here as a Member and is caught above;
+            // any other target (`a[0] = …`, a nested member) is walked for the
+            // identifier and the literal.
+            other => expr(other, false, in_fn, ok),
+        }
+    }
+    fn fn_expr(f: &FunctionExpr, in_fn: bool, ok: &mut bool) {
+        if f.params.iter().any(|p| p == "console") {
+            *ok = false;
+        }
+        // An arrow captures `this` from its enclosing scope; a `function`
+        // expression has its own.
+        let inner = in_fn || !f.is_arrow;
+        match &f.body {
+            FunctionBody::Block(stmts) => {
+                for s in stmts {
+                    stmt(s, inner, ok);
+                }
+            }
+            FunctionBody::Expr(e) => expr(e, false, inner, ok),
+        }
+    }
+    // A `function` *declaration* body (`Stmt::Function`, a class member, an
+    // object-literal method): same shape, but the body is always a statement
+    // list, the node type is `FunctionDecl`, and it always has its own `this`.
+    fn fn_decl(f: &FunctionDecl, ok: &mut bool) {
+        if f.name == "console" || f.params.iter().any(|p| p == "console") {
+            *ok = false;
+        }
+        for s in &f.body {
+            stmt(s, true, ok);
+        }
+    }
+    fn stmt(s: &Stmt, in_fn: bool, ok: &mut bool) {
+        match s {
+            Stmt::Expr(e) => expr(e, false, in_fn, ok),
+            Stmt::VarDecl { decls, .. } => {
+                for d in decls {
+                    if d.name == "console" {
+                        *ok = false;
+                    }
+                    if let Some(i) = &d.init {
+                        expr(i, false, in_fn, ok);
+                    }
+                }
+            }
+            Stmt::Function(f) => {
+                if f.name == "console" {
+                    *ok = false;
+                }
+                fn_decl(f, ok);
+            }
+            Stmt::Class(c) => {
+                if c.name == "console" {
+                    *ok = false;
+                }
+                if let Some(e) = &c.superclass {
+                    expr(e, false, in_fn, ok);
+                }
+                for e in &c.decorators {
+                    expr(e, false, in_fn, ok);
+                }
+                for m in &c.members {
+                    fn_decl(&m.func, ok);
+                    if let Some(k) = &m.computed_key {
+                        expr(k, false, true, ok);
+                    }
+                    if let Some(i) = &m.init {
+                        expr(i, false, true, ok);
+                    }
+                }
+            }
+            Stmt::Return(e) => {
+                if let Some(e) = e {
+                    expr(e, false, in_fn, ok);
+                }
+            }
+            Stmt::If { cond, then, else_ } => {
+                expr(cond, false, in_fn, ok);
+                stmt(then, in_fn, ok);
+                if let Some(e) = else_ {
+                    stmt(e, in_fn, ok);
+                }
+            }
+            Stmt::While { cond, body } => {
+                expr(cond, false, in_fn, ok);
+                stmt(body, in_fn, ok);
+            }
+            Stmt::DoWhile { body, cond } => {
+                stmt(body, in_fn, ok);
+                expr(cond, false, in_fn, ok);
+            }
+            Stmt::Switch { disc, cases } => {
+                expr(disc, false, in_fn, ok);
+                for c in cases {
+                    if let Some(t) = &c.test {
+                        expr(t, false, in_fn, ok);
+                    }
+                    for s in &c.body {
+                        stmt(s, in_fn, ok);
+                    }
+                }
+            }
+            Stmt::For { init, cond, update, body } => {
+                match init {
+                    ForInit::Var { decls, .. } => {
+                        for d in decls {
+                            if d.name == "console" {
+                                *ok = false;
+                            }
+                            if let Some(i) = &d.init {
+                                expr(i, false, in_fn, ok);
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => expr(e, false, in_fn, ok),
+                    ForInit::None => {}
+                }
+                if let Some(c) = cond {
+                    expr(c, false, in_fn, ok);
+                }
+                if let Some(u) = update {
+                    expr(u, false, in_fn, ok);
+                }
+                stmt(body, in_fn, ok);
+            }
+            Stmt::ForOf { binding, iterable, body, .. }
+            | Stmt::ForIn { binding, object: iterable, body, .. } => {
+                // A `for (console of …)` binding is a store into the name.
+                match binding {
+                    ForBinding::Decl(_, n) => {
+                        if n == "console" {
+                            *ok = false;
+                        }
+                    }
+                    ForBinding::Target(t) => store_target(t, in_fn, ok),
+                    ForBinding::PatternDecl(..) => {}
+                }
+                expr(iterable, false, in_fn, ok);
+                stmt(body, in_fn, ok);
+            }
+            Stmt::Block(stmts) => {
+                for s in stmts {
+                    stmt(s, in_fn, ok);
+                }
+            }
+            // `with` resolves every free name through an object's fields, so a
+            // `console` inside it may name the with-object's property.
+            Stmt::With { .. } => *ok = false,
+            Stmt::Try { body, catch, finally } => {
+                stmt(body, in_fn, ok);
+                if let Some(c) = catch {
+                    if c.param.as_deref() == Some("console") {
+                        *ok = false;
+                    }
+                    stmt(&c.body, in_fn, ok);
+                }
+                if let Some(f) = finally {
+                    stmt(f, in_fn, ok);
+                }
+            }
+            Stmt::Throw(e) => expr(e, false, in_fn, ok),
+            Stmt::Break | Stmt::Continue | Stmt::Empty => {}
+        }
+    }
+    for s in &prog.body {
+        stmt(s, false, &mut ok);
+        if !ok {
+            return false;
+        }
+    }
+    ok
+}
+
 /// The refinement a class field's recorded type may carry.
 ///
 /// A field's recorded type is what a load reads the slot as, so a double, a
@@ -1762,6 +2219,90 @@ enum Growth {
 const TRUTH_UNKNOWN_ERR: &str =
     "fallback: truthiness of a value whose type is not statically known";
 
+/// Whether a condition keeps the explicit `v != 0` zero test even when `v` is
+/// a boolean, whose register already holds 0/1 (see `truthy_of_repr`).
+///
+/// The direct form is the default: it emits two fewer ops per condition and
+/// lets the branch fuse the producing compare's flags. This switch exists only
+/// so a single binary can A/B the two lowerings on the same workload
+/// (`JX_TRUTHY_ZEROTEST=1` restores the old form); it changes nothing about
+/// what a program answers.
+fn truthy_zero_test_forced() -> bool {
+    std::env::var_os("JX_TRUTHY_ZEROTEST").is_some()
+}
+
+/// Whether the lowering's within-block constant cache is active.
+///
+/// The cache does two things, both of which are exact identities on the value:
+///
+///  * it shares one materialisation of a *rematerialisable* constant the block
+///    already has (`const 8; const 8` → one op, and every later reader names
+///    the first) — `ConstInt`/`ConstBool` only, because those are the constants
+///    the backend rebuilds from an immediate at each use and never homes in a
+///    register (see `FoldKey`);
+///  * it answers a conversion whose operand is a constant the block defined
+///    (`I32ToF64` of `const 1` → a fresh `constf 1`; `F64ToI32` of an integral
+///    in-range `constf` → a `ConstInt`), which drops the integer
+///    materialisation and the `cvtsi2sd`/`cvttsd2si` from the emitted code.
+///
+/// Neither can change the value a program computes. The switch exists only so
+/// a single binary can A/B the two lowerings on the same workload
+/// (`JX_LOWER_CONST_FOLD=1` enables it).
+fn const_fold_enabled() -> bool {
+    // DEFAULT OFF: an earlier revision of this cache shared *float* constants
+    // too, which miscompiled the mandelbrot kernel — sharing one `ConstFloat
+    // 0.0` between the loop-carried `zr` and `zi` let the backend home both
+    // parameters in one xmm register (`mulsd xmm6,xmm6; addsd xmm7,xmm7`), so
+    // the checksum went 97350000 → 156684000. Sharing is now confined to the
+    // rematerialisable integer constants (see `FoldKey`), which never occupy a
+    // register or a slot, so that aliasing is impossible. The fold still stays
+    // opt-in (`=1`) until it has been re-verified kernel-exact on CI: the
+    // fail-closed default is the plain lowering.
+    std::env::var("JX_LOWER_CONST_FOLD")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// Identity of a constant op the within-block cache may *share*.
+///
+/// **Only constants the backend rebuilds from an immediate at each use are
+/// shared** — `backend::x86_64::const_int_value` covers exactly `ConstInt` and
+/// `ConstBool`, and its doc says why the rest are excluded: a `ConstFloat` is
+/// homed in an xmm register (or loads from the pool) and `ConstNull`/
+/// `ConstUndefined` keep a general register. A *register-homed* value has a
+/// home the edge-move coalescing can merge into a block parameter's home, so
+/// two parameters fed the same source value end up sharing one register.
+///
+/// That is not a theory: sharing one `ConstFloat 0.0` between the loop-carried
+/// `zr` and `zi` of the mandelbrot recurrence made the allocator home both
+/// parameters in one xmm register, so `zr*zr + zi*zi` became `zr*zr + zr*zr`
+/// and the kernel answered 156684000 instead of 97350000 (the emitted code is
+/// `mulsd xmm6,xmm6; addsd xmm7,xmm7`). Sharing is therefore confined to the
+/// rematerialisable integer constants, whose edge move is a `mov dst, imm`
+/// per destination and which never occupy a register or a slot at all.
+///
+/// The type is part of the key (as its discriminant, which ignores the
+/// optional range proof) so a tagged constant — a `null`/`undefined`/boolean
+/// sentinel word, which this lowering materialises as a `ConstInt` with a
+/// non-numeric type — never answers for a plain integer of the same bit
+/// pattern. Two occurrences of one constant whose range proofs differ are
+/// still the *same value*, so they share: each proof is a true statement about
+/// that value, and the range is a static hint the lowerer derives from the
+/// source, not from the defining op.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum FoldKey {
+    Int(i32, std::mem::Discriminant<Type>),
+    Bool(bool),
+}
+
+/// What `AstLowerer::fold_op` decided for one op.
+enum FoldedOp {
+    /// Emit it as written.
+    New(Op),
+    /// The block already holds this constant: reuse that VReg and emit nothing.
+    Reuse(VReg),
+}
+
 /// Rejection for a loose `==` between a number and a string whose text is not
 /// known at compile time.
 ///
@@ -1803,28 +2344,6 @@ const BITWISE_NONNUM_ERR: &str =
 /// ones.
 const BITWISE_USHR_ERR: &str =
     "fallback: `>>>` with result above 32-bit signed range";
-
-/// Rejection for `%` whose divisor the boundary proofs never pinned down.
-///
-/// Recorded through `note_type_unresolved` rather than raised on the spot: the
-/// site is lowered optimistically as the integer op so the probe pass can
-/// finish and *learn* the divisor's range from its call sites, and this is
-/// raised by `check_types_resolved` once the fixed point has converged and no
-/// further pass could have learned it. See `emit_binop`'s `Mod` arm.
-const MOD_DIVISOR_UNKNOWN_ERR: &str =
-    "fallback: `%` whose divisor is not provably non-zero and not `-1`";
-
-/// Rejection for `%` that no integer op can answer.
-///
-/// Either an operand is a computed double, or the divisor is *proven* to be
-/// zero or `-1` — and neither can change on a later pass. JS `%` is the
-/// IEEE-754 truncated remainder, which needs an `F64Mod` this IR has no op for
-/// (and no floor/trunc helper to build `a - trunc(a/b)*b` from — a formula
-/// that is unsound besides, answering `a` where JS answers NaN on a zero
-/// divisor). The VM computes the remainder correctly, so the program is routed
-/// there rather than answered wrongly or trapped.
-const MOD_UNREPRESENTABLE_ERR: &str =
-    "fallback: `%` needs the IEEE-754 truncated remainder, which this SSA cannot express";
 
 /// A bitwise operator (`&`, `|`, `^`, `<<`, `>>`, `>>>`, `~`) over an operand
 /// this SSA cannot convert to a 32-bit integer.
@@ -2202,6 +2721,22 @@ pub struct AstLowerer<'a> {
     cond_block: BId,
     /// The block the builder is currently emitting into.
     cur_block: BId,
+    /// Whether the within-block constant cache (`fold_op`) is active. Read once
+    /// from the environment in `new` — `JX_LOWER_CONST_FOLD=0` turns it off so a
+    /// single binary can A/B the two lowerings on the same workload. It changes
+    /// nothing about what a program answers: every rewrite is an identity on
+    /// the value, and the cache never crosses a block boundary.
+    fold_on: bool,
+    /// Constants the block being emitted into has already materialised, keyed
+    /// by value and type. `fold_reset` empties it on every block change: a VReg
+    /// is an index *into its own block*, so an entry from another block would
+    /// name an unrelated value.
+    fold_consts: HashMap<FoldKey, VReg>,
+    /// The integer constant each VReg of the current block was defined as,
+    /// keyed by VReg index. Read by the conversion fold.
+    fold_ints: HashMap<u32, i32>,
+    /// The double constant each VReg of the current block was defined as.
+    fold_floats: HashMap<u32, f64>,
     /// Counter for hidden binding names that carry an operand across the
     /// control flow a later operand may introduce.
     next_held: u32,
@@ -2376,9 +2911,9 @@ pub struct AstLowerer<'a> {
     param_array_lens: HashMap<FId, Vec<Option<i32>>>,
     /// Parallel to `call_arg_types`: for each call argument, whether it
     /// arrives as a genuine double (see `arg_arrives_float`). The int/float
-    /// boundary check needs this rather than the raw `Type`, because a `%`
-    /// whose divisor is not yet proven is typed `F64` while `emit_binop`
-    /// lowers it optimistically to an integer `I32Mod`.
+    /// boundary check reads this rather than the raw `Type` so a value whose
+    /// register representation the lowering had to work out (a `%`, say) is
+    /// classified by what `emit_binop` actually emitted for it.
     call_arg_floats: Vec<(FId, Vec<bool>)>,
     /// The per-element types (nested — see `ArrayTys`) of each array argument
     /// at every call site lowered in the pass in progress, folded into
@@ -2551,6 +3086,29 @@ pub struct AstLowerer<'a> {
     /// (see `type_of`). Never reset: only the *difference* across one
     /// computation is read, so a stale absolute value is harmless.
     unsettled_consults: Cell<u64>,
+    /// Memo for the *duration of one `type_of` query* (see `type_of`).
+    ///
+    /// `type_cache` above deliberately holds no `Call`/`Function` node — its
+    /// answer only settles once the node has been lowered — and every level of
+    /// a left-deep call chain re-queries its receiver three or four times
+    /// (`coll_recv_is_coll`, `coll_recv_is_weakmap`, `coll_method_ty`, and
+    /// `call_fid` → `method_target`, which are all `type_of(obj)`), so
+    /// `Promise.resolve(0).then().then()…` cost 4^n: measured on one binary
+    /// 1.36 s / 5.43 s / 21.34 s for 8 / 9 / 10 links, a clean 4× per link,
+    /// which is what made a ten-link chain look like a hang.
+    ///
+    /// Nothing can settle *inside* one query: `type_of` takes `&self`, so no
+    /// lowering — the only thing that resolves a `Call`/`Function` node — can
+    /// run between two visits of the same node. A nested query therefore
+    /// memoises every node, `Call` and `Function` included, and the outermost
+    /// query drops the whole table when it returns, so a stale answer can
+    /// never outlive the query that produced it. `unsettled` carries whether
+    /// that answer rested on an unsettled descendant, so the caller's own
+    /// `type_cache` decision is exactly what it was.
+    type_query_cache: RefCell<HashMap<*const Expr, (Type, bool)>>,
+    /// Nesting depth of `type_of`; 0 means no query is in flight. A nested
+    /// query reads and fills `type_query_cache`, the outermost one clears it.
+    type_query_depth: Cell<u32>,
     /// Roots of the expression trees the `Math` builtins synthesise (see
     /// `lower_math_expr`). They are kept alive for the whole pass so the
     /// addresses `type_cache` memoised stay unique, exactly as the parsed
@@ -2715,6 +3273,19 @@ pub struct AstLowerer<'a> {
     /// once per function: two `with`s in one body would otherwise share a name
     /// and the inner one's field accesses would read the outer object.
     next_with: u32,
+    /// True when the whole program provably cannot replace the host `console`
+    /// object before any `console.<m>(…)` call in it reads one of its methods
+    /// (see `console_is_pristine`). Computed once from the parsed program, so
+    /// it is a property of the source and not of the pass.
+    ///
+    /// This is what licenses lowering `console.log(x)` as the host writer
+    /// `print` already uses: the *only* way the call can mean anything other
+    /// than node's own logger is a program that rebinds the name, replaces a
+    /// method on the object, or reaches either through dynamic code or a
+    /// `with` scope — and every one of those makes this false. When it is
+    /// false nothing changes: the member read types `JxValue`, the callee is
+    /// unproven and the unit declines exactly as it did before.
+    console_pristine: bool,
 }
 
 /// One active `with` object while its body is being lowered.
@@ -2745,100 +3316,107 @@ impl<'a> AstLowerer<'a> {
             next_class_expr: 0, // FId(1) is reserved for <main>
             next_shape: 1,
             shapes: Vec::new(),
-            shape_by_sig: HashMap::new(),
+            shape_by_sig: HashMap::default(),
             functions: Vec::new(),
             terminated: false,
             cond_block: BId(0),
             cur_block: BId(0),
+            fold_on: const_fold_enabled(),
+            fold_consts: HashMap::default(),
+            fold_ints: HashMap::default(),
+            fold_floats: HashMap::default(),
             next_held: 0,
             next_loop: 0,
             in_function: false,
-            global_consts: HashMap::new(),
-            callee_stores: HashMap::new(),
-            callee_store_unnamed: HashSet::new(),
-            callee_stores_seen: HashMap::new(),
-            callee_store_unnamed_seen: HashSet::new(),
-            proxy_targets: HashMap::new(),
-            proxy_target_unnamed: HashSet::new(),
-            proxy_targets_seen: HashMap::new(),
-            proxy_target_unnamed_seen: HashSet::new(),
-            const_globals: HashSet::new(),
-            env_names: HashMap::new(),
-            closure_fids: HashSet::new(),
+            global_consts: HashMap::default(),
+            callee_stores: HashMap::default(),
+            callee_store_unnamed: HashSet::default(),
+            callee_stores_seen: HashMap::default(),
+            callee_store_unnamed_seen: HashSet::default(),
+            proxy_targets: HashMap::default(),
+            proxy_target_unnamed: HashSet::default(),
+            proxy_targets_seen: HashMap::default(),
+            proxy_target_unnamed_seen: HashSet::default(),
+            const_globals: HashSet::default(),
+            env_names: HashMap::default(),
+            closure_fids: HashSet::default(),
             cur_cell: None,
             pending_cells: Vec::new(),
             next_envcell: 0,
-            env_field_fids: HashMap::new(),
-            fn_fid_by_node: HashMap::new(),
-            env_field_tys: HashMap::new(),
-            stored_fields: HashSet::new(),
-            error_shapes: HashSet::new(),
-            global_slots: HashMap::new(),
-            slot_ty_overrides: HashMap::new(),
+            env_field_fids: HashMap::default(),
+            fn_fid_by_node: HashMap::default(),
+            env_field_tys: HashMap::default(),
+            stored_fields: HashSet::default(),
+            error_shapes: HashSet::default(),
+            global_slots: HashMap::default(),
+            slot_ty_overrides: HashMap::default(),
             next_global_slot: 0,
-            captured_globals: HashSet::new(),
-            captured_seen: HashSet::new(),
-            param_types: HashMap::new(),
-            ret_types: HashMap::new(),
+            captured_globals: HashSet::default(),
+            captured_seen: HashSet::default(),
+            param_types: HashMap::default(),
+            ret_types: HashMap::default(),
             call_arg_types: Vec::new(),
             call_arg_arr_lens: Vec::new(),
-            param_array_lens: HashMap::new(),
+            param_array_lens: HashMap::default(),
             call_arg_floats: Vec::new(),
             call_arg_elem_tys_seen: Vec::new(),
-            param_elem_tys: HashMap::new(),
+            param_elem_tys: HashMap::default(),
             return_tys: Vec::new(),
             ret_fn_seen: Vec::new(),
-            ret_fn: HashMap::new(),
-            ret_elem_shapes: HashMap::new(),
+            ret_fn: HashMap::default(),
+            ret_elem_shapes: HashMap::default(),
             ret_elem_shapes_seen: Vec::new(),
-            global_elem_shapes: HashMap::new(),
-            global_elem_types: HashMap::new(),
+            global_elem_shapes: HashMap::default(),
+            global_elem_types: HashMap::default(),
             pending_elem_tys: None,
             pending_array_kind: None,
             pending_nullish: None,
-            fn_param_count: HashMap::new(),
-            fn_enclosing: HashMap::new(),
-            fn_params: HashMap::new(),
+            fn_param_count: HashMap::default(),
+            fn_enclosing: HashMap::default(),
+            fn_params: HashMap::default(),
             last_fn_fid: None,
-            array_widen: HashMap::new(),
-            coll_kv: HashMap::new(),
-            weakmap_vty: HashMap::new(),
-            array_len_unknown: HashSet::new(),
-            array_aliases: HashSet::new(),
-            ret_elem_tys: HashMap::new(),
+            array_widen: HashMap::default(),
+            coll_kv: HashMap::default(),
+            weakmap_vty: HashMap::default(),
+            array_len_unknown: HashSet::default(),
+            array_aliases: HashSet::default(),
+            ret_elem_tys: HashMap::default(),
             ret_elem_tys_seen: Vec::new(),
             cur_fid: FId(1),
             pending_elem_shapes: Vec::new(),
             field_retyped: false,
             type_unresolved: None,
-            type_cache: RefCell::new(HashMap::new()),
+            type_cache: RefCell::new(HashMap::default()),
             unsettled_consults: Cell::new(0),
+            type_query_cache: RefCell::new(HashMap::default()),
+            type_query_depth: Cell::new(0),
             math_scratch: Vec::new(),
-            hoisted_decls: HashSet::new(),
-            merge_tys: HashMap::new(),
-            merge_tys_seen: HashMap::new(),
-            merge_nb: HashMap::new(),
-            merge_nb_seen: HashMap::new(),
+            hoisted_decls: HashSet::default(),
+            merge_tys: HashMap::default(),
+            merge_tys_seen: HashMap::default(),
+            merge_nb: HashMap::default(),
+            merge_nb_seen: HashMap::default(),
             integrity_seen: Vec::new(),
-            merge_shapes: HashMap::new(),
-            merge_shapes_seen: HashMap::new(),
+            merge_shapes: HashMap::default(),
+            merge_shapes_seen: HashMap::default(),
             elem_kind_conflict: None,
             shape_join_overflow: None,
             concat_unresolved: None,
             bitwise_unresolved: None,
             classes: Vec::new(),
-            class_shapes: HashMap::new(),
-            class_by_shape: HashMap::new(),
-            class_by_ctor: HashMap::new(),
+            class_shapes: HashMap::default(),
+            class_by_shape: HashMap::default(),
+            class_by_ctor: HashMap::default(),
             cur_class: None,
-            obj_method_fids: HashMap::new(),
-            eval_aliases: HashSet::new(),
+            obj_method_fids: HashMap::default(),
+            eval_aliases: HashSet::default(),
             program_dynamic: false,
-            fn_ctor_fid_by_node: HashMap::new(),
+            fn_ctor_fid_by_node: HashMap::default(),
             fn_ctor_srcs: Vec::new(),
             eval_scratch: Vec::new(),
             with_scratch: Vec::new(),
             next_with: 0,
+            console_pristine: false,
         }
     }
 
@@ -2847,6 +3425,7 @@ impl<'a> AstLowerer<'a> {
         self.builder.set_current_block(bid);
         self.cur_block = bid;
         self.terminated = false;
+        self.fold_reset();
     }
 
     /// Normalise a bool-returning function's `return` value to a canonical Bool
@@ -3394,6 +3973,7 @@ impl<'a> AstLowerer<'a> {
         self.builder.jump_with_args(merge_b, else_args);
         self.terminated = false;
         self.builder.set_current_block(cond_block);
+        self.fold_reset();
         self.builder
             .branch_with_args(v, then_b, live_args.clone(), else_b, live_args);
         self.terminated = false;
@@ -3475,6 +4055,7 @@ impl<'a> AstLowerer<'a> {
         self.terminated = false;
         self.enter_block(else_b, &else_rebind);
         self.builder.set_current_block(cond);
+        self.fold_reset();
         self.builder.branch_with_args(eq, then_b, live.clone(), else_b, live);
         self.terminated = false;
         cond = else_b;
@@ -3712,6 +4293,12 @@ impl<'a> AstLowerer<'a> {
     /// first pass is therefore a probe: its proofs are read off the result and
     /// fed back in, so the second pass emits the right ops.
     pub fn lower_program(mut self, prog: &Program) -> Result<LoweredProgram, String> {
+        // The host `console` licence is a property of the *source*, decided
+        // once here rather than re-derived per pass: whether any statement in
+        // the program can reach or replace the host object does not depend on
+        // the boundary proofs. `false` keeps every `console.<m>(…)` call on the
+        // path it takes today (an unproven callee, so a unit decline).
+        self.console_pristine = console_is_pristine(prog);
         // A caller's body is lowered before its callee's, so one probe only
         // carries the boundary proofs one call deep: `f` calling `g` needs a
         // second probe before `g`'s parameters are known. Repeat until they
@@ -3787,7 +4374,14 @@ impl<'a> AstLowerer<'a> {
                 // scalar is also one whose truthiness cannot be decided, and
                 // the truthiness message is the one that says what to fix.
                 self.check_types_resolved()?;
-                boundary_mix_error(&probe, &self.call_arg_types, &self.call_arg_floats, &self.return_tys)?;
+                boundary_mix_error(
+                    &probe,
+                    &self.call_arg_types,
+                    &self.call_arg_floats,
+                    &self.return_tys,
+                    &self.param_types,
+                    &self.ret_types,
+                )?;
                 return Ok(probe);
             }
             self.param_types = next_params;
@@ -3809,7 +4403,14 @@ impl<'a> AstLowerer<'a> {
         }
         let probe = self.run(prog)?;
         self.check_types_resolved()?;
-        boundary_mix_error(&probe, &self.call_arg_types, &self.call_arg_floats, &self.return_tys)?;
+        boundary_mix_error(
+            &probe,
+            &self.call_arg_types,
+            &self.call_arg_floats,
+            &self.return_tys,
+            &self.param_types,
+            &self.ret_types,
+        )?;
         Ok(probe)
     }
 
@@ -3961,10 +4562,11 @@ impl<'a> AstLowerer<'a> {
         self.math_scratch.clear();
 
         // --- <main> -------------------------------------------------------
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         self.builder
             .start_function(FId(1), "<main>".to_string(), Vec::new());
         self.terminated = false;
+        self.fold_reset();
 
         // The global object is allocated lazily at its first reference, but a
         // function called *before* that reference reads its slot uninitialised
@@ -4057,7 +4659,7 @@ impl<'a> AstLowerer<'a> {
 
         // --- queued functions, in declaration order -----------------------
         while let Some(p) = self.pending.pop_front() {
-            self.scopes.push(HashMap::new());
+            self.scopes.push(HashMap::default());
             // An `eval` alias is lexical, so it does not cross a function
             // boundary: a name bound to `eval` in `<main>` (or in an earlier
             // queued function) is an ordinary callee here. Start each body
@@ -4225,6 +4827,24 @@ impl<'a> AstLowerer<'a> {
                 // return to `JxValue` — the very erasure being collected here.
                 // A function that genuinely falls off the end is seeded
                 // `Undefined` by `return_types` instead.
+                //
+                // The one case that must be recorded is a function that also
+                // returns a *double*: `function h(x){ if (x) return -2.5; }`
+                // records only the double, so the return type is `F64` while
+                // the path that falls off the end hands back the `undefined`
+                // sentinel — an integer — and `print(h(0))` printed `5e-324`,
+                // the sentinel's bits read as a double. Joining the sentinel
+                // in makes the return type `JxValue`, which is not a double, so
+                // `boundary_mix_error` declines the unit and the VM answers it.
+                // Only a float return is widened: every other function's return
+                // type stays exactly what it was.
+                let falls_back_as_float = self
+                    .return_tys
+                    .iter()
+                    .any(|(fid, ty)| *fid == self.cur_fid && is_f64_type(ty));
+                if falls_back_as_float {
+                    self.return_tys.push((self.cur_fid, Type::Undefined));
+                }
                 self.terminated = true;
             }
             self.scopes.pop();
@@ -4235,7 +4855,7 @@ impl<'a> AstLowerer<'a> {
         // reads. Two `return`s of arrays with different element shapes leave
         // the entry empty rather than picking one, so a call site falls back
         // to the shared-layout rule instead of a wrong field.
-        let mut folded: HashMap<FId, Vec<Option<ShapeId>>> = HashMap::new();
+        let mut folded: HashMap<FId, Vec<Option<ShapeId>>> = HashMap::default();
         for (fid, shapes) in std::mem::take(&mut self.ret_elem_shapes_seen) {
             match folded.entry(fid) {
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -4253,7 +4873,7 @@ impl<'a> AstLowerer<'a> {
         // The element types fold the same way: two `return`s of arrays with
         // different element types leave the entry empty, so a call site falls
         // back to the element-kind rule rather than a wrong type.
-        let mut folded_tys: HashMap<FId, Option<ArrayTys>> = HashMap::new();
+        let mut folded_tys: HashMap<FId, Option<ArrayTys>> = HashMap::default();
         for (fid, tys) in std::mem::take(&mut self.ret_elem_tys_seen) {
             match folded_tys.entry(fid) {
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -4271,7 +4891,7 @@ impl<'a> AstLowerer<'a> {
         // The parameter element types fold the same way: two call sites that
         // pass arrays with different element types leave the entry empty, so
         // the parameter's element type stays unknown rather than wrong.
-        let mut folded_params: HashMap<FId, Vec<Option<ArrayTys>>> = HashMap::new();
+        let mut folded_params: HashMap<FId, Vec<Option<ArrayTys>>> = HashMap::default();
         for (fid, tys) in std::mem::take(&mut self.call_arg_elem_tys_seen) {
             match folded_params.entry(fid) {
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -4987,8 +5607,127 @@ impl<'a> AstLowerer<'a> {
             let fresh = self.builder.new_block(Vec::new());
             self.builder.set_current_block(fresh);
             self.terminated = false;
+            self.fold_reset();
         }
-        Ok(self.builder.emit(op))
+        // With the cache off nothing is cloned, rewritten or recorded: the
+        // emitted IR is exactly the plain lowering's.
+        if !self.fold_on {
+            return Ok(self.builder.emit(op));
+        }
+        match self.fold_op(&op) {
+            FoldedOp::Reuse(v) => Ok(v),
+            FoldedOp::New(op) => {
+                let v = self.builder.emit(op.clone());
+                self.fold_record(&op, v);
+                Ok(v)
+            }
+        }
+    }
+
+    /// Forget the constants of the block just left. Every site that changes the
+    /// current block calls this: the cache is only meaningful while the block
+    /// that defined each entry is still the block being emitted into.
+    fn fold_reset(&mut self) {
+        self.fold_consts.clear();
+        self.fold_ints.clear();
+        self.fold_floats.clear();
+    }
+
+    /// The within-block constant cache: share a constant the block has already
+    /// materialised, and answer a conversion whose operand the block defined as
+    /// a constant. Both are exact identities on the value:
+    ///
+    ///  * every i32 is exactly representable as an IEEE-754 double, so
+    ///    `I32ToF64(const k)` *is* `constf k` — the same double, without the
+    ///    integer materialisation and the `cvtsi2sd` on its way to it;
+    ///  * `F64ToI32` is `cvttsd2si`, which truncates toward zero and saturates
+    ///    outside i32 — so a constant folds only when it is finite, integral and
+    ///    inside i32, where truncation *is* the value and saturation cannot
+    ///    apply. Anything else is left as written (fail-closed).
+    ///
+    /// Sharing is limited to the rematerialisable integer constants (see
+    /// `FoldKey`): a shared constant is the *same value*, so a later proof
+    /// written against the second occurrence holds against the first, and
+    /// because the backend rebuilds such a constant from an immediate at every
+    /// use it never takes a register that two block parameters could coalesce
+    /// onto.
+    fn fold_op(&self, op: &Op) -> FoldedOp {
+        if !self.fold_on {
+            return FoldedOp::New(op.clone());
+        }
+        match op {
+            Op::I32ToF64 { value } => {
+                let Some(&k) = self.fold_ints.get(&value.0) else {
+                    return FoldedOp::New(op.clone());
+                };
+                // A *fresh* `ConstFloat` at this site, never a shared one: the
+                // conversion's result is homed in an xmm register, and sharing
+                // a register-homed constant between two block parameters is
+                // what corrupted the mandelbrot recurrence (see `FoldKey`).
+                // The op count is unchanged here — one `I32ToF64` becomes one
+                // `constf` — but the integer materialisation and the
+                // `cvtsi2sd` on its way to a double are gone.
+                FoldedOp::New(Op::ConstFloat {
+                    value: k as f64,
+                    ty: Type::F64,
+                })
+            }
+            Op::F64ToI32 { value } => {
+                let Some(&f) = self.fold_floats.get(&value.0) else {
+                    return FoldedOp::New(op.clone());
+                };
+                if f.is_finite() && f.fract() == 0.0 && f >= (i32::MIN as f64) && f <= (i32::MAX as f64)
+                {
+                    let k = f as i32;
+                    return FoldedOp::New(Op::ConstInt {
+                        value: k,
+                        ty: Type::I32 { range: Some((k, k)) },
+                    });
+                }
+                FoldedOp::New(op.clone())
+            }
+            Op::ConstInt { value, ty } => {
+                self.fold_share(FoldKey::Int(*value, std::mem::discriminant(ty)), op)
+            }
+            Op::ConstBool { value } => self.fold_share(FoldKey::Bool(*value), op),
+            _ => FoldedOp::New(op.clone()),
+        }
+    }
+
+    /// Reuse an identical constant op the current block already holds.
+    fn fold_share(&self, key: FoldKey, op: &Op) -> FoldedOp {
+        match self.fold_consts.get(&key) {
+            Some(&have) => FoldedOp::Reuse(have),
+            None => FoldedOp::New(op.clone()),
+        }
+    }
+
+    /// Record the constant a just-emitted op defines, so later ops in the same
+    /// block can share it and fold conversions of it.
+    ///
+    /// Only the *rematerialisable* constants enter the share map (see
+    /// `FoldKey`); a `ConstFloat` is still recorded in `fold_floats`, which is
+    /// read solely to answer `F64ToI32` of a constant, and is never shared.
+    fn fold_record(&mut self, op: &Op, v: VReg) {
+        if !self.fold_on {
+            return;
+        }
+        match op {
+            Op::ConstInt { value, ty } => {
+                if matches!(ty, Type::I32 { .. }) {
+                    self.fold_ints.insert(v.0, *value);
+                }
+                self.fold_consts
+                    .insert(FoldKey::Int(*value, std::mem::discriminant(ty)), v);
+            }
+            Op::ConstFloat { value, .. } => {
+                self.fold_floats.insert(v.0, *value);
+            }
+            Op::ConstBool { value } => {
+                self.fold_consts.insert(FoldKey::Bool(*value), v);
+            }
+            _ => {}
+        }
     }
 
     /// Open a new block and make it current.
@@ -4996,6 +5735,7 @@ impl<'a> AstLowerer<'a> {
         let bid = self.builder.new_block(params);
         self.builder.set_current_block(bid);
         self.terminated = false;
+        self.fold_reset();
         bid
     }
 
@@ -5004,7 +5744,7 @@ impl<'a> AstLowerer<'a> {
     }
 
     fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
     }
 
     fn pop_scope(&mut self) {
@@ -5154,7 +5894,7 @@ impl<'a> AstLowerer<'a> {
         init: &Expr,
         kind: VarKind,
     ) -> Result<(), String> {
-        let before: std::collections::HashSet<String> = self
+        let before: HashSet<String> = self
             .scopes
             .last()
             .map(|scope| scope.keys().cloned().collect())
@@ -6354,7 +7094,25 @@ impl<'a> AstLowerer<'a> {
                 NumConst::Float(f) => Some(NumConst::Float(-f)),
             },
             // Another constant global already recorded (`let B = A + 1`).
-            Expr::Var(name) => self.global_consts.get(name).copied(),
+            //
+            // A global a *function body* reaches is excluded even when it is
+            // still recorded: `<main>` is lowered before the function bodies,
+            // so a write inside one of them (`function bump(){ total =
+            // total + 1; }`) has not been seen when `<main>` reaches this
+            // fold, and `global_consts` then still holds the initialiser. The
+            // reach set, by contrast, is a fixed point across passes, so the
+            // emitted pass knows the global is written elsewhere and this
+            // answers `None` — the read then goes through the shared slot
+            // (`is_captured_global`) and sees what the call wrote. Folding the
+            // stale initialiser here is what made `String(total)` (and a
+            // template literal) answer `0` after six increments.
+            Expr::Var(name) => {
+                if self.captured_globals.contains(name.as_str()) {
+                    None
+                } else {
+                    self.global_consts.get(name).copied()
+                }
+            }
             Expr::Binary { op, left, right } => {
                 match (self.const_num(left)?, self.const_num(right)?) {
                     (NumConst::Int(a), NumConst::Int(b)) => {
@@ -6870,12 +7628,20 @@ impl<'a> AstLowerer<'a> {
                     }
                     // A top-level `let` of a compile-time constant is the one
                     // kind of global a function body may reference.
+                    //
+                    // A global a function body *reaches* is not one, however
+                    // constant its initialiser looks: the body may write it
+                    // after `<main>` folded it, so it stays out of
+                    // `global_consts` and is read and written through its
+                    // shared slot everywhere (see `is_captured_global`). The
+                    // reach set only grows and is a fixed point by the emitted
+                    // pass, so this refusal is decided on complete knowledge.
                     if self.scopes.len() == 1 {
                         match d.init.as_ref().and_then(|e| self.const_num(e)) {
-                            Some(c) => {
+                            Some(c) if !self.captured_globals.contains(&d.name) => {
                                 self.global_consts.insert(d.name.clone(), c);
                             }
-                            None => {
+                            _ => {
                                 self.global_consts.remove(&d.name);
                             }
                         }
@@ -7808,6 +8574,7 @@ impl<'a> AstLowerer<'a> {
         // Branch from the block that evaluated the condition. Both arms carry
         // the live bindings as parameters, so both edges must supply them.
         self.builder.set_current_block(cond_block);
+        self.fold_reset();
         self.builder
             .branch_with_args(c, then_block, live_args.clone(), else_block, live_args);
         self.terminated = false;
@@ -9008,6 +9775,60 @@ impl<'a> AstLowerer<'a> {
         }
     }
 
+    /// Record that a store gave field `base.name` a value the proofs do not
+    /// place at a nullish sentinel (see `ShapeInfo::field_stored_nonnull`).
+    ///
+    /// A field's recorded type is fixed by the *constructor's* initialiser, so
+    /// `function A(){ this.x = null; }` plus `A.prototype.set = function(o){
+    /// this.x = o; }` leaves the record saying `null` while every object the
+    /// program puts there is a pointer. The record itself stays put — one slot
+    /// cannot hold both representations, and widening it to `JxValue` would let
+    /// a tagged null word be read (or dereferenced) as a pointer — but the fact
+    /// that the constructor's value is not the only one is recorded here, so the
+    /// nullish-receiver rejection says "may be null at this read" instead of
+    /// "is provably null", which is what it used to claim.
+    ///
+    /// Monotone and never cleared: the registry outlives a pass, and a store
+    /// seen on one pass is a store the program can always perform.
+    fn note_field_store_value(&mut self, base: &Expr, name: &str, vty: &Type) {
+        // A nullish (or still-unprobed) value keeps the field's nullish record
+        // honest; anything else — including a `JxValue` the proofs cannot place,
+        // which may well be an object — makes it incomplete.
+        if matches!(vty, Type::Null | Type::Undefined | Type::Bot) {
+            return;
+        }
+        let Some(recv) = self.type_of(base).shape_id() else {
+            return;
+        };
+        let Some(shape) = self.shapes.iter_mut().find(|s| s.id.0 == recv) else {
+            return;
+        };
+        let Some(idx) = shape.field_names.iter().position(|f| f == name) else {
+            return;
+        };
+        if shape.field_stored_nonnull.len() <= idx {
+            shape.field_stored_nonnull.resize(idx + 1, false);
+        }
+        shape.field_stored_nonnull[idx] = true;
+    }
+
+    /// Whether a store somewhere in the program gave field `base.name` a value
+    /// that is not provably nullish (see `note_field_store_value`).
+    fn field_stored_non_nullish(&self, base: &Expr, name: &str) -> bool {
+        let Some(recv) = self.type_of(base).shape_id() else {
+            return false;
+        };
+        let Some(shape) = self.shapes.iter().find(|s| s.id.0 == recv) else {
+            return false;
+        };
+        shape
+            .field_names
+            .iter()
+            .position(|f| f == name)
+            .and_then(|idx| shape.field_stored_nonnull.get(idx).copied())
+            .unwrap_or(false)
+    }
+
     /// Mark field `base.name` as holding a function when the value stored into
     /// it provably denotes one.
     ///
@@ -9304,7 +10125,7 @@ impl<'a> AstLowerer<'a> {
                 // `emit_binop_vregs` produced and `lower_assign` bound.
                 let ty = match op {
                     None => self.type_of(value),
-                    Some(_) => compound_ty(&self.type_of(target), &self.type_of(value)),
+                    Some(b) => compound_ty(*b, &self.type_of(target), &self.type_of(value)),
                 };
                 Ok((v, ty, None))
             }
@@ -9602,6 +10423,76 @@ impl<'a> AstLowerer<'a> {
         Ok(out)
     }
 
+    /// `a % b` for two integer operands whose divisor is **not** provably
+    /// safe — the runtime-guarded lane.
+    ///
+    /// JS `%` is the truncated remainder: `idiv`'s remainder, except that a
+    /// zero divisor answers NaN and a zero remainder takes the dividend's sign
+    /// (`-4 % 2` is `-0`). `idiv` traps on both `b == 0` (`#DE`) and
+    /// `INT_MIN % -1` (a quotient of 2^31, which no signed 32-bit register
+    /// holds), so neither can be handed to `I32Mod` unguarded — and a trap here
+    /// would be a hard exit where node answers.
+    ///
+    /// The guard is therefore built *into the divisor*, branchlessly:
+    ///
+    /// ```text
+    /// d = b + (b == 0) + 2 * (b == -1)
+    /// ```
+    ///
+    /// `d` is `1` for those two divisor values and `b` otherwise, so the
+    /// `I32Mod` below can never trap. `a % 1` is `0`, which is exactly JS's
+    /// answer for `b == -1` (a signed zero, restored by the sign step) and a
+    /// placeholder the NaN gate overwrites for `b == 0`.
+    ///
+    /// The answer is then assembled in doubles, because `a % 0` is NaN and no
+    /// integer register holds a NaN:
+    ///
+    /// ```text
+    /// r      = a % d                       // exact for every live divisor
+    /// signed = (double) r * (1 - 2*(r == 0 && a < 0))   // -0 for a negative dividend
+    /// gate   = (1 - z) / (1 - z)           // 1 for a live divisor, NaN for b == 0
+    /// result = signed * gate
+    /// ```
+    ///
+    /// `0/0` is the one IEEE-754 division that answers NaN, so `gate` selects
+    /// it without a branch; `signed * NaN` is NaN and `signed * 1` is
+    /// `signed`. Multiplying a zero by `-1` flips its sign, which is how the
+    /// `-0` answers of `-4 % 2` and `INT_MIN % -1` are produced.
+    ///
+    /// Every step is exact: the remainder's magnitude is below the divisor's,
+    /// so it fits the integer register; `I32ToF64` of it is exact; and the two
+    /// multipliers are `±1` and `1`/NaN. The result is a double, which is what
+    /// `binary_type` types this site `F64` for.
+    fn lower_mod_guarded(&mut self, l: VReg, r: VReg) -> Result<VReg, String> {
+        let i32ty = Type::I32 { range: None };
+        let zero = self.emit(Op::ConstInt { value: 0, ty: Type::I32 { range: Some((0, 0)) } })?;
+        let neg_one =
+            self.emit(Op::ConstInt { value: -1, ty: Type::I32 { range: Some((-1, -1)) } })?;
+        // d = b + (b == 0) + 2 * (b == -1): never zero, never -1.
+        let is_zero = self.emit(Op::I32Eq { left: r, right: zero })?;
+        let is_neg_one = self.emit(Op::I32Eq { left: r, right: neg_one })?;
+        let twice = self.emit(Op::I32Add { left: is_neg_one, right: is_neg_one, ty: i32ty.clone() })?;
+        let bump = self.emit(Op::I32Add { left: is_zero, right: twice, ty: i32ty.clone() })?;
+        let divisor = self.emit(Op::I32Add { left: r, right: bump, ty: i32ty })?;
+        // The remainder of the *live* divisor — exact, and never a trap.
+        let rem = self.emit(Op::I32Mod { left: l, right: divisor })?;
+        let remf = self.emit(Op::I32ToF64 { value: rem })?;
+        // A zero remainder of a negative dividend is the double `-0`.
+        let neg_dividend = self.emit(Op::I32Lt { left: l, right: zero })?;
+        let zero_rem = self.emit(Op::I32Eq { left: rem, right: zero })?;
+        let want_neg_zero = self.emit(Op::I32And { left: neg_dividend, right: zero_rem })?;
+        let one = self.emit(Op::ConstFloat { value: 1.0, ty: Type::F64 })?;
+        let nzf = self.emit(Op::I32ToF64 { value: want_neg_zero })?;
+        let twice_nz = self.emit(Op::F64Add { left: nzf, right: nzf })?;
+        let sign = self.emit(Op::F64Sub { left: one, right: twice_nz })?;
+        let signed = self.emit(Op::F64Mul { left: remf, right: sign })?;
+        // (1 - z) / (1 - z) is 1 for a live divisor and 0/0 = NaN for a zero one.
+        let zf = self.emit(Op::I32ToF64 { value: is_zero })?;
+        let live = self.emit(Op::F64Sub { left: one, right: zf })?;
+        let nan_gate = self.emit(Op::F64Div { left: live, right: live })?;
+        self.emit(Op::F64Mul { left: signed, right: nan_gate })
+    }
+
     /// Emit the arithmetic/comparison op for `lower_binary`, given the already
     /// lowered operand VRegs `l`/`r` and the source exprs (for the proofs).
     fn emit_binop(
@@ -9746,8 +10637,10 @@ impl<'a> AstLowerer<'a> {
                 }
                 // One side a string literal, the other a plain numeric value:
                 // coerce the string through `ToNumber` at compile time and run
-                // the double path (`x - "2"` is `x - 2.0`). `%` has no `F64Mod`
-                // op, so it stays on the trap below.
+                // the double path (`x - "2"` is `x - 2.0`). `%` is excluded
+                // here and traps below: `a % "2"` reaches the heap-operand
+                // guard above, whose `ToNumber` of a string this fold does not
+                // perform, and the generic interpreter answers it.
                 let l_str = self.static_str(left);
                 let r_str = self.static_str(right);
                 if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div)
@@ -9914,17 +10807,21 @@ impl<'a> AstLowerer<'a> {
                 Ok(self.emit(Op::F64Div { left: lf, right: rf })?)
             }
             BinOp::Mod => {
-                // JS `%` is the IEEE-754 truncated remainder. This IR has no
-                // `F64Mod` op and no floor/trunc helper to build
-                // `a - trunc(a/b)*b` from — and that formula is unsound
-                // besides: it answers `a` where JS answers `NaN` on a zero
-                // divisor, `NaN` where JS answers `a` on an infinite one, and
-                // garbage wherever the quotient leaves i32 range. So the
-                // integer op is kept only where it is *provably* the same
-                // answer, and everything else is refused rather than trapped:
-                // a trap here is a hard error where node answers, because the
-                // compiled path has no replay once a guest instruction has
-                // run.
+                // JS `%` is the truncated remainder of two doubles: `a % 0` is
+                // NaN and a zero remainder takes the dividend's sign (`-4 % 2`
+                // is `-0`). The integer op `I32Mod` *is* that answer — `idiv`'s
+                // remainder carries the dividend's sign — but only where it
+                // cannot trap, so there are two integer lanes:
+                //
+                //   * a divisor a static range proves neither zero nor `-1`
+                //     takes the bare `I32Mod` (the kernel lane, unchanged);
+                //   * every other integer divisor takes `lower_mod_guarded`,
+                //     which makes the divisor safe at run time and answers NaN
+                //     and the signed zero itself.
+                //
+                // A double operand takes `Op::F64Mod`, the IEEE-754 truncated
+                // remainder the backend computes with the hardware remainder
+                // (`fprem`) and its own fix-ups — never by composition.
                 if !self.is_f64(left) && !self.is_f64(right) {
                     let dty = self.type_of(right);
                     if safe_mod_divisor(&dty) {
@@ -9933,24 +10830,23 @@ impl<'a> AstLowerer<'a> {
                         }
                         return Ok(self.emit(Op::I32Mod { left: l, right: r })?);
                     }
-                    // A divisor *proven* zero or `-1` can never become safe, so
-                    // that is final. An unproven one may still be pinned down
-                    // by a later probe pass, so the integer op is emitted
-                    // optimistically to let that pass finish and the refusal
-                    // is raised at convergence instead (see
-                    // `MOD_DIVISOR_UNKNOWN_ERR`). The IR is discarded when
-                    // `check_types_resolved` rejects, so the trapping op is
-                    // never executed.
-                    if matches!(dty, Type::I32 { range: Some(_) }) {
-                        return Err(MOD_UNREPRESENTABLE_ERR.to_string());
-                    }
-                    self.note_type_unresolved(MOD_DIVISOR_UNKNOWN_ERR);
-                    if self.is_neg_zero(op, left, right) {
-                        return Ok(self.emit(Op::ConstFloat { value: -0.0, ty: Type::F64 })?);
-                    }
-                    return Ok(self.emit(Op::I32Mod { left: l, right: r })?);
+                    return self.lower_mod_guarded(l, r);
                 }
-                Err(MOD_UNREPRESENTABLE_ERR.to_string())
+                // Reachable only with numeric operands: a heap or string
+                // operand was routed to `emit_trap_site` above, and `undefined`
+                // folded to NaN — exactly the invariant the `Div` arm above
+                // relies on for its `I32ToF64` conversion.
+                let lf = if self.is_f64(left) {
+                    l
+                } else {
+                    self.emit(Op::I32ToF64 { value: l })?
+                };
+                let rf = if self.is_f64(right) {
+                    r
+                } else {
+                    self.emit(Op::I32ToF64 { value: r })?
+                };
+                Ok(self.emit(Op::F64Mod { left: lf, right: rf })?)
             }
             BinOp::Eq | BinOp::StrictEq | BinOp::Ne | BinOp::StrictNe | BinOp::Lt | BinOp::Le
             | BinOp::Gt | BinOp::Ge => {
@@ -9982,12 +10878,12 @@ impl<'a> AstLowerer<'a> {
                 }
                 // A comparison between two strings whose text is not both
                 // known at compile time (a parameter, a field, an element, a
-                // call result, or a `s[i]` index — a charat is typed
-                // `Latin1String`, so `proves_string` covers it) is answered by
-                // a runtime helper rather than rejected: `jx_str_eq` for
-                // equality, `jx_str_cmp` for ordering. Each operand is a proven
-                // string pointer (or a 1-char string / `undefined` sentinel),
-                // so the helper compares bytes — the integer path below would
+                // call result, or a `s[i]` index the range analysis proves
+                // inside the text — such a charat is typed `Latin1String`, so
+                // `proves_string` covers it) is answered by a runtime helper
+                // rather than rejected: `jx_str_eq` for equality, `jx_str_cmp`
+                // for ordering. Each operand is a proven string pointer, so the
+                // helper compares bytes — the integer path below would
                 // order two addresses, which is the wrong answer this used to
                 // reject.
                 if self.proves_string(left) && self.proves_string(right) {
@@ -11307,6 +12203,7 @@ impl<'a> AstLowerer<'a> {
         // — emitting it while the rhs block is still current would place it
         // after that block's terminator, where nothing reads it.
         self.builder.set_current_block(cond_block);
+        self.fold_reset();
         let lty = self.type_of(lhs);
         short_args.push(self.coerce(l, &lty, &join_ty)?);
         if is_and {
@@ -11757,7 +12654,7 @@ impl<'a> AstLowerer<'a> {
                 // Read out of the held binding *before* the scope that owns it
                 // is popped.
                 let (v, ty) = if prefix {
-                    (next, compound_ty(&cur_ty, &Type::I32 { range: Some((1, 1)) }))
+                    (next, compound_ty(step, &cur_ty, &Type::I32 { range: Some((1, 1)) }))
                 } else {
                     (self.require(&held)?, cur_ty)
                 };
@@ -12268,6 +13165,9 @@ impl<'a> AstLowerer<'a> {
                             .unwrap_or(Type::JxValue);
                         self.note_field_store(obj, &name, &declared);
                         self.note_field_fn_store(obj, &name, vfid, &stored_ty);
+                        // The constructor's initialiser is not the only value
+                        // this slot holds (see `note_field_store_value`).
+                        self.note_field_store_value(obj, &name, &stored_ty);
                         let stored = self.store_into_slot(
                             self.require(&sname)?,
                             &stored_ty,
@@ -12640,6 +13540,7 @@ impl<'a> AstLowerer<'a> {
                             let d = self.declared_field_ty(obj, name).unwrap_or(Type::JxValue);
                             self.note_field_store(obj, name, &d);
                             self.note_field_fn_store(obj, name, vfid, &stored_ty);
+                            self.note_field_store_value(obj, name, &stored_ty);
                             d
                         }
                         _ => Type::JxValue,
@@ -13837,7 +14738,7 @@ impl<'a> AstLowerer<'a> {
                 || matches!(repr_of(rty), Repr::Str | Repr::Obj | Repr::Arr | Repr::Func))
         {
             let t = self.emit_trap_site()?;
-            return Ok((t, compound_ty(lty, rty)));
+            return Ok((t, compound_ty(op, lty, rty)));
         }
         if is_f64_type(lty) || is_f64_type(rty) {
             // A non-float operand's register holds raw integer bits, not a
@@ -13857,9 +14758,13 @@ impl<'a> AstLowerer<'a> {
                 BinOp::Sub => Op::F64Sub { left: lf, right: rf },
                 BinOp::Mul => Op::F64Mul { left: lf, right: rf },
                 BinOp::Div => Op::F64Div { left: lf, right: rf },
-                // There is no `F64Mod` op and no floor/trunc helper to build
-                // `a - floor(a/b)*b` from, so a float remainder cannot be
-                // expressed — the same rejection `emit_binop` gives.
+                // `x %= y` with a double operand: the IEEE-754 truncated
+                // remainder, the same op `emit_binop`'s `Mod` arm emits (the
+                // backend computes it with `fprem`, never by composition).
+                // This block is the *live* double path — it runs before the
+                // `Div`/`Mod` block below, which therefore only ever sees two
+                // integer-like operands.
+                BinOp::Mod => Op::F64Mod { left: lf, right: rf },
                 other => {
                     return Err(format!(
                         "fallback: compound assignment with `{}`",
@@ -13896,10 +14801,9 @@ impl<'a> AstLowerer<'a> {
         // `Div`/`Mod` never overflow, so they always took the integer op —
         // the same split `emit_binop` used. Division no longer does: JS
         // divides in IEEE-754, so it widens to the double exactly as the
-        // `+ - *` fallback below does. `Mod` keeps the integer op only under
-        // the divisor proof `safe_mod_divisor` states, and is refused
-        // otherwise — see `emit_binop`'s `Mod` arm for why a trap is not an
-        // option there.
+        // `+ - *` fallback below does. `Mod` keeps the bare integer op under
+        // the divisor proof `safe_mod_divisor` states and takes the
+        // runtime-guarded lane otherwise — see `emit_binop`'s `Mod` arm.
         if matches!(op, BinOp::Div | BinOp::Mod) {
             if op == BinOp::Div {
                 let lf = if is_f64_type(lty) {
@@ -13918,13 +14822,29 @@ impl<'a> AstLowerer<'a> {
                 if safe_mod_divisor(rty) {
                     return Ok((self.emit(Op::I32Mod { left: l, right: r })?, result_ty));
                 }
-                if matches!(rty, Type::I32 { range: Some(_) }) {
-                    return Err(MOD_UNREPRESENTABLE_ERR.to_string());
-                }
-                self.note_type_unresolved(MOD_DIVISOR_UNKNOWN_ERR);
-                return Ok((self.emit(Op::I32Mod { left: l, right: r })?, result_ty));
+                // A divisor the static range cannot pin down takes the
+                // runtime-guarded lane, exactly as `emit_binop`'s `Mod` arm
+                // does — `x %= y` must answer what `x % y` answers. The
+                // result is a double then (a zero divisor answers NaN), which
+                // is what `compound_ty` types the assignment `F64` for.
+                let v = self.lower_mod_guarded(l, r)?;
+                return Ok((v, Type::F64));
             }
-            return Err(MOD_UNREPRESENTABLE_ERR.to_string());
+            // Unreachable in practice — the widening block above answers every
+            // op as soon as either side is a double — but the *correct*
+            // answer for the double case is the same `F64Mod`, so this lane
+            // stays as the fail-closed fallback rather than an error.
+            let lf = if is_f64_type(lty) {
+                l
+            } else {
+                self.emit(Op::I32ToF64 { value: l })?
+            };
+            let rf = if is_f64_type(rty) {
+                r
+            } else {
+                self.emit(Op::I32ToF64 { value: r })?
+            };
+            return Ok((self.emit(Op::F64Mod { left: lf, right: rf })?, Type::F64));
         }
         if matches!(
             op,
@@ -14089,6 +15009,7 @@ impl<'a> AstLowerer<'a> {
         // to supply them on both edges. `live_only` was captured before either
         // arm ran, so an arm's assignment cannot leak into the edge.
         self.builder.set_current_block(cond_block);
+        self.fold_reset();
         self.builder.branch_with_args(c, then_block, live_only.clone(), else_block, live_only);
         self.terminated = false;
 
@@ -14335,7 +15256,25 @@ impl<'a> AstLowerer<'a> {
         };
         let out = self.math_builtin(name, &held, args);
         self.pop_scope();
-        out
+        let (v, ty) = out?;
+        // The consumers of a `Math.<fn>` call read the type `math_call_ty`
+        // predicts (that is how `print` chooses between its integer and float
+        // writes), while the value in the register was produced by
+        // `math_builtin` from the *lowered* argument types. When the two
+        // disagree — a parameter whose call-site type is still an integer
+        // refinement but whose register holds a double is the case that was
+        // printing `4617315517961601024` — the register would be read through
+        // the wrong representation. Decline instead: the bytecode VM computes
+        // the exact JS answer.
+        if let Some(pred) = self.math_result_ty(name, args) {
+            if !Self::same_math_repr(&pred, &ty) {
+                return Err(format!(
+                    "fallback: `Math.{}` lowering produced {ty:?} where the call site reads {pred:?}",
+                    name
+                ));
+            }
+        }
+        Ok((v, ty))
     }
 
     /// Lower one builtin argument.
@@ -14389,27 +15328,39 @@ impl<'a> AstLowerer<'a> {
         let Expr::Lit(Literal::Str(name)) = prop.as_ref() else {
             return None;
         };
+        self.math_result_ty(name, args)
+    }
+
+    /// The result type `Math.<name>(args)` is predicted to carry, from the
+    /// static argument types — the single definition `math_call_ty` publishes
+    /// to consumers and `lower_math_call` cross-checks its own answer against.
+    ///
+    /// Keeping one function for both is what makes a stale argument type
+    /// *decline* instead of lying: a consumer that read `I32` here while the
+    /// lowering produced an `F64` register would print the double's bits as an
+    /// integer, so the two answers must agree or the call must not be lowered.
+    fn math_result_ty(&self, name: &str, args: &[Expr]) -> Option<Type> {
         let tys: Vec<Type> = args.iter().map(|a| self.math_arg_ty(a)).collect();
         // `min`/`max` take any number of arguments, including none — the two
         // infinities — and a pair with a double in it is selected as doubles
         // (see `math_minmax`).
-        if matches!(name.as_str(), "min" | "max") {
+        if matches!(name, "min" | "max") {
             return Some(if tys.is_empty() || tys.iter().any(is_f64_type) {
                 Type::F64
             } else {
                 Type::I32 { range: None }
             });
         }
-        if name.as_str() == "pow" {
+        if name == "pow" {
             return Some(Type::F64);
         }
-        if name.as_str() == "imul" {
+        if name == "imul" {
             return Some(Type::I32 { range: None });
         }
         // The rest take exactly one argument; an arity mismatch is the
         // lowering's clean error, so there is no type to answer here.
         let one = tys.first()?;
-        Some(match name.as_str() {
+        Some(match name {
             // An integer operand answers an integer, a double a double.
             "abs" | "sign" => {
                 if is_f64_type(one) {
@@ -14469,8 +15420,27 @@ impl<'a> AstLowerer<'a> {
     }
 
     /// True when a value of type `ty` is one the `Math` builtins can read as a
-    /// number. Anything else — a string, an object, `null` — has no numeric
-    /// reading here, so it is rejected rather than coerced into garbage.
+    /// number *whose register representation is known here*.
+    ///
+    /// The `Math` lowering is expansion, not a runtime call: every builtin
+    /// below picks an integer arm or a double arm from this type and then
+    /// emits raw integer or `F64` ops on the register. That is exact for an
+    /// integer refinement (the register holds an integer) and for an `F64`
+    /// refinement (it holds IEEE-754 bits), and it is why `Bool` is admitted —
+    /// this subset represents a boolean as the integer 0/1, so the integer arm
+    /// is the JS answer for it too.
+    ///
+    /// `JxValue`/`Bot` are *not* admitted. Those mean the register's
+    /// representation is unknown, and a value of either type can hold a double
+    /// at run time (a parameter reached through a recursive call is the common
+    /// case: the argument join of `F64` with the recursive `JxValue` settles on
+    /// `JxValue`). The integer arm would then read the double's IEEE-754 bits
+    /// as an integer — `Math.abs(x)` on `-5` answered
+    /// `4617315517961601024` (the bits of `5.0`) instead of `5`, because the
+    /// negation arm negated *as a double* while the result was typed and
+    /// printed as an integer. Declining here hands the call to the bytecode
+    /// VM, which computes the exact JS answer; a clean decline is always
+    /// better than a wrong answer.
     fn math_numeric(&self, ty: &Type) -> bool {
         matches!(
             ty,
@@ -14481,9 +15451,22 @@ impl<'a> AstLowerer<'a> {
                 | Type::OrderedF64
                 | Type::NonNaNNonNegZeroF64
                 | Type::Bool
-                | Type::JxValue
-                | Type::Bot
         )
+    }
+
+    /// True when two `Type`s are read the same way by a consumer (`print`, an
+    /// arithmetic operand, a call argument). Ranges and the f64 refinements are
+    /// ignored — `I32 { range: Some(..) }` and `I32 { range: None }` are both
+    /// integers, and `OrderedF64` and `F64` are both doubles — because only the
+    /// *representation* decides which op a consumer emits.
+    fn same_math_repr(a: &Type, b: &Type) -> bool {
+        if is_f64_type(a) && is_f64_type(b) {
+            return true;
+        }
+        if is_int_like(a) && is_int_like(b) {
+            return true;
+        }
+        a == b
     }
 
     /// Lower a synthesised expression, keeping its nodes alive for the rest of
@@ -14592,9 +15575,22 @@ impl<'a> AstLowerer<'a> {
                 m_bin(BinOp::Add, vx, m_float(0.0)),
             )
         } else {
+            // The integer arm is `x < 0 ? (0 - x) : x`, written as an explicit
+            // integer subtraction — *not* `Expr::Unary{Neg}`. Unary negation
+            // cannot keep an integer representation for a value that might be
+            // zero: an i32 cannot carry `-0`, so `-x` is lowered as a double
+            // (`F64Sub(-0.0, x)`) whenever the range does not prove `x != 0`.
+            // That made the negated arm an `F64` while the other arm stayed an
+            // integer, so the selection's result carried raw IEEE-754 bits and
+            // `print` — told by `math_call_ty` to use its integer write — wrote
+            // them out as the answer: `Math.abs(x)` on the parameter `x = -5`
+            // answered `4617315517961601024`. The subtraction here is exact for
+            // every integer (a `-INT_MIN` overflow is a checked trap, which the
+            // VM answers), and the arm that carries `-0` is never taken for
+            // zero, so no sign bit is lost.
             m_tern(
                 m_bin(BinOp::Lt, vx.clone(), m_int(0)),
-                Expr::Unary { op: UnOp::Neg, arg: Box::new(vx.clone()) },
+                m_bin(BinOp::Sub, m_int(0), vx.clone()),
                 vx,
             )
         };
@@ -15302,6 +16298,22 @@ impl<'a> AstLowerer<'a> {
                     return Ok((arr, Type::ArrayObject(crate::ir::types::ElemKind::HoleyObject)));
                 }
             }
+            // A single *numeric* argument is a length (ES 23.1.1.1), not one
+            // element: `Array(6)` is six holes, and `Array(1)` is not `[1]`.
+            // Only a compile-time constant length is allocatable here, so a
+            // runtime numeric one is a clean refusal — the fall-through below
+            // would build the one-element array `[n]` and answer `length 1`,
+            // which is a wrong answer, not a fallback.
+            if matches!(
+                repr_of(&self.type_of(&args[0])),
+                Repr::Int | Repr::Float
+            ) {
+                return Err(
+                    "fallback: Array(n) with a numeric length that is not a compile-time \
+                     constant has no allocation in this IR"
+                        .to_string(),
+                );
+            }
         }
         let arr = Expr::Array(args.to_vec());
         let v = self.lower_expr(&arr)?;
@@ -15363,6 +16375,47 @@ impl<'a> AstLowerer<'a> {
                     .to_string(),
             );
         };
+        // A data descriptor can also *deny* something, and the field model has no
+        // way to remember a denial: shapes are shared between objects, so a
+        // per-shape "not writable" bit would be a fact about one object applied
+        // to another (the VM's attribute probe is object-keyed for exactly that
+        // reason). Each denial changes what a *later* operation must do, and this
+        // path performs the ordinary field store instead:
+        //
+        //   * `writable: false` — a later `o.x = v` is a silent no-op (sloppy) or
+        //     a `TypeError` (strict); the store path writes instead.
+        //     `bench/jx/perf_set_descriptor_churn.js` is the measured case: jx
+        //     answered `100020000` where node and `--tier=vm-only` answer
+        //     `100015000`, i.e. the ignored write was performed.
+        //   * `enumerable: false` — the field stays in the shape's field list, so
+        //     an enumeration (`Object.keys`, the driver's object print) would
+        //     show a property JS hides.
+        //   * `configurable: false` — a later redefinition must throw a
+        //     `TypeError`; this path re-stores.
+        //
+        // None of the three is representable here, so all three decline before
+        // entry: the JX-VM implements every one of them exactly, and a decline
+        // that happens before any guest effect costs no replay. `true` for each —
+        // which is what the store path already assumes — and an *absent* key
+        // (unchanged, or the plain-data default) keep the store form.
+        for p in desc {
+            let Expr::Lit(Literal::Str(name)) = &p.key else {
+                continue;
+            };
+            if !matches!(name.as_str(), "writable" | "enumerable" | "configurable") {
+                continue;
+            }
+            if self.static_truthiness(&p.value) != Some(true) {
+                return Err(format!(
+                    "fallback: `Object.defineProperty` with `{name}` other than `true` is not \
+                     supported by the SSA lowering: a non-writable property makes a later store a \
+                     silent no-op (sloppy) or a TypeError (strict), a non-enumerable one changes \
+                     what an enumeration shows, and a non-configurable one makes a later \
+                     redefinition throw — this path performs a real field store instead \
+                     (the JX-VM answers all three exactly)"
+                ));
+            }
+        }
         let assign = Expr::Assign {
             target: Box::new(Expr::Member {
                 obj: Box::new(args[0].clone()),
@@ -16049,6 +17102,109 @@ impl<'a> AstLowerer<'a> {
         Ok((v, Type::ShapeObject(sid.0)))
     }
 
+    /// Whether `callee` names a `console.<m>(…)` call the host writer answers
+    /// exactly — the arm that lowers it as `print(x)`.
+    ///
+    /// * `None` — not a call on the host `console` (or `console` is a local
+    ///   binding here), so the caller falls through to the ordinary member-call
+    ///   path with nothing changed.
+    /// * `Some(Ok(()))` — node's logger, rendered exactly by the host writer.
+    /// * `Some(Err(..))` — a `console` call this lowering cannot reproduce, so
+    ///   the unit declines **exactly as it does today**. The refusal is never a
+    ///   guess: a wrong rendering, a missing stderr write or a skipped effect
+    ///   would all be worse than the fallback.
+    fn console_writer(
+        &self,
+        callee: &Expr,
+        args: &[Expr],
+    ) -> Option<Result<(), String>> {
+        let Expr::Member { obj, prop, computed: false } = callee else {
+            return None;
+        };
+        if !matches!(obj.as_ref(), Expr::Var(n) if n == "console") {
+            return None;
+        }
+        // A `console` this program binds itself is an ordinary object, not the
+        // host logger: the generic member-call path answers it exactly as
+        // before.
+        if self.lookup("console").is_some() || self.global_slot_of("console").is_some() {
+            return None;
+        }
+        let Expr::Lit(Literal::Str(name)) = prop.as_ref() else {
+            return None;
+        };
+        // `console_is_pristine` proves the identifier is only ever the head of
+        // a member call: nothing in the program can replace the object, a
+        // method on it, or reach either through `with`/`eval`. Without that
+        // proof the call is not provably node's logger, so the unit declines.
+        if !self.console_pristine {
+            return Some(Err(format!(
+                "fallback: `console.{name}(…)` where the program can rebind `console` \
+                 (a binding, a store into a method, a `globalThis`/`this` store, a `with` \
+                 or `eval`) — the host object is not provably node's logger here"
+            )));
+        }
+        // Only the three stdout writers. `warn`/`error` write to *stderr*, which
+        // this path has no op for, and every other name (`table`, `group`,
+        // `time`, …) is outside the Console subset the VM implements; both keep
+        // today's refusal rather than writing to the wrong stream.
+        if !matches!(name.as_str(), "log" | "info" | "debug") {
+            return Some(Err(format!(
+                "fallback: `console.{name}(…)` is not one of the lowered host writers \
+                 (`log`/`info`/`debug`)"
+            )));
+        }
+        // node's `console.log` runs `util.format` over its arguments; with more
+        // than one that is printf-style substitution (`%s`, `%d`, `%c`, `%%`),
+        // space-joined inspection and `-0` handling, none of which the single
+        // value-writer op can reproduce. One argument is the whole supported
+        // shape — and the one a result-printing tail actually uses.
+        if args.len() != 1 {
+            return Some(Err(format!(
+                "fallback: `console.{name}(…)` with {} arguments needs `util.format`, \
+                 which this lowering does not reproduce",
+                args.len()
+            )));
+        }
+        // A builtin namespace is an object of its own kind: node prints
+        // `Object [Math] {}`, this path would print the namespace's contents
+        // (and, for `globalThis`, the whole global object).
+        if let Expr::Var(n) = &args[0] {
+            if matches!(
+                n.as_str(),
+                "Math" | "JSON" | "Reflect" | "Proxy" | "Intl" | "Atomics" | "globalThis" | "this"
+            ) && self.lookup(n).is_none()
+            {
+                return Some(Err(format!(
+                    "fallback: `console.{name}(…)` of the `{n}` namespace, whose rendering \
+                     this path does not reproduce"
+                )));
+            }
+        }
+        let ty = self.type_of(&args[0]);
+        // A Proxy has no printable representation here at all (see the `print`
+        // arm, which refuses it for the same reason).
+        if ty.is_proxy() {
+            return Some(Err(
+                "fallback: printing a Proxy value is not supported by the SSA lowering"
+                    .to_string(),
+            ));
+        }
+        // node prefixes a class instance with its constructor name
+        // (`Point { x: 1 }`); this path's object renderer has no class name to
+        // show and would print `{ x: 1 }`, so the call is a clean refusal.
+        if ty
+            .shape_id()
+            .is_some_and(|sid| self.class_by_shape.contains_key(&sid))
+        {
+            return Some(Err(format!(
+                "fallback: `console.{name}(…)` of a class instance, whose constructor name \
+                 this path does not render"
+            )));
+        }
+        Some(Ok(()))
+    }
+
     fn lower_call(&mut self, callee: &Expr, args: &[Expr]) -> Result<(VReg, Type), String> {
         if matches!(callee, Expr::Var(n) if n==crate::reference::frontend_lower::OPT_CHAIN_SENTINEL) {
             return Err("fallback: optional chain requires reference semantics".into());
@@ -16102,6 +17258,30 @@ impl<'a> AstLowerer<'a> {
                         .to_string(),
                 );
             }
+        }
+        // `console.log(x)` / `console.info(x)` / `console.debug(x)`: `console`
+        // is a host global (the JX-VM installs node's own `Console` subset, and
+        // the driver installs the same object), but this lowering carries no
+        // value for it, so the member read types `JxValue`, the callee is
+        // unproven and `note_type_unresolved` declines *the whole unit* — even
+        // when the call sits in a branch that never runs. That is the
+        // 2026-12-25 scoreboard's #1 bottleneck: an array-read loop measured
+        // 0.38 s CPU with `print(s)` and 6.6 s with `console.log(s)` on a
+        // byte-identical body (17×), and every ported benchmark carries such a
+        // call in the dead arm of `typeof print === "function" ? print :
+        // function (s) { console.log(s) }`.
+        //
+        // node's `console.log` of one argument is exactly the host writer this
+        // path already lowers to — `jx_print_i64`/`_f64`/`_str`/`_obj`, which
+        // render like node's `util.inspect` (verified across 48 value kinds;
+        // the two known gaps, a class instance's constructor name and a builtin
+        // namespace object, are refused below) — so the call is lowered as
+        // `print(x)`, the very same ops. Anything the equivalence cannot cover
+        // declines, which is what the unit does today: never a guess.
+        if let Some(verdict) = self.console_writer(callee, args) {
+            verdict?;
+            let writer = Expr::Var("print".to_string());
+            return self.lower_call(&writer, args);
         }
         // `print` is the one builtin: it lowers to a direct host call rather
         // than a `Call` op, because the compiler ships no runtime to link to.
@@ -16287,11 +17467,11 @@ impl<'a> AstLowerer<'a> {
                     let s = self.emit(Op::ConstString { value: "undefined".to_string() })?;
                     Op::PrintStr { value: s }
                 } else if string_arg {
-                    // A `s[i]` result is a 1-char string or the `undefined`
-                    // sentinel; `jx_print_str` tells the two apart (a real
-                    // string pointer is never the sentinel `1`), so it prints
-                    // the character or the text `undefined` — node's answer
-                    // either way.
+                    // A string-typed argument is a string pointer;
+                    // `jx_print_str` still tells a real pointer from the
+                    // `undefined` sentinel `1` (a charat out of range cannot
+                    // reach here any more — such a read is refused — but the
+                    // guard costs nothing and keeps the helper's contract).
                     Op::PrintStr { value: v }
                 } else {
                     Op::Print { value: v }
@@ -16752,6 +17932,7 @@ impl<'a> AstLowerer<'a> {
             field_shapes: vec![None, None],
             field_tys: vec![Some(Type::I64 { range: None }), Some(Type::JxValue)],
             field_elem_tys: vec![None, None],
+            field_stored_nonnull: vec![false, false],
             field_fns: vec![false, false],
         });
         id
@@ -17079,7 +18260,7 @@ impl<'a> AstLowerer<'a> {
             _ => return Ok(()),
         };
         let cname = format!("$cell{}", fid.0);
-        let mut offs: HashMap<String, u32> = HashMap::new();
+        let mut offs: HashMap<String, u32> = HashMap::default();
         for (i, n) in names.iter().enumerate() {
             offs.insert(n.clone(), 8 + 8 * i as u32);
         }
@@ -17224,7 +18405,7 @@ impl<'a> AstLowerer<'a> {
         // captures exists, and that declaration's store is what fills it.
         let ename = format!("$envcell{}", self.next_envcell);
         self.next_envcell += 1;
-        let mut eoffs: HashMap<String, u32> = HashMap::new();
+        let mut eoffs: HashMap<String, u32> = HashMap::default();
         for (i, n) in names.iter().enumerate() {
             eoffs.insert(n.clone(), 8 + 8 * i as u32);
         }
@@ -17378,7 +18559,23 @@ impl<'a> AstLowerer<'a> {
     /// numeric key aliases the string key of the same text (`o[1]` is
     /// `o['1']`), so the chain compares the integer against each field name
     /// that is itself a canonical integer. A field name that is not numeric
-    /// can never match an integer key, and a missing key reads `undefined`.
+    /// can never match an integer key, and a shape with no numeric field name
+    /// at all answers `undefined` — the one exact answer here.
+    ///
+    /// Every other key may name a field or *miss*, and a miss is `undefined`.
+    /// The chain's merge carries one representation, and `undefined` is not a
+    /// value in a numeric field's slot: its sentinel (`1`) reads as the
+    /// integer `1` in an integer slot and as `5e-324` in a double one. Typing
+    /// the read as the string a string field holds and letting the sentinel
+    /// flow — the shape a string index read used to have, until it was refused
+    /// the same way — is not enough either: `typeof o[k]` and `o[k] === undefined`
+    /// are decided from the *static* type, so a miss would be reported as the
+    /// string case. Three wrong answers for one fix is not a trade this
+    /// lowering makes, so the no-match arm refuses (see it below) and the
+    /// JX-VM — which performs ToPropertyKey, the own-property lookup and the
+    /// prototype walk exactly — answers. Before this refusal the compiled path
+    /// printed the string field's *pointer* (or the double field's raw bits)
+    /// for a hit and the bare sentinel `1` for a miss.
     fn lower_dynamic_int_field_load(&mut self, obj: &Expr, prop: &Expr) -> Result<VReg, String> {
         let (o, oty, shape) = self.lower_expr_typed(obj)?;
         self.guard_receiver_not_undef(obj, o)?;
@@ -17463,7 +18660,8 @@ impl<'a> AstLowerer<'a> {
                 .branch_with_args(hit, arm_blocks[i], args.clone(), check_blocks[i], args);
             self.terminated = false;
         }
-        // No numeric field matched: the property is missing.
+        // No numeric field matched: the property is missing, so JS answers
+        // `undefined` — the sentinel the merge parameter carries below.
         self.enter_block(check_blocks[n - 1], &check_rebinds[n - 1]);
         let u = self.emit(Op::ConstUndefined)?;
         let mut args = self.edge_args(&live_names);
@@ -17486,7 +18684,30 @@ impl<'a> AstLowerer<'a> {
         }
         self.enter_block(merge, &arm_rebinds[0]);
         self.pop_scope();
-        Ok(result_param)
+        // The chain above is exact for a key that names one of the shape's
+        // integer fields, but the no-match arm is reachable for *every*
+        // runtime key — the compare chain cannot prove a match — and that arm
+        // is `undefined`, a value the merge's one representation cannot carry
+        // (see the doc comment: the sentinel reads as `1` in an integer slot
+        // and as `5e-324` in a double one, and typing the read as the string a
+        // string field holds would make `typeof o[k]` / `o[k] === undefined`
+        // answer the string case for a miss).
+        //
+        // So the read is refused here instead of answered: refusing declines
+        // the whole function *before* entry, which runs the bytecode VM, and
+        // the VM performs ToPropertyKey, the own-property lookup and the
+        // prototype walk exactly. The chain is kept as the shape a native path
+        // would extend once the IR has a representation for `value |
+        // undefined` (or a tagged string slot), exactly as
+        // `lower_dynamic_field_store` keeps its own. Before this refusal the
+        // compiled path answered a hit with the string field's *pointer* (or a
+        // double field's raw bits) and a miss with the bare sentinel `1`.
+        Err(
+            "fallback: computed read `o[k]` on an object with a runtime numeric key is not \
+             lowered: the key may name no field, and `undefined` is not a value the field's \
+             representation can carry (the JX-VM answers exactly)"
+                .to_string(),
+        )
     }
 
     /// `obj[key] = value` on a statically-shaped object whose key is a
@@ -17881,13 +19102,26 @@ impl<'a> AstLowerer<'a> {
             // of rejecting the entire function.
             return Ok(self.emit_trap_site()?);
         }
-        // A field or element read through a value the static type proves is a
-        // scalar (an int, a double, a boolean) can never name a real property:
-        // JS boxes the primitive and finds nothing, so the answer is
-        // `undefined`. Emitting the load instead would dereference the raw
-        // scalar as a pointer — a SIGSEGV. Route it to `undefined` directly.
-        // Every access form (`.a`, `[0]`, `.length`, …) is covered, because
-        // this runs before the computed/non-computed split below.
+        // A read through a value the static type proves is a scalar (an int, a
+        // double, a boolean) is never answered here — not even with
+        // `undefined`. JS boxes the primitive, finds no *own* property, and
+        // then walks the prototype chain: `(5).toString` is
+        // `Number.prototype.toString`, `n.constructor` is `Number`, and
+        // `.length`/`.name`/any other name is whatever a program has put on
+        // `Number.prototype`. Even `.length` is patchable —
+        // `Number.prototype.length = 9` makes `(5).length` answer 9 — so no
+        // name is provably `undefined`, and a method is a *function object*
+        // this subset has no representation for. Folding the read to
+        // `undefined` answered `typeof n.toString` with "undefined" where node
+        // answers "function", `n.toString === undefined` with `true` where node
+        // answers `false`, and `n.constructor === Number` with `false` where
+        // node answers `true`. Emitting the load instead is not an option
+        // either: it would dereference the raw scalar as a pointer (a
+        // SIGSEGV). The read is therefore refused before any guard is emitted
+        // — the whole function declines, and the JX-VM, which boxes the
+        // primitive and walks the chain exactly, answers. Every access form
+        // (`.a`, `[0]`, `.length`, …) is covered, because this runs before the
+        // computed/non-computed split below.
         if self.expr_is_scalar(obj) {
             // The two nullish sentinels are the one "scalar" JS does *not* box
             // to `undefined`: reading any property through `null`/`undefined`
@@ -17900,30 +19134,68 @@ impl<'a> AstLowerer<'a> {
             // receiver (it is what stops it falling through to a dereferencing
             // load below), so the nullish split happens here, inside the rule.
             if self.receiver_is_nullish(obj) {
-                return Err(
-                    "fallback: property/element read through a nullish (null/undefined) \
-                     receiver throws a TypeError, which the SSA element path does not model \
-                     (the JX-VM answers)"
-                        .to_string(),
-                );
+                return Err(self.nullish_receiver_decline(obj));
             }
-            return Ok(self.emit(Op::ConstUndefined)?);
+            return Err(
+                "fallback: a property read on a scalar (number/boolean) receiver is not \
+                 lowered — JS boxes the primitive and walks the prototype chain, where the \
+                 method is a function object this subset cannot carry and a program may patch \
+                 the prototype (even `.length`), so no name is provably `undefined`; the JX-VM \
+                 answers exactly"
+                    .to_string(),
+            );
         }
-        // A string has no field layout to read: JS boxes the primitive and
-        // finds no property, so the answer is `undefined` — and emitting the
-        // load instead would read the string's *bytes* as an object header
-        // and hand back whatever it found there. `.length` and an index read
-        // are the two forms a string does answer, so they are excluded here
-        // and handled below.
+        // A computed read with a *literal string* key on a string receiver
+        // names exactly the property the literal spells: a property key is a
+        // string, so `s["length"]` is `s.length` and `s["0"]` is `s[0]` (a
+        // canonical index text is the same key the number denotes). Both are
+        // normalised onto the two forms the string arm below already answers
+        // exactly — `strlen` for `length`, the char read for an index — instead
+        // of falling into the generic element path, which refuses *every*
+        // string receiver (the header word it would read as a length belongs to
+        // an array). Before this, one `s["length"]` or `s["0"]` anywhere in a
+        // function declined the whole function to the bytecode VM.
+        //
+        // Restricted to a *string* receiver, where the two forms are the same
+        // property *and* the answers are exact: on an object `o["length"]` is
+        // an ordinary field read (the `.length` arm refuses non-arrays), and on
+        // an array `a["length"]` / `a["1"]` already fold in the array arm
+        // below. A non-canonical text (`s["01"]`, `s["-1"]`) names a plain
+        // property of the wrapper, so it is left alone: the string arm refuses
+        // it and the VM answers exactly.
+        let folded_key: Expr;
+        let mut prop = prop;
+        let mut computed = computed;
+        if computed && self.is_string_expr(obj) {
+            if let Expr::Lit(Literal::Str(k)) = prop {
+                if k == "length" {
+                    // The dotted form: the string arm is skipped and the
+                    // `.length` block below emits the one strlen.
+                    computed = false;
+                } else if let Some(idx) = Self::canonical_index_str(k) {
+                    // `s["0"]` is the index read `s[0]`: the char folds, and a
+                    // provably-out-of-range index is `undefined`, both exact.
+                    folded_key = Expr::Lit(Literal::Int(idx as i64));
+                    prop = &folded_key;
+                }
+            }
+        }
+        // A string has no *field layout* to read: a load through the receiver
+        // would read the string's bytes as an object header and hand back
+        // whatever it found there, so the generic load below must never see a
+        // string. `.length` and an index read are the two forms a string
+        // answers itself; they are excluded here and handled below.
         if self.is_string_expr(obj)
             && !matches!(prop, Expr::Lit(Literal::Str(s)) if s == "length")
         {
             // An index read answers with the character. When both the text
             // and the index are compile-time known it folds to a literal; a
-            // compile-time-out-of-range index is `undefined`; anything else is
-            // a runtime `jx_str_charat`, which allocates the character (or
-            // hands back the `undefined` sentinel) — never the sentinel
-            // integer a wild read off the string's bytes would produce.
+            // compile-time-out-of-range index is `undefined`; a runtime index
+            // is lowered to `jx_str_charat` *only* when it is provably inside
+            // the text, and refused otherwise — the read may answer
+            // `undefined`, which a string register cannot carry (see
+            // `lower_string_charat`). Never the sentinel integer a wild read
+            // off the string's bytes would produce.
             if computed {
                 if let Some(c) = self.str_index_char(obj, prop) {
                     return Ok(self.emit(Op::ConstString { value: c })?);
@@ -17933,7 +19205,27 @@ impl<'a> AstLowerer<'a> {
                 }
                 return self.lower_string_charat(obj, prop);
             }
-            return Ok(self.emit(Op::ConstUndefined)?);
+            // A non-computed read of any other name (`s.toString`,
+            // `s.valueOf`, `s.charAt`, `s.slice`, `s.constructor`, …) is NOT
+            // `undefined`: JS boxes the primitive, finds no own property, and
+            // walks the prototype chain — and `String.prototype` carries the
+            // method, a *function object* this subset has no representation
+            // for. `typeof s.toString` answering "undefined" was a wrong
+            // answer on every native tier (node answers "function"), and the
+            // name cannot be resolved statically either: a program may
+            // monkey-patch `String.prototype.<name>` before the read. The
+            // read is therefore refused here, before any guard is emitted —
+            // the whole function declines and the JX-VM, which boxes the
+            // primitive and walks the chain exactly, answers. `.length` is
+            // the one name a string answers by itself (an own, non-writable,
+            // non-configurable property of the wrapper, so no prototype patch
+            // can shadow it) and it never reaches this point.
+            return Err(
+                "fallback: a non-computed property read on a string receiver is not lowered \
+                 (`String.prototype` methods are function objects this subset cannot carry, and \
+                 a program may patch the prototype) — the JX-VM answers exactly"
+                    .to_string(),
+            );
         }
         // Non-computed access with a statically-known field name.
         if !computed {
@@ -18717,6 +20009,7 @@ impl<'a> AstLowerer<'a> {
             field_shapes: Vec::new(),
             field_tys: Vec::new(),
             field_elem_tys: Vec::new(),
+            field_stored_nonnull: Vec::new(),
             field_fns: Vec::new(),
         });
         let v = self.emit_trap_site()?;
@@ -18865,6 +20158,7 @@ impl<'a> AstLowerer<'a> {
                 field_shapes: Vec::new(),
                 field_tys: Vec::new(),
                 field_elem_tys: Vec::new(),
+                field_stored_nonnull: Vec::new(),
                 field_fns: Vec::new(),
             });
         }
@@ -19365,6 +20659,7 @@ impl<'a> AstLowerer<'a> {
                 field_shapes: vec![None; field_count],
                 field_tys: field_tys.clone(),
                 field_elem_tys: vec![None; field_count],
+                field_stored_nonnull: vec![false; field_count],
                 field_fns: vec![false; field_count],
             });
         } else if let Some(s) = self.shapes.iter_mut().find(|s| s.id == shape) {
@@ -20593,6 +21888,7 @@ impl<'a> AstLowerer<'a> {
             field_shapes: vec![None, None],
             field_tys: vec![Some(Type::JxValue), Some(Type::JxValue)],
             field_elem_tys: vec![None, None],
+            field_stored_nonnull: vec![false, false],
             field_fns: vec![false, false],
         });
         id
@@ -20623,6 +21919,7 @@ impl<'a> AstLowerer<'a> {
                 Some(Type::Bool),
             ],
             field_elem_tys: vec![None, None, None, None],
+            field_stored_nonnull: vec![false, false, false, false],
             field_fns: vec![false, false, false, false],
         });
         id
@@ -22766,22 +24063,63 @@ impl<'a> AstLowerer<'a> {
     /// it is lowered, and memoising that answer froze `JxValue` on the whole
     /// product. So a node is memoised only when computing its type did not
     /// rest on an unresolved descendant — `unsettled_consults` records exactly
-    /// that, and a node that did is simply recomputed next time. The `Call` and
-    /// `Function` arms do not recurse into their arguments, so the extra
-    /// recomputation is bounded by the depth of the unsettled shapes and cannot
-    /// re-open the exponential walk the cache exists to prevent.
+    /// that, and a node that did is simply recomputed next time.
+    ///
+    /// That rule alone is NOT enough to keep the walk linear: a `Call` node is
+    /// never held in `type_cache`, and every level of a left-deep call chain
+    /// re-queries its own receiver three or four times
+    /// (`coll_recv_is_coll` + `coll_recv_is_weakmap` + `coll_method_ty` +
+    /// `call_fid` → `method_target` all call `type_of(obj)`), so
+    /// `Promise.resolve(0).then().then()…` was 4^n — 1.36 s / 5.43 s / 21.34 s
+    /// for 8 / 9 / 10 links on one binary, a clean 4× per link, which is what
+    /// made a ten-link chain look like a hang. `type_query_cache` fixes that
+    /// without weakening the rule: *inside* one query nothing can settle
+    /// (`type_of` is `&self`, so no lowering can run between two visits of the
+    /// same node), so a nested query memoises every node — `Call` and
+    /// `Function` included — and the outermost query drops the table on the way
+    /// out. An answer therefore still cannot outlive the query that produced
+    /// it, and the `type_cache` decision above is unchanged.
     fn type_of(&self, expr: &Expr) -> Type {
-        if matches!(expr, Expr::Function(_) | Expr::Call { .. }) {
-            return self.type_of_uncached_tracked(expr);
-        }
         let key = expr as *const Expr;
-        if let Some(t) = self.type_cache.borrow().get(&key) {
-            return t.clone();
+        let depth = self.type_query_depth.get();
+        // A nested query (depth > 0) may memoise *every* node, `Call` and
+        // `Function` included: `type_of` is `&self`, so nothing can settle
+        // between two visits of the same node inside one query, and the table
+        // is dropped when the outermost query returns (`type_query_cache`).
+        // Without this a left-deep call chain is 4^n.
+        if depth > 0 {
+            let hit = self
+                .type_query_cache
+                .borrow()
+                .get(&key)
+                .map(|(t, unsettled)| (t.clone(), *unsettled));
+            if let Some((ty, unsettled)) = hit {
+                if unsettled {
+                    self.unsettled_consults.set(self.unsettled_consults.get() + 1);
+                }
+                return ty;
+            }
+        }
+        let unsettled_shape = matches!(expr, Expr::Function(_) | Expr::Call { .. });
+        if !unsettled_shape {
+            if let Some(t) = self.type_cache.borrow().get(&key) {
+                return t.clone();
+            }
         }
         let before = self.unsettled_consults.get();
+        self.type_query_depth.set(depth + 1);
         let ty = self.type_of_uncached_tracked(expr);
-        if self.unsettled_consults.get() == before {
-            self.type_cache.borrow_mut().insert(key, ty.clone());
+        self.type_query_depth.set(depth);
+        let unsettled = self.unsettled_consults.get() != before;
+        if depth > 0 {
+            self.type_query_cache
+                .borrow_mut()
+                .insert(key, (ty.clone(), unsettled));
+        } else {
+            self.type_query_cache.borrow_mut().clear();
+            if !unsettled && !unsettled_shape {
+                self.type_cache.borrow_mut().insert(key, ty.clone());
+            }
         }
         ty
     }
@@ -23012,29 +24350,25 @@ impl<'a> AstLowerer<'a> {
                 // A compound assignment's value is the join of the target's
                 // and the operand's types — `I32 ⊔ F64 = F64` — which is what
                 // `emit_binop_vregs` produces and `lower_assign` binds.
-                Some(_) => compound_ty(&self.type_of(target), &self.type_of(value)),
+                Some(b) => compound_ty(*b, &self.type_of(target), &self.type_of(value)),
             },
             // `arr[i]` on a packed-smi array yields an I32; on a packed
             // double array an F64. Anything else stays `JxValue`.
             Expr::Member { obj, prop, computed: true } => {
-                // An element access on a scalar base is `undefined` (see
-                // `lower_member`); typing it here keeps `print` and a call's
-                // recorded return type from treating the raw scalar as a value.
-                // A nullish *element* is the same case one level out: the load
-                // yields the sentinel, so the element's own type is nullish
-                // rather than the `JxValue` a `PackedObject` array would
-                // otherwise give it — without this an intermediate binding
-                // (`let R = a[0]`) widens it and `R.a` dereferences it. The
-                // sentinel's *own* type is carried, not a blanket `Undefined`:
-                // `null` and `undefined` are different sentinels and the driver
-                // prints them differently, so an element the program set to
-                // `null` must not come back as `undefined`.
-                //
+                // An element access on a scalar base boxes the primitive and
+                // walks the prototype chain (`n[i]` is
+                // `Number.prototype[i]`, which a program may have patched), so
+                // it is *not* `undefined` in general and its type is not
+                // settled here. `JxValue` is the honest "not settled": the read
+                // itself is refused by `lower_member`, `typeof` answers `None`
+                // for it through `typeof_name`, `note_type_unresolved` fires and
+                // `check_types_resolved` rejects the program once the fixed
+                // point has converged (fail-closed) — the JX-VM then answers.
                 // A class binding is the exception: it is a code address
                 // (`I64`, hence "scalar"), but `C["x"]` reads a static field's
                 // global slot (see `lower_member`).
                 if self.class_of_binding_name(obj).is_none() && self.expr_is_scalar(obj) {
-                    return Type::Undefined;
+                    return Type::JxValue;
                 }
                 // A computed read on a statically-proxy receiver carries the
                 // trap's (or the forwarded field's) type (see `proxy_read_ty`).
@@ -23068,12 +24402,18 @@ impl<'a> AstLowerer<'a> {
                 }
                 // A string receiver: an index read answers with the character
                 // when both the text and the index are compile-time known, and
-                // `undefined` when the index is provably out of range. A
-                // runtime index is a 1-char string *or* the `undefined`
-                // sentinel; it is typed `Latin1String` so `print`, a store and
-                // a call boundary all carry it as a string, and every consumer
-                // that would dereference it recognises the sentinel (a real
-                // string pointer is never `1`) rather than faulting.
+                // `undefined` when the index is provably out of range. Any
+                // other runtime index may answer either, and the answer is
+                // `undefined` exactly when the index falls outside the text —
+                // a value a `Latin1String` register cannot carry (it holds a
+                // bare pointer, with no tag). Typing it a string is what made
+                // `typeof s[j]`, `s[j] === undefined` and `s[j].length` decide
+                // from the static type and report the character case for a
+                // miss. It is therefore typed `JxValue` — the honest "not
+                // settled" — and the read itself is refused by
+                // `lower_string_charat`; a bare `typeof s[j]` is then rejected
+                // through `note_type_unresolved`. The one runtime index that
+                // stays exact is one proven inside a compile-time-known text.
                 if self.is_string_expr(obj) {
                     if self.str_index_char(obj, prop).is_some() {
                         return Type::Latin1String;
@@ -23081,8 +24421,19 @@ impl<'a> AstLowerer<'a> {
                     if self.str_index_provably_oob(obj, prop) {
                         return Type::Undefined;
                     }
-                    return Type::Latin1String;
+                    if self.str_index_provably_in_bounds(obj, prop) {
+                        return Type::Latin1String;
+                    }
+                    return Type::JxValue;
                 }
+                // A nullish *element* is the same case one level out: the load
+                // yields the sentinel, so the element's own type is carried
+                // here — without this an intermediate binding (`let R = a[0]`)
+                // widens it to `JxValue` and `R.a` dereferences it. The
+                // sentinel's *own* type is carried, not a blanket `Undefined`:
+                // `null` and `undefined` are different sentinels and the driver
+                // prints them differently, so an element the program set to
+                // `null` must not come back as `undefined`.
                 if let Some(t) = self.elem_nullish_ty(obj, prop) {
                     return t;
                 }
@@ -23192,11 +24543,19 @@ impl<'a> AstLowerer<'a> {
                         }
                     }
                 }
-                // A field access on a scalar base is `undefined` (see
-                // `lower_member`); this also covers `.length`, which a number
-                // does not have.
+                // A field access on a scalar (number/boolean) base boxes the
+                // primitive and walks the prototype chain, so it is *not*
+                // `undefined` in general — `.length` included, because
+                // `Number.prototype.length = 9` is a legal patch and
+                // `.toString`/`.valueOf`/`.constructor` are prototype members.
+                // Its type is therefore not settled here; `JxValue` is the
+                // honest "not settled" (the read itself is refused by
+                // `lower_member`, and a bare `typeof n.length` is rejected
+                // through `note_type_unresolved` — fail-closed). Answering
+                // `Undefined` is what made `typeof n.toString` print
+                // "undefined" where node answers "function".
                 if self.expr_is_scalar(obj) {
-                    return Type::Undefined;
+                    return Type::JxValue;
                 }
                 // A read on a statically-proxy receiver carries the trap's (or
                 // the forwarded field's) type (see `proxy_read_ty`).
@@ -23225,14 +24584,22 @@ impl<'a> AstLowerer<'a> {
                         };
                     }
                 }
-                // A string has no fields, so every property read but `.length`
-                // (handled just below) is `undefined` — the same answer
-                // `lower_member` emits, so `print` renders the text rather
-                // than the sentinel.
+                // A string has no fields, so a non-computed read of any name
+                // but `.length` (handled just below) is either a
+                // `String.prototype` method — a function object — or a name a
+                // program may have added to the prototype, so it is *not*
+                // `undefined` and its type is not settled here. Answering
+                // `Undefined` is what made a bare `typeof s.toString` print
+                // "undefined" on every native tier where node answers
+                // "function": `typeof` has no operand to lower, so it reads
+                // the type. `JxValue` is the honest "not settled", and the
+                // read itself is refused by `lower_member`; a bare
+                // `typeof s.toString` is then rejected through
+                // `note_type_unresolved` (fail-closed).
                 if self.is_string_expr(obj)
                     && !matches!(prop.as_ref(), Expr::Lit(Literal::Str(s)) if s == "length")
                 {
-                    return Type::Undefined;
+                    return Type::JxValue;
                 }
                 if let Expr::Lit(Literal::Str(s0)) = prop.as_ref() {
                     // A private name is scoped to the enclosing class, exactly
@@ -23333,7 +24700,7 @@ impl<'a> AstLowerer<'a> {
             // representation is the target's. Without this arm the type is
             // `JxValue`, which is integer-by-default here, and `print(x++)` on
             // a double renders the IEEE-754 bits as an integer.
-            Expr::Update { prefix, arg, .. } => {
+            Expr::Update { prefix, op, arg } => {
                 let t = self.type_of(arg);
                 // The range is dropped even for the postfix form, whose value
                 // is the target's *pre-step* one: `type_of` memoises by AST
@@ -23343,7 +24710,11 @@ impl<'a> AstLowerer<'a> {
                 // is stale by the time the stepped value is read. Keeping it
                 // let the folder fold `x++ + x` to `5 + 5`.
                 if *prefix {
-                    compound_ty(&t, &Type::I32 { range: Some((1, 1)) })
+                    let step = match op {
+                        UpdateOp::Inc => BinOp::Add,
+                        UpdateOp::Dec => BinOp::Sub,
+                    };
+                    compound_ty(step, &t, &Type::I32 { range: Some((1, 1)) })
                 } else {
                     strip_range(&t)
                 }
@@ -23523,6 +24894,16 @@ impl<'a> AstLowerer<'a> {
     ///
     /// Every one of these throws in node, so declining is always the correct
     /// outcome — never a wrong answer, only a clean hand-off to the JX-VM.
+    ///
+    /// The second case is deliberately *not* weakened by
+    /// `ShapeInfo::field_stored_nonnull`. A field its constructor initialises
+    /// with `null` and a method later assigns an object to holds a nullish word
+    /// at some reads and a pointer at others; the SSA path has no runtime null
+    /// check that throws the exact `TypeError`, so the read stays a decline and
+    /// the record only changes what the decline *says* (see
+    /// `nullish_receiver_decline`). Dropping the field from this test instead
+    /// would send the read to the field-load path below, which loads through the
+    /// nullish word (`o.x.v` at the offset fallback) — a SIGSEGV, not an answer.
     fn receiver_is_nullish(&self, obj: &Expr) -> bool {
         if matches!(self.type_of(obj), Type::Null | Type::Undefined) {
             return true;
@@ -23537,6 +24918,86 @@ impl<'a> AstLowerer<'a> {
             Expr::Member { obj: base, prop, computed: true } => self.elem_is_nullish(base, prop),
             _ => false,
         }
+    }
+
+    /// The rejection a nullish receiver produces, naming the field when the
+    /// receiver reads one and saying whether the constructor's `null` is the
+    /// *only* value the slot ever holds.
+    ///
+    /// The distinction matters because the two cases need different work. A
+    /// field no store ever gives another value is a nullish *slot*: the read can
+    /// only be lowered by widening the slot, which the representation model
+    /// refuses (`store_into_slot`). A field that some store gives a non-nullish
+    /// value to is a *union* slot — `null` here, an object there — and no single
+    /// representation describes it, so the read needs a runtime null check that
+    /// throws the exact `TypeError`. Saying which one it is stops the next
+    /// reader of this message from widening the type record, which compiles the
+    /// dereference of a nullish word.
+    fn nullish_receiver_decline(&self, obj: &Expr) -> String {
+        const TAIL: &str = "which the SSA element path does not model (the JX-VM answers)";
+        if let Expr::Member { obj: base, prop, computed: false } = obj {
+            if let Expr::Lit(Literal::Str(name)) = prop.as_ref() {
+                match self.declared_field_ty(base, name) {
+                    Some(Type::Null | Type::Undefined) => {
+                        if self.field_stored_non_nullish(base, name) {
+                            return format!(
+                                "fallback: property/element read through a nullish (null/undefined) \
+                                 receiver throws a TypeError, {}: field `{}` is nullish in the \
+                                 constructor but a store elsewhere gives it a non-nullish value, so \
+                                 it is a null-or-value union slot at this read — one representation \
+                                 cannot describe both and no runtime null check exists here",
+                                TAIL, name
+                            );
+                        }
+                        return format!(
+                            "fallback: property/element read through a nullish (null/undefined) \
+                             receiver throws a TypeError, {}: field `{}` is nullish in the field \
+                             record (its constructor initialises it with `null`), so the read \
+                             throws unless a store replaced the value first — deciding which needs \
+                             a runtime null check this path does not have",
+                            TAIL, name
+                        );
+                    }
+                    None => {
+                        // No field type answers, so the load was placed at the
+                        // sentinel by a rule about a receiver whose shape is not
+                        // known. `this` inside a plain `function` is the case
+                        // worth naming: this subset binds a receiver only for a
+                        // `class` constructor and a `class` method, so `this.x`
+                        // in an ES5-style `Ctor.prototype.m = function(){…}`
+                        // body (and in the constructor itself) reads a property
+                        // of the *global* object here and is `undefined`. Every
+                        // such program used to be attributed to a field type
+                        // that was never consulted.
+                        if matches!(base.as_ref(), Expr::Var(n) if n == "this") {
+                            return format!(
+                                "fallback: property/element read through a nullish (null/undefined) \
+                                 receiver throws a TypeError, {}: `this.{}` — this subset binds \
+                                 `this` to an instance only inside a `class` constructor and a \
+                                 `class` method, so in a plain `function` (an ES5-style constructor \
+                                 or a `Ctor.prototype.m = function` body) `this` reads the global \
+                                 object and `this.{}` is the undefined sentinel here; the JX-VM \
+                                 binds the receiver exactly",
+                                TAIL, name, name
+                            );
+                        }
+                        return format!(
+                            "fallback: property/element read through a nullish (null/undefined) \
+                             receiver throws a TypeError, {}: the receiver is field `{}` of a value \
+                             whose static shape is not known, so its load is the undefined sentinel \
+                             here",
+                            TAIL, name
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        format!(
+            "fallback: property/element read through a nullish (null/undefined) receiver throws \
+             a TypeError, {}",
+            TAIL
+        )
     }
 
     /// True when `obj` is a field load whose declared type is an array.
@@ -24290,12 +25751,12 @@ impl<'a> AstLowerer<'a> {
                 Type::F64
             }
             BinOp::Mod => {
-                // Must agree with `emit_binop`, which emits `I32Mod` only when
-                // both operands are integers *and* `safe_mod_divisor` proves
-                // the divisor; every other `%` is refused there, so the type
-                // here is only ever consulted for the integer case. Typing a
-                // result `F64` while emitting `I32Mod` would make a caller
-                // read the integer as IEEE-754 bits.
+                // Must agree with `emit_binop`: `I32Mod` only when both
+                // operands are integers *and* `safe_mod_divisor` proves the
+                // divisor; every other integer divisor takes the guarded lane
+                // (a double result), and a double operand takes `F64Mod`
+                // (also a double). Typing an `I32Mod` result `F64` would make
+                // a caller read the integer as IEEE-754 bits.
                 if !self.is_f64(left)
                     && !self.is_f64(right)
                     && safe_mod_divisor(&self.type_of(right))
@@ -24467,8 +25928,9 @@ impl<'a> AstLowerer<'a> {
     /// A negative index names a property in JS (`s[-1]` is the key `"-1"`),
     /// never a character, so it is always out of range. A non-negative index is
     /// out of range only when the text is known and the index reaches or passes
-    /// its end; without the text the length is unknown and the read must be
-    /// answered at run time (`lower_string_charat`).
+    /// its end; without the text the length is unknown and the read cannot be
+    /// answered here (`lower_string_charat` refuses it unless its range proves
+    /// it inside).
     fn str_index_provably_oob(&self, obj: &Expr, prop: &Expr) -> bool {
         let Some(i) = self.const_index(prop) else {
             return false;
@@ -24482,22 +25944,72 @@ impl<'a> AstLowerer<'a> {
         }
     }
 
-    /// Lower a runtime string index `obj[i]` to a `jx_str_charat` call.
+    /// True when the string index `obj[i]` is *provably* a character of the
+    /// text, so the read can be typed `Latin1String` without a lie.
+    ///
+    /// Three things must hold: the text is compile-time known (its length is
+    /// the bound), every code unit is ASCII (so a byte, a code point and a
+    /// UTF-16 code unit are the same thing — the helper indexes bytes and
+    /// `str_index_char` indexes `char`s, and this keeps the two models in
+    /// agreement), and the index's proven integer range lies inside
+    /// `[0, len)`. A `const_index` never reaches here (`str_index_char` and
+    /// `str_index_provably_oob` answer those first), so this is the case of a
+    /// runtime index whose range analysis pins it inside the text.
+    ///
+    /// Everything else — the overwhelmingly common case — may answer
+    /// `undefined`, which no string register can carry (see
+    /// `lower_string_charat`).
+    fn str_index_provably_in_bounds(&self, obj: &Expr, prop: &Expr) -> bool {
+        let Some(text) = self.static_str(obj) else {
+            return false;
+        };
+        if !text.is_ascii() {
+            return false;
+        }
+        let len = text.len() as i32;
+        match self.range_of(prop) {
+            Some((lo, hi)) => lo >= 0 && hi < len,
+            None => false,
+        }
+    }
+
+    /// Lower a runtime string index `obj[i]` to a `jx_str_charat` call — only
+    /// when the index is *provably* inside the text (`str_index_provably_in_bounds`).
     ///
     /// The receiver is a proven string, so lowering it yields its pointer; the
     /// index is lowered as an integer (a float index is truncated toward zero,
     /// as JS coerces a property key). The helper allocates the i-th character
-    /// as a fresh 1-char string, or hands back the `undefined` sentinel when
-    /// the index is out of range — the same answer node gives. The result is
-    /// typed `Latin1String`, so `print`, a store and a call boundary carry it
-    /// as a string; every consumer that would dereference it recognises the
-    /// sentinel (a real string pointer is never `1`) rather than faulting.
+    /// as a fresh 1-char string. Because the index is proven in range, that
+    /// character is the answer and no `undefined` can come back, so typing the
+    /// result `Latin1String` is exact.
+    ///
+    /// A runtime index the range analysis cannot pin inside the text is
+    /// refused. Such a read answers `undefined` when it falls outside (and
+    /// node's property-key rules make more of them out of range than the helper
+    /// assumes: `s[1.5]`, `s[NaN]`, `s[true]` and `s["1"]` are not indices at
+    /// all), and `undefined` is not a value a `Latin1String` register can
+    /// carry — the register holds a bare pointer with no tag. The helper's
+    /// sentinel convention is not enough because three consumers decide from
+    /// the *static* type: `typeof s[i]` answered `"string"`, `s[i] === undefined`
+    /// answered `false`, and `s[i].length` answered `0` where node
+    /// throws a `TypeError`. The refusal declines the whole function *before*
+    /// entry, so the bytecode VM — which performs ToPropertyKey, the
+    /// own-property lookup and the prototype walk exactly — answers instead.
     fn lower_string_charat(&mut self, obj: &Expr, prop: &Expr) -> Result<VReg, String> {
         // A UTF-16 receiver cannot be indexed byte-wise into a Latin-1 result
         // (see `STRING_CONCAT_UTF16_ERR`); reject it rather than drop a
         // character. Unreachable today — nothing produces a UTF-16 value.
         if matches!(self.type_of(obj), Type::UTF16String) {
             return Err(STRING_CONCAT_UTF16_ERR.to_string());
+        }
+        if !self.str_index_provably_in_bounds(obj, prop) {
+            return Err(
+                "fallback: a string index read `s[i]` with a runtime index is not lowered: the \
+                 index may fall outside the text, and the answer is then `undefined`, which a \
+                 string register cannot carry (typeof, `=== undefined` and `.length` are decided \
+                 from the static type) — the JX-VM answers exactly"
+                    .to_string(),
+            );
         }
         let s = self.lower_expr(obj)?;
         let iv = self.lower_expr(prop)?;
@@ -24626,9 +26138,11 @@ impl<'a> AstLowerer<'a> {
             // A string's truthiness is its emptiness, read at run time as
             // `strlen != 0`. One `jx_str_length` call answers for every string
             // this subset holds: a non-empty literal or parameter is truthy, an
-            // empty one falsy, a 1-char `s[i]` result truthy, and an
-            // out-of-range `s[i]` — the `undefined` sentinel — length 0, so
-            // falsy, exactly as node coerces `undefined`.
+            // empty one falsy, and a 1-char `s[i]` result truthy. (The helper
+            // also reads the `undefined` sentinel as length 0 — node's coercion
+            // of `undefined` — which the charat path can no longer produce,
+            // since a runtime string index is lowered only when it is provably
+            // inside the text.)
             Repr::Str => {
                 let helper = self.emit(Op::FuncAddr {
                     fid: crate::ssa::braun::FId(crate::backend::x86_64::FID_STR_LENGTH),
@@ -24647,9 +26161,41 @@ impl<'a> AstLowerer<'a> {
             Repr::Null | Repr::Undef => Ok(self.emit(Op::ConstBool { value: false })?),
             // Every object, array and function is truthy in JS.
             Repr::Obj | Repr::Arr | Repr::Func => Ok(self.emit(Op::ConstBool { value: true })?),
-            // An integer — and a boolean, whose register already holds 0/1 —
-            // is falsy exactly at zero.
-            Repr::Int | Repr::Bool => {
+            // A boolean's register *is* the 0/1 truthiness this function
+            // computes, so the value can be the condition unchanged.
+            //
+            // Every producer of a `Type::Bool` value materialises 0 or 1 and
+            // nothing else: `ConstBool` writes the literal, every comparison
+            // ends in `setcc` + `movzx` (`emit_cmp`, `cmp_i32` — the `movzx`
+            // also clears the upper half, which matters because the branch
+            // tests the full 64-bit register), and a boolean parameter,
+            // element or field carries one of those through a `coerce` that
+            // only ever converts int→double. A condition is consumed by
+            // `Op::Branch`, which tests the register against zero (`test r,r`,
+            // or the producing compare's own flags through the fused path in
+            // `backend::x86_64`) — exactly `v != 0` for a value in {0,1}. So
+            // the `ConstInt 0` + `I32Ne` this arm used to emit re-derived a
+            // value it already had: two ops off every `if`/`while` whose
+            // condition is a comparison or a boolean, which is one per loop
+            // iteration in every benchmark, and it also lets the branch fuse
+            // the compare's flags instead of the `i32ne`'s.
+            //
+            // `JX_TRUTHY_ZEROTEST=1` restores the old form so one binary can
+            // A/B the two lowerings (see the metrics log).
+            Repr::Bool => {
+                if !truthy_zero_test_forced() {
+                    return Ok(a);
+                }
+                let zero =
+                    self.emit(Op::ConstInt { value: 0, ty: Type::I32 { range: Some((0, 0)) } })?;
+                Ok(self.emit(Op::I32Ne { left: a, right: zero })?)
+            }
+            // An integer is falsy exactly at zero. Its register may hold a
+            // wider signed value than i32 (see `normalize_bitwise_int`), so
+            // the zero test is *not* skippable even for a proven `{0,1}`
+            // range: the branch tests 64 bits, and only the ops that produce a
+            // boolean are known to clear the upper half.
+            Repr::Int => {
                 let zero =
                     self.emit(Op::ConstInt { value: 0, ty: Type::I32 { range: Some((0, 0)) } })?;
                 Ok(self.emit(Op::I32Ne { left: a, right: zero })?)
@@ -25072,12 +26618,13 @@ impl<'a> AstLowerer<'a> {
     /// compile time, given the operands' VRegs `l`/`r`.
     ///
     /// Equality (`===`/`==`/`!==`/`!=`) calls `jx_str_eq`, which answers `1`
-    /// for byte-equal and `0` otherwise (and treats the `undefined` sentinel a
-    /// `s[i]` may carry the way node does). Ordering (`<`/`<=`/`>`/`>=`) calls
-    /// `jx_str_cmp`, which answers `-1`/`0`/`1` by the first differing byte —
-    /// for Latin-1 that is exactly JS's code-unit order — or the distinct code
-    /// `2` when a `s[i]` operand is out of range (`undefined`), for which every
-    /// ordering comparison is `false` in node.
+    /// for byte-equal and `0` otherwise (and still treats the `undefined`
+    /// sentinel the way node does — a charat cannot carry it any more, since a
+    /// runtime string index is lowered only when provably inside the text).
+    /// Ordering (`<`/`<=`/`>`/`>=`) calls `jx_str_cmp`, which answers
+    /// `-1`/`0`/`1` by the first differing byte — for Latin-1 that is exactly
+    /// JS's code-unit order — or the distinct code `2` for that sentinel, for
+    /// which every ordering comparison is `false` in node.
     ///
     /// The helper's 0/1 (equality) or -1/0/1/2 (ordering) result is turned
     /// into the `Bool` a JS comparison yields with ordinary integer ops, so
@@ -25308,6 +26855,17 @@ impl<'a> AstLowerer<'a> {
     /// literal, an uninitialised `let`, or a call to a function that returns
     /// nothing), and an out-of-bounds read on a statically-sized array, which
     /// JS also defines as `undefined`.
+    ///
+    /// A field or element access on a scalar receiver is deliberately *not* a
+    /// case: JS boxes the primitive and walks the prototype chain (see
+    /// `lower_member`), so the read is either a prototype method, a
+    /// monkey-patched value, or `undefined` — never statically one of them.
+    /// Answering `true` here let every fold that consults this predicate
+    /// (`print`, `x === undefined`, a truthiness test, a destructuring default)
+    /// answer for the read *without* lowering it, which is what made
+    /// `n.toString === undefined` answer `true` where node answers `false`.
+    /// The read now reaches `lower_member` and is refused there, so the whole
+    /// function declines and the JX-VM answers.
     fn is_undefined_expr(&self, expr: &Expr) -> bool {
         if matches!(self.type_of(expr), Type::Undefined) {
             return true;
@@ -25316,17 +26874,6 @@ impl<'a> AstLowerer<'a> {
             if self.provably_oob_read(obj, prop) {
                 return true;
             }
-        }
-        // A field or element access on a scalar base lowers to `undefined`
-        // (see `lower_member`), so `print` must render the text rather than
-        // the `1` sentinel the register holds. A class binding is the
-        // exception: it is a code address (`I64`, hence "scalar"), but
-        // `C.x` reads a static field's global slot, not a scalar's property.
-        if let Expr::Member { obj, .. } = expr {
-            if self.class_of_binding_name(obj).is_some() {
-                return false;
-            }
-            return self.expr_is_scalar(obj);
         }
         false
     }
@@ -25394,11 +26941,6 @@ impl<'a> AstLowerer<'a> {
             .flatten()
     }
 
-    /// True when `expr` denotes a function value: a name bound to a queued
-    /// function (its binding carries an `fid`), a function expression, or a
-    /// value the type lattice already types as a function or closure. Used to
-    /// reject property access on a function before it loads through a code
-    /// address.
     /// The `(name, arity)` of the function `expr` denotes, when it names a
     /// queued function — a variable bound to one or a function expression.
     fn fn_name_arity(&self, expr: &Expr) -> Option<(String, i32)> {
@@ -25446,15 +26988,16 @@ impl<'a> AstLowerer<'a> {
 
     /// Whether evaluating `expr` yields a value whose register holds genuine
     /// IEEE-754 bits — i.e. the ops `emit_binop`/`emit` choose for it produce
-    /// a double. Unlike `is_f64`, this is not fooled by `a % b`: a `%` whose
-    /// divisor is not yet proven is typed `F64` while `emit_binop` lowers it
-    /// optimistically to an integer `I32Mod` (see `emit_binop`'s `Mod` arm),
-    /// and a `%` never yields a float. The int/float boundary check uses this
-    /// so an all-integer recursion is not mistaken for a mix.
+    /// a double.
+    ///
+    /// This used to special-case `%`: a `%` whose divisor was not proven was
+    /// *typed* `F64` while `emit_binop` lowered it optimistically to an
+    /// integer `I32Mod`, so `type_of` could not be trusted for it. That
+    /// mismatch is gone — the unproven divisor now really is lowered to the
+    /// guarded double (`lower_mod_guarded`), and `binary_type` types it the
+    /// same way — so the static type is again the register's representation,
+    /// and the int/float boundary check can read it directly.
     fn arg_arrives_float(&self, expr: &Expr) -> bool {
-        if matches!(expr, Expr::Binary { op: BinOp::Mod, .. }) {
-            return false;
-        }
         self.is_f64(expr)
     }
 
@@ -25760,7 +27303,7 @@ impl<'a> AstLowerer<'a> {
         }
         Stmt::Switch { disc, cases } => {
             walk_expr(disc, scopes, out);
-            scopes.push(HashSet::new());
+            scopes.push(HashSet::default());
             for c in cases {
                 if let Some(t) = &c.test {
                     walk_expr(t, scopes, out);
@@ -25772,7 +27315,7 @@ impl<'a> AstLowerer<'a> {
             scopes.pop();
         }
         Stmt::For { init, cond, update, body } => {
-            scopes.push(HashSet::new());
+            scopes.push(HashSet::default());
             match init {
                 ForInit::None => {}
                 ForInit::Var { decls, .. } => {
@@ -25798,7 +27341,7 @@ impl<'a> AstLowerer<'a> {
         }
         Stmt::ForOf { binding, iterable, body, .. } => {
             walk_expr(iterable, scopes, out);
-            scopes.push(HashSet::new());
+            scopes.push(HashSet::default());
             match binding {
                 ForBinding::Decl(_, n) => {
                     scopes.last_mut().unwrap().insert(n.clone());
@@ -25811,7 +27354,7 @@ impl<'a> AstLowerer<'a> {
         }
         Stmt::ForIn { binding, object, body } => {
             walk_expr(object, scopes, out);
-            scopes.push(HashSet::new());
+            scopes.push(HashSet::default());
             match binding {
                 ForBinding::Decl(_, n) => {
                     scopes.last_mut().unwrap().insert(n.clone());
@@ -25823,7 +27366,7 @@ impl<'a> AstLowerer<'a> {
             scopes.pop();
         }
         Stmt::Block(stmts) => {
-            scopes.push(HashSet::new());
+            scopes.push(HashSet::default());
             hoist_fn_names(stmts, scopes.last_mut().unwrap());
             for s in stmts {
                 walk_stmt(s, scopes, out);
@@ -25847,7 +27390,7 @@ impl<'a> AstLowerer<'a> {
             }
         }
         Stmt::Try { body, catch, finally } => {
-            scopes.push(HashSet::new());
+            scopes.push(HashSet::default());
             if let Some(c) = catch {
                 if let Some(p) = &c.param {
                     scopes.last_mut().unwrap().insert(p.clone());
@@ -26007,12 +27550,18 @@ impl<'a> AstLowerer<'a> {
     t.parse::<f64>().unwrap_or(f64::NAN)
     }
 
-    fn compound_ty(target: &Type, value: &Type) -> Type {
+    fn compound_ty(op: BinOp, target: &Type, value: &Type) -> Type {
     if is_f64_type(target) || is_f64_type(value) {
-        Type::F64
-    } else {
-        Type::I32 { range: None }
+        return Type::F64;
     }
+    // `x %= y` takes the runtime-guarded lane whenever `y`'s range cannot
+    // prove it safe, and that lane answers a double (a zero divisor is NaN) —
+    // exactly as `binary_type` types a plain `x % y`. `emit_binop_vregs`
+    // makes the same split, so the two never disagree about the register.
+    if op == BinOp::Mod && !safe_mod_divisor(value) {
+        return Type::F64;
+    }
+    Type::I32 { range: None }
     }
 
     /// The type a short-circuit (`&&`/`||`) or conditional (`?:`) merge carries:
@@ -26341,6 +27890,47 @@ impl<'a> AstLowerer<'a> {
         count_ops(f, pred) > 0
     }
 
+    // -- type-query cost ------------------------------------------------------
+
+    /// A left-deep chain of method calls must lower in linear time.
+    ///
+    /// `type_of` re-queries a call's receiver through four helpers
+    /// (`coll_recv_is_coll`, `coll_recv_is_weakmap`, `coll_method_ty`, and
+    /// `call_fid` → `method_target`) and `type_cache` deliberately holds no
+    /// `Call` node, so `Promise.resolve(0).then().then()…` cost 4^n: measured
+    /// on one binary as 1.36 s / 5.43 s / 21.34 s for 8 / 9 / 10 links, a clean
+    /// 4× per link. At 14 links that is hours of *compilation*, so the program
+    /// never starts — which is exactly the reported "ten chained `.then()`
+    /// hangs on the default tier" (the VM-only tier never lowers, so it was
+    /// unaffected). The query-scoped memo in `type_of` (`type_query_cache`)
+    /// makes the walk linear again; the bound below is four orders of
+    /// magnitude above the expected cost and only trips if 4^n returns.
+    #[test]
+    fn chained_method_calls_lower_in_linear_time() {
+        let links = 14;
+        let mut src = String::from("var p = Promise.resolve(0)");
+        for _ in 0..links {
+            src.push_str(".then()");
+        }
+        src.push_str(".then(function (v) { print(v); });");
+        let prog = parse_src(&src).unwrap_or_else(|e| panic!("parse failed: {}", e));
+        let region: &'static mut Region = Box::leak(Box::new(Region::new()));
+        let start = std::time::Instant::now();
+        // `Ok` and `Err` both prove termination. This chain declines (the
+        // callee's type is not statically known), which is the same answer it
+        // got at 8 links before the fix; what is under test is the cost.
+        let lowered = AstLowerer::new(region).lower_program(&prog);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "a {}-link chained call chain took {:?} to lower: `type_of` has gone \
+             exponential again (4^n per link, see `type_query_cache`)",
+            links,
+            elapsed
+        );
+        let _ = lowered;
+    }
+
     // -- literals & basic statements -----------------------------------------
 
     #[test]
@@ -26480,49 +28070,108 @@ impl<'a> AstLowerer<'a> {
     }
 
     #[test]
-    fn test_mod_refuses_a_divisor_it_cannot_prove_safe() {
+    fn test_mod_guards_a_divisor_it_cannot_prove_safe() {
         // A zero divisor traps (`DIV_ZERO_TRAP`) where JS answers NaN, and
-        // `INT_MIN % -1` traps where JS answers -0, so a `%` whose divisor is
-        // not provably non-zero and not `-1` is refused rather than trapped:
-        // the driver routes the program to the VM, which answers correctly.
-        let e = lower_err("function f(a, b) { return a % b; } return f(7, 0);");
+        // `INT_MIN % -1` traps where JS answers -0, so a divisor the static
+        // range cannot pin down must not reach a bare `I32Mod`. It now takes
+        // the runtime-guarded lane instead of refusing the program: the
+        // divisor is bumped to `b + (b==0) + 2*(b==-1)` (never 0, never -1),
+        // and NaN / `-0` are assembled from it.
+        let lp = lower_src("function f(a, b) { return a % b; } return f(7, 3);");
+        let f = &lp.functions[1];
+        assert_eq!(f.name, "f");
         assert!(
-            e.contains("`%`"),
-            "a divisor proven zero must be refused, got: {e}"
+            has_op(f, |o| matches!(o, Op::I32Mod { .. })),
+            "the guarded lane still divides with I32Mod"
+        );
+        assert!(
+            has_op(f, |o| matches!(o, Op::I32Add { .. })),
+            "the safe-divisor bump must be emitted"
+        );
+        assert!(
+            has_op(f, |o| matches!(o, Op::F64Div { .. })),
+            "the NaN gate (0/0) must be emitted"
         );
 
-        // A float operand needs the IEEE-754 remainder, which has no op here.
-        let e = lower_err("let x = 1.5; return x % 2;");
-        assert!(
-            e.contains("`%`"),
-            "a float remainder must be refused, got: {e}"
-        );
+        // A divisor the program proves is zero takes the same lane: the bump
+        // makes it `1`, and the NaN gate overwrites the answer.
+        let lp = lower_src("let z = 0; return 7 % z;");
+        let f = main_func(&lp);
+        assert!(has_op(f, |o| matches!(o, Op::I32Mod { .. })));
+        assert!(has_op(f, |o| matches!(o, Op::F64Div { .. })));
 
-        // A *parameter* divisor is refused too, and deliberately so: a
-        // parameter is not a constant — it takes a different value at every
-        // call — so `param_types_of` drops its range rather than carrying one
-        // call site's proof into a body every other caller also reaches. With
-        // no range there is nothing to prove non-zero with, and no
-        // comparison-based narrowing exists to recover one, so the refusal
-        // stands. Retaining the range would be unsound under an indirect call
-        // or a callback the analysis cannot see.
-        let e = lower_err("function f(a, b) { return a % b; } return f(7, 3);");
+        // A float operand takes `Op::F64Mod` — the IEEE-754 truncated
+        // remainder, which the backend computes with the hardware remainder
+        // (`fprem`) and its own fix-ups. It used to be refused here; the
+        // generic path answered it. A `%` whose operands are not proven numeric
+        // (a string, an array, an object) is routed to `emit_trap_site` by the
+        // heap-operand guard before this arm, so nothing but a number reaches
+        // these two ops.
+        let lp = lower_src("let x = 1.5; return x % 2;");
+        let f = main_func(&lp);
         assert!(
-            e.contains("`%`"),
-            "a parameter divisor must be refused, got: {e}"
+            has_op(f, |o| matches!(o, Op::F64Mod { .. })),
+            "a float remainder must lower to F64Mod"
         );
 
         // A divisor proven to lie in `[1, ..]` or `[.., -2]` *is* safe, so the
-        // integer op is kept and the program lowers: a literal, or a variable
-        // the whole program initialises to one.
+        // bare integer op is kept — no NaN gate, no bump — so the kernel lane
+        // is untouched: a literal, or a variable the whole program initialises
+        // to one.
         let lp = lower_src("function f(a) { let b = 3; return a % b; } return f(7);");
         assert!(has_op(&lp.functions[1], |o| matches!(o, Op::I32Mod { .. })));
+        assert!(!has_op(&lp.functions[1], |o| matches!(o, Op::F64Div { .. })));
         let lp = lower_src("function f(a) { return a % 2; } return f(7);");
         assert!(has_op(&lp.functions[1], |o| matches!(o, Op::I32Mod { .. })));
+        assert!(!has_op(&lp.functions[1], |o| matches!(o, Op::F64Div { .. })));
         // A literal array's length is a known singleton, so `a.length % 2` is
         // proven safe the same way.
         let lp = lower_src("function f(a) { return a.length % 2; } return f([1, 2, 3]);");
         assert!(has_op(&lp.functions[1], |o| matches!(o, Op::I32Mod { .. })));
+    }
+
+    #[test]
+    fn test_mod_guarded_lane_uses_a_bumped_divisor() {
+        // Both `idiv` traps are avoided by construction: what reaches `I32Mod`
+        // is `b + (b==0) + 2*(b==-1)`, never the dividend's divisor itself, so
+        // it can be neither zero nor `-1`. Assert that shape rather than the
+        // whole arithmetic: the divisor operand must not be one of the entry
+        // block's parameter registers.
+        let lp = lower_src("function f(a, b) { return a % b; } return f(7, 3);");
+        let f = &lp.functions[1];
+        let entry_params: Vec<u32> = f
+            .blocks
+            .as_slice()
+            .iter()
+            .find(|b| b.id == f.entry)
+            .map(|b| b.params.iter().map(|(v, _)| v.0).collect())
+            .unwrap_or_default();
+        let divisor = all_ops(f)
+            .into_iter()
+            .find_map(|o| match o {
+                Op::I32Mod { right, .. } => Some(right.0),
+                _ => None,
+            })
+            .expect("the guarded lane divides with I32Mod");
+        assert!(
+            !entry_params.contains(&divisor),
+            "the divisor reaching I32Mod must be the bumped value, not the raw parameter"
+        );
+        assert_eq!(
+            count_ops(f, |o| matches!(o, Op::I32Eq { .. })),
+            3,
+            "b == 0, b == -1, and the zero-remainder test"
+        );
+    }
+
+    #[test]
+    fn test_compound_mod_takes_the_guarded_lane() {
+        // `x %= y` must answer what `x % y` answers, so it takes the same
+        // runtime guard — with the double result the assignment then binds.
+        let lp = lower_src("function f(a, b) { a %= b; return a; } return f(7, 3);");
+        let f = &lp.functions[1];
+        assert!(has_op(f, |o| matches!(o, Op::I32Mod { .. })));
+        assert!(has_op(f, |o| matches!(o, Op::F64Div { .. })));
     }
 
     #[test]
@@ -27678,5 +29327,200 @@ impl<'a> AstLowerer<'a> {
         // fine (the trap simply never fires), matching node.
         let lp = lower_src("const x = 1; function f() { x = 2; }");
         assert!(lp.functions.len() >= 2);
+    }
+
+    #[test]
+    fn test_string_computed_length_key_is_the_dotted_form() {
+        // A property key is a string, so `s["length"]` names the same own
+        // property as `s.length`. It must lower through the same `strlen`
+        // path — before the normalisation it fell into the generic element
+        // path, which refuses every string receiver, and one such read
+        // declined the whole function.
+        let lp = lower_src("let s = \"abc\"; return s[\"length\"];");
+        assert!(
+            has_op(main_func(&lp), |o| matches!(o, Op::ConstInt { value: 3, .. })),
+            "a known text's bracketed `.length` must fold to its length"
+        );
+        // The two spellings lower to exactly the same ops, for a known text and
+        // for an unknown one (a parameter, which needs the runtime helper).
+        for (name, dotted, bracketed) in [
+            (
+                "literal",
+                "let s = \"abc\"; return s.length;",
+                "let s = \"abc\"; return s[\"length\"];",
+            ),
+            (
+                "parameter",
+                "function f(t) { return t.length; } return f(\"abcd\");",
+                "function f(t) { return t[\"length\"]; } return f(\"abcd\");",
+            ),
+        ] {
+            let a = lower_src(dotted);
+            let b = lower_src(bracketed);
+            assert_eq!(
+                format!("{:?}", all_ops(main_func(&a))),
+                format!("{:?}", all_ops(main_func(&b))),
+                "{}: `s[\"length\"]` must lower exactly like `s.length`",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn test_string_computed_canonical_index_is_the_element_read() {
+        // `s["0"]` is the same key as `s[0]`, so it folds to the character.
+        let lp = lower_src("let s = \"abc\"; return s[\"0\"];");
+        assert!(
+            has_op(main_func(&lp), |o| matches!(o, Op::ConstString { value } if value == "a")),
+            "a known text and a bracketed index must fold to the character"
+        );
+        let lp = lower_src("let s = \"abc\"; return s[\"2\"];");
+        assert!(
+            has_op(main_func(&lp), |o| matches!(o, Op::ConstString { value } if value == "c")),
+            "the index is the canonical text's value, not its first digit"
+        );
+        // The same lowering as the numeric form.
+        let numeric = lower_src("let s = \"abc\"; return s[1];");
+        let textual = lower_src("let s = \"abc\"; return s[\"1\"];");
+        assert_eq!(
+            format!("{:?}", all_ops(main_func(&numeric))),
+            format!("{:?}", all_ops(main_func(&textual))),
+            "`s[\"1\"]` must lower exactly like `s[1]`"
+        );
+    }
+
+    #[test]
+    fn console_log_lowers_as_the_host_writer() {
+        // `console.log(x)` is node's logger for one argument, which is exactly
+        // what the host `print` writer renders — so a program whose only
+        // `console` reference is that call head lowers to a print op instead
+        // of declining the whole unit (the 2026-12-25 scoreboard's #1
+        // bottleneck: one such call, even in a dead branch, moved a body from
+        // `compiled` to the granular helper-per-op path, 12–20×).
+        let lp = lower_src(
+            "var s = 0;\n\
+             for (var i = 0; i < 10; i = i + 1) { s = s + i; }\n\
+             console.log(s);",
+        );
+        assert!(has_op(main_func(&lp), |o| matches!(
+            o,
+            Op::Print { .. } | Op::PrintF64 { .. } | Op::PrintStr { .. }
+        )));
+    }
+
+    #[test]
+    fn console_log_in_a_called_function_lowers_as_the_host_writer() {
+        // The same call inside a function body — the shape that reaches the
+        // Metal/LLVM backend — lowers to the writer as well, so a body that
+        // prints its result is no longer the reason a unit declines.
+        let lp = lower_src("function log_it(s) { console.log(s); }\nlog_it(0);");
+        let prints = lp.functions.iter().any(|f| {
+            all_ops(f)
+                .into_iter()
+                .any(|o| matches!(o, Op::Print { .. } | Op::PrintF64 { .. } | Op::PrintStr { .. }))
+        });
+        assert!(prints, "`console.log(s)` must lower to a host print op");
+    }
+
+    #[test]
+    fn console_pristine_scan_pins_the_fail_closed_rules() {
+        // The licence is the whole-program scan, so it is pinned directly: a
+        // constructor's `this.x = …` is a receiver store (every class body has
+        // one) and must NOT disqualify, while every shape that can reach or
+        // replace the host object must.
+        let pristine = [
+            "function Pt(x) { this.x = x; }\nconsole.log(1);",
+            "function f(c) { console.log(c); }\nf(1);",
+            "var a = [1, 2];\nconsole.log(a[0]);",
+            "class C { constructor() { this.v = 1; } m() { console.log(this.v); } }",
+        ];
+        for src in pristine {
+            let prog = parse_src(src).unwrap_or_else(|e| panic!("parse failed: {}", e));
+            assert!(console_is_pristine(&prog), "`{}` must stay pristine", src);
+        }
+        let refused = [
+            "this.console = 1;\nconsole.log(1);",       // top-level `this` IS the global
+            "globalThis.console = 1;\nconsole.log(1);",
+            "console.log = 1;\nconsole.log(1);",
+            "var console = 1;\nconsole.log(1);",
+            "function f(console) { console.log(1); }\nf(1);",
+            "var s = \"console\";\nconsole.log(1);",
+            "var c = console;\nc.log(1);",
+            "console[\"log\"](1);",
+            "delete console.log;\nconsole.log(1);",
+            "eval(\"1\");\nconsole.log(1);",
+        ];
+        for src in refused {
+            let prog = parse_src(src).unwrap_or_else(|e| panic!("parse failed: {}", e));
+            assert!(!console_is_pristine(&prog), "`{}` must be refused", src);
+        }
+    }
+
+    #[test]
+    fn console_log_declines_when_the_program_can_rebind_console() {
+        // Fail-closed: a binding of the name, a store into the object or a
+        // method on it, a `globalThis` store, dynamic code, a parameter named
+        // `console`, or the string literal all keep the refusal, because the
+        // call is then not provably node's logger. Each program writes the
+        // `console.<m>(…)` call FIRST so the message the assertion reads is
+        // this arm's own (a later statement would decline for its own reason
+        // and hide the one under test).
+        for src in [
+            "console.log(1); var s = \"console\";",
+            "console.log(1); var console = 1;",
+            "console.log(1); console.log = 2;",
+            "console.log(1); globalThis.console = 2;",
+            "console.log(1); var c = console;",
+            "console.log(1); eval(\"1\");",
+            "console.log(1); function g(console) { return console; }",
+        ] {
+            let e = lower_err(src);
+            assert!(
+                e.contains("console"),
+                "`{}` must decline on the console path, got: {}",
+                src,
+                e
+            );
+        }
+    }
+
+    #[test]
+    fn console_other_shapes_keep_todays_refusal() {
+        // Arity != 1 needs `util.format`; `warn`/`error` write to stderr; a
+        // class instance is rendered without its constructor name. Each is a
+        // decline now, exactly as it was when every `console` call was one.
+        for src in [
+            "console.log(1, 2);",
+            "console.log();",
+            "console.warn(1);",
+            "console.error(1);",
+            "class P { constructor(x) { this.x = x; } } var p = new P(1); console.log(p);",
+            "console.log(Math);",
+        ] {
+            let e = lower_err(src);
+            assert!(e.contains("console"), "`{}` must decline, got: {}", src, e);
+        }
+    }
+
+    #[test]
+    fn test_string_computed_non_index_key_still_refuses() {
+        // A text that is not the canonical spelling of an index names a plain
+        // property of the wrapper (`s["01"]` is `undefined`, `s["-1"]` too), and
+        // `s["toString"]` is a `String.prototype` method — all three keep the
+        // clean refusal that lets the JX-VM answer exactly.
+        for src in [
+            "let s = \"abc\"; return s[\"01\"];",
+            "let s = \"abc\"; return s[\"-1\"];",
+            "let s = \"abc\"; return s[\"toString\"];",
+            "let s = \"abc\"; return s[\"length \"];",
+        ] {
+            let e = lower_err(src);
+            assert!(
+                e.contains("fallback"),
+                "`{}` must decline, got: {}",
+                src,
+                e
+            );
+        }
     }
     }
