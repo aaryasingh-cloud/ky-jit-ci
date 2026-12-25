@@ -821,6 +821,10 @@ mod kernel_admission {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1319,6 +1323,10 @@ mod fact_side_channel {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1598,6 +1606,10 @@ mod boxed_branch_conditions {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1856,6 +1868,10 @@ mod realm_stable_shape_identity {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2087,6 +2103,10 @@ mod interval_widening_monotone {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2692,6 +2712,10 @@ mod negzero_completion {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -5945,6 +5969,10 @@ mod own_data_interval_family {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

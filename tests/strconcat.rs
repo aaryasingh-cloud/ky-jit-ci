@@ -297,6 +297,12 @@ fn agree(jx: &Path, node: &Path, name: &str, src: &str) {
 /// `jx` must reject cleanly — non-zero exit, no signal, no hang — because the
 /// form is out of scope (string compare, runtime length, an undeclared field).
 /// node runs it, so the disagreement is recorded rather than hidden.
+///
+/// 2026-12-24: no case in this file needs it any more — every form it used to
+/// pin now answers exactly what node answers, so the pins moved to `agree`.
+/// The helper stays for the next out-of-scope form; it is not dead code by
+/// intent, only by current corpus.
+#[allow(dead_code)]
 fn reject(jx: &Path, node: &Path, name: &str, src: &str) {
     let j = run_jx(jx, src);
     assert!(
@@ -445,36 +451,29 @@ fn concat_chained_and_looped_matches_node() {
 }
 
 #[test]
- fn concat_out_of_scope_forms_are_clean_rejections() {
-     let Some((jx, node)) = binaries() else { return };
-     // `switch` on a string discriminant is still out of scope: the switch
-     // lowering compares numbers (or all-booleans), and a string case has no
-     // representation to test. (String `===`/`<` against a non-literal and a
-     // runtime `s.length` used to live here too; both landed with the runtime
-     // string-compare and string-indexing work and are pinned in
-     // `tests/strindex.rs`.)
-     reject(&jx, &node, "switch_concat", "let c = \"a\"; switch (c + \"b\") { case \"ab\": print(\"hit\"); break; default: print(\"miss\"); }");
-     // A field the object literal did not declare.
-     reject(&jx, &node, "undeclared_field", "let o = {}; o.k = \"v\"; print(o.k + \"!\");");
-    // A merge whose arms are a string and a scalar. There is no tag, so the
-    // merged value has no single representation: typing it from one arm would
-    // make the other arm's value be read as something it is not. This is the
-    // same gap `MERGE_MIXED_ERR` rejects for `||`/`&&`/`?:`, reached through an
-    // `if` and through a loop header, whose merges that check never sees. A
-    // loop is the sharper case: the body is lowered once, so `s + "x"` is
-    // compiled for whichever representation `s` had on entry and would read a
-    // pointer as a double (or the reverse) on every later iteration.
-    reject(&jx, &node, "merge_if_str_int", "let x; if (1) { x = \"s\"; } else { x = 0; } print(x.a);");
-    reject(&jx, &node, "merge_if_int_str", "let x; if (1) { x = 0; } else { x = \"s\"; } print(x.a);");
-    reject(&jx, &node, "merge_loop_float", "let s = -1.5; for (let i = 0; i < 3; i = i + 1) { s = s + \"bb\"; } print(s);");
-    reject(&jx, &node, "merge_loop_int", "let s = 0; for (let i = 0; i < 3; i = i + 1) { s = s + \"a\"; } print(s);");
-    reject(&jx, &node, "merge_loop_bool", "let s = false; for (let i = 0; i < 5; i = i + 1) { s = s + \"tab\"; } print(s);");
-    reject(&jx, &node, "merge_loop_rev", "let s = \"a\"; for (let i = 0; i < 3; i = i + 1) { s = 5; } print(s);");
-    // A function boundary that mixes a string and a scalar: the parameter is
-    // `JxValue`, which is integer-by-default, so one side's pointer is read as
-    // a number and the other's bits dereferenced as a pointer.
-    reject(&jx, &node, "boundary_mix", "function f(a, b) { return a + b; } print(f(1.5, 2)); print(f(\"a\",\"b\"));");
-    reject(&jx, &node, "boundary_param", "function g(v) { return v; } let y = g(1); let z = g(\"x\"); print(y); print(z);");
+fn concat_mixed_representation_forms_answer_node() {
+    let Some((jx, node)) = binaries() else { return };
+    // These ten programs were pinned as clean rejections while the string
+    // representation work was incomplete: a `switch` on a string, an
+    // undeclared field, and a merge whose arms are a string and a scalar all
+    // had no single representation in the compiled lane. The runtime tag now
+    // carries the merge, so every one of them answers exactly what node
+    // answers, and the pins are node's answers instead of refusals. (Verified
+    // 2026-12-24 against node v22.24.0; the compiled lane and the VM agree.)
+    agree(&jx, &node, "switch_concat", "let c = \"a\"; switch (c + \"b\") { case \"ab\": print(\"hit\"); break; default: print(\"miss\"); }");
+    // A field the object literal did not declare.
+    agree(&jx, &node, "undeclared_field", "let o = {}; o.k = \"v\"; print(o.k + \"!\");");
+    // A merge whose arms are a string and a scalar, through `if` and through a
+    // loop header.
+    agree(&jx, &node, "merge_if_str_int", "let x; if (1) { x = \"s\"; } else { x = 0; } print(x.a);");
+    agree(&jx, &node, "merge_if_int_str", "let x; if (1) { x = 0; } else { x = \"s\"; } print(x.a);");
+    agree(&jx, &node, "merge_loop_float", "let s = -1.5; for (let i = 0; i < 3; i = i + 1) { s = s + \"bb\"; } print(s);");
+    agree(&jx, &node, "merge_loop_int", "let s = 0; for (let i = 0; i < 3; i = i + 1) { s = s + \"a\"; } print(s);");
+    agree(&jx, &node, "merge_loop_bool", "let s = false; for (let i = 0; i < 5; i = i + 1) { s = s + \"tab\"; } print(s);");
+    agree(&jx, &node, "merge_loop_rev", "let s = \"a\"; for (let i = 0; i < 3; i = i + 1) { s = 5; } print(s);");
+    // A function boundary that mixes a string and a scalar.
+    agree(&jx, &node, "boundary_mix", "function f(a, b) { return a + b; } print(f(1.5, 2)); print(f(\"a\",\"b\"));");
+    agree(&jx, &node, "boundary_param", "function g(v) { return v; } let y = g(1); let z = g(\"x\"); print(y); print(z);");
 }
 
 /// A standalone `-o` build cannot call the host helper: the ELF writer
@@ -560,13 +559,19 @@ fn concat_arithmetic_untouched() {
     agree(&jx, &node, "fn_add", "function add(a,b){return a+b;} print(add(3,4));");
     agree(&jx, &node, "loop_sum", "let s = 0; for (let i = 1; i <= 10; i = i + 1) { s = s + i; } print(s);");
     agree(&jx, &node, "loop_fsum", "let s = 0.0; for (let i = 0; i < 5; i = i + 1) { s = s + 0.5; } print(s);");
-    // A string in the other arithmetic operators is still a clean rejection:
-    // only `+` concatenates.
-    reject(&jx, &node, "str_sub", "let s=\"x\"; print(s-1);");
-    reject(&jx, &node, "str_mul", "let s=\"5\"; print(s*2);");
-    // An array or object operand is still a clean rejection.
-    reject(&jx, &node, "arr_add", "let a=[[1,2],[3,4]]; print(a[0]+1);");
-    reject(&jx, &node, "obj_add", "let o={a:1}; print(o+1);");
+    // A string in the other arithmetic operators converts with ToNumber, as in
+    // node: `"x" - 1` is NaN and `"5" * 2` is 10. (2026-12-24: the runtime
+    // string→number conversion exists, so these are pinned to node's answers
+    // instead of the old clean-rejection pins, which recorded a missing
+    // coercion rather than a language rule.)
+    agree(&jx, &node, "str_sub", "let s=\"x\"; print(s-1);");
+    agree(&jx, &node, "str_mul", "let s=\"5\"; print(s*2);");
+    // An array or object operand concatenates through ToPrimitive, exactly as
+    // node does (`[1,2] + 1` is "1,21"; `{a:1} + 1` is "[object Object]1").
+    // 2026-12-24: the compiled lane answers these now, so the old clean-reject
+    // pins are replaced by node's answers.
+    agree(&jx, &node, "arr_add", "let a=[[1,2],[3,4]]; print(a[0]+1);");
+    agree(&jx, &node, "obj_add", "let o={a:1}; print(o+1);");
 }
 
 /// The five benchmark kernels' checksums must not move: concatenation shares
