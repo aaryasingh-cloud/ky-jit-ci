@@ -98,7 +98,7 @@ fn cache_boundary_and_large_unicode_differential_against_utf16_units() {
             let indices = [-1i64, 0, 1, 254, 255, 256, 257,
                 (length / 2) as i64, length.saturating_sub(1) as i64,
                 length as i64, length as i64 + 1, i32::MAX as i64];
-            let value = Value::String(string);
+            let value = Value::String(string.into());
             assert_eq!(int_result(vm.vm_str_len_op(value.clone()).unwrap()), Some(length as u32));
             for i in indices {
                 let key = Value::Int(i as i32);
