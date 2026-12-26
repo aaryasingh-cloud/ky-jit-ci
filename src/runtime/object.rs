@@ -26,7 +26,7 @@ mod prototype_index_tests {
 
     #[test]
     fn prototype_index_zero_remains_distinct_from_null() {
-        let mut obj = HeapObject {shape_id:1,flags:0,aux:0,fields:vec![]};
+        let mut obj = HeapObject {shape_id:1,flags:0,aux:0,fields:vec![],identity:Default::default()};
         set_proto_link(&mut obj, Some(ObjectRef(0)));
         assert_eq!(obj.aux,1);
         assert_eq!(proto_of(&obj),Some(ObjectRef(0)));
@@ -38,7 +38,7 @@ mod prototype_index_tests {
     #[test]
     #[should_panic(expected = "prototype object index exceeds the encoded range")]
     fn prototype_reference_must_not_truncate_or_wrap() {
-        let mut obj = HeapObject {shape_id:1,flags:0,aux:0,fields:vec![]};
+        let mut obj = HeapObject {shape_id:1,flags:0,aux:0,fields:vec![],identity:Default::default()};
         set_proto_link(&mut obj,Some(ObjectRef(u32::MAX as usize)));
     }
 }
@@ -156,7 +156,7 @@ mod integrity_state_tests {
     use super::*;
     #[test]
     fn extensibility_is_per_object() {
-        let mut a = HeapObject {shape_id:1, flags:0, aux:0, fields:vec![]};
+        let mut a = HeapObject {shape_id:1, flags:0, aux:0, fields:vec![], identity:Default::default()};
         let b = a.clone();
         prevent_extensions(&mut a);
         assert!(!is_extensible(&a));
