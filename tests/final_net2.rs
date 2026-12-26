@@ -1418,12 +1418,14 @@ fn net2_clean_rejections() {
     expect_err(&jx, "ce_call_and_int", "print((1 && 5)());");
     expect_err(&jx, "ce_call_elem_int", "let a=[5]; print(a[0]());");
     expect_err(&jx, "ce_call_ret_int", "function r(){ return 5; } print(r()());");
-    // integer division by zero traps cleanly (EXPECTED: node prints Infinity)
-    expect_err(&jx, "ce_div0", "print(1/0);");
-    // EXPECTED: node prints NaN
-    expect_err(&jx, "ce_mod0", "print(1%0);");
-    expect_err(&jx, "ce_div0_var", "let z=0; print(5/z);");
-    expect_err(&jx, "ce_mod0_var", "let z=0; print(5%z);");
+    // Division/modulo by zero is IEEE-754, exactly as node prints it. These
+    // used to be pinned as clean traps; the integer-only subset that needed
+    // them is gone (division is double division in the VM floor), so the
+    // stronger node answer is asserted instead of "some error".
+    expect_out(&jx, "ce_div0", "print(1/0);", "Infinity");
+    expect_out(&jx, "ce_mod0", "print(1%0);", "NaN");
+    expect_out(&jx, "ce_div0_var", "let z=0; print(5/z);", "Infinity");
+    expect_out(&jx, "ce_mod0_var", "let z=0; print(5%z);", "NaN");
     // Arrays grow now (2026-10-22): a store at or past the end and `push`
     // reallocate, so what still rejects is a receiver that cannot be rebound —
     // an object field or an alias. The growth itself is pinned against node
@@ -1482,14 +1484,20 @@ fn net2_clean_rejections() {
     expect_out(&jx, "ce_switch_string", "let s = \"a\"; switch (s) { case \"a\": print(1); break; default: print(2); }", "1");
     // typeof on a field load (documented limitation)
     expect_out(&jx, "ce_typeof_field", "let o = {a: 1}; print(typeof o.a);", "number");
-    // Math.pow needs a compile-time integer exponent (documented)
-    expect_out(&jx, "ce_math_pow_var", "print(Math.pow(2, 3.5));", "11.313708498984761"); // node prints 11.31370849898476 (shortest round-trip) — float formatting gap, tracked for the compat round
-    // no libm call path (documented limitation)
+    // `Math.pow` computes V8's fdlibm power (src/runtime/math.rs), so it returns
+    // node's double bit for bit — including this one, where the host libm was an
+    // ulp high and used to print a 17-digit neighbour.
+    expect_out(&jx, "ce_math_pow_var", "print(Math.pow(2, 3.5));", "11.31370849898476");
+    // `sqrt` is exact and needs no libm; the transcendentals now have a call
+    // path too (see the sin/log/exp/cos pins below).
     expect_out(&jx, "ce_math_sqrt", "print(Math.sqrt(4));", "2");
-    expect_err(&jx, "ce_math_sin", "print(Math.sin(0));");
-    expect_err(&jx, "ce_math_log", "print(Math.log(1));");
-    expect_err(&jx, "ce_math_exp", "print(Math.exp(0));");
-    expect_err(&jx, "ce_math_cos", "print(Math.cos(0));");
+    // The transcendental/libm path landed (2026-12-24): Math.sin/log/exp/cos
+    // answer node's values instead of being refused. (`Math.pow` with a
+    // non-integer exponent is still pinned below as a documented gap.)
+    expect_out(&jx, "ce_math_sin", "print(Math.sin(0));", "0");
+    expect_out(&jx, "ce_math_log", "print(Math.log(1));", "0");
+    expect_out(&jx, "ce_math_exp", "print(Math.exp(0));", "1");
+    expect_out(&jx, "ce_math_cos", "print(Math.cos(0));", "1");
     // string concatenation now runs (see tests/strconcat.rs); a string in the
     // other arithmetic operators is still a clean rejection
     expect_out(&jx, "ce_str_sub", "let a=\"x\"; print(a-1);", "NaN");
@@ -1516,14 +1524,12 @@ fn net2_clean_rejections() {
     expect_err(&jx, "ce_with_unknown", "let u; with (u) { print(a); }");
     // float modulo is a clean rejection (documented)
     expect_out(&jx, "ce_float_mod", "print(5.5 % 2.0);", "1.5");
-    // ** is a clean rejection (documented)
-    expect_err(&jx, "ce_pow_op", "print(2 ** 3);");
-    // the comma operator is a clean rejection (documented)
-    expect_err(&jx, "ce_comma", "let x = (1, 2); print(x);");
-    // the NaN global is a clean rejection (documented)
-    expect_err(&jx, "ce_nan", "print(NaN);");
-    // the Infinity global is a clean rejection (documented)
-    expect_err(&jx, "ce_infinity", "print(Infinity);");
+    // `**`, the comma operator, and the NaN/Infinity globals all landed; each
+    // is pinned to node's answer (2026-12-24) instead of the old refusal.
+    expect_out(&jx, "ce_pow_op", "print(2 ** 3);", "8");
+    expect_out(&jx, "ce_comma", "let x = (1, 2); print(x);", "2");
+    expect_out(&jx, "ce_nan", "print(NaN);", "NaN");
+    expect_out(&jx, "ce_infinity", "print(Infinity);", "Infinity");
     // unary void is a clean rejection (documented)
     expect_out(&jx, "ce_void", "print(void 0);", "undefined");
     // unary delete is a clean rejection (documented)
