@@ -456,13 +456,13 @@ fn runtime_eval_is_deterministic() {
 #[test]
 fn runtime_eval_rejections_are_clean() {
     let Some(jx) = binary() else { return };
-    // A non-string argument: the helper reads the register as a pointer to
-    // NUL-terminated bytes, so a value the compiler cannot prove is a string is
-    // refused at lowering time rather than dereferenced as an address. (node
-    // coerces the argument and runs the program; refusing it is the honest
-    // outcome here.)
-    expect_err(&jx, "rt_int_arg", "let x=5; print(eval(x));");
-    expect_err(&jx, "rt_int_elem", "let a=[1,2]; print(eval(a[0]));");
+    // A non-string argument: `eval` of a non-string returns its argument
+    // unchanged (ECMA-262 19.2.1 step 2), so `eval(5)` is 5 and `eval(a[0])`
+    // is 1 — node's answers. The old clean-error pins recorded a lowering
+    // limitation (the helper read the register as a NUL-terminated pointer),
+    // not a language rule.
+    expect_out(&jx, "rt_int_arg", "let x=5; print(eval(x));", "5");
+    expect_out(&jx, "rt_int_elem", "let a=[1,2]; print(eval(a[0]));", "1");
     // An eval'd program that names a binding the compiler cannot see — a
     // caller local, which the runtime path does not capture.
     expect_err(&jx, "rt_free_name", "let a=[\"nope+1\"]; print(eval(a[0]));");
