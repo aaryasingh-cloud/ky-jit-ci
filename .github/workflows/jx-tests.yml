@@ -74,6 +74,15 @@ jobs:
         run: |
           git rev-parse HEAD > target/release/source-commit.txt
           sha256sum target/release/jx > target/release/jx.sha256
+      # Same fail-closed gate on the VM-only tier: the vm-only artifact is what
+      # the kernel A/B measurements are taken with, so a wrong answer there is
+      # just as damaging as one on the full tier.
+      - name: Kernels must be exact
+        shell: bash
+        env:
+          TIER: vm-only
+        run: |
+          bash .github/scripts/kernel-gate.sh ./target/release/jx "$TIER"
       - uses: actions/upload-artifact@v4
         with:
           name: jx-vm-linux-x64
@@ -109,11 +118,19 @@ jobs:
         run: |
           git rev-parse HEAD > target/release/source-commit.txt
           sha256sum target/release/jx > target/release/jx.sha256
+      # FAIL-CLOSED checksum gate. This step used to only PRINT the five
+      # numbers above; a `run:` step knows nothing but the exit status, so a
+      # binary that answered with a WRONG checksum still left the job green.
+      # .github/scripts/kernel-gate.sh now compares every value against the
+      # pinned set (fib=832040 mandelbrot=97350000 spectral=0 fannkuch=-29539
+      # nbody=-5902) and fails on: mismatch, missing/empty output, unparsable
+      # output (non-integer or more than one line), nonzero exit, or timeout.
       - name: Kernels must be exact
+        shell: bash
+        env:
+          TIER: default
         run: |
-          for k in fib mandelbrot spectral fannkuch nbody; do
-            printf "%s=" "$k"; ./target/release/jx "bench/jx/$k.js" 2>/dev/null
-          done
+          bash .github/scripts/kernel-gate.sh ./target/release/jx "$TIER"
       - uses: actions/upload-artifact@v4
         with:
           name: jx-full-linux-x64
