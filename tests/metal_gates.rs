@@ -367,6 +367,8 @@ fn run_src(tier: &str, src: &str) -> (String, String) {
     std::fs::write(&path, src).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_jx"))
         .env_remove("JX_FORCE_VM")
+        // Tier trace is opt-in (JX_TRACE_TIER); `--tier=…` no longer implies it.
+        .env("JX_TRACE_TIER", "1")
         .arg(format!("--tier={tier}"))
         .arg(&path)
         .output()
