@@ -606,7 +606,9 @@ fn op_result_type(op: &Op) -> Option<crate::Type> {
         CheckedI32Add { .. } | CheckedI32Sub { .. } | CheckedI32Mul { .. } => {
             crate::Type::I32 { range: None }
         }
-        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } => crate::Type::F64,
+        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } | F64Mod { .. } => {
+            crate::Type::F64
+        }
         I32ToF64 { .. } => crate::Type::F64,
         F64ToI32 { .. } | I32Wrap { .. }
         | I32ShlImm { .. } | I32SarImm { .. } | I32ShrUImm { .. } => crate::Type::I32 { range: None },
@@ -777,7 +779,8 @@ fn map_op_vregs(op: &mut crate::Op, f: &mut dyn FnMut(&mut crate::VReg)) {
         | I32Div { left, right } | I32Mod { left, right } | CheckedI32Add { left, right, .. }
         | CheckedI32Sub { left, right, .. } | CheckedI32Mul { left, right, .. }
         | F64Add { left, right } | F64Sub { left, right } | F64Mul { left, right }
-        | F64Div { left, right } | I32Eq { left, right } | I32Ne { left, right }
+        | F64Div { left, right } | F64Mod { left, right } | I32Eq { left, right }
+        | I32Ne { left, right }
         | I32Lt { left, right } | I32Le { left, right } | I32Gt { left, right }
         | I32Ge { left, right } | F64Eq { left, right } | F64Lt { left, right }
         | F64Le { left, right } => {
@@ -1418,6 +1421,7 @@ fn transform_bool_null_print(
 fn build_print_table(
     functions: &[crate::Function],
     shapes: &[crate::lower::ShapeInfo],
+    var_names: &std::collections::HashMap<u32, String>,
 ) -> x86_64::JxPrintTable {
     use x86_64::JxPrintShape;
 
@@ -1429,6 +1433,8 @@ fn build_print_table(
             names[i] = s.field_names.clone();
         }
     }
+    // The class-instance prefix each shape prints with (node's `Point { x: 1 }`).
+    let ctors = shape_ctor_names(functions, shapes, var_names);
 
     let max_fid = functions.iter().map(|f| f.id.0).max().unwrap_or(1) as usize;
     let mut funcs: Vec<String> = vec![String::new(); max_fid.max(1)];
@@ -1505,6 +1511,7 @@ fn build_print_table(
     let shapes_out: Vec<JxPrintShape> = (0..names.len())
         .map(|i| JxPrintShape {
             names: names[i].clone(),
+            ctor: ctors.get(i).cloned().flatten(),
         })
         .collect();
     x86_64::JxPrintTable {
