@@ -141,7 +141,47 @@ impl Interpreter{
             }
         }};}
         macro_rules! get {($receiver:expr,$key:expr,$resume:expr)=>{{
-            match self.vm_get_prop_or_accessor($receiver,$key){
+            let receiver=$receiver;let key=$key;
+            if self.vm_is_proxy(&receiver){
+                // A Proxy `[[Get]]` is a guest `get` trap: it must run exactly
+                // once. `Reflect.get` IS the engine's resumable `[[Get]]`, and
+                // this builtin runs inside a real caller frame, so the states
+                // it parks are chained by `finish_call`: the Reflect states are
+                // resolved BEFORE this GroupBy callback (see the pre-drain in
+                // `interpreter::finish_call`), so the drive receives the
+                // property VALUE — invariant check included — not the trap's
+                // raw return. Before this, the synchronous walk read the
+                // Proxy's own `«proxyTarget»/«proxyHandler»` slots and answered
+                // `undefined`, so `Map.groupBy(proxy)` refused with
+                // "requires an iterable" and ran no trap at all.
+                state.phase=$resume;
+                self.frames.last_mut().ok_or("Map.groupBy caller absent")?
+                    .pending_collection.push(CollectionCallback::GroupBy(state));
+                match self.vm_reflect_call(module,"Reflect.get",&[receiver.clone(),key.clone()]){
+                    Ok(BuiltinOutcome::Direct(v))=>{
+                        state=self.vm_group_by_pop()?;delivered=Some(v);continue;
+                    }
+                    Ok(BuiltinOutcome::Pushed)=>return Ok(BuiltinOutcome::Pushed),
+                    Ok(BuiltinOutcome::Raise(e))=>{
+                        state=self.vm_group_by_pop()?;
+                        if state.pending_throw.is_some(){return Ok(BuiltinOutcome::Raise(state.pending_throw.unwrap()));}
+                        if (9..=79).contains(&state.phase){return self.vm_group_by_begin_close(module,state,e);}
+                        return Ok(BuiltinOutcome::Raise(e));
+                    }
+                    Err(e)=>{
+                        state=self.vm_group_by_pop()?;
+                        if state.pending_throw.is_some(){return Ok(BuiltinOutcome::Raise(state.pending_throw.unwrap()));}
+                        if (9..=79).contains(&state.phase){
+                            if let Some((kind,msg))=crate::vm::helpers::js_exception(&e){
+                                let reason=self.vm_make_error(kind,msg)?;
+                                return self.vm_group_by_begin_close(module,state,reason);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            match self.vm_get_prop_or_accessor(receiver,key){
                 Ok(PropOutcome::Value(v))=>{state.phase=$resume;delivered=Some(v);continue;}
                 Ok(PropOutcome::Getter(f,recv))=>guest!(f,recv,Vec::new(),$resume),
                 Err(e)=>{

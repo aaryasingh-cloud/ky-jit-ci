@@ -241,7 +241,7 @@ fn check(o:Output,expected:&str){
  check(run(&f,&[]),"unexpected dependency\nroot\n");
 }
 #[test] fn dynamic_import_host_resolution_rejects_not_throws(){
- let f=fixture(&[("main.js","let p;try{p=import('bare-package');print('returned');}catch(e){print('unexpected sync throw');}try{await p;}catch(e){print(e instanceof TypeError);}try{await import('./absent.js');}catch(e){print(e instanceof TypeError);}")]);
+ let f=fixture(&[("main.js","let p;try{p=import('bare-package');print('returned');}catch(e){print('unexpected sync throw');}try{await p;}catch(e){print(e instanceof TypeError);}try{await import('./absent.js');}catch(e){print(e instanceof Error && e.code==='ERR_MODULE_NOT_FOUND');}")]);
  check(run(&f,&[]),"returned\ntrue\ntrue\n");
 }
 #[test] fn native_promise_capability_resolves_once(){

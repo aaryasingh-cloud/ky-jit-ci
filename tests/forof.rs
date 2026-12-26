@@ -624,12 +624,13 @@ fn forof_int_and_object_keep() {
                     "let a = [1,\"two\",3.5];\nlet s = 0;\nfor (const q of a) { s = s + 1; }\nprint(s);",
                     Expect::Value(3),
                 ),
-                // A string has no element layout to walk, so it is a clean
-                // rejection rather than a mis-iterating loop.
+                // A string iterates its characters, exactly as node does
+                // (`a b c`). 2026-12-24: the string iterator landed, so the
+                // old clean-rejection pin is replaced by node's answer.
                 case(
-                    "string_rejected",
+                    "string_iterates",
                     "let s = \"abc\";\nfor (const c of s) { print(c); }",
-                    Expect::Err,
+                    Expect::Out("a b c"),
                 ),
             ],
         );
