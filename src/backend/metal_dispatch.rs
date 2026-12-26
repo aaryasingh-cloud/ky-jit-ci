@@ -1352,6 +1352,26 @@ pub struct NativeRuntimeScope {
     tokens: Vec<u64>,
     // Internal reusable slot indices, never external root tokens.
     free: Vec<u64>,
+    /// Zero-initialisation scratch for `alloc_object`, reused across objects.
+    ///
+    /// The initial field image is a pure function of the shape's pointer mask,
+    /// so it does not need a fresh `Vec` per allocation: the compiled
+    /// allocation helper used to build one `Vec<NativeField>` for every object
+    /// it created, i.e. one heap allocation per object on the native tier.
+    /// The buffer is cleared (not shrunk) so its capacity is retained, and it
+    /// is never a GC root — it holds `Bits(0)`/`NullReference` only, both of
+    /// which are barrier-free non-references.
+    init_scratch: Vec<NativeField>,
+    /// Handles currently pinned by this scope, and the high-water mark of that
+    /// number.
+    ///
+    /// `peak_live` is the metric that names the leak this scope used to have:
+    /// it grew with the number of *allocations* rather than with the guest's
+    /// live set, because nothing released a handle before `finish`. It is
+    /// reported (to stderr only) when `JX_METAL_ROOTS` is set, and costs one
+    /// increment per issuance/release otherwise.
+    live: usize,
+    peak_live: usize,
     stats: NativeScopeStats,
 }
 
@@ -1362,6 +1382,9 @@ impl NativeRuntimeScope {
             roots: vec![None],
             tokens: vec![0],
             free: Vec::new(),
+            init_scratch: Vec::new(),
+            live: 0,
+            peak_live: 0,
             stats: NativeScopeStats::ZERO,
         }
     }
@@ -1399,6 +1422,16 @@ impl NativeRuntimeScope {
         self.roots.clear();
         self.tokens.clear();
         self.free.clear();
+        // Opt-in observability for the pinned-root set. `peak_live` is the
+        // number of objects the region held alive at once; with
+        // `insert_root_releases` it tracks the guest's live set, without it it
+        // tracked the region's allocation count.
+        if std::env::var_os("JX_METAL_ROOTS").is_some() {
+            eprintln!(
+                "JX-METAL-ROOTS: allocations={} pins={} releases={} peak_live_roots={}",
+                self.stats.allocations, self.stats.pins, self.stats.releases, self.peak_live
+            );
+        }
         self.stats
     }
 
@@ -1418,6 +1451,10 @@ impl NativeRuntimeScope {
         } else {
             self.roots.push(Some(root));
             self.tokens.push(token);
+        }
+        self.live += 1;
+        if self.live > self.peak_live {
+            self.peak_live = self.live;
         }
         Some(token)
     }
@@ -1448,21 +1485,22 @@ impl NativeRuntimeScope {
         if mask.len() != count {
             return None;
         }
-        let fields: Vec<NativeField> = mask
-            .iter()
-            .map(|&is_ref| {
-                if is_ref {
-                    NativeField::NullReference
-                } else {
-                    NativeField::Bits(0)
-                }
-            })
-            .collect();
+        // Reuse the scope's scratch image instead of allocating one `Vec` per
+        // object. `clear()` keeps the capacity, and every element is
+        // overwritten below, so no stale field value can survive.
+        self.init_scratch.clear();
+        self.init_scratch.extend(mask.iter().map(|&is_ref| {
+            if is_ref {
+                NativeField::NullReference
+            } else {
+                NativeField::Bits(0)
+            }
+        }));
         // `allocate_rooted` validates shape, layout and mask, allocates, and
         // pins the new object before returning: the root exists before any
         // caller-visible safepoint can run.
         let root = NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .allocate_rooted(shape, &fields)
+            .allocate_rooted(shape, &self.init_scratch)
             .ok()?;
         let token = self.issue(root);
         if token.is_none() {
@@ -1514,40 +1552,24 @@ impl NativeRuntimeScope {
         Some(same)
     }
 
-    /// Resolve slot `index` of `root` to its registered field name and GC
-    /// classification, through the collector's own descriptors.
-    ///
-    /// Returns `None` for a released/foreign handle, an out-of-range index, a
-    /// non-ordinary object, an out-of-line field, or a layout/mask
-    /// disagreement. Nothing here is guessed from the caller's word.
-    fn field_of(&self, root: GcHandle, index: usize) -> Option<(String, bool)> {
-        let object = unsafe { &*self.heap }.resolve_native_handle(root)?;
-        // The header's shape id is the collector's own record of what this
-        // object is; the layout and mask are then read back for that exact id.
-        let id = u32::from(unsafe { (*object.as_ptr()).shape_id });
-        let heap = unsafe { &*self.heap };
-        let layout = heap.get_layout(LayoutShapeId(id))?;
-        let field = layout.fields.get(index)?;
-        if !field.is_fixed_offset || field.size != 8 {
-            return None;
-        }
-        let mask = heap.gc().native_shape_mask(u16::try_from(id).ok()?)?;
-        if mask.len() != layout.fields.len() || mask.get(index) != Some(&field.is_gc_ref) {
-            return None;
-        }
-        Some((field.name.clone(), field.is_gc_ref))
-    }
-
     /// Raw own-data slot read. NOT JavaScript `[[Get]]`.
+    ///
+    /// The compiled helper ABI already carries the certified slot *index*, so
+    /// no field name is materialised: the previous shape of this call cloned
+    /// the layout's `String` and handed it to a name-addressed load that
+    /// searched the layout for the position it had just come from — one heap
+    /// allocation and one name scan per slot operation, on every object field
+    /// the native tier touches. `NativeOrdinaryContext::load_own_data_at`
+    /// validates the index directly (and fails closed on an ambiguous or
+    /// out-of-line field, exactly as the name-addressed path did).
     ///
     /// A reference result is issued as a FRESH scope-owned strong root before
     /// returning, so it is released exactly once at scope end even when the
     /// caller declines to take it.
     fn read_slot(&mut self, handle: u64, index: usize) -> Option<NativeSlotRead> {
         let root = self.root_of(handle)?;
-        let (name, _) = self.field_of(root, index)?;
         let field = NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .load_own_data(root, &name)
+            .load_own_data_at(root, index)
             .ok()?;
         self.stats.slot_reads += 1;
         match field {
@@ -1569,12 +1591,8 @@ impl NativeRuntimeScope {
     /// reference value here; those go through `store_reference`.
     fn store_scalar(&mut self, handle: u64, index: usize, bits: u64) -> Option<()> {
         let root = self.root_of(handle)?;
-        let (name, is_ref) = self.field_of(root, index)?;
-        if is_ref {
-            return None;
-        }
         NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .store_own_data(root, &name, NativeField::Bits(bits))
+            .store_own_data_at(root, index, NativeField::Bits(bits))
             .ok()?;
         self.stats.scalar_stores += 1;
         Some(())
@@ -1586,12 +1604,8 @@ impl NativeRuntimeScope {
     /// reached so the obligation is auditable rather than assumed.
     fn store_reference(&mut self, owner: u64, index: usize, child: u64) -> Option<()> {
         let (owner_root, child_root) = (self.root_of(owner)?, self.root_of(child)?);
-        let (name, is_ref) = self.field_of(owner_root, index)?;
-        if !is_ref {
-            return None;
-        }
         NativeOrdinaryContext::from_native_heap(unsafe { &mut *self.heap })
-            .store_own_data(owner_root, &name, NativeField::Reference(child_root))
+            .store_own_data_at(owner_root, index, NativeField::Reference(child_root))
             .ok()?;
         self.stats.reference_stores += 1;
         Some(())
@@ -1619,6 +1633,9 @@ impl NativeRuntimeScope {
         let index = handle & NATIVE_ROOT_SLOT_MASK;
         self.roots[index as usize] = None;
         self.free.push(index);
+        if self.live > 0 {
+            self.live -= 1;
+        }
         self.stats.releases += 1;
         Some(())
     }
@@ -2389,6 +2406,908 @@ fn c1_entry_handoff_eligible(mfunc: &crate::backend::mssa::MFunction) -> bool {
     helper_calls == 1
 }
 
+// ---------------------------------------------------------------------------
+// Root-handle lifetime: release at last use
+// ---------------------------------------------------------------------------
+
+/// The runtime helpers that hand compiled code a *new* scope-owned root handle.
+///
+/// A handle is an index into [`NativeRuntimeScope`]'s table, and every table
+/// entry is a **strong** GC root: while the entry exists the object it names
+/// can never be collected. The scope released every handle it issued only when
+/// the region ended (`finish`), so a region that allocated N objects pinned all
+/// N of them for its whole life even when the guest dropped each one on the
+/// next instruction. A churn loop therefore grew peak RSS in proportion to the
+/// number of *dead* objects: measured 115.5 / 154.9 / 269.3 / 457.5 MB for
+/// 1 / 2 / 5 / 10 rounds of 300 k dead `{x,y}` objects against a flat
+/// 98.4 / 99.6 / 100.2 / 100.5 MB on `--tier=vm-only` — ≈126 B per dead
+/// object, unbounded.
+///
+/// The emitter is the only place that lifetime is knowable, because a handle
+/// is an SSA value and every instruction that can read it is an explicit use.
+/// [`insert_root_releases`] gives each handle a lifetime that ends at its last
+/// use.
+fn root_issuing_helpers() -> [RuntimeHelper; 3] {
+    [
+        RuntimeHelper::AllocObject,
+        RuntimeHelper::LoadRootReference,
+        RuntimeHelper::PinRoot,
+    ]
+}
+
+/// Whether `helper` only *consumes* a root handle.
+///
+/// Each of these resolves the handle through the active scope and answers with
+/// a scalar, a boolean, or a **new** handle. None of them stores the handle
+/// where a later instruction could recover it, and none returns the handle
+/// itself to a caller — so a handle whose last use is one of these is dead
+/// afterwards. Any other consumer (a call, a return, a deopt record, a throw)
+/// can hand the word to code the emitter does not see, and is refused.
+fn helper_consumes_root(helper: RuntimeHelper) -> bool {
+    matches!(
+        helper,
+        RuntimeHelper::SameRootObject
+            | RuntimeHelper::ReadRootSlot
+            | RuntimeHelper::StoreRootScalar
+            | RuntimeHelper::StoreRootReference
+            | RuntimeHelper::LoadRootReference
+            | RuntimeHelper::RootShape
+            | RuntimeHelper::ReleaseRoot
+    )
+}
+
+/// Which root-handle lifetime rule the emitter applies.
+///
+/// The three modes are cumulative, and all three are available on one binary so
+/// the difference between them is measurable without rebuilding:
+///
+/// * [`RootReleaseMode::Off`] — the pre-fix behaviour: every handle a region
+///   issues stays a strong GC root until `finish`. `JX_METAL_ROOT_RELEASE=0`.
+/// * [`RootReleaseMode::BlockLocal`] — release a handle only when every use of
+///   it is a root-family read inside the block that defined it.
+///   `JX_METAL_ROOT_RELEASE=legacy`.
+/// * [`RootReleaseMode::Liveness`] — the default: block-local releases, plus
+///   handles whose only out-of-block uses are φ copies that are themselves
+///   dead, plus death-block placement for a handle whose token is read in more
+///   than one block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootReleaseMode {
+    Off,
+    BlockLocal,
+    Liveness,
+}
+
+/// The root-lifetime rule to apply. Default: [`RootReleaseMode::Liveness`].
+fn root_release_mode() -> RootReleaseMode {
+    static MODE: std::sync::OnceLock<RootReleaseMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("JX_METAL_ROOT_RELEASE").as_deref() {
+        Ok("0") | Ok("off") | Ok("false") | Ok("no") => RootReleaseMode::Off,
+        Ok("legacy") | Ok("block") | Ok("block-local") => RootReleaseMode::BlockLocal,
+        _ => RootReleaseMode::Liveness,
+    })
+}
+
+/// The CFG successors of `block`, read off its terminator.
+///
+/// `Guard` is deliberately absent: it traps on its fail edge and *continues in
+/// the same block* on its pass edge, so it is not a terminator. `Ret`, `Throw`,
+/// `Trap`, `Deopt` and `Unreachable` leave the region and have no successor.
+/// `TryEnter`'s `finally` is listed even though it is reached through the body
+/// or the catch rather than directly: over-approximating the successor set can
+/// only make a live range *longer*, never shorter, so it is the safe direction.
+fn block_successors(
+    f: &crate::backend::mssa::MFunction,
+    block: crate::backend::mssa::MBlockId,
+) -> Vec<crate::backend::mssa::MBlockId> {
+    use crate::backend::mssa::MOp;
+    let Some(ids) = f.blocks.get(&block) else { return Vec::new() };
+    let Some(last) = ids.last().and_then(|id| f.insts.get(id)) else { return Vec::new() };
+    match &last.op {
+        MOp::Br { then, els, .. } => vec![*then, *els],
+        MOp::Jump { target } => vec![*target],
+        MOp::Switch { cases, default, .. } => {
+            let mut v: Vec<_> = cases.iter().map(|(_, b)| *b).collect();
+            v.push(*default);
+            v
+        }
+        MOp::TryEnter { body, catch, finally } => {
+            let mut v = vec![*body, *catch];
+            if let Some(fin) = finally {
+                v.push(*fin);
+            }
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Release every scope-issued root handle at its last use.
+///
+/// Appends one `jx_rt_release_root` call per handle immediately after the last
+/// instruction that can read its token, and answers with the number inserted.
+///
+/// # The liveness argument
+///
+/// A handle `v` is an SSA value with a single definition, so the set of
+/// instructions that can read it is exactly the set of explicit uses
+/// (`MFunction::uses`, which is exhaustive over [`MOp`] — the match has no
+/// wildcard arm, so a new opcode fails to compile until it is classified). A
+/// release is inserted only when all of these hold:
+///
+/// 1. **The function holds no `MOp::Box`/`MOp::Unbox`.** `MOp::uses` does not
+///    name `Box`'s operand — it is a PC-SSA `ValueId`, not an `MValueId`, and
+///    the producer's value map is not available here — so a boxed handle would
+///    be a use this pass cannot see. Refusing the whole function keeps the
+///    analysis total instead of assuming an operand is unused.
+/// 2. **The token never escapes.** A handle passed to `MOp::Call`/`DirectCall`
+///    (a callee may return its argument), named by `MOp::Ret` (it must outlive
+///    the frame), carried by `MOp::Deopt` (the record hands it to the VM) or
+///    thrown is refused, and so is a handle whose token is copied into a φ that
+///    escapes that way. Every non-φ use must be a `jx_rt_*` call from the P0
+///    root family ([`helper_consumes_root`]); those answer with a scalar, a
+///    boolean or a *new* handle and never store the handle where a later
+///    instruction could recover it.
+/// 3. **Every φ that copies the token is a pure copy and is dead.** The
+///    producer threads every live value as a **block parameter**, so a handle
+///    live at a branch is "used" by the φ of each successor even when neither
+///    reads it. A φ copy of the token is not a read of the token: if the φ
+///    value itself is never read (directly, or through further φ copies), the
+///    word it carries is never resolved to an object and the pin can go. A φ
+///    that also receives some *other* handle's token is refused, because the
+///    release would then be ambiguous — and could release one handle twice.
+/// 4. **The release runs after the last read of the token on every path.**
+///    When every read is in the defining block the release goes directly after
+///    the last of them (case A below). When the token is read in more than one
+///    block, exact backward liveness over the CFG ([`block_successors`]) picks
+///    the **death blocks** — the blocks that are live-in but not live-out for
+///    the token — and the release goes after the last read in each (case B).
+///    The definition **kills** the token: it is not live on entry to the block
+///    that allocates it (every read there is after the allocation), which is
+///    what stops the liveness of a handle allocated inside a loop from
+///    propagating all the way round the back edge.
+///
+/// The call is placed before the block's terminator, so it runs on the same
+/// path the last read did. If a trap or an exit sits between the last read and
+/// the release, the release does not run and the handle keeps its old scope-end
+/// lifetime: one leaked handle, never a release of a live one.
+///
+/// ## Why at most one release runs per handle instance
+///
+/// The token is released exactly once because (a) [`NativeRuntimeScope::issue`]
+/// stamps a process-global 40-bit serial into every handle, so a second release
+/// of the same token is a declined no-op rather than a free of a recycled slot
+/// (`root_of` compares the serial), and (b) this pass emits **at most one**
+/// release per SSA value (`planned`), and the pure-copy rule in (3) makes a
+/// carrier φ belong to at most one handle.
+///
+/// ## Why a death block is unique per execution
+///
+/// Suppose a path ran two death blocks `b1` then `b2` for the same token. `b1`
+/// being a death block means the token is not live out of it, so it is not
+/// live-in to any successor on that path; liveness can only re-acquire it
+/// through a *redefinition*, and a handle has exactly one definition, so `b2`
+/// would be a different dynamic instance. Each instance is therefore released
+/// once. A death block inside a cycle is likewise safe: if the token were still
+/// needed on the next iteration it would be live-out of the block and the block
+/// would not be a death block — so a loop can only re-enter a death block with
+/// a *fresh* instance from the loop body's own allocation.
+///
+/// A released handle is not the only thing keeping its object alive: a child
+/// object reachable from a live parent's reference slot is traced through that
+/// slot (`Heap::store_native_slot` resolves the child handle and stores the raw
+/// pointer, which the collector's own shape mask marks), so releasing the child's
+/// own handle cannot free an object the guest can still reach.
+fn insert_root_releases(
+    f: &mut crate::backend::mssa::MFunction,
+    mode: RootReleaseMode,
+) -> usize {
+    use crate::backend::mssa::{MBlockId, MType, MValueId, MOp};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if mode == RootReleaseMode::Off {
+        return 0;
+    }
+
+    // (1) A boxed value's operand is invisible to `MOp::uses`.
+    if f.insts
+        .values()
+        .any(|i| matches!(&i.op, MOp::Box { .. } | MOp::Unbox { .. }))
+    {
+        return 0;
+    }
+
+    // Every handle this function defines.
+    struct Site {
+        value: MValueId,
+        block: MBlockId,
+        def_pos: usize,
+    }
+    let mut sites: Vec<Site> = Vec::new();
+    for (&block, ids) in &f.blocks {
+        for (pos, &id) in ids.iter().enumerate() {
+            let Some(inst) = f.insts.get(&id) else { continue };
+            let MOp::HelperCall { helper, ret, .. } = &inst.op else { continue };
+            if *ret == MType::Void {
+                continue;
+            }
+            let Some(h) = runtime_helper_from_dispatch_id(*helper) else { continue };
+            if !root_issuing_helpers().contains(&h) {
+                continue;
+            }
+            sites.push(Site { value: MValueId(id.0), block, def_pos: pos });
+        }
+    }
+    if sites.is_empty() {
+        return 0;
+    }
+
+    // Classify every use exactly once, over the whole function.
+    //
+    // * `reads`        — root-family reads of a value, with their position.
+    // * `escapes`      — values named by an instruction that may hand the word
+    //                    to code this pass cannot see.
+    // * `phi_operands` — a φ value's operands (a *copy*, not a read).
+    // * `operand_phis` — the φ values that copy a given value.
+    // * `phi_block`    — the block a φ value is defined in.
+    let mut reads: BTreeMap<MValueId, Vec<(MBlockId, usize)>> = BTreeMap::new();
+    let mut escapes: BTreeSet<MValueId> = BTreeSet::new();
+    let mut phi_operands: BTreeMap<MValueId, Vec<MValueId>> = BTreeMap::new();
+    let mut operand_phis: BTreeMap<MValueId, Vec<MValueId>> = BTreeMap::new();
+    let mut phi_block: BTreeMap<MValueId, MBlockId> = BTreeMap::new();
+    let mut phi_ty: BTreeMap<MValueId, MType> = BTreeMap::new();
+    for (&block, ids) in &f.blocks {
+        for (pos, &id) in ids.iter().enumerate() {
+            let Some(inst) = f.insts.get(&id) else { continue };
+            let uses = f.uses(id);
+            if uses.is_empty() {
+                continue;
+            }
+            if matches!(&inst.op, MOp::Phi { .. }) {
+                let phi = MValueId(id.0);
+                phi_block.insert(phi, block);
+                phi_ty.insert(phi, inst.ty);
+                for u in uses {
+                    phi_operands.entry(phi).or_default().push(u);
+                    operand_phis.entry(u).or_default().push(phi);
+                }
+                continue;
+            }
+            let consumes = match &inst.op {
+                MOp::HelperCall { helper, .. } => runtime_helper_from_dispatch_id(*helper)
+                    .map(helper_consumes_root)
+                    .unwrap_or(false),
+                _ => false,
+            };
+            for u in uses {
+                if consumes {
+                    reads.entry(u).or_default().push((block, pos));
+                } else {
+                    escapes.insert(u);
+                }
+            }
+        }
+    }
+
+    // Where each release goes: `(insert-at index, value released, minimum
+    // index)`. The minimum keeps a release from ever being placed ahead of the
+    // definition it releases. A block's terminator is its last instruction, so
+    // the insertion index must also stay strictly below the block length.
+    let mut plan: BTreeMap<MBlockId, Vec<(usize, MValueId, usize)>> = BTreeMap::new();
+    // One release per SSA value, so no token can be released twice.
+    let mut planned: BTreeSet<MValueId> = BTreeSet::new();
+
+    for site in &sites {
+        let v = site.value;
+        // The handle's own machine type; a carrier φ must match it.
+        let site_ty = f
+            .insts
+            .get(&crate::backend::mssa::MInstId(v.0))
+            .map(|i| i.ty)
+            .unwrap_or(MType::Void);
+
+        // (2) A handle whose token escapes anywhere is refused.
+        if escapes.contains(&v) {
+            continue;
+        }
+
+        // (3) The φ copies of `v`'s token, transitively.
+        let mut carriers: BTreeSet<MValueId> = BTreeSet::new();
+        if mode == RootReleaseMode::Liveness {
+            let mut work = vec![v];
+            while let Some(w) = work.pop() {
+                if let Some(phis) = operand_phis.get(&w) {
+                    for &p in phis {
+                        if carriers.insert(p) {
+                            work.push(p);
+                        }
+                    }
+                }
+            }
+            let mut pure = true;
+            for &p in &carriers {
+                if escapes.contains(&p) {
+                    pure = false;
+                    break;
+                }
+                for &op in phi_operands.get(&p).map(|o| o.as_slice()).unwrap_or(&[]) {
+                    if op != v && !carriers.contains(&op) {
+                        pure = false;
+                        break;
+                    }
+                }
+            }
+            if !pure {
+                continue;
+            }
+        } else if operand_phis.contains_key(&v) {
+            // `BlockLocal` keeps the first lane's rule exactly: a value carried
+            // across an edge by a φ is refused outright.
+            continue;
+        }
+
+        // (4) Every read of the token: `v`'s own, plus every carrier's. A dead
+        // carrier contributes nothing, so this is the exact read set.
+        let mut token_reads: Vec<(MBlockId, usize)> = reads.get(&v).cloned().unwrap_or_default();
+        for &p in &carriers {
+            if let Some(r) = reads.get(&p) {
+                token_reads.extend(r.iter().copied());
+            }
+        }
+
+        // Case A: no read at all, or every read in the defining block.
+        if token_reads.iter().all(|(b, _)| *b == site.block) {
+            let at = match token_reads.iter().map(|(_, p)| *p).max() {
+                Some(last) => last + 1,
+                None => site.def_pos + 1,
+            };
+            if planned.insert(v) {
+                plan.entry(site.block).or_default().push((at, v, site.def_pos));
+            }
+            continue;
+        }
+        if mode == RootReleaseMode::BlockLocal {
+            // Case A is the only lane this mode has.
+            continue;
+        }
+
+        // Case B: the token is read in more than one block, so it needs exact
+        // backward liveness to find where it dies.
+        let blocks: Vec<MBlockId> = f.blocks.keys().copied().collect();
+        let succ: BTreeMap<MBlockId, Vec<MBlockId>> =
+            blocks.iter().map(|&b| (b, block_successors(f, b))).collect();
+        let read_in: BTreeSet<MBlockId> = token_reads.iter().map(|(b, _)| *b).collect();
+        let mut live_in: BTreeMap<MBlockId, bool> = blocks.iter().map(|&b| (b, false)).collect();
+        let mut live_out: BTreeMap<MBlockId, bool> = blocks.iter().map(|&b| (b, false)).collect();
+        loop {
+            let mut changed = false;
+            for &b in blocks.iter().rev() {
+                let lo = succ
+                    .get(&b)
+                    .map(|s| s.iter().any(|x| live_in.get(x).copied().unwrap_or(false)))
+                    .unwrap_or(false);
+                // The definition kills the token: it is not live on *entry* to
+                // the block that defines it, because every read there happens
+                // after the allocation. Keeping `use[b]` here (the textbook
+                // `live_in = use ∪ (live_out − def)`) would make the defining
+                // block live-in for its own reads and, whenever the allocation
+                // sits inside a loop, would propagate that liveness all the way
+                // round the back edge and hide every death block.
+                let li = b != site.block && (read_in.contains(&b) || lo);
+                if live_out[&b] != lo {
+                    live_out.insert(b, lo);
+                    changed = true;
+                }
+                if live_in[&b] != li {
+                    live_in.insert(b, li);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for &b in &blocks {
+            if !live_in[&b] || live_out[&b] {
+                continue;
+            }
+            // The value named by the release in `b`: the handle itself when `b`
+            // defines it, otherwise the φ that carries its token into `b`. The
+            // block-parameter convention makes that φ exist whenever the token
+            // is live into a block it was not defined in; a death block without
+            // one is refused rather than guessed at.
+            let (value, min_at) = if b == site.block {
+                (v, site.def_pos)
+            } else {
+                // The carrier must carry the *same* machine type as the handle:
+                // the release helper reads one raw word, so a φ of a different
+                // type is not provably the same token.
+                let want = site_ty;
+                match carriers
+                    .iter()
+                    .copied()
+                    .find(|p| phi_block.get(p) == Some(&b) && phi_ty.get(p) == Some(&want))
+                {
+                    Some(carrier) => (carrier, 0),
+                    None => continue,
+                }
+            };
+            // A death block is live-in, so it holds a read of the token.
+            let Some(last) = token_reads
+                .iter()
+                .filter(|(bb, _)| *bb == b)
+                .map(|(_, p)| *p)
+                .max()
+            else {
+                continue;
+            };
+            if !planned.insert(value) {
+                continue;
+            }
+            plan.entry(b).or_default().push((last + 1, value, min_at));
+        }
+    }
+
+    let mut inserted = 0usize;
+    for (block, mut list) in plan {
+        // Descending, so an earlier insertion never shifts a later index.
+        list.sort_by(|a, b| b.0.cmp(&a.0));
+        for (at, value, min_at) in list {
+            let len = f.blocks.get(&block).map(|v| v.len()).unwrap_or(0);
+            if at <= min_at || at >= len {
+                continue;
+            }
+            let id = f.add_inst(
+                block,
+                MOp::HelperCall {
+                    helper: runtime_helper_dispatch_id(RuntimeHelper::ReleaseRoot),
+                    args: vec![value],
+                    ret: MType::Void,
+                },
+                MType::Void,
+            );
+            // `add_inst` appends; move it to the planned slot, which is before
+            // the terminator.
+            if let Some(ids) = f.blocks.get_mut(&block) {
+                ids.pop();
+                let at = at.min(ids.len());
+                ids.insert(at, id);
+            }
+            inserted += 1;
+        }
+    }
+    inserted
+}
+
+#[cfg(test)]
+mod root_release_lifetime_tests {
+    use super::*;
+    use crate::backend::mssa::{ConstImm, MFunction, MInstId, MType, MValueId, MOp};
+
+    /// A block-local handle: `alloc` + two slot stores, then `term`.
+    fn alloc_then_stores(f: &mut MFunction, block: crate::backend::mssa::MBlockId) -> MValueId {
+        let shape = f.add_inst(
+            block,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(1) },
+            MType::I64,
+        );
+        let count = f.add_inst(
+            block,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(2) },
+            MType::I64,
+        );
+        let handle = f.add_inst(
+            block,
+            MOp::HelperCall {
+                helper: runtime_helper_dispatch_id(RuntimeHelper::AllocObject),
+                args: vec![MValueId(shape.0), MValueId(count.0)],
+                ret: MType::Ptr,
+            },
+            MType::Ptr,
+        );
+        let index = f.add_inst(
+            block,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(8) },
+            MType::I64,
+        );
+        let value = f.add_inst(
+            block,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(7) },
+            MType::I64,
+        );
+        for _ in 0..2 {
+            f.add_inst(
+                block,
+                MOp::HelperCall {
+                    helper: runtime_helper_dispatch_id(RuntimeHelper::StoreRootScalar),
+                    args: vec![MValueId(handle.0), MValueId(index.0), MValueId(value.0)],
+                    ret: MType::Void,
+                },
+                MType::Void,
+            );
+        }
+        MValueId(handle.0)
+    }
+
+    fn release_ids(f: &MFunction) -> Vec<MInstId> {
+        f.insts
+            .values()
+            .filter(|i| match &i.op {
+                MOp::HelperCall { helper, .. } => {
+                    runtime_helper_from_dispatch_id(*helper) == Some(RuntimeHelper::ReleaseRoot)
+                }
+                _ => false,
+            })
+            .map(|i| i.id)
+            .collect()
+    }
+
+    /// The churn shape: a handle used only inside the block that allocated it is
+    /// released once, after its last use and before the terminator.
+    #[test]
+    fn block_local_handle_is_released_after_its_last_use() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        f.add_inst(entry, MOp::Ret { val: None }, MType::Void);
+
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 1, "exactly one release");
+        let ids = f.blocks.get(&entry).expect("entry block");
+        let releases = release_ids(&f);
+        assert_eq!(releases.len(), 1);
+        // Last instruction is still the terminator; the release sits directly
+        // before it, i.e. after both stores.
+        assert!(matches!(&f.insts[&ids[ids.len() - 1]].op, MOp::Ret { .. }));
+        assert_eq!(ids[ids.len() - 2], releases[0]);
+        assert_eq!(
+            f.uses(releases[0]),
+            vec![handle],
+            "the release names the handle and nothing else"
+        );
+    }
+
+    /// A handle the function RETURNS must outlive the frame: no release.
+    #[test]
+    fn returned_handle_is_never_released() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        f.add_inst(entry, MOp::Ret { val: Some(handle) }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// A handle read in another block with **no φ carrying it there** is
+    /// refused. Real producer output always threads a live-in value as a block
+    /// parameter, so this is the fail-closed answer for an input that does not:
+    /// the pass will not guess which value holds the token in the death block.
+    /// (When the carrier φ *is* present the handle is released there — see
+    /// `handle_read_in_a_successor_is_released_in_its_death_block`.)
+    #[test]
+    fn handle_used_in_another_block_is_never_released() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        let tail = f.add_block();
+        f.add_inst(entry, MOp::Jump { target: tail }, MType::Void);
+        let index = f.add_inst(
+            tail,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(8) },
+            MType::I64,
+        );
+        let value = f.add_inst(
+            tail,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(9) },
+            MType::I64,
+        );
+        f.add_inst(
+            tail,
+            MOp::HelperCall {
+                helper: runtime_helper_dispatch_id(RuntimeHelper::StoreRootScalar),
+                args: vec![handle, MValueId(index.0), MValueId(value.0)],
+                ret: MType::Void,
+            },
+            MType::Void,
+        );
+        f.add_inst(tail, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// A handle handed to a call may be returned by the callee: no release.
+    #[test]
+    fn handle_passed_to_a_call_is_never_released() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        f.add_inst(
+            entry,
+            MOp::Call { target: handle, args: vec![handle], ret: MType::I64 },
+            MType::I64,
+        );
+        f.add_inst(entry, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// `MOp::uses` does not name `Box`'s operand, so a boxed function is left
+    /// alone entirely rather than releasing a handle whose uses are not total.
+    #[test]
+    fn boxed_function_keeps_the_region_lifetime() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let _ = alloc_then_stores(&mut f, entry);
+        f.add_inst(
+            entry,
+            MOp::Box { val: crate::ir::pcssa::ValueId(0), ty: MType::I64 },
+            MType::Ptr,
+        );
+        f.add_inst(entry, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// Two handles dying at different points in one block each get exactly one
+    /// release, and neither lands after the terminator.
+    #[test]
+    fn several_handles_get_one_release_each_in_order() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let _first = alloc_then_stores(&mut f, entry);
+        let _second = alloc_then_stores(&mut f, entry);
+        f.add_inst(entry, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 2);
+        let ids = f.blocks.get(&entry).expect("entry block");
+        assert!(matches!(&f.insts[&ids[ids.len() - 1]].op, MOp::Ret { .. }));
+        let releases = release_ids(&f);
+        assert_eq!(releases.len(), 2);
+        assert!(ids[..ids.len() - 1].contains(&releases[0]));
+        assert!(ids[..ids.len() - 1].contains(&releases[1]));
+    }
+
+    /// Build a `MOp::Phi` from `(edge, source block, operand)` triples.
+    fn phi(
+        block: crate::backend::mssa::MBlockId,
+        ops: &[(u32, crate::backend::mssa::MBlockId, MValueId)],
+    ) -> MOp {
+        let mut operands = std::collections::BTreeMap::new();
+        for &(edge, src, val) in ops {
+            operands.insert(crate::ir::pcssa::EdgeId(edge), (src, val));
+        }
+        MOp::Phi { block, operands }
+    }
+
+    fn position_of(f: &MFunction, block: crate::backend::mssa::MBlockId, id: MInstId) -> usize {
+        f.blocks
+            .get(&block)
+            .and_then(|ids| ids.iter().position(|x| *x == id))
+            .unwrap_or_else(|| panic!("{id:?} is not in {block:?}"))
+    }
+
+    /// A φ that copies the token into successors that never read it is a *dead
+    /// pass-through*, not a use: the pin can go at the end of the block that
+    /// allocated the object. This is exactly the `perf_set_gc_churn` shape
+    /// (`if (i % 100) { … }` threads `temporary` as a block argument into both
+    /// arms and the join, where none of them reads it).
+    #[test]
+    fn dead_phi_passthrough_is_released_in_the_defining_block() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        let then = f.add_block();
+        let els = f.add_block();
+        let join = f.add_block();
+        // The branch threads the handle as a block parameter into both arms.
+        let p_then = f.add_inst(then, phi(then, &[(0, entry, handle)]), MType::Ptr);
+        let p_els = f.add_inst(els, phi(els, &[(1, entry, handle)]), MType::Ptr);
+        f.add_inst(then, MOp::Jump { target: join }, MType::Void);
+        f.add_inst(els, MOp::Jump { target: join }, MType::Void);
+        let _p_join = f.add_inst(
+            join,
+            phi(join, &[(2, then, MValueId(p_then.0)), (3, els, MValueId(p_els.0))]),
+            MType::Ptr,
+        );
+        f.add_inst(join, MOp::Ret { val: None }, MType::Void);
+        // The terminator of `entry` goes last.
+        let cond = f.add_inst(
+            entry,
+            MOp::Const { ty: MType::I8, imm: ConstImm::Bool(true) },
+            MType::I8,
+        );
+        let br = f.add_inst(
+            entry,
+            MOp::Br { cond: MValueId(cond.0), then, els },
+            MType::Void,
+        );
+
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 1, "exactly one release");
+        let releases = release_ids(&f);
+        assert_eq!(releases.len(), 1);
+        assert_eq!(f.insts[&releases[0]].block, entry, "released where it was defined");
+        assert!(
+            position_of(&f, entry, releases[0]) < position_of(&f, entry, br),
+            "the release runs before the branch that copies the token"
+        );
+        assert_eq!(f.uses(releases[0]), vec![handle]);
+    }
+
+    /// A handle whose token is read in a successor is released in the block
+    /// where it dies, naming the φ that carries the token there. This is the
+    /// `perf_set_descriptor_churn` shape.
+    #[test]
+    fn handle_read_in_a_successor_is_released_in_its_death_block() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        let tail = f.add_block();
+        f.add_inst(entry, MOp::Jump { target: tail }, MType::Void);
+        let carrier = f.add_inst(tail, phi(tail, &[(0, entry, handle)]), MType::Ptr);
+        let carrier = MValueId(carrier.0);
+        let index = f.add_inst(
+            tail,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(8) },
+            MType::I64,
+        );
+        let value = f.add_inst(
+            tail,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(9) },
+            MType::I64,
+        );
+        let store = f.add_inst(
+            tail,
+            MOp::HelperCall {
+                helper: runtime_helper_dispatch_id(RuntimeHelper::StoreRootScalar),
+                args: vec![carrier, MValueId(index.0), MValueId(value.0)],
+                ret: MType::Void,
+            },
+            MType::Void,
+        );
+        f.add_inst(tail, MOp::Ret { val: None }, MType::Void);
+
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 1, "one release, in the death block");
+        let releases = release_ids(&f);
+        assert_eq!(releases.len(), 1);
+        assert_eq!(f.insts[&releases[0]].block, tail);
+        assert!(
+            position_of(&f, tail, releases[0]) > position_of(&f, tail, store),
+            "the release runs after the last read of the token"
+        );
+        assert_eq!(f.uses(releases[0]), vec![carrier], "it names the carrier φ");
+    }
+
+    /// A token that is still needed on the next iteration of a loop must never
+    /// be released inside the loop: it is live out of every block it is read in,
+    /// so no block is a death block.
+    #[test]
+    fn loop_carried_handle_is_never_released() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        let header = f.add_block();
+        let body = f.add_block();
+        let exit = f.add_block();
+        f.add_inst(entry, MOp::Jump { target: header }, MType::Void);
+        let p = f.add_inst(header, phi(header, &[(0, entry, handle)]), MType::Ptr);
+        let pv = MValueId(p.0);
+        // The back edge carries the φ itself: the token is loop-carried.
+        if let Some(inst) = f.insts.get_mut(&p) {
+            if let MOp::Phi { operands, .. } = &mut inst.op {
+                operands.insert(crate::ir::pcssa::EdgeId(1), (body, pv));
+            }
+        }
+        let index = f.add_inst(
+            header,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(8) },
+            MType::I64,
+        );
+        let value = f.add_inst(
+            header,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(9) },
+            MType::I64,
+        );
+        f.add_inst(
+            header,
+            MOp::HelperCall {
+                helper: runtime_helper_dispatch_id(RuntimeHelper::StoreRootScalar),
+                args: vec![pv, MValueId(index.0), MValueId(value.0)],
+                ret: MType::Void,
+            },
+            MType::Void,
+        );
+        let cond = f.add_inst(
+            header,
+            MOp::Const { ty: MType::I8, imm: ConstImm::Bool(true) },
+            MType::I8,
+        );
+        f.add_inst(
+            header,
+            MOp::Br { cond: MValueId(cond.0), then: body, els: exit },
+            MType::Void,
+        );
+        f.add_inst(body, MOp::Jump { target: header }, MType::Void);
+        f.add_inst(exit, MOp::Ret { val: None }, MType::Void);
+
+        assert_eq!(
+            insert_root_releases(&mut f, RootReleaseMode::Liveness),
+            0,
+            "a token needed on the next iteration must stay pinned"
+        );
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// A φ that merges two different handles carries an ambiguous token, so
+    /// releasing either one through it could release one handle twice. Both are
+    /// left pinned.
+    #[test]
+    fn carrier_that_merges_two_handles_is_refused() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let first = alloc_then_stores(&mut f, entry);
+        let second = alloc_then_stores(&mut f, entry);
+        let tail = f.add_block();
+        f.add_inst(entry, MOp::Jump { target: tail }, MType::Void);
+        let _merge = f.add_inst(
+            tail,
+            phi(tail, &[(0, entry, first), (1, entry, second)]),
+            MType::Ptr,
+        );
+        f.add_inst(tail, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+
+    /// A token copied through a chain of dead φs is still released exactly once,
+    /// where it was defined.
+    #[test]
+    fn token_through_a_chain_of_dead_phis_is_released_once() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        let mid = f.add_block();
+        let tail = f.add_block();
+        f.add_inst(entry, MOp::Jump { target: mid }, MType::Void);
+        let p1 = f.add_inst(mid, phi(mid, &[(0, entry, handle)]), MType::Ptr);
+        f.add_inst(mid, MOp::Jump { target: tail }, MType::Void);
+        let _p2 = f.add_inst(tail, phi(tail, &[(1, mid, MValueId(p1.0))]), MType::Ptr);
+        f.add_inst(tail, MOp::Ret { val: None }, MType::Void);
+
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 1);
+        let releases = release_ids(&f);
+        assert_eq!(releases.len(), 1);
+        assert_eq!(f.insts[&releases[0]].block, entry);
+        assert_eq!(f.uses(releases[0]), vec![handle]);
+    }
+
+    /// `JX_METAL_ROOT_RELEASE=legacy` reproduces the first lane's rule exactly:
+    /// a handle carried by a φ is refused even when every φ that carries it is
+    /// dead.
+    #[test]
+    fn legacy_mode_refuses_a_dead_phi_passthrough() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let handle = alloc_then_stores(&mut f, entry);
+        let tail = f.add_block();
+        f.add_inst(entry, MOp::Jump { target: tail }, MType::Void);
+        let _p = f.add_inst(tail, phi(tail, &[(0, entry, handle)]), MType::Ptr);
+        f.add_inst(tail, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::BlockLocal), 0);
+        assert!(release_ids(&f).is_empty());
+        // …and the default rule releases it, so the mode really is the switch.
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Liveness), 1);
+    }
+
+    /// `JX_METAL_ROOT_RELEASE=0` is the pre-fix whole-region pinning: no pass at
+    /// all, on any shape.
+    #[test]
+    fn off_mode_emits_nothing() {
+        let mut f = MFunction::new(MType::I64);
+        let entry = f.entry;
+        let _handle = alloc_then_stores(&mut f, entry);
+        f.add_inst(entry, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(insert_root_releases(&mut f, RootReleaseMode::Off), 0);
+        assert!(release_ids(&f).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod c1_entry_replay_safety_tests {
     use super::*;
@@ -3045,6 +3964,11 @@ fn decline() -> i32 {
 /// anything can move, and released once the VM's own frame roots it. A record
 /// that breaks any of those rules is refused before a single word is
 /// interpreted, and the VM is never touched.
+///
+/// A transfer whose published receiver is a *synthetic aligned receiver*
+/// ([`crate::lower::bytecode_to_pcssa::is_aligned_receiver_module`]) is
+/// refused outright (SEV-1, 2026-12-23) — see the gate in `receive_transfer`
+/// for why that corridor is not a resumable continuation.
 #[cfg(feature = "llvm-backend")]
 fn receive_transfer(
     rec: &transfer_wire::JxTransferRecord,
@@ -3076,6 +4000,50 @@ fn receive_transfer(
         let Some(receiver) = borrow.as_ref() else {
             return Err("no native exit receiver is published on this thread".to_string());
         };
+
+        // ---- 0a. A synthetic corridor is not a resumable continuation -----
+        //
+        // SEV-1 (2026-12-23): `var t = (a*b)|0` with `a*b` past i32 answered
+        // `a*b` (10000000000) where the program answers ToInt32(a*b)
+        // (1410065408). The aligned receiver's corridor re-executes the
+        // admitted view's operations in JS, and that view has *lost* the
+        // ToInt32 a source `| 0` applies: `I32Wrap` of an int-typed value
+        // lowers to the identity (`bin/jx/llvm_entry.rs`, `Op::I32Wrap`) —
+        // sound on the success path, where the machine word already *is* the
+        // i32, and a guard exit is raised exactly when that stopped being
+        // true. Both programs produce byte-identical views (they differ only
+        // by a dead `const 0` value), so no receiver built from the view can
+        // decide which one it is looking at: `var t = a*b` needs the
+        // un-truncated product and `var t = (a*b)|0` needs its ToInt32, and
+        // the guard only ever fires for values where the two differ.
+        //
+        // So a corridor PC is published for *admission*, never as an answer:
+        // refusing here is fail-closed. `jx_deopt_transfer` then reports
+        // `Declined`, and the driver answers from the JX-VM, which executes
+        // the program's own bytecode — the artifact with the `| 0` in it —
+        // and is byte-identical to `--tier=vm-only`. A guard that never fires
+        // is untouched by this: the unit still runs natively, which is the
+        // whole reason a guarded admission exists.
+        //
+        // The test is the receiver's *identity*, not its PCs: a program's own
+        // bytecode uses the same PC encoding (`Pc { block, offset }` packs as
+        // `block << 32 | offset`), so no PC range distinguishes a corridor
+        // from a real instruction in block 1. The JX-Metal v2 dispatcher
+        // publishes the program's own module, so its records keep resuming.
+        // Remove this gate when the bridge carries the truncation into the
+        // view (an explicit `Convert{I64 -> I32}` where the `I32Wrap` is
+        // dropped today): the corridor's re-execution is faithful from that
+        // point on, and `lower::bytecode_to_pcssa::lower_op` lowers that
+        // conversion to the VM's own `| 0`.
+        if crate::lower::bytecode_to_pcssa::is_aligned_receiver_module(&receiver.module) {
+            return Err(format!(
+                "record PC {:#x} resumes a synthetic aligned-receiver corridor, not the \
+                 program's own bytecode: the view cannot express the source `| 0` \
+                 (`ToInt32`) the bridge folded away, so this exit declines to the JX-VM \
+                 instead of answering from a lossy reconstruction",
+                rec.bytecode_pc
+            ));
+        }
 
         // ---- 0. The wire vocabulary, before a single word is read --------
         //
@@ -3404,6 +4372,370 @@ fn build_transfer_records(
         }
     }
     records
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed guard-exit admission
+// ---------------------------------------------------------------------------
+
+/// Why a `Guard` in `f` cannot hand its failure to the JX-VM, if it cannot.
+///
+/// `llvm::builder`'s `lower_guard` lowers a guard's fail edge two ways: to
+/// `jx_deopt_transfer` when the image carries a transfer record for that
+/// guard, and to `jx_trap` when it does not. `jx_trap` writes
+/// `runtime trap <id> (a guard failed)` and leaves the process with status 1 —
+/// so a guard that can fail on a legal JS value must never be emitted without
+/// a record.
+///
+/// Every guard the *guarded admission* emits is exactly that kind: it exists
+/// because the interval analysis could not prove the i32 result stays in
+/// range (`bin/jx/llvm_entry.rs`, the `ovf` arm), and its whole purpose is to
+/// be able to fail. The receiver that engages that admission
+/// (`lower::bytecode_to_pcssa::build_aligned_receiver`) checks the **bytecode**
+/// view of the unit (`guard_live_values_are_integer`, which requires every live
+/// value to be an `I64`); the records, however, are built here from the machine
+/// form of the image that is actually emitted. Two independent frontends can
+/// disagree — a `break` out of a loop threads a value the bytecode view calls
+/// an integer through a block parameter the machine form types `I32`, which has
+/// no payload tag — and a disagreement used to turn a clean decline into a
+/// process-ending trap. Measured: `for(…){ if(i>1342){ out=i; break; } }` then
+/// `print(out + k*1000000)` trapped at `runtime trap 0`, while the same program
+/// without the `break` declined to the JX-VM and answered correctly.
+///
+/// This is the producer's own answer, computed on the producer's own image, so
+/// it cannot disagree with itself. `Some(reason)` means: refuse to emit this
+/// image and let the caller decline the unit, which the driver answers from the
+/// JX-VM — the always-correct path. A clean decline is strictly better than a
+/// trap, and both are better than a wrong answer.
+///
+/// Every way `lower_vm_transfer` can return `false` (which is what makes
+/// `lower_guard` emit the trap) is covered:
+///
+/// * **no record** for the guard — an untaggable live value, an incomplete
+///   state map, or a missing identity;
+/// * **an empty record** — `emit_transfer_stub` declines `values.is_empty()`,
+///   and `lower_vm_transfer` returns `false` for `n == 0`;
+/// * **a value with no machine value at the exit** — the same predicate the
+///   builder's `TransferAvailability` applies: a parameter is available
+///   everywhere, otherwise the definition must be in the guard's own block
+///   before the guard, or in a block that dominates it;
+/// * **a gc-ref row the value rows do not carry**, which `lower_vm_transfer`
+///   refuses outright.
+///
+/// The CFG is [`block_successors`] — the same superset of the emitted LLVM
+/// edges the builder uses (exceptional edges included), so "dominates" here
+/// implies "dominates" there. A guard in a block that is unreachable from the
+/// entry is skipped: it cannot fail at runtime.
+///
+/// `JX_METAL_TRANSFER_DIAG=1` prints one line per guard
+/// (`JX-METAL-TRANSFER-DIAG: guard=… block=… idx=… record=<bool> values=<n>`),
+/// which is what named the `break` defect in one line. Off by default, so a
+/// normal run writes nothing.
+#[cfg(feature = "llvm-backend")]
+fn guard_exits_transfer(
+    f: &MFunction,
+    records: &HashMap<MInstId, transfer_wire::TransferRecord>,
+) -> Option<String> {
+    use crate::backend::mssa::MBlockId;
+
+    let diag = std::env::var_os("JX_METAL_TRANSFER_DIAG").is_some();
+
+    let mut guards: Vec<(MInstId, MBlockId, usize)> = Vec::new();
+    for (&block, ids) in &f.blocks {
+        for (idx, &id) in ids.iter().enumerate() {
+            if f.insts
+                .get(&id)
+                .is_some_and(|inst| matches!(&inst.op, MOp::Guard { .. }))
+            {
+                guards.push((id, block, idx));
+            }
+        }
+    }
+    if guards.is_empty() {
+        return None;
+    }
+
+    // The CFG, once: successors per block, then the predecessor sets derived
+    // from them.
+    let succs: HashMap<MBlockId, Vec<MBlockId>> = f
+        .blocks
+        .keys()
+        .map(|&b| (b, block_successors(f, b)))
+        .collect();
+    let mut preds: HashMap<MBlockId, Vec<MBlockId>> = HashMap::new();
+    for (&b, ss) in &succs {
+        for &s in ss {
+            preds.entry(s).or_default().push(b);
+        }
+    }
+
+    // Reachable blocks.
+    let mut reachable: HashSet<MBlockId> = HashSet::new();
+    let mut work: Vec<MBlockId> = vec![f.entry];
+    while let Some(b) = work.pop() {
+        if !reachable.insert(b) {
+            continue;
+        }
+        for s in succs.get(&b).into_iter().flatten() {
+            work.push(*s);
+        }
+    }
+
+    // Dominator sets, as a monotone decreasing fixpoint:
+    // `dom[entry] = {entry}`, `dom[b] = {b} ∪ ⋂ dom[pred]`. A block with no
+    // reachable predecessor keeps an empty set, so a value defined there is
+    // never called available (fail-closed).
+    let mut dom: HashMap<MBlockId, HashSet<MBlockId>> = HashMap::new();
+    for &b in &reachable {
+        if b == f.entry {
+            let mut s: HashSet<MBlockId> = HashSet::new();
+            s.insert(b);
+            dom.insert(b, s);
+        } else {
+            dom.insert(b, reachable.clone());
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &b in &reachable {
+            if b == f.entry {
+                continue;
+            }
+            let mut next: HashSet<MBlockId> = HashSet::new();
+            let mut first = true;
+            for p in preds.get(&b).into_iter().flatten() {
+                if !reachable.contains(p) {
+                    continue;
+                }
+                let Some(pdom) = dom.get(p) else { continue };
+                if first {
+                    next = pdom.clone();
+                    first = false;
+                } else {
+                    next.retain(|x| pdom.contains(x));
+                }
+            }
+            next.insert(b);
+            if dom.get(&b) != Some(&next) {
+                dom.insert(b, next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let params: HashSet<MValueId> = f.params.iter().map(|(v, _)| *v).collect();
+    // A value's id is its defining instruction's id — the builder's own
+    // convention (`TransferAvailability::value_def`).
+    let mut def_at: HashMap<MValueId, (MBlockId, usize)> = HashMap::new();
+    for (&block, ids) in &f.blocks {
+        for (idx, &id) in ids.iter().enumerate() {
+            def_at.insert(MValueId(id.0), (block, idx));
+        }
+    }
+
+    for (gid, gblock, gidx) in guards {
+        if !reachable.contains(&gblock) {
+            continue;
+        }
+        let record = records.get(&gid);
+        if diag {
+            eprintln!(
+                "JX-METAL-TRANSFER-DIAG: guard={gid:?} block={gblock:?} idx={gidx} record={} values={}",
+                record.is_some(),
+                record.map(|r| r.values.len()).unwrap_or(0)
+            );
+        }
+        let Some(record) = record else {
+            return Some(format!(
+                "Metal scalar bridge: guard {gid:?} in {gblock:?} has no transfer record, \
+                 so its failure would end the process instead of resuming the JX-VM"
+            ));
+        };
+        if record.values.is_empty() {
+            return Some(format!(
+                "Metal scalar bridge: guard {gid:?} in {gblock:?} carries an empty transfer \
+                 record, so its failure would end the process instead of resuming the JX-VM"
+            ));
+        }
+        for v in &record.values {
+            let value = MValueId(v.value_id);
+            let available = params.contains(&value)
+                || match def_at.get(&value) {
+                    Some(&(dblock, didx)) if dblock == gblock => didx < gidx,
+                    Some(&(dblock, _)) => dom
+                        .get(&gblock)
+                        .is_some_and(|d| d.contains(&dblock)),
+                    None => false,
+                };
+            if !available {
+                return Some(format!(
+                    "Metal scalar bridge: guard {gid:?} in {gblock:?} transfers value {} which \
+                     has no machine value at the exit",
+                    v.value_id
+                ));
+            }
+        }
+        for r in &record.gc_refs {
+            if !record.values.iter().any(|v| v.value_id == r.value_id) {
+                return Some(format!(
+                    "Metal scalar bridge: guard {gid:?} in {gblock:?} transfers gc ref {} that \
+                     the value rows do not carry",
+                    r.value_id
+                ));
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the guard-exit admission rule
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, feature = "llvm-backend"))]
+mod guard_exit_admission_tests {
+    use super::*;
+    use crate::backend::llvm::gc::{JxTransferValue, TransferRecord};
+    use crate::backend::mssa::{MBlockId, MType};
+
+    /// A block-local `const` and the guard that consumes it.
+    fn guard(f: &mut MFunction, block: MBlockId) -> (MInstId, MInstId) {
+        let cond = f.add_inst(
+            block,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(1) },
+            MType::I64,
+        );
+        let g = f.add_inst(
+            block,
+            MOp::Guard { cond: MValueId(cond.0), trap: 7 },
+            MType::Void,
+        );
+        (g, cond)
+    }
+
+    fn record(values: Vec<u32>) -> TransferRecord {
+        TransferRecord {
+            bytecode_pc: 0,
+            phase: 0,
+            frame_size: 16,
+            state_id: 0,
+            exit_tag: 7,
+            identity: None,
+            values: values
+                .into_iter()
+                .map(|value_id| JxTransferValue {
+                    value_id,
+                    kind: 0,
+                    reg_or_const: 0,
+                    offset: 0,
+                    reserved: 0,
+                })
+                .collect(),
+            gc_refs: Vec::new(),
+        }
+    }
+
+    /// The trap this gate exists to prevent: a guard with no record lowers to
+    /// `jx_trap`, which ends the process. It must be refused instead, so the
+    /// unit declines to the JX-VM and the program is answered correctly.
+    #[test]
+    fn a_guard_with_no_record_is_refused() {
+        let mut f = MFunction::new(MType::I64);
+        let e = f.entry;
+        let (g, _) = guard(&mut f, e);
+        f.add_inst(e, MOp::Ret { val: None }, MType::Void);
+        let why = guard_exits_transfer(&f, &HashMap::new()).expect("refused");
+        assert!(why.contains("no transfer record"), "{why}");
+        assert!(why.contains(&format!("{g:?}")), "the reason names the guard: {why}");
+    }
+
+    /// `lower_vm_transfer` returns `false` for an empty record, which is the
+    /// trap path again.
+    #[test]
+    fn an_empty_record_is_refused() {
+        let mut f = MFunction::new(MType::I64);
+        let e = f.entry;
+        let (g, _) = guard(&mut f, e);
+        f.add_inst(e, MOp::Ret { val: None }, MType::Void);
+        let mut records = HashMap::new();
+        records.insert(g, record(Vec::new()));
+        let why = guard_exits_transfer(&f, &records).expect("refused");
+        assert!(why.contains("empty transfer record"), "{why}");
+    }
+
+    /// A value defined in a block that does not dominate the guard has no
+    /// machine value at the exit, so the lowering refuses to spill it and the
+    /// guard keeps its trap. The producer must decline instead.
+    #[test]
+    fn a_value_from_a_non_dominating_block_is_refused() {
+        let mut f = MFunction::new(MType::I64);
+        let e = f.entry;
+        let then = f.add_block();
+        let els = f.add_block();
+        let (g, _) = guard(&mut f, then);
+        let foreign = f.add_inst(
+            els,
+            MOp::Const { ty: MType::I64, imm: ConstImm::Int(2) },
+            MType::I64,
+        );
+        f.add_inst(els, MOp::Ret { val: None }, MType::Void);
+        f.add_inst(then, MOp::Ret { val: None }, MType::Void);
+        let cond = f.add_inst(
+            e,
+            MOp::Const { ty: MType::I8, imm: ConstImm::Bool(true) },
+            MType::I8,
+        );
+        f.add_inst(
+            e,
+            MOp::Br { cond: MValueId(cond.0), then, els },
+            MType::Void,
+        );
+        let mut records = HashMap::new();
+        records.insert(g, record(vec![foreign.0]));
+        let why = guard_exits_transfer(&f, &records).expect("refused");
+        assert!(why.contains("no machine value at the exit"), "{why}");
+    }
+
+    /// The shape the guarded admission actually emits: a record naming a value
+    /// defined before the guard in its own block. That exit transfers, so the
+    /// gate must not decline it.
+    #[test]
+    fn a_record_of_a_block_local_value_passes() {
+        let mut f = MFunction::new(MType::I64);
+        let e = f.entry;
+        let (g, cond) = guard(&mut f, e);
+        f.add_inst(e, MOp::Ret { val: None }, MType::Void);
+        let mut records = HashMap::new();
+        records.insert(g, record(vec![cond.0]));
+        assert_eq!(guard_exits_transfer(&f, &records), None);
+    }
+
+    /// A parameter is available in every block, so a record naming one passes
+    /// wherever the guard sits.
+    #[test]
+    fn a_record_of_a_parameter_passes() {
+        let mut f = MFunction::new(MType::I64);
+        f.params.push((MValueId(1000), MType::I64));
+        let e = f.entry;
+        let (g, _) = guard(&mut f, e);
+        f.add_inst(e, MOp::Ret { val: None }, MType::Void);
+        let mut records = HashMap::new();
+        records.insert(g, record(vec![1000]));
+        assert_eq!(guard_exits_transfer(&f, &records), None);
+    }
+
+    /// A function with no guard has nothing to transfer, so it is never
+    /// refused — the pass is a no-op on the kernels.
+    #[test]
+    fn a_function_without_guards_passes() {
+        let mut f = MFunction::new(MType::I64);
+        let e = f.entry;
+        f.add_inst(e, MOp::Ret { val: None }, MType::Void);
+        assert_eq!(guard_exits_transfer(&f, &HashMap::new()), None);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4938,7 +6270,7 @@ impl MetalDispatcher {
         use inkwell::targets::TargetMachine;
 
         // PC-SSA → JX-MSSA.
-        let mfunc = MssaBuilder::lower_function(view);
+        let mut mfunc = MssaBuilder::lower_function(view);
 
         // The image's shapes, recovered from what was just lowered.
         //
@@ -4987,6 +6319,60 @@ impl MetalDispatcher {
         // Anything missing means no records — and an exit with no record keeps
         // its generic runtime trap, which is always correct.
         let transfer_records = build_transfer_records(&mfunc, func_id);
+
+        // Fail-closed guard-exit admission.
+        //
+        // The records above are what decides, per guard, whether a failure
+        // resumes the JX-VM or ends the process. A caller that publishes a
+        // resume PC (the guarded-admission flow) is explicitly relying on that
+        // transfer for a guard it *knows* can fail, so an image in which any
+        // guard's exit cannot transfer is refused here — the unit then runs on
+        // the JX-VM, which is always correct. Without this gate the guard fell
+        // through to `jx_trap` and the process exited with
+        // `runtime trap <id> (a guard failed)`: a `break` out of a loop was
+        // enough to make the two frontends disagree about the exit's live set.
+        //
+        // A companion can never transfer — the receiver reconstructs only the
+        // entry function's frame and the records are built from the entry's own
+        // blocks — so a guard in one is refused outright rather than left to a
+        // trap (or, worse, to a record id that collides with an entry guard).
+        if native_exit_resume_pc().is_some() {
+            if let Some(why) = guard_exits_transfer(&mfunc, &transfer_records) {
+                return Err(why);
+            }
+            for (fid, companion) in &mfunc.companions {
+                if let Some(why) =
+                    guard_exits_transfer(companion, &HashMap::new())
+                {
+                    return Err(format!("{why} (companion {fid})"));
+                }
+            }
+        }
+
+        // Root-handle lifetime: end each one at its last use.
+        //
+        // Every analysis above read the producer's own form, and the records
+        // name exits rather than helper call sites, so the releases are a pure
+        // addition to what is lowered: they cannot change an exit's state map,
+        // the image's shapes, the unwind info or the C1 eligibility verdict.
+        // They are inserted before lowering because the builder is what emits
+        // the call, and they are what stops a region's pinned root set from
+        // growing with the number of objects the guest has already dropped.
+        let released_roots = match root_release_mode() {
+            RootReleaseMode::Off => 0,
+            mode => {
+                let mut n = insert_root_releases(&mut mfunc, mode);
+                for (_, companion) in &mut mfunc.companions {
+                    n += insert_root_releases(companion, mode);
+                }
+                n
+            }
+        };
+        if std::env::var_os("JX_METAL_ROOTS").is_some() {
+            eprintln!(
+                "JX-METAL-ROOTS: func={func_id} emitted_releases={released_roots}"
+            );
+        }
 
         // JX-MSSA → LLVM IR → optimized IR.
         let context = Context::create();
@@ -6170,13 +7556,34 @@ mod tests {
         let selector = ProfileGuidedSelector::new();
         let mut dispatcher = MetalDispatcher::new(cache, selector);
 
-        // A unit built for a machine with a feature this host lacks.
+        // A unit built for a machine with a feature this host lacks — and the
+        // absence is *checked*, not assumed.
+        //
+        // The premise is the whole test, and naming one feature unconditionally
+        // turns the test into a description of the machine rather than of the
+        // refusal: on an AVX-512 host `avx512f` is present, so a unit requiring
+        // it is a unit this host *can* run, and installing it is the correct
+        // behaviour — the assertion below would then be demanding a refusal of
+        // something runnable. That is exactly how this test went red on an
+        // AVX-512 CI runner while passing on an AVX2 one, with no code change
+        // in between. Ask the host instead, and keep a name no host reports as
+        // the last candidate, so the premise holds on every machine.
+        let absent = ["avx512vbmi2", "avx512bitalg", "jx-absent-feature"]
+            .into_iter()
+            .find(|f| {
+                dispatcher
+                    .host_capabilities()
+                    .supports(&[(*f).to_string()])
+                    .is_err()
+            })
+            .expect("no candidate feature is absent, so no unit can be shown unrunnable")
+            .to_string();
         let mut fancy = dispatcher.host_capabilities().clone();
         fancy.cpu_features = fancy
             .cpu_features
             .iter()
             .cloned()
-            .chain(["avx512f".to_string()])
+            .chain([absent.clone()])
             .collect();
         {
             let mut cache = dispatcher.artifact_cache.lock().unwrap();
@@ -6189,7 +7596,10 @@ mod tests {
             .get_or_compile(8)
             .expect_err("an unrunnable unit must not be installed");
         assert!(err.contains("func_id 8"), "{err}");
-        assert!(err.contains("avx512f"), "the refusal must name the missing feature: {err}");
+        assert!(
+            err.contains(&absent),
+            "the refusal must name the missing feature `{absent}`: {err}"
+        );
         assert!(err.contains("JX-VM bytecode"), "the fallback must be named: {err}");
         assert!(!dispatcher.has_native_variant(8));
     }
