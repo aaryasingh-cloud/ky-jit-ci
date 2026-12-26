@@ -1095,6 +1095,10 @@ void jx_print_f64(double v) {
 #define PK_OBJ 6
 #define PK_UNKNOWN 7
 #define PK_FUNC 8
+// Nothing proves this slot's representation: the value word is probed at print
+// time (see `fmt_dyn`) instead of being decoded as an integer, which is what
+// printed heap and pool pointers as enormous integers.
+#define PK_DYN 9
 
 #define INSPECT_DEPTH 2
 #define BREAK_LENGTH 80
@@ -1128,10 +1132,15 @@ static u16 hdr_u16(const unsigned char *p, int off) { return (u16)((u32)p[off] |
 static u32 hdr_u32(const unsigned char *p, int off) { return rd32(p + off); }
 static u64 hdr_u64(const unsigned char *p, int off) { return rd64(p + off); }
 
-// The rendering code an element-kind word proves (SMI/DOUBLE classes only).
+// The rendering code an element gets: the allocation's per-slot code when it
+// proves something, else the container's element-kind word. An object-class
+// word (PackedObject/HoleyObject) and the dictionary kind prove nothing -- a
+// string, a bool, `null`, `undefined`, an object, an array, a function and an
+// integer all share them -- so they answer PK_DYN and the value is probed.
 static u8 elem_kind_code(u16 ek) {
     if (ek == 1 || ek == 2 || ek == 5 || ek == 6) return PK_FLOAT;
-    return PK_INT;
+    if (ek == 0 || ek == 4) return PK_INT;
+    return PK_DYN;
 }
 
 // Number of fields in shape `sid`, or 0xFFFFFFFF when the shape is not in the
@@ -1275,6 +1284,115 @@ static int cstr_at(const unsigned char *p, char *buf, int cap) {
 static void fmt_value(const unsigned char *p, u8 kind, u16 ek, int depth, int indent, sbuf *out);
 static void fmt_obj(const unsigned char *p, int depth, int indent, sbuf *out);
 
+static void fmt_value(const unsigned char *p, u8 kind, u16 ek, int depth, int indent, sbuf *out);
+
+// The container whose printing is in progress. Unproven element words are
+// classified relative to it (see `fmt_dyn`): a heap object of the same body is
+// allocated within `HEAP_SIZE` of its container, and a string literal sits in
+// the same body's constant pool, just below that heap. Set once at the
+// outermost print entry so a nested object inherits its outer container's
+// region rather than the address of some inner allocation.
+static const unsigned char *dyn_container = 0;
+
+// The window a value word is probed against, around the outermost container.
+// Every body carries one 16 MiB bump heap, so everything the container can
+// reach -- its own heap and the pool that precedes it -- lies inside it. The
+// size must match `backend::x86_64`'s `HEAP_SIZE`.
+#define JX_DYN_HEAP_SIZE (16u * 1024u * 1024u)
+#define DYN_WINDOW ((u64)JX_DYN_HEAP_SIZE)
+// Nothing below the image base is ever read.
+#define DYN_IMAGE_LO ((u64)0x400000)
+
+// Is `w` a plausible pointer for the container `c`? 8-aligned, above the image
+// base and inside the container's window. A JS number only lands here if it was
+// derived from an address, which the language cannot express; every other word
+// answered here is a real heap object or a real string literal.
+static int dyn_plausible(u64 w, const unsigned char *c) {
+    if (w < DYN_IMAGE_LO || (w & 7) != 0) return 0;
+    u64 base = (u64)c;
+    u64 lo = base > DYN_WINDOW ? base - DYN_WINDOW : DYN_IMAGE_LO;
+    if (lo < DYN_IMAGE_LO) lo = DYN_IMAGE_LO;
+    return w >= lo && w <= base + DYN_WINDOW;
+}
+
+// Does the header at `q` describe an object or an array this renderer can walk?
+// Same net `fmt_obj` walks through: a shape the table names (or the array
+// shape), a bounded count, and a tail `kinds` slot that is absent or aligned.
+static int dyn_header_ok(const unsigned char *q) {
+    u16 shape = hdr_u16(q, 0);
+    u32 count = hdr_u32(q, 4);
+    if (count > (1u << 20)) return 0;
+    if (shape == 0) {
+        if (hdr_u16(q, 2) > 8) return 0;
+    } else if (shape_nfields(shape) == 0xFFFFFFFFu) {
+        return 0;
+    }
+    u64 tail = hdr_u64(q, 8 + 8 * (u64)count);
+    return tail == 0 || (tail & 7) == 0;
+}
+
+// Render a value word nothing proved (`PK_DYN`). The word is probed, never
+// decoded as an integer: filing a heap or pool pointer as one is a wrong answer.
+//
+//   1. a plausible pointer whose header describes an object or an array of this
+//      count vocabulary is rendered as that container;
+//   2. a plausible pointer to NUL-terminated bytes -- a string literal -- is
+//      rendered as a quoted string (`nested`) or as its raw text at the top
+//      level, which is what `console.log` does;
+//   3. the same header test on this thread's stack catches an escape-analysed
+//      (stack-allocated) object, whose pointer is in no image range at all;
+//   4. the shared concatenation arena is searched the same way;
+//   5. anything else is an integer.
+//
+// Every dereference is bounded: (1) validates the header, its element kind and
+// its tail-slot pointer before walking, (2) stops at the window's end, and (3)
+// only reads inside this thread's own stack. A word that fails every probe is
+// an integer, so no scalar is ever read as a pointer.
+static void fmt_dyn(u64 w, int depth, int indent, int nested, sbuf *out) {
+    const unsigned char *c = dyn_container;
+    if (c && dyn_plausible(w, c)) {
+        const unsigned char *q = (const unsigned char *)w;
+        if (dyn_header_ok(q)) { fmt_obj(q, depth, indent, out); return; }
+        // Not a container header: a string literal, whose length is its NUL.
+        // The scan stops at the window's end, so it can never run past the
+        // image into an unmapped page.
+        u64 lim = (u64)c + DYN_WINDOW;
+        u64 n = 0;
+        while (w + n < lim && n < JX_STR_MAX_LEN && q[n] != 0) n++;
+        if (n < JX_STR_MAX_LEN) {
+            if (nested) sb_quote_str(out, (const char *)q, (int)n);
+            else sb_write(out, (const char *)q, (int)n);
+            return;
+        }
+    }
+    // An escape-analysed value lives on this thread's stack, above the frame
+    // this renderer is running in.
+    {
+        u64 here = (u64)(unsigned long)&w;
+        if ((w & 7) == 0 && w >= here && w <= here + (8u << 20)
+            && dyn_header_ok((const unsigned char *)w)) {
+            fmt_obj((const unsigned char *)w, depth, indent, out);
+            return;
+        }
+    }
+    if (w >= (u64)jx_str_arena && w < (u64)(jx_str_arena + JX_STR_ARENA_SIZE)) {
+        const unsigned char *q = (const unsigned char *)w;
+        u64 n = 0;
+        while (n < JX_STR_MAX_LEN && q[n] != 0) n++;
+        if (n < JX_STR_MAX_LEN) {
+            if (nested) sb_quote_str(out, (const char *)q, (int)n);
+            else sb_write(out, (const char *)q, (int)n);
+            return;
+        }
+    }
+    u64 u = w;
+    char tmp[24];
+    int l = 0;
+    if ((i64)w < 0) { u = (u64)(-((i64)w + 1)) + 1u; tmp[l++] = '-'; }
+    l += utoa(u, tmp + l);
+    sb_write(out, tmp, l);
+}
+
 static void fmt_value(const unsigned char *p, u8 kind, u16 ek, int depth, int indent, sbuf *out) {
     u8 k = (kind == PK_UNKNOWN) ? elem_kind_code(ek) : kind;
     // An if/else chain, not a `switch`: a dense `switch` compiles to a jump
@@ -1301,8 +1419,20 @@ static void fmt_value(const unsigned char *p, u8 kind, u16 ek, int depth, int in
         func_render(hdr_u64(p, 0), out);
     } else if (k == PK_OBJ) {
         fmt_obj((const unsigned char *)hdr_u64(p, 0), depth, indent, out);
+    } else if (k == PK_DYN) {
+        fmt_dyn(hdr_u64(p, 0), depth, indent, 1, out);
     } else {
-        i64 v = (i64)hdr_u64(p, 0);
+        // An integer slot. Below the fast limit the word is the integer; a
+        // larger word cannot be one of this backend's integers, so it is probed
+        // — the compiled representation is integer-by-default wherever nothing
+        // proved a representation, and a pointer in such a slot is what the
+        // audit found.
+        u64 w = hdr_u64(p, 0);
+        if (w >= ((u64)1 << 32)) {
+            fmt_dyn(w, depth, indent, 1, out);
+            return;
+        }
+        i64 v = (i64)w;
         char tmp[24]; int l = 0; u64 u;
         if (v < 0) { u = (u64)(-(v + 1)) + 1u; tmp[l++] = '-'; } else u = (u64)v;
         l += utoa(u, tmp + l);
@@ -1506,7 +1636,9 @@ static void fmt_obj(const unsigned char *p, int depth, int indent, sbuf *out) {
         } else {
             sb_quote_key(&ent, (const char *)nameptr[slot], namelen[slot]);
             sb_cstr(&ent, ": ");
-            fmt_value(p + 8 + 8 * slot, k, 0, depth + 1, indent + 2, &ent);
+            // A field nothing proved: probe the word rather than read it as an
+            // integer, which is what printed a field's pointer as a number.
+            fmt_value(p + 8 + 8 * slot, k == PK_UNKNOWN ? PK_DYN : k, 0, depth + 1, indent + 2, &ent);
         }
         elen[i] = ent.len - off[i];
     }
@@ -1527,15 +1659,28 @@ static void fmt_obj(const unsigned char *p, int depth, int indent, sbuf *out) {
 void jx_print_obj(i64 pp) {
     const unsigned char *p = (const unsigned char *)pp;
     if (p == 0 || ((u64)p & 7) != 0) {
-        char buf[24]; int len = 0; u64 u; i64 v = pp;
-        if (v < 0) { u = (u64)(-(v + 1)) + 1u; buf[len++] = '-'; } else u = (u64)v;
-        len += utoa(u, buf + len); buf[len++] = '\n';
-        sys_write(1, buf, (u64)len);
+        // Not a heap object: probe the word instead of decoding it. The type
+        // this path was entered on can be wrong (an element load whose stores
+        // join to an object holds a string pointer now and then), and a pool
+        // string printed as an integer is a wrong answer. A small integer and
+        // the `undefined` sentinel still render as they did.
+        char buf[OBJ_SCRATCH];
+        sbuf out = { buf, 0, OBJ_SCRATCH };
+        const unsigned char *prev = dyn_container;
+        if (prev == 0 && (u64)p >= DYN_IMAGE_LO) dyn_container = p;
+        fmt_dyn((u64)pp, 0, 0, 0, &out);
+        dyn_container = prev;
+        sb_putc(&out, '\n');
+        sys_write(1, buf, (u64)out.len);
         return;
     }
     char buf[OBJ_SCRATCH];
     sbuf out = { buf, 0, OBJ_SCRATCH };
+    // The outermost container anchors the unproven-element probe (`fmt_dyn`).
+    const unsigned char *prev = dyn_container;
+    if (prev == 0) dyn_container = p;
     fmt_obj(p, 0, 0, &out);
+    dyn_container = prev;
     sb_putc(&out, '\n');
     sys_write(1, buf, (u64)out.len);
 }
@@ -1550,18 +1695,13 @@ void jx_print_func(i64 addr) {
 }
 
 // print of a call result whose return kind the table could not prove: a known
-// function address renders as a function, anything else as the integer it is.
+// function address renders as a function, a heap object (a factory or a builder
+// returning an array) as that object, and anything else as the integer it is.
+// Nothing that is a pointer is ever printed as an integer.
 void jx_print_func_or_int(i64 v) {
     int len = 0;
     const unsigned char *nm = func_name_for((u64)v, &len);
-    if (nm == 0) {
-        char buf[24]; int l = 0; u64 u; i64 vv = v;
-        if (vv < 0) { u = (u64)(-(vv + 1)) + 1u; buf[l++] = '-'; } else u = (u64)vv;
-        l += utoa(u, buf + l); buf[l++] = '\n';
-        sys_write(1, buf, (u64)l);
-    } else if (is_anon(nm, len)) {
-        sys_write(1, "[Function (anonymous)]\n", 24);
-    } else {
+    if (nm != 0 && !is_anon(nm, len)) {
         char buf[256];
         sbuf out = { buf, 0, 256 };
         sb_cstr(&out, "[Function: ");
@@ -1569,7 +1709,24 @@ void jx_print_func_or_int(i64 v) {
         sb_putc(&out, ']');
         sb_putc(&out, '\n');
         sys_write(1, buf, (u64)out.len);
+        return;
     }
+    if (nm != 0) {
+        sys_write(1, "[Function (anonymous)]\n", 24);
+        return;
+    }
+    char buf[OBJ_SCRATCH];
+    sbuf out = { buf, 0, OBJ_SCRATCH };
+    // The value itself anchors the probe: it is the container whose elements
+    // (or whose own header) the window has to cover.
+    const unsigned char *prev = dyn_container;
+    if (prev == 0 && (u64)v >= DYN_IMAGE_LO) {
+        dyn_container = (const unsigned char *)v;
+    }
+    fmt_dyn((u64)v, 0, 0, 0, &out);
+    dyn_container = prev;
+    sb_putc(&out, '\n');
+    sys_write(1, buf, (u64)out.len);
 }
 
 
