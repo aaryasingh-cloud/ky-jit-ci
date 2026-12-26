@@ -630,6 +630,7 @@ impl Frame {
                 CollectionCallback::Zip(s)=>s.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots)),
                 CollectionCallback::GroupBy(s)=>s.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots)),
                 CollectionCallback::CollectionCtor(s)=>s.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots)),
+                CollectionCallback::ArrayIterStep(s)=>s.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots)),
                 CollectionCallback::ArrayCopyWithin(s)=>{
                     for v in [&s.receiver,&s.target_arg,&s.start_arg,&s.end_arg]{
                         crate::vm::helpers::push_value_roots(v,&mut roots);
@@ -800,6 +801,7 @@ impl Frame {
                 CollectionCallback::Zip(s)=>s.visit_values_mut(|v|ok &= remap_value_mut(v,remap)),
                 CollectionCallback::GroupBy(s)=>s.visit_values_mut(|v|ok &= remap_value_mut(v,remap)),
                 CollectionCallback::CollectionCtor(s)=>s.visit_values_mut(|v|ok &= remap_value_mut(v,remap)),
+                CollectionCallback::ArrayIterStep(s)=>s.visit_values_mut(|v|ok &= remap_value_mut(v,remap)),
                 CollectionCallback::ArrayCopyWithin(s)=>{
                     for v in [&mut s.receiver,&mut s.target_arg,&mut s.start_arg,&mut s.end_arg]{
                         ok &= remap_value_mut(v,remap);
