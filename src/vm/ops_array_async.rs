@@ -256,7 +256,44 @@ impl Interpreter {
             }
         }};}
         macro_rules! get {($receiver:expr,$key:expr,$phase:expr)=>{{
-            match self.vm_get_prop_or_accessor($receiver,$key){
+            let receiver=$receiver;let key=$key;
+            if self.vm_is_proxy(&receiver){
+                // A Proxy `[[Get]]` is a guest `get` trap, so it must run
+                // exactly once through the engine's resumable `[[Get]]`. This
+                // drive runs from a Promise job with NO bytecode frame below
+                // it, so the read parks on the active job (`ops_async`'s
+                // `ProxyGetState` machine) instead of a ReflectContinuation.
+                // Before this, the synchronous walk answered the Proxy's own
+                // `«proxyTarget»/«proxyHandler»` slots, so no trap ran at all.
+                s.phase=$phase;
+                self.vm_from_async_save(&cell,&s)?;
+                match self.proxy_get_start(module,receiver,key,"fromAsync",
+                    [cell.clone(),Value::Undefined,Value::Undefined,Value::Undefined],[false;4]){
+                    Ok(crate::vm::ops_async::PgOutcome::Value(v))=>{received=Some(v);continue;}
+                    Ok(crate::vm::ops_async::PgOutcome::Parked)=>return Ok(()),
+                    Ok(crate::vm::ops_async::PgOutcome::Raise(reason))=>{
+                        if (40..=43).contains(&s.phase){
+                            let original=s.error.clone();
+                            return self.vm_from_async_finish(s,true,original);
+                        }
+                        let close=matches!(s.phase,22|23|25);
+                        return self.vm_from_async_error(module,cell,s,reason,close);
+                    }
+                    Err(e)=>{
+                        if let Some((kind,msg))=crate::vm::helpers::js_exception(&e){
+                            let error=self.vm_make_error(kind,msg)?;
+                            if (40..=43).contains(&s.phase){
+                                let original=s.error.clone();
+                                return self.vm_from_async_finish(s,true,original);
+                            }
+                            let close=matches!(s.phase,22|23|25);
+                            return self.vm_from_async_error(module,cell,s,error,close);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            match self.vm_get_prop_or_accessor(receiver,key){
                 Ok(PropOutcome::Value(v))=>{s.phase=$phase;received=Some(v);continue;}
                 Ok(PropOutcome::Getter(f,this_arg))=>guest!(f,this_arg,Vec::new(),$phase),
                 Err(e)=>{
@@ -303,6 +340,23 @@ impl Interpreter {
                     if !self.reflect_callable(&method){
                         let e=self.vm_make_error("TypeError","@@iterator not callable")?;
                         return self.vm_from_async_error(module,cell,s,e,false);
+                    }
+                    // A Proxy input whose `@@iterator` is the pristine
+                    // `%Array.prototype.values%` is iterated HERE instead of
+                    // through the `ArrayIterator` record `values()` would
+                    // return: that record's `next` is a synchronous reader and
+                    // this drive has no frame to park its Proxy `get` trap on
+                    // (`ops_iter::array_iterator_step_lane` declines when the
+                    // frame stack is empty), so the elements would never be
+                    // read. The observable effects are identical — ES
+                    // §23.1.5.2.1 reads `length` and then the element on EVERY
+                    // step, through the proxy — and the record is never
+                    // reachable from guest code here.
+                    let pristine_values=matches!(&method,Value::BuiltinMethod{method,..}
+                        if match crate::vm::realms::split_realm_builtin(method)
+                            {Some((_,base))=>base,None=>method.as_str()}=="ArrayProto.values");
+                    if pristine_values && self.vm_is_proxy(&s.input) {
+                        s.mode="proxyarray".into();s.phase=30;continue;
                     }
                     s.mode="sync".into();
                     let input=s.input.clone();guest!(method,input,Vec::new(),3);
@@ -433,7 +487,9 @@ impl Interpreter {
                         }
                         return Err(e);
                     }
-                    s.index+=1;s.phase=if s.mode=="arraylike"{17}else{5};continue;
+                    s.index+=1;
+                    s.phase=match s.mode.as_str(){"arraylike"=>17,"proxyarray"=>30,_=>5};
+                    continue;
                 }
                 40=>{
                     let iter=s.iter.clone();
