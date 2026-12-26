@@ -65,6 +65,36 @@ pub fn is_harness_name(name: &str) -> bool {
     builtin_kind(name) == Some(BuiltinKind::Harness)
 }
 
+/// The `typeof` name of a **host** global — one the JX-VM installs beyond the
+/// ES builtin registry above, from the `Host globals` block at the end of
+/// `src/vm/interpreter.rs`'s global installation. `None` for every other name.
+///
+/// This table exists because `typeof` must not disagree with the VM about a
+/// name the VM really has. `typeof_name` in the SSA lowering used to consult
+/// only [`builtin_kind`], so a compiled unit answered `"undefined"` for both of
+/// these where the VM (and node) answer `"object"`/`"function"` — and since
+/// `typeof console !== "undefined"` is *the* portable feature-detect idiom,
+/// that silently took the wrong branch.
+///
+/// Deliberately absent: `setTimeout`, `clearTimeout`, `setInterval`,
+/// `clearInterval`, `setImmediate`, `structuredClone`. The VM declines those
+/// (no event loop, no exactly-specified clone graph — see
+/// `/tmp/opencode/writer-hostenv/STATUS.md`), so they genuinely do *not* exist
+/// in this engine and `"undefined"` is the true answer here rather than a
+/// `typeof` bug; a program's feature detect takes its fallback path, which is
+/// the safe direction. `print` is absent for a different reason: it is a bare
+/// driver binding, not a property of `globalThis`, and the lowering already
+/// answers `typeof print` on its own.
+pub fn host_global_typeof(name: &str) -> Option<&'static str> {
+    match name {
+        // A namespace object holding `log`/`info`/`debug`/`warn`/`error`.
+        "console" => Some("object"),
+        // A native function (`HostEnqueuePromiseJob`).
+        "queueMicrotask" => Some("function"),
+        _ => None,
+    }
+}
+
 /// The text a bare reference to the native function `name` prints, matching
 /// the reference interpreter's `format_value` for a builtin method.
 pub fn native_fn_text(name: &str) -> String {
@@ -107,6 +137,23 @@ mod tests {
         assert_eq!(builtin_kind("$DONOTEVALUATE"), Some(BuiltinKind::Harness));
         assert_eq!(builtin_kind("import"), None);
         assert_eq!(builtin_kind("someRandomName"), None);
+    }
+
+    #[test]
+    fn host_globals_the_vm_installs_have_a_typeof_name() {
+        // The VM installs exactly these two beyond the ES registry
+        // (`src/vm/interpreter.rs`, "Host globals"); `typeof` must agree with
+        // it, and with node, on both.
+        assert_eq!(host_global_typeof("console"), Some("object"));
+        assert_eq!(host_global_typeof("queueMicrotask"), Some("function"));
+        // Not host globals: an ES builtin, a bare driver binding, and the
+        // timer/clone names the VM deliberately declines (`"undefined"` is
+        // the true answer for those in this engine).
+        assert_eq!(host_global_typeof("Math"), None);
+        assert_eq!(host_global_typeof("print"), None);
+        assert_eq!(host_global_typeof("setTimeout"), None);
+        assert_eq!(host_global_typeof("structuredClone"), None);
+        assert_eq!(host_global_typeof("someRandomName"), None);
     }
 
     #[test]
