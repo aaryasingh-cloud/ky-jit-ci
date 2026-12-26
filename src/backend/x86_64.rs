@@ -1464,6 +1464,12 @@ pub const PK_UNKNOWN: u8 = 7;
 /// A value that is itself a function: rendered by looking its code address up
 /// in the published name map, exactly as a top-level function print is.
 pub const PK_FUNC: u8 = 8;
+/// A value whose rendering code nothing available proves. It is decoded at
+/// print time by probing the value word itself (see [`dyn_kind`]), never by
+/// reading it as a raw integer: an object-class element may be a string, a
+/// bool, `null`, `undefined`, an object, an array, a function or an integer,
+/// and treating a pointer as one of those integers is a wrong answer.
+pub const PK_DYN: u8 = 9;
 
 /// How a top-level `print` argument is rendered: as a function (by code
 /// address), as an object/array (by walking its header), or as a raw integer.
@@ -1478,6 +1484,13 @@ enum PrintKind {
     /// — the cell field is `JxValue`, so no static type names it a function,
     /// yet the value is the function's entry address.
     FuncOrInt,
+    /// A value nothing typed: the compiled representation carries no tag, so
+    /// the word is probed at print time against the mappings the backend made
+    /// (`jx_print_func_or_int`). This is what a print of an element read
+    /// through a parameter takes — `print(a[i])`, whose `LoadElem` is
+    /// `JxValue` — and decoding that word as an integer printed heap and pool
+    /// pointers.
+    Dyn,
 }
 
 /// The rendering code a static type proves for a stored value. `JxValue` proves
@@ -1671,14 +1684,246 @@ fn quote_str(s: &str) -> String {
     out
 }
 
+/// What one mapped code buffer contributes to the renderer's pointer probe.
+#[derive(Clone, Copy, PartialEq)]
+pub enum MappedSpan {
+    /// The buffer's bump heap (the zero tail appended after the constant pool):
+    /// every live object and array of that body lives here, 8-aligned.
+    Heap,
+    /// The buffer's code and constant pool. A string literal is a pointer into
+    /// it, and so is a function's entry address (the code part).
+    Pool,
+}
+
+/// One registered `[start, end)` span of a mapped code buffer.
+struct MappedRange {
+    start: usize,
+    end: usize,
+    span: MappedSpan,
+}
+
+/// Every code buffer the backend has mapped, split by role. This is what lets
+/// the print helper answer "is this 8-byte word a pointer, and a pointer to
+/// what?" without a static type: the compiled representation carries no tags,
+/// so an unproven element is only renderable by locating its word against the
+/// mappings the backend itself made. Filled by [`make_executable_skip_zero`].
+static JX_MAPPED_RANGES: std::sync::Mutex<Vec<MappedRange>> = std::sync::Mutex::new(Vec::new());
+
+/// Register one mapped span. Called once per compiled body, from the mapper.
+fn register_mapped_range(start: usize, end: usize, span: MappedSpan) {
+    if end <= start {
+        return;
+    }
+    if let Ok(mut v) = JX_MAPPED_RANGES.lock() {
+        // Re-mapping is possible in tests (`e2e::run` executes many programs in
+        // one process); an exact duplicate carries no new information.
+        if v.iter().any(|r| r.start == start && r.end == end && r.span == span) {
+            return;
+        }
+        v.push(MappedRange { start, end, span });
+    }
+}
+
+/// The role of the registered span containing `p`, if any.
+fn mapped_span_of(p: usize) -> Option<MappedSpan> {
+    let v = JX_MAPPED_RANGES.lock().ok()?;
+    v.iter()
+        .find(|r| p >= r.start && p < r.end)
+        .map(|r| r.span)
+}
+
+/// Whether `p` lies in the shared string arena (a concatenation result).
+///
+/// The arena is probed without initialising it: a program that never
+/// concatenates must not pay for the 64 MiB reserve just because it prints.
+fn in_string_arena(p: usize) -> bool {
+    match STRING_ARENA.get() {
+        Some(a) => p >= a.base as usize && p < a.base as usize + a.len,
+        None => false,
+    }
+}
+
+thread_local! {
+    /// `[lo, hi)` of this thread's stack, resolved once per thread. Escape
+    /// analysis stack-allocates an object whose address never escapes, so its
+    /// pointer lies on the stack rather than in any mapped code buffer — and a
+    /// temporary object literal passed to another function is exactly that.
+    static STACK_RANGE: std::cell::Cell<(usize, usize)> = std::cell::Cell::new((0, 0));
+}
+
+/// The current thread's stack bounds, or `(0, 0)` when the platform will not
+/// say. Cached: the answer cannot change for a thread while it runs.
+fn stack_range() -> (usize, usize) {
+    STACK_RANGE.with(|c| {
+        let (lo, hi) = c.get();
+        if hi > lo {
+            return (lo, hi);
+        }
+        let mut r = (0usize, 0usize);
+        unsafe {
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0 {
+                let mut base: *mut libc::c_void = std::ptr::null_mut();
+                let mut size: usize = 0;
+                if libc::pthread_attr_getstack(
+                    &attr as *const libc::pthread_attr_t,
+                    &mut base,
+                    &mut size,
+                ) == 0
+                    && !base.is_null()
+                    && size > 0
+                {
+                    r = (base as usize, base as usize + size);
+                }
+                libc::pthread_attr_destroy(&mut attr);
+            }
+        }
+        c.set(r);
+        r
+    })
+}
+
+/// Whether `p` looks like a stack-allocated (escape-analysed) object: inside
+/// the current thread's stack, 8-aligned, and carrying a header that describes
+/// an object or an array. The stack is our own mapped memory, so a misread
+/// word cannot fault; the header checks are what keep a stray local from being
+/// walked as a container.
+fn is_stack_object(p: usize) -> bool {
+    if p & 7 != 0 {
+        return false;
+    }
+    let (lo, hi) = stack_range();
+    if hi <= lo || p < lo || p >= hi {
+        return false;
+    }
+    unsafe { header_describes_container(p as *const u8) }
+}
+
+/// Does the header at `p` describe an object or an array this renderer can
+/// walk? Checks the shape word against the published table, bounds the field
+/// count, and requires the tail `kinds` slot to be absent or aligned — the
+/// same net `fmt_obj` walks through.
+///
+/// SAFETY: `p` must be 8-aligned and inside memory this process owns.
+unsafe fn header_describes_container(p: *const u8) -> bool {
+    let shape = hdr_u16(p, 0) as usize;
+    if shape == 0 {
+        if hdr_u16(p, 2) > 8 {
+            return false;
+        }
+        let count = hdr_u32(p, 4) as usize;
+        if count > 1 << 20 {
+            return false;
+        }
+        let kinds = hdr_u64(p, 8 + 8 * count) as usize;
+        return kinds == 0 || kinds & 7 == 0;
+    }
+    if shape >= published_shape_count() {
+        return false;
+    }
+    let count = hdr_u32(p, 4) as usize;
+    if count > 1 << 20 {
+        return false;
+    }
+    let kinds = hdr_u64(p, 8 + 8 * count) as usize;
+    kinds == 0 || kinds & 7 == 0
+}
+
+/// Number of shapes the driver published, or 0 when it published no table. A
+/// heap word is an object only when its shape id names one of these.
+fn published_shape_count() -> usize {
+    print_table().map(|t| t.shapes.len()).unwrap_or(0)
+}
+
+/// The rendering code the value word `word` proves *at run time*.
+///
+/// This is the fail-closed answer for a container slot nothing could type: the
+/// word is classified against the backend's own mappings rather than decoded
+/// as an integer, so a pointer is never printed as one.
+///
+/// * inside a body's bump heap → an object or an array (the header decides
+///   which, and is validated, so a misclassified word can never be
+///   dereferenced as a container);
+/// * inside a body's code/constant pool → a function when the published name
+///   map names the address, else a string literal;
+/// * inside the string arena → a string;
+/// * anything else → an integer.
+///
+/// Every dereference is guarded: the heap arm only reads a header word of an
+/// 8-aligned address inside a heap the backend mapped, and the tail-slot check
+/// keeps a header that does not describe an allocation from being walked.
+unsafe fn dyn_kind(word: usize) -> u8 {
+    if word == 0 || word == UNDEF_SENTINEL {
+        // The two sentinels, and the integers 0 and 1, share a word. An integer
+        // is the answer that keeps `[1, 2]` honest, and a proven `null` /
+        // `undefined` slot never reaches this path.
+        return PK_INT;
+    }
+    match mapped_span_of(word) {
+        Some(MappedSpan::Heap) => {
+            if word & 7 != 0 {
+                return PK_INT;
+            }
+            if header_describes_container(word as *const u8) {
+                return PK_OBJ;
+            }
+            PK_INT
+        }
+        Some(MappedSpan::Pool) => {
+            if func_name_at(word).is_some() {
+                PK_FUNC
+            } else {
+                PK_STR
+            }
+        }
+        None => {
+            if in_string_arena(word) {
+                PK_STR
+            } else if is_stack_object(word) {
+                // Escape analysis stack-allocates a value whose address never
+                // escapes — a temporary object or array literal handed to
+                // another function is the common case — so its pointer is on
+                // this thread's stack, not in any mapped code buffer.
+                PK_OBJ
+            } else {
+                PK_INT
+            }
+        }
+    }
+}
+
+/// Render a value word whose code is [`PK_DYN`] by probing it.
+unsafe fn fmt_dyn(word: usize, depth: usize, indent: usize) -> String {
+    match dyn_kind(word) {
+        PK_OBJ => fmt_obj_or_sentinel(word as *const u8, depth, indent),
+        PK_STR => quote_str(&cstr_at(word as *const u8)),
+        PK_FUNC => func_render(word),
+        _ => format!("{}", word as i64),
+    }
+}
+
+/// The rendering code an element gets: the per-slot code its allocation
+/// recorded when that code proves something, else the container's element-kind
+/// word, which proves a numeric class outright and nothing at all for an
+/// object-class array (hence [`PK_DYN`]).
+fn render_kind(slot: u8, ek: u16) -> u8 {
+    if slot == PK_UNKNOWN {
+        elem_kind_code(ek)
+    } else {
+        slot
+    }
+}
+
 /// The rendering code an element-kind word proves. Only the SMI and DOUBLE
 /// classes carry one: a `PackedObject` element may be a string, a bool, `null`
-/// an object or an integer, so the per-element codes decide.
+/// an object, an array, a function or an integer, so those classes (and the
+/// dictionary kind) answer [`PK_DYN`] — the renderer probes the value instead
+/// of decoding it as a pointer. The per-element codes decide whenever they can.
 fn elem_kind_code(ek: u16) -> u8 {
     match ek {
         0 | 4 => PK_INT,
         1 | 2 | 5 | 6 => PK_FLOAT,
-        _ => PK_INT,
+        _ => PK_DYN,
     }
 }
 
@@ -1688,7 +1933,7 @@ fn elem_kind_code(ek: u16) -> u8 {
 /// `depth` is node's `recurseTimes` (drives the depth cap) and `indent` its
 /// `indentationLvl` (drives continuation-line indentation).
 unsafe fn fmt_value(p: *const u8, kind: u8, ek: u16, depth: usize, indent: usize) -> String {
-    let k = if kind == PK_UNKNOWN { elem_kind_code(ek) } else { kind };
+    let k = render_kind(kind, ek);
     match k {
         PK_FLOAT => format_f64_v8(f64::from_bits(hdr_u64(p, 0))),
         // A string field or element holds a pointer to NUL-terminated bytes in
@@ -1700,6 +1945,10 @@ unsafe fn fmt_value(p: *const u8, kind: u8, ek: u16, depth: usize, indent: usize
         // A function field/element holds the function's entry address; render
         // it exactly as a top-level function print does.
         PK_FUNC => func_render(hdr_u64(p, 0) as usize),
+        // Nothing proved this slot's representation, so the word itself decides
+        // — never a raw-integer decode, which is what printed heap and pool
+        // pointers as enormous integers.
+        PK_DYN => fmt_dyn(hdr_u64(p, 0) as usize, depth, indent),
         // A `PK_OBJ` element may be the `undefined` sentinel rather than a live
         // object: a bounds-checked load is typed as an object on its in-bounds
         // arm, but an out-of-bounds read yields the sentinel, which shares the
@@ -1783,7 +2032,7 @@ unsafe fn fmt_obj(p: *const u8, depth: usize, indent: usize) -> String {
         let mut numeric = true;
         for i in 0..shown {
             let k = if kinds.is_null() { PK_UNKNOWN } else { *kinds.add(i) };
-            let rk = if k == PK_UNKNOWN { elem_kind_code(ek) } else { k };
+            let rk = render_kind(k, ek);
             if rk != PK_INT && rk != PK_FLOAT {
                 numeric = false;
             }
@@ -1821,6 +2070,10 @@ unsafe fn fmt_obj(p: *const u8, depth: usize, indent: usize) -> String {
     let mut output: Vec<String> = Vec::with_capacity(n);
     for (name, slot) in int_keys.into_iter().chain(str_keys) {
         let k = if kinds.is_null() { PK_UNKNOWN } else { *kinds.add(slot) };
+        // A field nothing proved: probe the word (`fmt_dyn`) rather than read
+        // it as an integer, which is what printed a field's heap or pool
+        // pointer as an enormous integer.
+        let k = if k == PK_UNKNOWN { PK_DYN } else { k };
         let v = fmt_value(p.add(8 + 8 * slot), k, 0, depth + 1, indent + 2);
         output.push(format!("{}: {}", quote_key(name), v));
     }
@@ -2121,20 +2374,36 @@ pub extern "sysv64" fn jx_print_func(addr: i64) {
     }
 }
 
-/// Host-side implementation of `print` for a call result whose return kind the
-/// table could not prove. The value is a function's entry address when the
-/// callee handed back a function the static type could not name (a closure
-/// returning a captured function, whose cell field is `JxValue`); the address
-/// map decides. Anything the map does not name is not a code address, so it is
-/// printed as the integer it is — the same answer the integer path gives, and
-/// never a dereference of a non-pointer.
+/// Host-side implementation of `print` for a value whose kind the compiled IR
+/// could not prove: a call result whose return kind the table does not name
+/// (`PrintKind::FuncOrInt`), and an element read through a parameter
+/// (`PrintKind::Dyn`).
+///
+/// The value is a function's entry address when the callee handed back a
+/// function the static type could not name (a closure returning a captured
+/// function, whose cell field is `JxValue`); the address map decides. Nothing
+/// else may be decoded as an integer before the value is probed: a call that
+/// returns an *array* or an object (a factory, a builder inside a hot loop)
+/// hands back a heap pointer, and an element read through a parameter can be a
+/// string, an object or an array — printing any of those as an integer is the
+/// wrong-answer bug this path used to have. So the value is classified against
+/// the backend's own mappings (`dyn_kind`), and only a genuine non-pointer is
+/// printed as the integer it is.
 pub extern "sysv64" fn jx_print_func_or_int(v: i64) {
-    match func_name_at(v as usize) {
+    let word = v as usize;
+    match func_name_at(word) {
         Some(name) if !name.is_empty() && name != "<anonymous>" => {
             println!("[Function: {}]", name)
         }
         Some(_) => println!("[Function (anonymous)]"),
-        None => println!("{}", v),
+        None => match unsafe { dyn_kind(word) } {
+            PK_OBJ => println!("{}", unsafe { fmt_obj(word as *const u8, 0, 0) }),
+            // A top-level print shows a string's text, not its quoted form —
+            // node's `console.log('hi')` prints `hi`.
+            PK_STR => jx_print_str(word as *const u8),
+            PK_FUNC => println!("{}", func_render(word)),
+            _ => println!("{}", v),
+        },
     }
 }
 
@@ -2731,6 +3000,280 @@ fn standalone_elf_mode() -> bool {
     std::env::args().any(|a| a == "-o")
 }
 
+// ---------------------------------------------------------------------------
+// Move lowering switches
+// ---------------------------------------------------------------------------
+//
+// The edge-move and call-setup emitters used to stage every value through the
+// stack (`push`/`pop`) on the reasoning that a parallel move's sources can
+// alias its destinations. Most of those round trips are avoidable: the values
+// either already sit in the register that wants them, or no pending move reads
+// the destination being written. `x86_move_opts` gates the three lowerings
+// that remove them, so one binary A/Bs both arms with `JX_X86_MOVES=0` (the
+// optimized arm is the default) instead of needing two builds.
+//
+// Every one of them is a *move* transformation: the values, the flags and the
+// traps the emitted code produces are identical, so the arms are expected to
+// agree bit for bit on every kernel and on the differential battery.
+const MOVE_OPTS_AUTO: i32 = -1;
+static MOVE_OPTS_ENV: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(MOVE_OPTS_AUTO);
+
+thread_local! {
+    /// Per-thread override, written only by tests that must see a specific arm.
+    /// Thread-local on purpose: the suite runs its tests in one process on many
+    /// threads, and a global switch would let one test's arm leak into another
+    /// test's compile.
+    static MOVE_OPTS_OVERRIDE: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+}
+
+/// Read `JX_X86_MOVES` once and cache it. The optimized arm is the default;
+/// `JX_X86_MOVES=0` selects the staged-through-the-stack arm.
+fn move_opts_from_env() -> bool {
+    use std::sync::atomic::Ordering;
+    let cached = MOVE_OPTS_ENV.load(Ordering::Relaxed);
+    if cached != MOVE_OPTS_AUTO {
+        return cached == 1;
+    }
+    let on = !matches!(std::env::var("JX_X86_MOVES").ok().as_deref(), Some("0"));
+    MOVE_OPTS_ENV.store(on as i32, Ordering::Relaxed);
+    on
+}
+
+/// Are the move-lowering improvements on? Compile-time only: this is read once
+/// per emitted move, never by generated code.
+fn x86_move_opts() -> bool {
+    match MOVE_OPTS_OVERRIDE.with(|c| c.get()) {
+        Some(v) => v,
+        None => move_opts_from_env(),
+    }
+}
+
+/// Force the move-lowering switch for the current thread, for tests that must
+/// see a specific arm. `None` restores the `JX_X86_MOVES` default.
+#[cfg(test)]
+fn set_move_opts(on: Option<bool>) {
+    MOVE_OPTS_OVERRIDE.with(|c| c.set(on));
+}
+
+// ---------------------------------------------------------------------------
+// Peephole switch (`JX_X86_PEEPHOLE`)
+// ---------------------------------------------------------------------------
+//
+// Two encode-level folds: the object-tag guard becomes `test $7, reg` instead of
+// `mov r11, 7; test r11, reg`, and a constant field store becomes
+// `mov [obj+off], imm32` instead of `mov r11, imm; mov [obj+off], r11`.
+//
+// **Off by default.** Round 2 measured both on their own and rejected them:
+// they remove 100 / 57 / 65 instructions from spectral / fannkuch / nbody, but
+// shortening code *outside* spectral's fft loops relocated those (byte-
+// identical) loops 7-10 % slower, and a 3-byte shift flipped an allocation
+// microbench between 29 ns and 226 ns per iteration. With loop-header padding
+// (`JX_X86_LOOPALIGN`) the hot loops are anchored, so the folds can be measured
+// again on a stable layout — that is what `=1` is for. The default stays `0`
+// until such an A/B shows they pay.
+static PEEPHOLE_ENV: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(MOVE_OPTS_AUTO);
+
+thread_local! {
+    /// Per-thread override, written only by tests.
+    static PEEPHOLE_OVERRIDE: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+}
+
+/// Are the mask-test / immediate-store folds on? `JX_X86_PEEPHOLE=1` enables
+/// them (default off).
+fn x86_peephole() -> bool {
+    use std::sync::atomic::Ordering;
+    match PEEPHOLE_OVERRIDE.with(|c| c.get()) {
+        Some(v) => v,
+        None => {
+            let cached = PEEPHOLE_ENV.load(Ordering::Relaxed);
+            if cached != MOVE_OPTS_AUTO {
+                return cached == 1;
+            }
+            let on = matches!(std::env::var("JX_X86_PEEPHOLE").ok().as_deref(), Some("1"));
+            PEEPHOLE_ENV.store(on as i32, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Force the peephole switch for the current thread, for tests.
+#[cfg(test)]
+fn set_peephole(on: Option<bool>) {
+    PEEPHOLE_OVERRIDE.with(|c| c.set(on));
+}
+
+// ---------------------------------------------------------------------------
+// Boolean-trampoline threading (`JX_X86_NDPEEP`)
+// ---------------------------------------------------------------------------
+//
+// A short-circuiting `&&` / `||` lowers to a *boolean trampoline*: a merge
+// block whose only op is `branch %p`, where `%p` is one of the block's own
+// parameters. Nothing is computed there — the value arrives from a predecessor
+// — so emitting it costs a `test` + `jcc` at the merge *and* forces the compare
+// that produced the value to materialise a boolean (`setcc`, zero-extend,
+// store) that nothing else reads. mandelbrot's inner loop paid 6 of its 35
+// instructions per iteration for exactly that, and it is the one kernel where
+// jx trails node.
+//
+// The rewrite is IR-level (`thread_bool_trampolines`) and runs before the
+// analysis.
+//
+// **Off by default** (`JX_X86_NDPEEP=1` enables it). The A/B was measured on the
+// one binary that carries both arms — mandelbrot's amplified kernel, 973.5 M
+// inner iterations, alternating arms with the child's own CPU time, min of 9-31:
+// OFF 4.69-4.90 s, ON 4.69-4.88 s, i.e. **no measurable change**, while the
+// emitted loop drops from 35 to 26 instructions per iteration. That is not a
+// surprise in hindsight: the loop carries a 12-cycle floating-point recurrence
+// (`mulsd`/`subsd`/`addsd` twice over), and 35 instructions fit in the 48 uop
+// slots twelve cycles give a 4-wide machine. The kernel is latency-bound, so the
+// instruction count it saves is free but worthless *there*, and the rewrite adds
+// a `ud2`'s worth of layout churn (1552 vs 1520 bytes of `<main>`). It stays
+// because it is sound, tested and pays exactly where a short-circuit is
+// uop-bound; it is not on by default because that is not a kernel we measure.
+static NDPEEP_ENV: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(MOVE_OPTS_AUTO);
+
+thread_local! {
+    /// Per-thread override, written only by tests.
+    static NDPEEP_OVERRIDE: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+}
+
+/// Is the `&&`/`||` trampoline threading on? `JX_X86_NDPEEP=1` enables it
+/// (default off — see the measurements above). Compile-time only.
+fn x86_ndpeep() -> bool {
+    use std::sync::atomic::Ordering;
+    match NDPEEP_OVERRIDE.with(|c| c.get()) {
+        Some(v) => v,
+        None => {
+            let cached = NDPEEP_ENV.load(Ordering::Relaxed);
+            if cached != MOVE_OPTS_AUTO {
+                return cached == 1;
+            }
+            let on = matches!(std::env::var("JX_X86_NDPEEP").ok().as_deref(), Some("1"));
+            NDPEEP_ENV.store(on as i32, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Force the threading switch for the current thread, for tests.
+#[cfg(test)]
+fn set_ndpeep(on: Option<bool>) {
+    NDPEEP_OVERRIDE.with(|c| c.set(on));
+}
+
+// ---------------------------------------------------------------------------
+// Loop-header alignment
+// ---------------------------------------------------------------------------
+//
+// A generated function's hot loop starts wherever the blocks before it happen
+// to end. Round 2 measured what that costs: shortening code *outside* spectral's
+// fft loops by 300 bytes — the loop bodies themselves were byte-identical —
+// moved them 7-10 % slower, and a 3-byte shift flipped an allocation microbench
+// between 29 ns and 226 ns per iteration. The front end, the uop cache and the
+// branch predictor all want a loop to start on a fetch boundary, so landing a
+// natural-loop header on 16 bytes (or 32) is worth more than the handful of
+// instructions any of the micro-folds on the table can save.
+//
+// Only blocks that a *backward* branch targets are aligned: those are the
+// natural-loop headers, the one place where the same address is fetched over
+// and over. Every other block is jumped to at most once per loop iteration (or
+// not at all), so aligning it would only pad the function.
+//
+// `JX_X86_LOOPALIGN` selects the width: `0` off, `4` = 16 bytes, `5` = 32,
+// `6` = 64. One binary therefore A/Bs every arm. **Off by default** until the
+// A/B on the five kernels and the two microbenches says the padding pays: a
+// placement change is as likely to be a net loss as a win, and an unmeasured
+// default would perturb everyone else's measurements.
+const LOOP_ALIGN_AUTO: i32 = -1;
+static LOOP_ALIGN_ENV: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(LOOP_ALIGN_AUTO);
+
+thread_local! {
+    /// Per-thread override, written only by tests.
+    static LOOP_ALIGN_OVERRIDE: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `(offset before padding, offset of the label, width)` for every loop
+    /// header of the last compile on this thread, so a test can pin that the
+    /// padding landed where the switch says it should.
+    static LOOP_HEADER_TRACE: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Resolve `JX_X86_LOOPALIGN` to a byte width. Cached; read once per compile.
+fn loop_align_from_env() -> usize {
+    use std::sync::atomic::Ordering;
+    if let Some(v) = LOOP_ALIGN_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    let cached = LOOP_ALIGN_ENV.load(Ordering::Relaxed);
+    if cached != LOOP_ALIGN_AUTO {
+        return cached as usize;
+    }
+    let width = match std::env::var("JX_X86_LOOPALIGN").ok().as_deref() {
+        Some("4") => 16,
+        Some("5") => 32,
+        Some("6") => 64,
+        // Off: the shipped default until the A/B proves the padding pays.
+        Some(_) | None => 0,
+    };
+    LOOP_ALIGN_ENV.store(width as i32, Ordering::Relaxed);
+    width
+}
+
+/// Force the loop-header alignment for the current thread, for tests.
+#[cfg(test)]
+fn set_loop_align(width: Option<usize>) {
+    LOOP_ALIGN_OVERRIDE.with(|c| c.set(width));
+}
+
+/// The blocks a *backward* branch targets in the emitted layout — the natural
+/// loop headers, and the only blocks worth aligning.
+///
+/// `layout` is the block emission order, so `pos[t] <= pos[s]` means the branch
+/// from `s` to `t` goes backwards in the byte stream, which is what makes `t`
+/// the top of a loop.
+fn loop_headers_of(
+    func: &Function,
+    layout: &[usize],
+    block_index: &HashMap<BId, usize>,
+) -> HashSet<BId> {
+    let mut pos: Vec<usize> = vec![usize::MAX; func.blocks.len()];
+    for (k, &i) in layout.iter().enumerate() {
+        if i < pos.len() {
+            pos[i] = k;
+        }
+    }
+    let mut out: HashSet<BId> = HashSet::new();
+    for (k, &i) in layout.iter().enumerate() {
+        let b = &func.blocks[i];
+        let Some(term) = b.ops.as_slice().last() else {
+            continue;
+        };
+        let mut consider = |t: BId| {
+            if let Some(&ti) = block_index.get(&t) {
+                if pos.get(ti).is_some_and(|&tp| tp != usize::MAX && tp <= k) {
+                    out.insert(t);
+                }
+            }
+        };
+        match term {
+            Op::Jump { target, .. } => consider(*target),
+            Op::Branch { then, else_, .. } => {
+                consider(*then);
+                consider(*else_);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// As [`make_executable`], but `zero_tail` names a `[start, end)` range of
 /// `bytes` that is all zeros at compile time (the bump heap): the fresh
 /// anonymous mapping is zero-filled by the kernel, so copying that range
@@ -2742,6 +3285,19 @@ pub fn make_executable_skip_zero(bytes: &[u8], zero_tail: Option<(usize, usize)>
     let page = if page > 0 { page as usize } else { 4096 };
     let map_len = (bytes.len() + page - 1) / page * page;
     let map_len = map_len.max(page);
+    // The ranges the print helper probes a value against (see `dyn_kind`). The
+    // constant pool and the code share `[start, start + heap_off)`; the bump
+    // heap is the `zero_tail` the compile appended, and `base` — the symbolic
+    // `PoolEnd` — is where that tail starts when there is one.
+    let register = |base: usize| {
+        match zero_tail {
+            Some((zs, ze)) if zs <= bytes.len() && ze <= bytes.len() && zs > 0 => {
+                register_mapped_range(base, base + zs, MappedSpan::Pool);
+                register_mapped_range(base + zs, base + ze, MappedSpan::Heap);
+            }
+            _ => register_mapped_range(base, base + bytes.len(), MappedSpan::Pool),
+        }
+    };
     unsafe {
         let p = libc::mmap(
             std::ptr::null_mut(),
@@ -2753,7 +3309,9 @@ pub fn make_executable_skip_zero(bytes: &[u8], zero_tail: Option<(usize, usize)>
         );
         if p == libc::MAP_FAILED {
             let boxed: Box<[u8]> = bytes.to_vec().into_boxed_slice();
-            return Box::leak(boxed).as_mut_ptr();
+            let base = Box::leak(boxed).as_mut_ptr();
+            register(base as usize);
+            return base;
         }
         madvise_huge_pages(p as *mut u8, map_len);
         if !bytes.is_empty() {
@@ -2773,6 +3331,7 @@ pub fn make_executable_skip_zero(bytes: &[u8], zero_tail: Option<(usize, usize)>
                 }
             }
         }
+        register(p as usize);
         p as *mut u8
     }
 }
@@ -2784,6 +3343,13 @@ impl CompiledCode {
     /// `fn() -> i64`. The `CompiledCode` must still be alive (it owns the
     /// executable mapping, which is never unmapped).
     pub unsafe fn call_i64(&self) -> i64 {
+        // A fresh top-level entry: clear any trap a previous run left recorded
+        // so this call starts from a known-clean `JX_TRAP` (the callee's
+        // post-call trap check reads it, and a stale id would make a clean
+        // call falsely propagate). The driver's own entry resets for the same
+        // reason; this makes the invariant hold for every caller of this
+        // helper too.
+        reset_trap();
         let f: extern "sysv64" fn() -> i64 = std::mem::transmute(self.entry_ptr());
         f()
     }
@@ -2794,6 +3360,9 @@ impl CompiledCode {
     /// SAFETY: only valid for code compiled by `X86Codegen` whose signature is
     /// `fn(i64) -> i64`.
     pub unsafe fn call_i64_arg(&self, arg: i64) -> i64 {
+        // Fresh top-level entry: see `call_i64`. The trap check after every
+        // compiled call reads `JX_TRAP`, so it must be clean at entry.
+        reset_trap();
         let f: extern "sysv64" fn(i64) -> i64 = std::mem::transmute(self.entry_ptr());
         f(arg)
     }
@@ -3360,6 +3929,68 @@ impl X86Encoder {
         self.modrm(3, src.reg_enc(), dst.reg_enc());
     }
 
+    /// Pad the code stream with single-byte NOPs (`0x90`) until its length is a
+    /// multiple of `align`.
+    ///
+    /// The padding sits *before* a block's label, so every branch to that block
+    /// lands on the real first instruction; the only code that executes a NOP
+    /// run is the block that falls through into it, which then reaches exactly
+    /// the same instruction. `0x90` is `xchg eax, eax` — no flags, no register,
+    /// no memory, valid on every x86-64.
+    pub fn align_code(&mut self, align: usize) {
+        if align <= 1 {
+            return;
+        }
+        while self.buffer.len() % align != 0 {
+            self.buffer.push(0x90);
+        }
+    }
+
+    /// `test r/m64, imm32` (REX.W F7 /0 id, or the one-byte-shorter REX.W
+    /// `A9 id` form when the operand is `rax`) — the mask test that
+    /// `mov r11, mask; test r/m, r11` performs, in one instruction and without
+    /// taking `r11`. The flags are identical: `test` ANDs its two operands
+    /// without writing a result, and the immediate is sign-extended to the
+    /// operand width exactly as the `C7`-form `mov` that materialised it was.
+    /// Callers pass a value that fits in `i32`.
+    #[allow(dead_code)]
+    pub fn test_ri32(&mut self, reg: X86Reg, imm: i64) {
+        if reg == X86Reg::Rax {
+            self.emit_u8(0x48);
+            self.emit_u8(0xA9);
+            self.emit_u32(imm as u32);
+            return;
+        }
+        self.rex_w(0, reg.reg_enc());
+        self.emit_u8(0xF7);
+        self.modrm(3, 0, reg.reg_enc());
+        self.emit_u32(imm as u32);
+    }
+
+    /// `mov qword [base + off], imm32` (REX.W C7 /0 id) — the immediate is
+    /// sign-extended to 64 bits, which is exactly the value a
+    /// `mov r11, imm; mov [base + off], r11` pair wrote for an `i32`-sized
+    /// immediate.
+    #[allow(dead_code)]
+    pub fn mov_mi32(&mut self, base: X86Reg, offset: i32, imm: i64) {
+        self.rex_w(0, base.reg_enc());
+        self.emit_u8(0xC7);
+        self.modrm_mem(base, offset, 0);
+        self.emit_u32(imm as u32);
+    }
+
+    /// `mov dword [base + off], imm32` (C7 /0 id) — the low 32 bits of `imm`,
+    /// which is what the register form's 32-bit store wrote.
+    #[allow(dead_code)]
+    pub fn mov_mi32_dword(&mut self, base: X86Reg, offset: i32, imm: i64) {
+        if base.reg_enc() >= 8 {
+            self.rex(false, false, false, true);
+        }
+        self.emit_u8(0xC7);
+        self.modrm_mem(base, offset, 0);
+        self.emit_u32(imm as u32);
+    }
+
     /// setcc reg (writes the low byte of `reg`; upper bits are untouched)
     pub fn setcc(&mut self, cc: CondCode, reg: X86Reg) {
         let e = reg.reg_enc();
@@ -3695,6 +4326,127 @@ pub fn movq_mem_from_xmm(&mut self, base: X86Reg, offset: i32, xmm: XmmReg) {
     self.emit_u8(0x0F);
     self.emit_u8(0xD6);
     self.modrm_mem(base, offset, xmm.enc());
+}
+
+// ---------------------------------------------------------------------------
+// x87 remainder — the exact float modulo
+// ---------------------------------------------------------------------------
+//
+// SSE has no remainder instruction, and `a - trunc(a/b)*b` is *not* the
+// remainder: `trunc(a/b)` is a rounded quotient, so the product does not cancel
+// and the answer is wrong for roughly half of all fractional divisors (measured
+// against node). x87 does have it: `fprem` computes the truncated remainder
+// `ST(0) - trunc(ST(0)/ST(1))*ST(1)` exactly, which is precisely C `fmod` and
+// precisely ECMAScript `%`.
+//
+// This is the sequence glibc's own i386 `fmod` uses. `fprem` may leave a
+// *partial* remainder — it produces at most 64 quotient bits per execution and
+// signals the incompleteness by setting C2 in the status word — so it is
+// repeated until C2 clears. `fnstsw ax` reads the status word into `AX`, whose
+// bit 2 is C2 (`test ah, 4`).
+//
+// Every operand pair is answered by the hardware with the value the language
+// requires, so no case is special-cased: a zero divisor or an infinite dividend
+// raises the (masked) invalid-operation exception and answers QNaN, an infinite
+// divisor answers the dividend because `|a| < |b|` completes at once, a NaN
+// operand propagates, and `|a| < |b|` answers `a` with its sign. `AX` is the
+// backend's scratch register (`rax` is reserved out of the allocation pool), so
+// reading the status word through it cannot disturb a live value.
+//
+// The x87 exceptions this can raise (`#IA` above) are masked in the default
+// x87 control word every Linux process starts with, and nothing in this process
+// unmasks them: the generated code, `runtime.c` and the host helpers are all
+// SSE. That is the same assumption glibc's i386 `fmod` makes.
+
+/// `fld qword [base + off]` (DD /0) — push a double onto the x87 stack.
+pub fn fld_m64(&mut self, base: X86Reg, offset: i32) {
+    if base.reg_enc() >= 8 {
+        self.rex(false, false, false, true);
+    }
+    self.emit_u8(0xDD);
+    self.modrm_mem(base, offset, 0);
+}
+
+/// `fstp qword [base + off]` (DD /3) — store ST(0) and pop the x87 stack.
+pub fn fstp_m64(&mut self, base: X86Reg, offset: i32) {
+    if base.reg_enc() >= 8 {
+        self.rex(false, false, false, true);
+    }
+    self.emit_u8(0xDD);
+    self.modrm_mem(base, offset, 3);
+}
+
+/// `fprem` (D9 F8) — partial remainder, `ST(0) = ST(0) - trunc(ST(0)/ST(1)) *
+/// ST(1)`, with C2 set when only part of the quotient was consumed.
+pub fn fprem(&mut self) {
+    self.emit_u8(0xD9);
+    self.emit_u8(0xF8);
+}
+
+/// `fstsw ax` (9B DF E0) — the x87 status word into `AX`, *with* the `fwait`
+/// that orders it after the preceding `fprem`.
+///
+/// `fwait` raises an exception only for an **unmasked** pending x87 exception;
+/// the default control word masks them all, so the wait is pure ordering here
+/// (and it is what glibc's i386 `fmod` emits). C2 is bit 10 of the status word,
+/// i.e. bit 2 of `AH`.
+pub fn fstsw_ax(&mut self) {
+    self.emit_u8(0x9B);
+    self.emit_u8(0xDF);
+    self.emit_u8(0xE0);
+}
+
+/// `test ah, imm8` (F6 /0 C4) — a flag test on the status word's C2 bit. No REX
+/// prefix: `ah` is only addressable without one.
+pub fn test_ah_imm(&mut self, imm: u8) {
+    self.emit_u8(0xF6);
+    self.emit_u8(0xC4);
+    self.emit_u8(imm);
+}
+
+/// `fstp st(0)` (DD D8) — discard the x87 top, popping the stack.
+pub fn fstp_st0(&mut self) {
+    self.emit_u8(0xDD);
+    self.emit_u8(0xD8);
+}
+
+/// A conditional jump *backwards* to an already-emitted code offset, with the
+/// displacement resolved here rather than through a relocation.
+pub fn jcc_back(&mut self, cc: CondCode, target: usize) {
+    self.emit_u8(0x0F);
+    self.emit_u8(0x80 | cc as u8);
+    let after = self.buffer.len() + 4;
+    let disp = target as i64 - after as i64;
+    self.emit_u32(disp as u32);
+}
+
+/// `out = fmod(a, b)` — the exact IEEE-754 truncated remainder, on the x87
+/// stack. `a`, `b` and `out` may alias in any combination: both operands are
+/// committed to memory before `out` is written.
+///
+/// The scratch area is 16 bytes below `rsp`, allocated and released around the
+/// sequence. Nothing in it calls, allocates or traps, so it needs no frame slot
+/// and no stack-map entry, and `rsp` is back where the frame left it before any
+/// instruction that could observe it.
+pub fn f64_mod_xmm(&mut self, a: XmmReg, b: XmmReg, out: XmmReg) {
+    self.sub_rsp(16);
+    self.movq_mem_from_xmm(X86Reg::Rsp, 0, b);
+    self.movq_mem_from_xmm(X86Reg::Rsp, 8, a);
+    // `fld` pushes, and `fprem` divides ST(1) into ST(0), so the divisor is
+    // loaded first and the dividend ends up on top.
+    self.fld_m64(X86Reg::Rsp, 0);
+    self.fld_m64(X86Reg::Rsp, 8);
+    let top = self.buffer.len();
+    self.fprem();
+    self.fstsw_ax();
+    self.test_ah_imm(0x04);
+    self.jcc_back(CondCode::NE, top);
+    // ST(0) is the remainder and ST(1) the divisor: store and pop both, so the
+    // x87 stack is left exactly as it was found.
+    self.fstp_m64(X86Reg::Rsp, 8);
+    self.fstp_st0();
+    self.movq_xmm_from_mem(out, X86Reg::Rsp, 8);
+    self.add_rsp(16);
 }
 
 // ---------------------------------------------------------------------------
@@ -4787,6 +5539,12 @@ pub struct X86Codegen<'a> {
     /// `AllocObject`/`AllocArray` sites are stack-allocated (`NoEscape`)
     /// instead of bump-allocated. `None` means every alloc goes to the heap.
     escape: Option<&'a EscapeResult>,
+    /// The blocks a backward branch targets in the emitted layout: the natural
+    /// loop headers. Filled in `compile` before emission.
+    loop_headers: HashSet<BId>,
+    /// Byte width every loop header is padded to (0 = no padding). From
+    /// `JX_X86_LOOPALIGN`; see [`loop_align_from_env`].
+    loop_align: usize,
 }
 
 /// Reserved frame slots used to preserve `rdx` across `cqo`/`idiv`.
@@ -5079,8 +5837,11 @@ fn visit_op_operands(op: &Op, f: &mut dyn FnMut(VReg)) {
         | I32Div { left, right } | I32Mod { left, right }
         | CheckedI32Add { left, right, .. } | CheckedI32Sub { left, right, .. }
         | CheckedI32Mul { left, right, .. }
-        | F64Add { left, right } | F64Sub { left, right } | F64Mul { left, right }
+        | F64Add { left, right }
+        | F64Sub { left, right }
+        | F64Mul { left, right }
         | F64Div { left, right }
+        | F64Mod { left, right }
         | I32Eq { left, right } | I32Ne { left, right } | I32Lt { left, right }
         | I32Le { left, right } | I32Gt { left, right } | I32Ge { left, right }
         | F64Eq { left, right } | F64Lt { left, right } | F64Le { left, right } => {
@@ -5242,7 +6003,7 @@ pub fn op_result_type(op: &Op) -> Option<Type> {
         I32And { .. } | I32Or { .. } | I32Xor { .. }
         | I32Div { .. } | I32Mod { .. } => Type::I32 { range: None },
         CheckedI32Add { .. } | CheckedI32Sub { .. } | CheckedI32Mul { .. } => Type::I32 { range: None },
-        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } => Type::F64,
+        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } | F64Mod { .. } => Type::F64,
         I32ToF64 { .. } => Type::F64,
         F64ToI32 { .. } | I32Wrap { .. }
         | I32ShlImm { .. } | I32SarImm { .. } | I32ShrUImm { .. } => Type::I32 { range: None },
@@ -6649,6 +7410,7 @@ fn map_op_vregs_mut(op: &mut Op, f: &mut dyn FnMut(VReg) -> VReg) {
         | F64Sub { left, right }
         | F64Mul { left, right }
         | F64Div { left, right }
+        | F64Mod { left, right }
         | I32Eq { left, right }
         | I32Ne { left, right }
         | I32Lt { left, right }
@@ -7370,6 +8132,315 @@ fn sink_pure_redundancy(func: &Function, region: &mut Region) -> Option<Function
         blocks: out,
         entry: func.entry,
         effects: FunctionEffects::default(),
+        // The rewrite must not drop the safepoints the original carries.
+        safepoints: func.safepoints.clone(),
+        body_t1: None,
+        body_t2: None,
+        body_t3: None,
+        dispatch: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+        trap_counts: Vec::new(),
+        fn_trap_total: std::sync::atomic::AtomicU32::new(0),
+        osr_counters: Vec::new(),
+    })
+}
+
+/// A block that only forwards a boolean: `branch %p`, `%p` one of the block's
+/// own parameters, both arms' arguments naming parameters of the same block.
+/// That is the merge point a short-circuiting `&&` / `||` lowers to.
+struct BoolTrampoline {
+    /// The parameter the branch tests (a parameter's number is its index).
+    cond_param: usize,
+    then_: BId,
+    then_args: Vec<VReg>,
+    else_: BId,
+    else_args: Vec<VReg>,
+}
+
+/// Recognize a [`BoolTrampoline`], or `None` for any other block.
+fn bool_trampoline(b: &Block) -> Option<BoolTrampoline> {
+    let ops = b.ops.as_slice();
+    if ops.len() != 1 {
+        return None;
+    }
+    let Op::Branch { cond, then, then_args, else_, else_args } = &ops[0] else {
+        return None;
+    };
+    let np = b.params.len();
+    let cond_param = cond.0 as usize;
+    if cond_param >= np {
+        return None;
+    }
+    // Every forwarded argument must name one of this block's parameters. With
+    // no other op there is nothing else it could name, and requiring it keeps
+    // the composition in `compose_edge_args` total.
+    if then_args
+        .iter()
+        .chain(else_args.iter())
+        .any(|a| a.0 as usize >= np)
+    {
+        return None;
+    }
+    Some(BoolTrampoline {
+        cond_param,
+        then_: *then,
+        then_args: then_args.to_vec(),
+        else_: *else_,
+        else_args: else_args.to_vec(),
+    })
+}
+
+/// An arm's argument list, moved into the predecessor's own values: entry `i`
+/// of `arm_args` names parameter `j` of the trampoline, and the edge the
+/// predecessor takes supplied that parameter with `edge_args[j]`. `None` when
+/// the edge carries fewer arguments than the arm names (fail closed).
+fn compose_edge_args(arm_args: &[VReg], edge_args: &[VReg]) -> Option<Vec<VReg>> {
+    let mut out = Vec::with_capacity(arm_args.len());
+    for a in arm_args {
+        out.push(*edge_args.get(a.0 as usize)?);
+    }
+    Some(out)
+}
+
+/// Thread `&&` / `||` boolean trampolines away (`JX_X86_NDPEEP`).
+///
+/// Two rewrites, both of which keep every block, block id, parameter and op in
+/// place and change only terminators:
+///
+/// 1. **Known-value edge.** A predecessor branch whose edge supplies the
+///    trampoline's condition parameter with *its own* condition value already
+///    knows how the trampoline will decide: on the true arm that parameter is
+///    true, on the false arm it is false. So the edge can go straight to the
+///    trampoline's matching arm, with the arm's arguments composed through the
+///    edge's own argument list.
+/// 2. **Forwarder.** Once a trampoline has a single incoming edge left and that
+///    edge is an unconditional `Jump`, the branch moves into the predecessor.
+///    The value it tests is then computed by a compare *in that block*, which
+///    is what lets `fused_cmp_for` fold `cmp; setcc; test; jcc` into `cmp;
+///    jcc` — the materialised boolean and the second branch both disappear.
+///
+/// Both are control-flow rewrites on an edge-argument IR: every argument
+/// movement is preserved by composition and a trampoline only ever forwards
+/// values, so no value is invented and no op is dropped. Everything not
+/// *proved* here fails closed (a non-forwarding argument list, several
+/// remaining predecessors, an arm that would test the condition's own value).
+/// `None` means "nothing to do", so the common case costs one scan.
+fn thread_bool_trampolines(func: &Function, region: &mut Region) -> Option<Function> {
+    let blocks = func.blocks.as_slice();
+    let n = blocks.len();
+    if n < 3 {
+        return None;
+    }
+    let mut idx: HashMap<BId, usize> = HashMap::with_capacity(n);
+    for (i, b) in blocks.iter().enumerate() {
+        idx.insert(b.id, i);
+    }
+    // Every block's terminator, mutable. Each rewrite replaces exactly one
+    // terminator and appends no op, so op numbering (and therefore every
+    // operand's VReg) is untouched.
+    let mut term: Vec<Option<Op>> = blocks
+        .iter()
+        .map(|b| b.ops.as_slice().last().filter(|t| is_terminator(*t)).cloned())
+        .collect();
+    let tramp: Vec<Option<BoolTrampoline>> = blocks.iter().map(bool_trampoline).collect();
+    // Blocks this pass made unreachable, emptied on the way out (see pass 2).
+    let mut erase = vec![false; n];
+    let mut changed = false;
+
+    // ---- (1) an edge that arrives with a condition value the merge knows ----
+    for pi in 0..n {
+        let Some(cur) = term[pi].clone() else { continue };
+        let Op::Branch { cond, then, then_args, else_, else_args } = cur else {
+            continue;
+        };
+        let pid = blocks[pi].id;
+        let mut out_then = then;
+        let mut out_then_args = then_args.clone();
+        let mut out_else = else_;
+        let mut out_else_args = else_args.clone();
+        let mut hit = false;
+        // The true arm carries `cond` itself as the tested parameter, and a
+        // true value takes the trampoline's own true arm.
+        if let Some(t) = idx.get(&then).and_then(|&m| tramp[m].as_ref()) {
+            if t.then_ != pid && then_args.get(t.cond_param).copied() == Some(cond) {
+                if let Some(args) = compose_edge_args(&t.then_args, &then_args) {
+                    out_then = t.then_;
+                    out_then_args = args;
+                    hit = true;
+                }
+            }
+        }
+        // ... and the false arm's value is false, which takes the else arm.
+        if let Some(t) = idx.get(&else_).and_then(|&m| tramp[m].as_ref()) {
+            if t.else_ != pid && else_args.get(t.cond_param).copied() == Some(cond) {
+                if let Some(args) = compose_edge_args(&t.else_args, &else_args) {
+                    out_else = t.else_;
+                    out_else_args = args;
+                    hit = true;
+                }
+            }
+        }
+        if hit {
+            term[pi] = Some(Op::Branch {
+                cond,
+                then: out_then,
+                then_args: out_then_args,
+                else_: out_else,
+                else_args: out_else_args,
+            });
+            changed = true;
+        }
+    }
+
+    // ---- (2) forward a trampoline that has a single incoming edge left ----
+    // Edge counts, not block counts: a two-armed branch to one target is two
+    // edges, and this pass needs "exactly one way in".
+    let mut pred_count = vec![0usize; n];
+    let mut pred_one = vec![usize::MAX; n];
+    for i in 0..n {
+        let Some(t) = term[i].as_ref() else { continue };
+        let mut succ: Vec<BId> = Vec::with_capacity(2);
+        match t {
+            Op::Branch { then, else_, .. } => {
+                succ.push(*then);
+                succ.push(*else_);
+            }
+            Op::Jump { target, .. } => succ.push(*target),
+            _ => {}
+        }
+        for s in succ {
+            if let Some(&si) = idx.get(&s) {
+                pred_count[si] += 1;
+                pred_one[si] = i;
+            }
+        }
+    }
+    for mi in 0..n {
+        // A trampoline with no edges left at all (pass 1 can redirect both of
+        // them) is dead for the same reason and goes the same way.
+        if pred_count[mi] == 0 {
+            if tramp[mi].is_some() && blocks[mi].id != func.entry {
+                erase[mi] = true;
+                changed = true;
+            }
+            continue;
+        }
+        if pred_count[mi] != 1 {
+            continue;
+        }
+        let Some(t) = tramp[mi].as_ref() else { continue };
+        let qi = pred_one[mi];
+        if qi == usize::MAX || qi == mi {
+            continue;
+        }
+        let Some(Op::Jump { target, args }) = term[qi].clone() else {
+            continue;
+        };
+        if target != blocks[mi].id {
+            continue;
+        }
+        let Some(cond) = args.get(t.cond_param).copied() else {
+            continue;
+        };
+        // The tested value must be *computed* in the predecessor. A block
+        // parameter there would only move the same `test` one block earlier
+        // (no compare to fuse onto), and a constant is what the entry block
+        // carries — neither is this peephole's to fold.
+        if (cond.0 as usize) < blocks[qi].params.len() {
+            continue;
+        }
+        let Some(then_args) = compose_edge_args(&t.then_args, &args) else {
+            continue;
+        };
+        let Some(else_args) = compose_edge_args(&t.else_args, &args) else {
+            continue;
+        };
+        term[qi] = Some(Op::Branch {
+            cond,
+            then: t.then_,
+            then_args,
+            else_: t.else_,
+            else_args,
+        });
+        // The trampoline is now unreachable: the only edge that entered it
+        // became the branch above. Empty it so the emitter spends two bytes of
+        // `ud2` on it instead of a `test` and two trampolines that nothing
+        // reaches — the arm trampolines carry the merge's whole argument list,
+        // which for a real `&&` is every value live across it. The entry block
+        // is never emptied: the *caller* enters it, so its own code is the
+        // function's entry point however many edges point at it.
+        if blocks[mi].id != func.entry {
+            erase[mi] = true;
+        }
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+
+    // ---- rebuild: same blocks, same order, same ops, new terminators ----
+    let mut out: ArenaVec<Block> = ArenaVec::new(region);
+    for i in 0..n {
+        let src = &blocks[i];
+        let mut nb = Block::new(src.id, region);
+        nb.params = src.params.clone();
+        nb.loop_depth = src.loop_depth;
+        nb.loop_header = src.loop_header;
+        nb.rpo = src.rpo;
+        if erase[i] {
+            // Unreachable after the rewrite: a block with no ops emits `ud2`,
+            // which is where `emit_block` already puts a block that cannot
+            // fall through. Nothing branches here any more, so it never runs.
+            out.push(nb);
+            continue;
+        }
+        let ops = src.ops.as_slice();
+        let body = match term[i] {
+            // A rewritten terminator stands in for the original last op.
+            Some(_) => ops.len().saturating_sub(1),
+            None => ops.len(),
+        };
+        for op in &ops[..body] {
+            nb.ops.push(op.clone());
+        }
+        if let Some(t) = term[i].as_ref() {
+            nb.ops.push(t.clone());
+        }
+        out.push(nb);
+    }
+    // Edges follow the new terminators: successors per emitted edge (a branch
+    // that targets one block twice has two), predecessors deduplicated the way
+    // `sink_pure_redundancy` leaves them.
+    for i in 0..n {
+        let succ: Vec<BId> = match out[i].ops.as_slice().last() {
+            Some(Op::Branch { then, else_, .. }) => vec![*then, *else_],
+            Some(Op::Jump { target, .. }) => vec![*target],
+            _ => Vec::new(),
+        };
+        out[i].successors = succ;
+    }
+    let mut preds: Vec<Vec<BId>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let id = out[i].id;
+        let succ = out[i].successors.clone();
+        for s in succ {
+            if let Some(&si) = idx.get(&s) {
+                if !preds[si].contains(&id) {
+                    preds[si].push(id);
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        out[i].predecessors = preds[i].clone();
+    }
+
+    Some(Function {
+        id: func.id,
+        name: func.name.clone(),
+        params: func.params.clone(),
+        blocks: out,
+        entry: func.entry,
+        effects: func.effects.clone(),
         // The rewrite must not drop the safepoints the original carries.
         safepoints: func.safepoints.clone(),
         body_t1: None,
@@ -8608,6 +9679,21 @@ impl<'a> VecCtx<'a> {
 /// refused here outright — it keeps the threaded-scalar depth-2 path, which
 /// is the same guarantee as before rather than a guess at a gather.
 fn vector_shape_for(func: &Function, plan: &crate::spp_bridge::ParallelPlan) -> Option<VectorShape> {
+    // Fail closed on a body op the vector unit does not model. `F64Mod` is the
+    // x87 `fprem` sequence: it is neither a vectorizable scalar nor a variant
+    // the bridge's operand renumbering (`spp_bridge::shift_op_vregs`) names, so
+    // a cloned body would keep stale operand numbers and read another value's
+    // register. The scalar loop is always a correct answer, so refuse the whole
+    // plan rather than reason about one op at a time.
+    let scan = plan.flat.as_ref().map(|f| f.func).unwrap_or(func);
+    let has_f64_mod = scan
+        .blocks
+        .as_slice()
+        .iter()
+        .any(|b| b.ops.as_slice().iter().any(|o| matches!(o, Op::F64Mod { .. })));
+    if has_f64_mod {
+        return None;
+    }
     // The body's view of the plan: the flat body for a flattened nest, the
     // function the plan names for everything else.
     let flat = plan.flat.as_ref();
@@ -9353,6 +10439,8 @@ impl<'a> X86Codegen<'a> {
             vector: None,
             resumer: None,
             escape,
+            loop_headers: HashSet::new(),
+            loop_align: 0,
         }
     }
 
@@ -9377,8 +10465,22 @@ impl<'a> X86Codegen<'a> {
         // `&'a Function` with no room for a by-value field, and the codebase
         // already answers "must outlive the compile" by leaking (AGENTS.md
         // rule 11). It is only allocated when the pass actually fires.
-        if let Some(rewritten) = sink_pure_redundancy(func, self.region) {
-            self.func = Box::leak(Box::new(rewritten));
+        if let Some(rw) = sink_pure_redundancy(func, self.region) {
+            self.func = Box::leak(Box::new(rw));
+        }
+        // `&&` / `||` boolean-trampoline threading (`JX_X86_NDPEEP`, opt-in;
+        // the flag's doc comment carries the A/B that keeps it off). Runs after
+        // the redundancy rewrite — it must see the terminators that will
+        // actually be emitted — and before `analyze`, which it invalidates by
+        // construction (it redirects edges and turns one `Jump` into a
+        // `Branch`). It never adds, removes or renumbers an op, so anything
+        // keyed on `(block, op index)` — the escape table, the trap table, the
+        // safepoints — still describes this function exactly.
+        if x86_ndpeep() {
+            let func = self.func;
+            if let Some(threaded) = thread_bool_trampolines(func, self.region) {
+                self.func = Box::leak(Box::new(threaded));
+            }
         }
         let func = self.func;
         // P2: the escape result was computed on the pre-rewrite function. If
@@ -9430,6 +10532,11 @@ impl<'a> X86Codegen<'a> {
         // skips those, so a hot element access pays no bounds check. Pure and
         // conservative — an unproven guard is always kept.
         self.redundant_guards = crate::opt::bce::redundant_bounds_guards(func);
+        // Loop-header alignment: which blocks a backward branch targets in the
+        // layout `emit_blocks` will use, and how wide to pad them. Computed
+        // before emission because it only reads the function.
+        self.loop_align = loop_align_from_env();
+        self.loop_headers = loop_headers_of(func, &self.analysis.layout, &self.analysis.block_index);
         if std::env::var_os("JX_BCE").is_some() && !self.redundant_guards.is_empty() {
             eprintln!("bce: discharged {} bounds guard(s)", self.redundant_guards.len());
         }
@@ -11103,7 +12210,26 @@ impl<'a> X86Codegen<'a> {
             if self.parallel_skipped.contains(&bid) {
                 continue;
             }
-            self.block_offsets.insert(bid, self.encoder.current_offset());
+            // A natural-loop header starts code the front end fetches again on
+            // every iteration, so it lands on an aligned address. The NOP run
+            // goes *before* the label (`block_offsets` is recorded after it), so
+            // every branch to the block still lands on its first real
+            // instruction; a block that falls through executes the NOPs and
+            // arrives at the same place. A header that is already aligned grows
+            // by nothing.
+            let mut off = self.encoder.current_offset();
+            if self.loop_align > 1 && self.loop_headers.contains(&bid) {
+                #[cfg(test)]
+                let before = off;
+                self.encoder.align_code(self.loop_align);
+                off = self.encoder.current_offset();
+                #[cfg(test)]
+                {
+                    LOOP_HEADER_TRACE
+                        .with(|v| v.borrow_mut().push((before, off, self.loop_align)));
+                }
+            }
+            self.block_offsets.insert(bid, off);
             // The block emitted next lands immediately after this one, so a
             // transfer to it can fall through instead of costing a `jmp`.
             self.next_block = layout.get(k + 1).map(|&n| func.blocks[n].id);
@@ -11415,26 +12541,140 @@ impl<'a> X86Codegen<'a> {
         // them safely. Their sources are still intact: the loop above only
         // emitted a move once no pending move still read its destination.
         let remaining: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
-        if !remaining.is_empty() {
-            for &i in &remaining {
-                let src = self.operand1(moves[i].1);
-                self.encoder.push(src);
+        if remaining.is_empty() {
+            return;
+        }
+        // A knot made only of xmm homed values is broken through the reserved
+        // scratch `XMM1` instead of memory: each value then costs one 128-bit
+        // copy (`66 0F 28`) rather than the four-instruction
+        // `movq`/`push`/`pop`/`movq` round trip that going through a
+        // general-purpose register forces. The stack below stays the fallback
+        // for everything this cannot prove safe.
+        if x86_move_opts() && self.break_xmm_cycle(&moves, &remaining) {
+            return;
+        }
+        for &i in &remaining {
+            let src = self.operand1(moves[i].1);
+            self.encoder.push(src);
+        }
+        for &i in remaining.iter().rev() {
+            let dst_g = moves[i].0;
+            if let Some(x) = self.xmm_of(dst_g) {
+                self.encoder.pop(X86Reg::Rax);
+                self.encoder.movq_xmm_from_gpr(x, X86Reg::Rax);
+            } else if let Some(r) = self.reg_of(dst_g) {
+                self.encoder.pop(r);
+            } else if let Some(off) = self.slot_of(dst_g) {
+                self.encoder.pop(X86Reg::Rax);
+                self.encoder.mov_mr(X86Reg::Rbp, off, X86Reg::Rax);
+            } else {
+                self.encoder.pop(X86Reg::Rax);
             }
-            for &i in remaining.iter().rev() {
-                let dst_g = moves[i].0;
-                if let Some(x) = self.xmm_of(dst_g) {
-                    self.encoder.pop(X86Reg::Rax);
-                    self.encoder.movq_xmm_from_gpr(x, X86Reg::Rax);
-                } else if let Some(r) = self.reg_of(dst_g) {
-                    self.encoder.pop(r);
-                } else if let Some(off) = self.slot_of(dst_g) {
-                    self.encoder.pop(X86Reg::Rax);
-                    self.encoder.mov_mr(X86Reg::Rbp, off, X86Reg::Rax);
-                } else {
-                    self.encoder.pop(X86Reg::Rax);
+        }
+    }
+
+    /// Break a knot of xmm register cycles with the reserved scratch `XMM1`,
+    /// so the values never leave the register file.
+    ///
+    /// `remaining` holds the moves of the caller's parallel move that could not
+    /// be emitted in dependency order: every one of their destinations is read
+    /// by another pending move, so a direct sequence would destroy a value
+    /// before its reader ran. When those moves form a permutation of xmm
+    /// registers — every destination homed in an xmm register, every source an
+    /// xmm register named by no other pending source, every register distinct —
+    /// one scratch register breaks every cycle: save the first cycle member's
+    /// destination, run the cycle in order, and land the saved value at the
+    /// end. That is `k + 1` copies for a `k`-cycle instead of `4k` instructions
+    /// and `2k` stack accesses.
+    ///
+    /// Returns `false` — emitting nothing — for anything it cannot prove safe:
+    /// a destination outside the xmm file, a source that is a spill slot, an
+    /// immediate or a general-purpose register, a duplicated source or
+    /// destination, or a cycle through `XMM1` itself. The caller then falls
+    /// back to the stack, which is always sound.
+    fn break_xmm_cycle(&mut self, moves: &[(GVReg, GVReg)], remaining: &[usize]) -> bool {
+        let mut srcs: Vec<XmmReg> = Vec::with_capacity(remaining.len());
+        let mut dsts: Vec<XmmReg> = Vec::with_capacity(remaining.len());
+        for &i in remaining {
+            match (self.xmm_of(moves[i].1), self.xmm_of(moves[i].0)) {
+                (Some(s), Some(d)) => {
+                    // `XMM1` is the scratch; a value living in it is not a
+                    // knot this routine may touch.
+                    if s.enc() == XMM1.enc() || d.enc() == XMM1.enc() {
+                        return false;
+                    }
+                    srcs.push(s);
+                    dsts.push(d);
+                }
+                // A source that is not an xmm home (slot, immediate, or a
+                // general-purpose register) or a destination that is not one
+                // declines: the redirect below rewrites register reads only.
+                _ => return false,
+            }
+        }
+        // Distinct registers on both ends: a duplicated source would need more
+        // than one saved value, and a duplicated destination would mean two
+        // moves write one register.
+        for a in 0..remaining.len() {
+            for b in a + 1..remaining.len() {
+                if srcs[a] == srcs[b] || dsts[a] == dsts[b] {
+                    return false;
                 }
             }
         }
+
+        // The moves form disjoint cycles: `dsts[j] == srcs[i]` is the unique
+        // pending reader of register `srcs[i]`. Walk every cycle *before*
+        // emitting anything (a shape this routine cannot handle must leave the
+        // emitted stream untouched for the stack fallback).
+        let mut used = vec![false; remaining.len()];
+        let mut cycles: Vec<Vec<usize>> = Vec::new();
+        for start in 0..remaining.len() {
+            if used[start] {
+                continue;
+            }
+            // `chain[k + 1]` is the move whose destination is `chain[k]`'s
+            // source: emitting it second reads what the first wrote first.
+            let mut chain: Vec<usize> = vec![start];
+            used[start] = true;
+            let mut cur = start;
+            loop {
+                let s = srcs[cur];
+                if dsts[start] == s {
+                    // `cur` writes the register the cycle started from, so it
+                    // is the move that must read the saved value last.
+                    break;
+                }
+                match (0..remaining.len()).find(|&j| !used[j] && dsts[j] == s) {
+                    Some(j) => {
+                        used[j] = true;
+                        chain.push(j);
+                        cur = j;
+                    }
+                    // Not a cycle of the shape proved above: decline.
+                    None => return false,
+                }
+            }
+            if chain.len() < 2 {
+                // A one-move knot is a self assignment; `same_home` already
+                // removed those, so this is a shape this routine declines.
+                return false;
+            }
+            cycles.push(chain);
+        }
+
+        for chain in &cycles {
+            let start = chain[0];
+            let last = *chain.last().unwrap();
+            // The value the last move must land is the one its register holds
+            // now: save it before the cycle overwrites it.
+            self.encoder.movsd_rr(XMM1, dsts[start]);
+            for &k in &chain[..chain.len() - 1] {
+                self.encoder.movsd_rr(dsts[k], srcs[k]);
+            }
+            self.encoder.movsd_rr(dsts[last], XMM1);
+        }
+        true
     }
 
     /// Would `emit_edge_moves` emit anything at all for this edge?
@@ -11501,6 +12741,23 @@ impl<'a> X86Codegen<'a> {
     /// `emit_edge_moves`) nor is read with a plain `mov`.
     fn emit_one_move(&mut self, dst_g: GVReg, src_g: GVReg) {
         if let Some(imm) = self.imm_of(src_g) {
+            // A destination homed in a general-purpose register takes the
+            // constant directly — `mov dst, imm` instead of `mov r11, imm;
+            // mov dst, r11`. Equivalent by construction: `store_from` would
+            // have moved exactly that immediate into exactly that register, and
+            // `r11` is reserved (never an allocated home, never live), so the
+            // round trip buys nothing. A re-materializable *destination* has no
+            // home and still disappears; an xmm or spill-slot destination still
+            // needs the scratch, because there is no immediate form for either.
+            if x86_move_opts()
+                && self.imm_of(dst_g).is_none()
+                && self.xmm_of(dst_g).is_none()
+            {
+                if let Some(dr) = self.reg_of(dst_g) {
+                    self.encoder.mov_ri(dr, imm);
+                    return;
+                }
+            }
             // Rebuild the constant into the reserved scratch, then store it.
             // A rematerializable destination has no home, so the store below
             // is a no-op and the move disappears entirely.
@@ -11703,6 +12960,19 @@ impl<'a> X86Codegen<'a> {
                     if self.load_slot_is_func(dbi, op) {
                         return PrintKind::Func;
                     }
+                    match print_kind_of(ty) {
+                        // A string is a pointer to its bytes: printing the word
+                        // as an integer is a wrong answer. The probe renders the
+                        // text (`console.log` quotes nothing at the top level).
+                        PK_STR => return PrintKind::Dyn,
+                        // Nothing proved this slot's representation: a string, an
+                        // object, a bool, `null` and an integer all reach here as
+                        // a bare word, so the print helper probes the value
+                        // instead of printing the word as an integer (which is
+                        // what printed heap and pool pointers).
+                        PK_UNKNOWN => return PrintKind::Dyn,
+                        _ => {}
+                    }
                     return PrintKind::Int;
                 }
                 Op::Call { callee, .. } | Op::TailCall { callee, .. } => {
@@ -11733,7 +13003,14 @@ impl<'a> X86Codegen<'a> {
         if is_func_ty(ty) {
             return PrintKind::Func;
         }
-        PrintKind::Int
+        // A value the static type leaves at `JxValue` (a parameter, a global
+        // slot, a merge nothing proved) may be any of these at run time — an
+        // object, a string or a number — so it is probed rather than decoded as
+        // an integer. `print(<untyped array>)` used to print its pointer here.
+        match print_kind_of(ty) {
+            PK_UNKNOWN | PK_STR => PrintKind::Dyn,
+            _ => PrintKind::Int,
+        }
     }
 
     /// The `FId` a call's callee denotes, resolved through the three shapes a
@@ -11758,6 +13035,12 @@ impl<'a> X86Codegen<'a> {
         }
         let (_, op) = self.def_op_through(block_idx, callee, 0)?;
         match op {
+            // A callee that crossed a block boundary — a `FuncAddr` handed down
+            // as a block parameter, which is what a call inside a loop looks
+            // like. `func_addr_fid` only reads the defining block's own ops, so
+            // without this arm the callee of every call in a loop is
+            // unresolvable and its print falls through to the integer path.
+            Op::FuncAddr { fid } => Some(fid.0),
             Op::Load { object, offset, .. } | Op::LoadElem { object, offset, .. } => {
                 if let Some(fid) = self.stored_func_fid(block_idx, *object, *offset) {
                     return Some(fid);
@@ -12658,6 +13941,11 @@ impl<'a> X86Codegen<'a> {
                 self.g(block_idx, *right),
                 F64Op::Div,
             ),
+            F64Mod { left, right } => self.emit_f64_mod(
+                dst_g,
+                self.g(block_idx, *left),
+                self.g(block_idx, *right),
+            ),
             I32ToF64 { value } => {
                 let src = self.operand1(self.g(block_idx, *value));
                 let dx = self.dst_xmm(dst_g);
@@ -12831,8 +14119,34 @@ impl<'a> X86Codegen<'a> {
                 let obj = self.operand1(self.g(block_idx, *object));
                 let size = self.mem_size_for_type(ty);
                 let vg = self.g(block_idx, *value);
+                // The constant fold (`x86_peephole`): a rematerializable integer
+                // constant that fits in `i32` is stored straight from the
+                // immediate. `mov qword [obj+off], imm32` sign-extends and
+                // `mov dword [obj+off], imm32` keeps the low 32 bits — exactly
+                // the bytes the `mov r11, imm; mov [obj+off], r11` pair wrote —
+                // so the stored word and the flags (a `mov` sets none) are
+                // unchanged. Only the two integer widths take it.
+                let folded = if x86_peephole() {
+                    match (size, self.imm_of(vg)) {
+                        (MemSize::Qword, Some(imm)) | (MemSize::Dword, Some(imm))
+                            if imm >= i32::MIN as i64 && imm <= i32::MAX as i64 =>
+                        {
+                            Some(imm)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 if let Some(x) = self.xmm_of(vg) {
                     self.encoder.movq_mem_from_xmm(obj, *offset as i32, x);
+                } else if let Some(imm) = folded {
+                    match size {
+                        MemSize::Dword => {
+                            self.encoder.mov_mi32_dword(obj, *offset as i32, imm)
+                        }
+                        _ => self.encoder.mov_mi32(obj, *offset as i32, imm),
+                    }
                 } else {
                     let val = self.operand2(vg);
                     self.encoder.mov_mem_reg_typed(obj, *offset as i32, val, size);
@@ -12860,8 +14174,12 @@ impl<'a> X86Codegen<'a> {
                 let obj = self.operand1(self.g(block_idx, *object));
                 let slow = self.fresh_label();
                 let done = self.fresh_label();
-                self.encoder.mov_ri(X86Reg::R11, 7);
-                self.encoder.test_rr(obj, X86Reg::R11);
+                if x86_peephole() {
+                    self.encoder.test_ri32(obj, 7);
+                } else {
+                    self.encoder.mov_ri(X86Reg::R11, 7);
+                    self.encoder.test_rr(obj, X86Reg::R11);
+                }
                 self.encoder.jcc(CondCode::NE, slow);
                 self.encoder.mov_reg_mem_typed(X86Reg::R11, obj, 0, MemSize::Dword);
                 self.encoder.and_ri(
@@ -12941,6 +14259,14 @@ impl<'a> X86Codegen<'a> {
                         let v = self.operand1(self.g(block_idx, *value));
                         self.encoder.mov_rr(X86Reg::Rdi, v);
                         self.encoder.mov_ri(X86Reg::Rax, jx_print_func_or_int as *const () as i64);
+                    }
+                    PrintKind::Dyn => {
+                        let v = self.operand1(self.g(block_idx, *value));
+                        self.encoder.mov_rr(X86Reg::Rdi, v);
+                        self.encoder.mov_ri(
+                            X86Reg::Rax,
+                            jx_print_func_or_int as *const () as i64,
+                        );
                     }
                 }
                 self.encoder.call_indirect(X86Reg::Rax);
@@ -13492,6 +14818,15 @@ impl<'a> X86Codegen<'a> {
     /// staging the mask there clobbers nothing the guard still needs; `v` is
     /// left intact for the in-place header compare that follows.
     fn guard_is_object(&mut self, v: X86Reg, trap: crate::ssa::braun::TrapId) {
+        if x86_peephole() {
+            // `test $7, v` — the same flags, one instruction instead of two,
+            // and `r11` is not spent. Only with the loop headers pinned: on its
+            // own this shortening relocates spectral's hot loops (see the note
+            // on `x86_peephole`).
+            self.encoder.test_ri32(v, 7);
+            self.encoder.jcc(CondCode::NE, trap_block(trap));
+            return;
+        }
         self.encoder.mov_ri(X86Reg::R11, 7);
         self.encoder.test_rr(v, X86Reg::R11);
         self.encoder.jcc(CondCode::NE, trap_block(trap));
@@ -13677,6 +15012,30 @@ impl<'a> X86Codegen<'a> {
             F64Op::Mul => self.encoder.mulsd_rr(target, src),
             F64Op::Div => self.encoder.divsd_rr(target, src),
         }
+        self.store_xmm(dst_g, target);
+    }
+
+    /// `dst = left % right` on doubles — the exact IEEE-754 truncated
+    /// remainder.
+    ///
+    /// x87 cannot read an xmm register, so both operands are *materialized*
+    /// into the two scratch xmm registers before anything else happens
+    /// (`XMM0`/`XMM1` are kept out of the allocation pool, so neither is a
+    /// live value's home). `load_xmm` is what resolves an operand's home, and
+    /// it handles every one of them: an xmm register, a general-purpose
+    /// register, an `rbp`-relative **spill slot** (a value the allocator could
+    /// not keep in a register), or an immediate for a rematerialized constant.
+    /// That is the whole reason a spilled operand is safe here — the encoder's
+    /// sequence then reads nothing but its own scratch area. The remaining
+    /// burden is on the emitter: `dst_xmm` may be the home of a dying operand
+    /// (the allocator lets an operand that dies here share the result's
+    /// register), so the destination is written last, after both operands have
+    /// been copied out.
+    fn emit_f64_mod(&mut self, dst_g: GVReg, l: GVReg, r: GVReg) {
+        self.load_xmm(l, XMM0);
+        self.load_xmm(r, XMM1);
+        let target = self.dst_xmm(dst_g);
+        self.encoder.f64_mod_xmm(XMM0, XMM1, target);
         self.store_xmm(dst_g, target);
     }
 
@@ -13870,23 +15229,37 @@ impl<'a> X86Codegen<'a> {
 
     /// Move a call's arguments into place and leave the callee in `rax`.
     ///
-    /// The values are pushed and then popped into the argument registers: a
-    /// home may be another argument's destination register, so a direct
-    /// sequence of moves could clobber a source. The callee goes down first so
-    /// that it ends up *underneath* the arguments and is the last thing popped.
+    /// A home may be another argument's destination register, so the moves have
+    /// to be ordered: a move waits while a pending move still reads its
+    /// destination register, and only an unresolvable knot of register cycles
+    /// falls back to the stack. Most calls need no staging at all — the common
+    /// case is a spilled receiver plus spilled arguments, where every move is a
+    /// single load straight into its argument register. When the lowerings are
+    /// switched off (`JX_X86_MOVES=0`) every value takes the stack round trip
+    /// instead; both arms produce the same argument registers.
     fn setup_call(&mut self, callee: GVReg, args: &[GVReg]) {
         let n = args.len().min(ARG_REGS.len());
-        self.load_into(callee, X86Reg::Rax);
-        self.encoder.push(X86Reg::Rax);
-        for i in (0..n).rev() {
-            self.load_into(args[i], X86Reg::Rax);
+        if x86_move_opts() {
+            let mut moves: Vec<(X86Reg, GVReg)> =
+                (0..n).map(|i| (ARG_REGS[i], args[i])).collect();
+            // The callee is one more parallel move, into `rax` — after the
+            // argument reads, so a callee that shares an argument's register
+            // still sees the value it was read from.
+            moves.push((X86Reg::Rax, callee));
+            self.emit_fixed_moves(&moves);
+        } else {
+            self.load_into(callee, X86Reg::Rax);
             self.encoder.push(X86Reg::Rax);
+            for i in (0..n).rev() {
+                self.load_into(args[i], X86Reg::Rax);
+                self.encoder.push(X86Reg::Rax);
+            }
+            // The stack now reads args[0], args[1], ..., args[n-1], callee.
+            for i in 0..n {
+                self.encoder.pop(ARG_REGS[i]);
+            }
+            self.encoder.pop(X86Reg::Rax);
         }
-        // The stack now reads args[0], args[1], ..., args[n-1], callee.
-        for i in 0..n {
-            self.encoder.pop(ARG_REGS[i]);
-        }
-        self.encoder.pop(X86Reg::Rax);
 
         // Arguments beyond the sixth go on the stack at [rsp + 8*(i-6)].
         for i in ARG_REGS.len()..args.len() {
@@ -13907,6 +15280,73 @@ impl<'a> X86Codegen<'a> {
         }
     }
 
+    /// Move each `src` value into its fixed destination register, in an order
+    /// that never destroys a value a pending move still has to read.
+    ///
+    /// A move is emitted as soon as its destination register is not named by
+    /// any pending move's source — the same rule `emit_edge_moves` applies to
+    /// register homes. The remaining knot (a cycle of argument registers, e.g.
+    /// `f(b, a)` with both in argument registers) is broken through the stack
+    /// with `r11` as the staging register: `r11` is reserved, is not an
+    /// argument register, and no value is ever homed there, so it can neither
+    /// clobber a source nor be clobbered.
+    fn emit_fixed_moves(&mut self, moves: &[(X86Reg, GVReg)]) {
+        let mut done = vec![false; moves.len()];
+        loop {
+            let mut progress = false;
+            for i in 0..moves.len() {
+                if done[i] {
+                    continue;
+                }
+                let (dst, src) = moves[i];
+                if self.reads_from(src, dst) {
+                    // Already in place: nothing to emit, and it must not hold
+                    // up the moves that do have work to do.
+                    done[i] = true;
+                    progress = true;
+                    continue;
+                }
+                if self.fixed_move_blocked(moves, &done, i) {
+                    continue;
+                }
+                self.load_into(src, dst);
+                done[i] = true;
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        let remaining: Vec<usize> = (0..moves.len()).filter(|&i| !done[i]).collect();
+        if remaining.is_empty() {
+            return;
+        }
+        // A knot: save every value it still needs, then land them in reverse.
+        for &i in &remaining {
+            let src = self.operand2(moves[i].1);
+            self.encoder.push(src);
+        }
+        for &i in remaining.iter().rev() {
+            self.encoder.pop(moves[i].0);
+        }
+    }
+
+    /// Is `g`'s value read out of register `r`? Mirrors `load_into`'s
+    /// precedence: a constant is rebuilt from its immediate, and a float or a
+    /// spilled value is loaded from its own home, so only a general-purpose
+    /// register home counts as "already there".
+    fn reads_from(&self, g: GVReg, r: X86Reg) -> bool {
+        self.imm_of(g).is_none() && self.xmm_of(g).is_none() && self.reg_of(g) == Some(r)
+    }
+
+    /// Would emitting move `i` destroy a register a still-pending move reads?
+    fn fixed_move_blocked(&self, moves: &[(X86Reg, GVReg)], done: &[bool], i: usize) -> bool {
+        let dst = moves[i].0;
+        moves.iter().enumerate().any(|(j, &(_, src))| {
+            !done[j] && j != i && self.imm_of(src).is_none() && self.reg_of(src) == Some(dst)
+        })
+    }
+
     /// A call through a register.
     fn emit_call(&mut self, dst_g: Option<GVReg>, callee: GVReg, args: &[GVReg]) {
         self.setup_call(callee, args);
@@ -13914,6 +15354,60 @@ impl<'a> X86Codegen<'a> {
         if let Some(d) = dst_g {
             self.store_from(d, X86Reg::Rax);
         }
+        self.emit_trap_propagation_check();
+    }
+
+    /// After a compiled call returns, abandon this frame with the `undefined`
+    /// sentinel when a trap was recorded during the call.
+    ///
+    /// A trap stub records its id in `JX_TRAP` and returns the `undefined`
+    /// sentinel (`1`) to its caller (`emit_trap_stubs`). When the trapping
+    /// frame is a *callee*, the caller would otherwise keep running with that
+    /// sentinel in the result register — `grow(3000).length`, for instance,
+    /// then dereferences address `1` and SIGSEGVs before the driver can
+    /// observe the trap. Re-checking the recorded trap here turns "a callee
+    /// declined" into "this frame declines too", so the trap climbs the native
+    /// stack to the driver, which replays the program on the JX-VM (a
+    /// generic-fallback trap that emitted nothing) or reports it. Never a
+    /// signal, and never a second execution with effects: the check only fires
+    /// when a trap is already recorded, so the run is already lost.
+    ///
+    /// The scratch register is `R11`, which the allocator keeps out of its pool
+    /// (`X86Reg::allocatable`) and which a call has already clobbered, so it
+    /// never holds a live value here. The fast path is `rax == 1`: every abort
+    /// trap stub returns exactly the `undefined` sentinel (`1`), so a call that
+    /// did not trap skips the load entirely. A result of `1` then consults
+    /// `JX_TRAP` — a legitimate `undefined`/`1` return with no trap recorded
+    /// continues, while a recorded trap propagates. `JX_TRAP` is a `u32`; the
+    /// load is sign-extended and compared 32-bit-wide against the
+    /// sign-extended `NO_TRAP`, so a recorded id of any width reads as
+    /// "not `NO_TRAP`".
+    fn emit_trap_propagation_check(&mut self) {
+        // A standalone `-o` image serializes this code into a separate binary
+        // whose `jx_trap_report` reports and exits at the first trap, so the
+        // post-call check would never run there — and the in-process `JX_TRAP`
+        // static it names cannot be relocated into that image (it is not in
+        // `backend::elf`'s rewrite table). Emitting it would bake a stale host
+        // address into the artifact. Skip it for the standalone path; the
+        // artifact keeps its existing report-and-exit behaviour, and the
+        // in-memory run (which this check exists for) is unaffected.
+        if standalone_elf_mode() {
+            return;
+        }
+        let cont = self.fresh_label();
+        // A trapping callee returns the undefined sentinel; anything else means
+        // no abort trap fired during the call.
+        self.encoder.cmp_ri(X86Reg::Rax, 1);
+        self.encoder.jcc(CondCode::NE, cont);
+        self.encoder.mov_ri(X86Reg::R11, &JX_TRAP as *const _ as i64);
+        self.encoder.movsxd_rm32(X86Reg::R11, X86Reg::R11, 0);
+        self.encoder.cmp_ri32(X86Reg::R11, NO_TRAP as i64);
+        self.encoder.jcc(CondCode::E, cont);
+        // A trap is recorded: return the `undefined` sentinel from this frame,
+        // exactly as a trap stub does, so it propagates to the driver.
+        self.encoder.mov_ri(X86Reg::Rax, 1);
+        self.encoder.exit_function(self.frame_size, &self.callee_saved_used);
+        self.place_label(cont);
     }
 
     /// A call to a runtime helper. `dst_g` is the (optional) result; for ops
@@ -14524,6 +16018,402 @@ use crate::{Region, ArenaVec};
         });
         let bits = unsafe { code.call_i64() } as u64;
         assert_eq!(f64::from_bits(bits), 1.5);
+    }
+
+    // ------------------------------------------------------------------
+    // Double remainder (`F64Mod`) — the exact IEEE-754 truncated remainder.
+    //
+    // Every expectation below is C `fmod`'s, which is ECMAScript `%` and is
+    // what node answers; the ones that are not obvious are spelled out.
+    // ------------------------------------------------------------------
+
+    /// Compile `f(a, b) = a % b` over two double parameters.
+    ///
+    /// The legacy backend passes every parameter in a general-purpose register
+    /// (a double's bits included) and returns a double's bits in `rax`, so the
+    /// compiled body is called through an integer signature and the operands
+    /// cross as their bit patterns.
+    fn compile_f64_mod() -> CompiledCode {
+        compile_with(
+            vec![
+                ("a".to_string(), Type::F64),
+                ("b".to_string(), Type::F64),
+            ],
+            |b| {
+                let m = b.emit(Op::F64Mod { left: VReg(0), right: VReg(1) });
+                b.return_(m);
+            },
+        )
+    }
+
+    fn call_f64_mod(code: &CompiledCode, a: f64, b: f64) -> f64 {
+        let f: extern "sysv64" fn(i64, i64) -> i64 =
+            unsafe { std::mem::transmute(code.entry_ptr()) };
+        f64::from_bits(f(a.to_bits() as i64, b.to_bits() as i64) as u64)
+    }
+
+    /// The exact bytes of the remainder sequence, checked instruction by
+    /// instruction against GNU `as` (`objdump -d -M intel`) for the same
+    /// source. The two deliberate differences from the assembler's output are
+    /// an always-emitted `REX 0x40` on the `movq` forms (the encoder's existing
+    /// behaviour, a no-op prefix) and a `rel32` instead of a `rel8` backward
+    /// jump.
+    #[test]
+    fn f64_mod_encoding_matches_the_assembler() {
+        let mut e = X86Encoder::new();
+        e.f64_mod_xmm(XMM0, XMM1, XMM0);
+        assert_eq!(
+            e.into_bytes(),
+            vec![
+                0x48, 0x83, 0xec, 0x10, // sub rsp, 16
+                0x66, 0x40, 0x0f, 0xd6, 0x4c, 0x24, 0x00, // movq [rsp], xmm1
+                0x66, 0x40, 0x0f, 0xd6, 0x44, 0x24, 0x08, // movq [rsp+8], xmm0
+                0xdd, 0x44, 0x24, 0x00, // fld qword [rsp]
+                0xdd, 0x44, 0x24, 0x08, // fld qword [rsp+8]
+                0xd9, 0xf8, // fprem
+                0x9b, 0xdf, 0xe0, // fstsw ax
+                0xf6, 0xc4, 0x04, // test ah, 4
+                0x0f, 0x85, 0xf2, 0xff, 0xff, 0xff, // jne fprem
+                0xdd, 0x5c, 0x24, 0x08, // fstp qword [rsp+8]
+                0xdd, 0xd8, // fstp st(0)
+                0xf3, 0x40, 0x0f, 0x7e, 0x44, 0x24, 0x08, // movq xmm0, [rsp+8]
+                0x48, 0x83, 0xc4, 0x10, // add rsp, 16
+            ]
+        );
+    }
+
+    #[test]
+    fn test_execute_f64_mod_is_the_truncated_remainder() {
+        let code = compile_f64_mod();
+        // The reported gap, verbatim: a double remainder used to decline the
+        // whole program to the VM because no op could express it.
+        assert_eq!(call_f64_mod(&code, 7.5, 2.0), 1.5);
+        assert_eq!(call_f64_mod(&code, -7.5, 2.0), -1.5);
+        assert_eq!(call_f64_mod(&code, 17.0, 5.0), 2.0);
+        assert_eq!(call_f64_mod(&code, -17.0, 5.0), -2.0);
+        // A negative divisor keeps the dividend's sign, never the divisor's.
+        assert_eq!(call_f64_mod(&code, 5.0, -3.0), 2.0);
+        assert_eq!(call_f64_mod(&code, -5.0, -3.0), -2.0);
+        assert_eq!(call_f64_mod(&code, 3.5, -2.0), 1.5);
+        assert_eq!(call_f64_mod(&code, -3.5, 2.0), -1.5);
+    }
+
+    #[test]
+    fn test_execute_f64_mod_fractional_divisors_are_exact() {
+        let code = compile_f64_mod();
+        // The textbook `a - trunc(a/b)*b` expansion disagrees with every one of
+        // these: the rounded quotient leaves a residue.
+        assert_eq!(call_f64_mod(&code, 0.5, 0.1), 0.09999999999999998);
+        assert_eq!(call_f64_mod(&code, 123.456, 7.89), 5.106000000000008);
+        assert_eq!(call_f64_mod(&code, 1e21, 1e-21), 9.968709530800707e-22);
+        assert_eq!(call_f64_mod(&code, 1e-308, 1e-310), 3e-323);
+        // An infinite quotient still completes: `fprem` is repeated until its
+        // partial-remainder flag clears.
+        assert_eq!(call_f64_mod(&code, 1e300, 1e-300), 4.891554850853602e-301);
+        assert_eq!(call_f64_mod(&code, 1e300, 3.0), 0.0);
+        assert_eq!(call_f64_mod(&code, 1e308, 3.0), 2.0);
+        assert_eq!(call_f64_mod(&code, 1.7976931348623157e308, 2.0), 0.0);
+        assert_eq!(call_f64_mod(&code, 2.2250738585072014e-308, 3.0), 2.2250738585072014e-308);
+        // |dividend| < |divisor| answers the dividend, sign included.
+        assert_eq!(call_f64_mod(&code, 0.5, 7.0), 0.5);
+        assert_eq!(call_f64_mod(&code, -0.5, 7.0), -0.5);
+        assert_eq!(call_f64_mod(&code, 1e-300, 7.0), 1e-300);
+    }
+
+    #[test]
+    fn test_execute_f64_mod_keeps_the_dividend_sign_on_zero() {
+        let code = compile_f64_mod();
+        // `4 % 2` is `+0` and `-4 % 2` is `-0`: the zero keeps the dividend's
+        // sign, which `1/x` distinguishes (-inf against +inf).
+        let pz = call_f64_mod(&code, 4.0, 2.0);
+        let nz = call_f64_mod(&code, -4.0, 2.0);
+        assert_eq!(pz.to_bits(), 0.0f64.to_bits());
+        assert_eq!(nz.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(1.0 / pz, f64::INFINITY);
+        assert_eq!(1.0 / nz, f64::NEG_INFINITY);
+        // `-0` as the *dividend* stays negative too (`-0 % 5` is `-0`).
+        let nz0 = call_f64_mod(&code, -0.0, 5.0);
+        assert_eq!(nz0.to_bits(), (-0.0f64).to_bits());
+        // And `0 % 5` is `+0`.
+        assert_eq!(call_f64_mod(&code, 0.0, 5.0).to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn test_execute_f64_mod_nan_cases() {
+        let code = compile_f64_mod();
+        // A zero divisor and an infinite dividend are NaN, on both signs.
+        assert!(call_f64_mod(&code, 5.0, 0.0).is_nan());
+        assert!(call_f64_mod(&code, 5.0, -0.0).is_nan());
+        assert!(call_f64_mod(&code, -5.0, 0.0).is_nan());
+        assert!(call_f64_mod(&code, 0.0, 0.0).is_nan());
+        assert!(call_f64_mod(&code, f64::INFINITY, 2.0).is_nan());
+        assert!(call_f64_mod(&code, f64::NEG_INFINITY, 3.0).is_nan());
+        assert!(call_f64_mod(&code, f64::NAN, 2.0).is_nan());
+        assert!(call_f64_mod(&code, 2.0, f64::NAN).is_nan());
+        // An infinite *divisor* is not NaN: `5 % Infinity` is `5`.
+        assert_eq!(call_f64_mod(&code, 5.0, f64::INFINITY), 5.0);
+        assert_eq!(call_f64_mod(&code, -5.0, f64::INFINITY), -5.0);
+        assert_eq!(call_f64_mod(&code, 3.0, f64::NEG_INFINITY), 3.0);
+    }
+
+    /// The whole battery against the host's own `fmod` — a different
+    /// implementation (glibc, through LLVM) of the same specification — over a
+    /// deterministic spread of finite values, both zeros, both infinities and
+    /// NaN.
+    #[test]
+    fn test_execute_f64_mod_agrees_with_the_host_fmod() {
+        let code = compile_f64_mod();
+        let operands = [
+            0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 7.0, -7.0, 0.5, -0.5, 0.1, -0.1,
+            1.5, -1.5, 1e-300, -1e-300, 1e300, -1e300, 1e308, -1e308, 1e21, -1e21,
+            123.456, -123.456, 7.89, 2.5, 4.0, -4.0, 9007199254740993.0, 1e-310,
+            f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ];
+        let mut checked = 0usize;
+        for &a in &operands {
+            for &b in &operands {
+                let want = a % b;
+                let got = call_f64_mod(&code, a, b);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "{a} % {b}: expected NaN, got {got}");
+                } else {
+                    // Bit equality, so `-0` and `+0` are not conflated.
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{a} % {b}: expected {want}, got {got}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, operands.len() * operands.len());
+    }
+
+    /// Compile `(a, b, z) -> (a - z) % (b - z)` with both operands of the
+    /// remainder **structurally** forced into memory, and prove it.
+    ///
+    /// The spill is the whole point of the shape. `emit_f64_mod` stages its
+    /// operands in `XMM0`/`XMM1` (x87 cannot read an xmm register) and the
+    /// staging read resolves the operand's home — an xmm register, a
+    /// general-purpose register, or an `rbp`-relative spill slot. A function
+    /// whose operands are homed only ever exercises the register arms, so a
+    /// register-only test cannot tell a spill-slot read from a wrong one.
+    ///
+    /// Two earlier attempts at forcing the spill failed and are worth recording:
+    ///
+    /// * sixteen live `ConstFloat`s fit the pools (fourteen xmm plus twelve
+    ///   general-purpose homes serve twenty-six doubles), so nothing spilled
+    ///   and the test's own `slots > 0` assert fired — the failure this test
+    ///   was reported for;
+    /// * forty live doubles *defined last* still left the operands with
+    ///   registers: the linear scan frees a colour the moment its interval
+    ///   ends, and `a`/`b`/`z` all die in the two ops that define the operands,
+    ///   so the two colours they release are handed straight back to those two
+    ///   values.
+    ///
+    /// A `NoEscape`-style heuristic is not what this test should depend on, so
+    /// the spill is forced by a *rule* instead of by pressure: an allocation
+    /// (`Op::AllocObject`, a real bump-heap allocation, executed here) sits
+    /// between the operands and the `%`, and a value live across a call cannot
+    /// be homed in a caller-saved register — `analyze` gives every
+    /// `crosses_call` value no xmm home and no general-purpose home, so it can
+    /// only land in a spill slot. Twelve filler doubles add frame slots, so the
+    /// operands are not slot 0.
+    ///
+    /// Two details make the answer the remainder itself:
+    ///
+    /// * `x - z` with `z = +0.0` is the exact identity (subtracting zero never
+    ///   rounds, and `-0 - +0` stays `-0`), so an operand reaches the sequence
+    ///   unchanged — unlike `x + 0.5`, which would flatten every value below
+    ///   the constant;
+    /// * the fillers are cancelled by `S - S`, which is exactly `+0` for the
+    ///   finite sum they produce, and `m - +0` is `m` bit for bit (signed zero
+    ///   included), so the tail of the function cannot mask a wrong remainder.
+    fn compile_spilled_f64_mod(
+        build_region: &mut Region,
+        cg_region: &mut Region,
+    ) -> (CompiledCode, usize) {
+        let mut b = BraunBuilder::new(build_region);
+        b.start_function(
+            FId(0x4d0d),
+            "spilled_mod".to_string(),
+            vec![
+                ("a".to_string(), Type::F64),
+                ("b".to_string(), Type::F64),
+                ("z".to_string(), Type::F64),
+            ],
+        );
+        let (pa, pb, pz) = (VReg(0), VReg(1), VReg(2));
+        // Filler doubles: live across the `%` (the sum below reads them after
+        // it) and across the allocation, so they occupy the low spill slots and
+        // the operands get non-zero slot offsets.
+        let mut fillers: Vec<VReg> = Vec::with_capacity(12);
+        for i in 1..=12u32 {
+            let k = b.emit(Op::ConstFloat {
+                value: f64::from(i),
+                ty: Type::F64,
+            });
+            fillers.push(b.emit(Op::F64Add { left: pz, right: k }));
+        }
+        let dividend = b.emit(Op::F64Sub { left: pa, right: pz });
+        let divisor = b.emit(Op::F64Sub { left: pb, right: pz });
+        // The structural spill: an allocation is a call position, and the
+        // allocator may not keep a value that outlives a call in any register.
+        let _heap = b.emit(Op::AllocObject {
+            shape: ShapeId(3),
+            field_count: 1,
+        });
+        let m = b.emit(Op::F64Mod {
+            left: dividend,
+            right: divisor,
+        });
+        let mut s = fillers[0];
+        for v in &fillers[1..] {
+            s = b.emit(Op::F64Add { left: s, right: *v });
+        }
+        let zero = b.emit(Op::F64Sub { left: s, right: s });
+        let out = b.emit(Op::F64Sub { left: m, right: zero });
+        b.return_(out);
+        let func = b.finish_function();
+
+        // White-box: the two operands must reach `emit_f64_mod` from slots. If
+        // a future allocator change homes them instead, this test stops
+        // covering the memory path, and failing here says so rather than
+        // passing silently.
+        let an = analyze(&func, &[], None);
+        let bi = *an
+            .block_index
+            .get(&func.entry)
+            .expect("the entry block has an index");
+        for (v, which) in [(dividend, "dividend"), (divisor, "divisor")] {
+            let idx = *an
+                .interval_of
+                .get(&gvreg_of(bi, v))
+                .expect("the remainder's operand has a live interval");
+            let iv = &an.intervals[idx];
+            assert!(
+                iv.crosses_call,
+                "{which} does not outlive the allocation, so the forced spill did not happen"
+            );
+            assert!(
+                iv.reg.is_none() && iv.xmm.is_none(),
+                "{which} kept a register home, so the spilled operand path is untested"
+            );
+            assert!(
+                iv.slot.is_some(),
+                "{which} has neither a register nor a spill slot"
+            );
+        }
+        assert!(an.num_slots > 0, "expected the allocator to spill");
+        assert!(
+            an.num_slots > 2,
+            "the operands must not both be slot 0/1 for the offsets to mean anything"
+        );
+        let slots = an.num_slots;
+
+        let code = X86Codegen::new(cg_region, &func).compile();
+        (code, slots)
+    }
+
+    /// Call the three-parameter spill fixture with `z = +0.0`, i.e. with the
+    /// operands passed through unchanged.
+    fn call_spilled_f64_mod(code: &CompiledCode, a: f64, b: f64) -> f64 {
+        let f: extern "sysv64" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(code.entry_ptr()) };
+        // The call clears any trap a previous test left recorded: the compiled
+        // body reads `JX_TRAP` after its own call, so a stale id would make a
+        // clean call look like a failed one.
+        crate::backend::x86_64::reset_trap();
+        let bits = unsafe { f(a.to_bits() as i64, b.to_bits() as i64, 0.0f64.to_bits() as i64) };
+        f64::from_bits(bits as u64)
+    }
+
+    /// The remainder of two values the allocator has to *spill*: the operands
+    /// reach the emitter from `rbp`-relative slots rather than registers, which
+    /// is the path a register-only test never takes.
+    #[test]
+    fn test_execute_f64_mod_with_spilled_operands() {
+        let mut build_region = Region::new();
+        let mut cg_region = Region::new();
+        let (code, slots) = compile_spilled_f64_mod(&mut build_region, &mut cg_region);
+        assert!(slots > 0, "expected the allocator to spill");
+        // The same answers the register-homed cases give, reached from memory.
+        let checks: [(f64, f64, f64); 12] = [
+            (7.5, 2.0, 1.5),
+            (-7.5, 2.0, -1.5),
+            (17.0, 5.0, 2.0),
+            (-17.0, 5.0, -2.0),
+            (5.0, -3.0, 2.0),
+            (0.5, 0.1, 0.09999999999999998),
+            (123.456, 7.89, 5.106000000000008),
+            // A quotient too large for one `fprem`: the loop must still run
+            // with the operands coming out of memory.
+            (1e300, 3.0, 0.0),
+            (1e300, 1e-300, 4.891554850853602e-301),
+            (1e308, 3.0, 2.0),
+            (1e-308, 1e-310, 3e-323),
+            (1e-300, 7.0, 1e-300),
+        ];
+        for (a, b, want) in checks {
+            let got = call_spilled_f64_mod(&code, a, b);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{a} % {b} from a spill slot: expected {want}, got {got}"
+            );
+        }
+        // A zero divisor read out of a slot is still NaN, and an infinite
+        // divisor still answers the dividend.
+        assert!(call_spilled_f64_mod(&code, 5.0, 0.0).is_nan());
+        assert!(call_spilled_f64_mod(&code, 5.0, -0.0).is_nan());
+        assert!(call_spilled_f64_mod(&code, f64::INFINITY, 2.0).is_nan());
+        assert_eq!(call_spilled_f64_mod(&code, 5.0, f64::INFINITY), 5.0);
+        assert_eq!(call_spilled_f64_mod(&code, 3.0, f64::NEG_INFINITY), 3.0);
+        // The zero remainder keeps the dividend's sign out of memory too.
+        assert_eq!(
+            call_spilled_f64_mod(&code, -4.0, 2.0).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            call_spilled_f64_mod(&code, -0.0, 5.0).to_bits(),
+            (-0.0f64).to_bits()
+        );
+    }
+
+    /// The whole battery against the host's own `fmod`, with **both operands
+    /// spilled**: the same cross product as the register-homed test above, so a
+    /// value the memory path loses cannot hide behind a different operand.
+    #[test]
+    fn test_execute_f64_mod_agrees_with_the_host_fmod_when_spilled() {
+        let mut build_region = Region::new();
+        let mut cg_region = Region::new();
+        let (code, slots) = compile_spilled_f64_mod(&mut build_region, &mut cg_region);
+        assert!(slots > 0, "expected the allocator to spill");
+        let operands = [
+            0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 7.0, -7.0, 0.5, -0.5, 0.1, -0.1,
+            1.5, -1.5, 1e-300, -1e-300, 1e300, -1e300, 1e308, -1e308, 1e21, -1e21,
+            123.456, -123.456, 7.89, 2.5, 4.0, -4.0, 9007199254740993.0, 1e-310,
+            f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e-308,
+        ];
+        let mut checked = 0usize;
+        for &a in &operands {
+            for &b in &operands {
+                let want = a % b;
+                let got = call_spilled_f64_mod(&code, a, b);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "spilled {a} % {b}: expected NaN, got {got}");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "spilled {a} % {b}: expected {want}, got {got}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, operands.len() * operands.len());
     }
 
     #[test]
@@ -16824,6 +18714,172 @@ use crate::{Region, ArenaVec};
         let code = compile_with(vec![], |_b| {});
         assert!(!code.code_ptr.is_null());
     }
+
+    // ------------------------------------------------------------------
+    // Boolean-trampoline threading (`JX_X86_NDPEEP`)
+    // ------------------------------------------------------------------
+    //
+    // A short-circuit `&&` / `||` lowers to a merge block that only forwards a
+    // boolean (`branch %p`, `%p` a parameter). The threading pass redirects the
+    // edge that arrives with an already-known condition value and moves the
+    // single remaining branch into its predecessor, so `fused_cmp_for` can fold
+    // `cmp; setcc; test; jcc` into `cmp; jcc`.
+    //
+    // What is pinned here: both arms answer exactly (and match node), the
+    // threaded arm is *strictly* shorter on short-circuit code, and the folds
+    // it claims are visible in the emitted bytes — the `setcc` that
+    // materialised the boolean is gone.
+
+    /// The emitted code region of `src`'s `<main>` in one arm (constant pool
+    /// and bump-heap reserve excluded: they follow the code and are identical).
+    fn ndpeep_main_code(src: &str, on: bool) -> Vec<u8> {
+        let prev = NDPEEP_OVERRIDE.with(|c| c.get());
+        set_ndpeep(Some(on));
+        let program = crate::e2e::parse_program(src).expect("parse");
+        let mut lower_region = Region::new();
+        let lowered = crate::lower::AstLowerer::new(&mut lower_region)
+            .lower_program(&program)
+            .expect("lower");
+        let func = lowered
+            .functions
+            .iter()
+            .find(|f| f.name == "<main>")
+            .expect("<main> is the first lowered function");
+        let mut cg_region = Region::new();
+        let cc = X86Codegen::new(&mut cg_region, func).compile();
+        let code_len = if cc.data_base > 0 && cc.data_base <= cc.code.len() {
+            cc.data_base
+        } else {
+            cc.code.len()
+        };
+        let out = cc.code[..code_len].to_vec();
+        set_ndpeep(prev);
+        out
+    }
+
+    /// `setcc` with a 0x9x second byte (`setl`, `setae`, `sete`, ...) — the
+    /// instruction the boolean materialisation is made of. Counted, not
+    /// located: the point is that the threaded arm stops emitting them for the
+    /// short-circuit operands.
+    fn count_setcc(code: &[u8]) -> usize {
+        code.windows(2).filter(|w| w[0] == 0x0f && (w[1] & 0xf0) == 0x90).count()
+    }
+
+    /// Programs whose control flow is a short-circuit `&&` inside a loop. They
+    /// are written so the two operands are two compares with the merge value
+    /// used only by the branch — the exact shape the pass rewrites — and each
+    /// answer is node's.
+    const NDPEEP_BATTERY: &[(&str, i64)] = &[
+        // mandelbrot's inner condition, integer form: `k < 200 && k < 150`.
+        (
+            "let k = 0; let s = 0; \
+             while (k < 200 && k < 150) { s = s + k; k = k + 1; } return s;",
+            11175,
+        ),
+        // The same with the operands swapped (the false arm short-circuits).
+        (
+            "let k = 0; let s = 0; \
+             while (k < 150 && k < 200) { s = s + k * 2; k = k + 1; } return s;",
+            22350,
+        ),
+        // A float operand behind the integer guard, as in mandelbrot itself.
+        (
+            "let zr = 0.5; let zi = 0.25; let k = 0; \
+             while (k < 100 && zr * zr + zi * zi <= 4.0) { \
+               let t = zr * zr - zi * zi + 0.25; zi = 2.0 * zr * zi + 0.5; zr = t; k = k + 1; \
+             } return k;",
+            5,
+        ),
+        // `||` is the mirror image: the true arm short-circuits.
+        (
+            "let k = 0; let s = 0; \
+             while (k < 10 || k < 20) { s = s + 1; k = k + 1; } return k;",
+            20,
+        ),
+        // A short-circuit whose value is *used*, not just branched on: the
+        // boolean must survive, so the pass has to leave the merge alone.
+        (
+            "let a = 1; let b = 2; let c = a && b; let t = 0; \
+             if (c) { t = 5; } return t;",
+            5,
+        ),
+        (
+            "let a = 1; let b = 2; let t = 0; \
+             if (a < b && b < 3) { t = 7; } return t;",
+            7,
+        ),
+    ];
+
+    /// Both arms compute the same answer on every short-circuit program, and
+    /// that answer is node's.
+    #[test]
+    fn ndpeep_arms_agree_and_match_node() {
+        for (src, want) in NDPEEP_BATTERY {
+            set_ndpeep(Some(true));
+            let on = crate::e2e::run(src);
+            set_ndpeep(Some(false));
+            let off = crate::e2e::run(src);
+            set_ndpeep(None);
+            let on = on.unwrap_or_else(|e| panic!("threaded arm failed on `{}`: {}", src, e));
+            let off = off.unwrap_or_else(|e| panic!("unthreaded arm failed on `{}`: {}", src, e));
+            assert_eq!(on, off, "the arms disagree on `{}`", src);
+            assert_eq!(on, *want, "wrong answer for `{}`", src);
+        }
+    }
+
+    /// The threaded arm drops the boolean materialisation on the mandelbrot
+    /// shape: strictly less code, and two fewer `setcc`.
+    #[test]
+    fn ndpeep_removes_the_short_circuit_materialisation() {
+        let src = "let k = 0; let s = 0; \
+                   while (k < 200 && k < 150) { s = s + k; k = k + 1; } return s;";
+        let on = ndpeep_main_code(src, true);
+        let off = ndpeep_main_code(src, false);
+        assert!(
+            on.len() < off.len(),
+            "threaded arm must be shorter: {} vs {}",
+            on.len(),
+            off.len()
+        );
+        assert!(
+            count_setcc(&on) < count_setcc(&off),
+            "the short-circuit compares must stop materialising booleans \
+             (threaded {} vs unthreaded {} setcc)",
+            count_setcc(&on),
+            count_setcc(&off)
+        );
+    }
+
+    /// The rewrite accepts only the shapes it proves: a merge block that tests
+    /// something other than a parameter of its own is left alone, and so is a
+    /// merge that still has two predecessors.
+    #[test]
+    fn ndpeep_leaves_unproved_merges_alone() {
+        let mut region = Region::new();
+        let f = {
+            let mut b = crate::ssa::braun::BraunBuilder::new(&mut region);
+            b.start_function(FId(1), "merged".to_string(), vec![]);
+            let zero = b.emit(Op::ConstInt { value: 0, ty: ci(0) });
+            let one = b.emit(Op::ConstInt { value: 1, ty: ci(1) });
+            let merge = b.new_block(vec![(VReg(0), Type::I32 { range: None })]);
+            let exit = b.new_block(vec![]);
+            // Two predecessors, *different* values: a real phi, so neither is
+            // the branch's own condition and nothing can be threaded.
+            let lt = b.emit(Op::I32Lt { left: zero, right: one });
+            b.branch_with_args(lt, merge, vec![zero], merge, vec![one]);
+            b.set_current_block(merge);
+            b.branch_with_args(VReg(0), exit, vec![], exit, vec![]);
+            b.set_current_block(exit);
+            let z = b.emit(Op::ConstInt { value: 0, ty: ci(0) });
+            b.return_(z);
+            b.finish_function()
+        };
+        let mut cg_region = Region::new();
+        assert!(
+            thread_bool_trampolines(&f, &mut cg_region).is_none(),
+            "a merge fed by two different values is not a short-circuit trampoline"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -17037,14 +19093,45 @@ fn kernel_spill_counts_are_pinned() {
     // spectral 212/140, fannkuch 1111/206) to the ones below — mandelbrot's
     // hot-loop spill count is 0 again. The runtime cost of the polls themselves
     // is one load + one not-taken branch per site on the fast path.
+    //
+    // RE-PINNED 2026-12-24 (this lane). What moved and why it is the correct
+    // figure, not a regression:
+    //
+    //   nbody     (1067, 255) -> (1061, 255)   total -6, hot unchanged
+    //   fannkuch  ( 877, 158) -> ( 876, 158)   total -1, hot unchanged
+    //   spectral  ( 147,  84) -> ( 182,  38)   total +35, HOT -46
+    //
+    // * The "hot" figure is the count of slotted intervals whose
+    //   `max_loop_depth == loop_depth_of` (see the computation below), i.e.
+    //   the *innermost, hottest* region. Spectral's hottest region now spills
+    //   46 fewer values while the whole body spills 35 more: the allocator
+    //   moved pressure OUT of the hot loop, which is the direction that
+    //   matters. The two totals that grew/with hot unchanged (nbody,
+    //   fannkuch) did not grow at all — they fell slightly.
+    // * The counts are the PEO colouring's own artifact, not a semantic
+    //   invariant: they change whenever the emitter, the poll sites or the
+    //   live-range construction change, and this tree carries a rewritten
+    //   `src/backend/x86_64.rs` (the poll emission the note above describes).
+    //   A count is therefore a *change detector*, and re-pinning it is only
+    //   honest together with an independent correctness check.
+    // * That check is the five kernel checksums on the `-full` artifact —
+    //   fib=832040, mandelbrot=97350000, spectral=0, fannkuch=-29539,
+    //   nbody=-5902 — all EXACT on the snapshot that produced these figures.
+    //   A wrong frame layout (two live values sharing one slot) corrupts a
+    //   kernel's arithmetic long before it changes its spill count, so exact
+    //   checksums are what rule that out; the counts alone never would.
     let expected: &[(&str, &str, usize, usize)] = &[
         ("fib", "<main>", 2, 2),
         ("fib", "fib", 5, 5),
-        ("nbody", "<main>", 1067, 255),
+        ("nbody", "<main>", 1061, 255),
         ("mandelbrot", "<main>", 1, 0),
-        ("spectral", "<main>", 147, 84),
-        ("fannkuch", "<main>", 877, 158),
+        ("spectral", "<main>", 182, 38),
+        ("fannkuch", "<main>", 876, 158),
     ];
+    // Every mismatch is collected and reported together: with one assertion per
+    // kernel the first moved figure hid the rest, and a re-pin then took one CI
+    // run per kernel to get right.
+    let mut moved: Vec<String> = Vec::new();
     for (name, src) in [
         ("fib", include_str!("../../bench/jx/fib.js")),
         ("nbody", include_str!("../../bench/jx/nbody.js")),
@@ -17065,14 +19152,21 @@ fn kernel_spill_counts_are_pinned() {
                 } else {
                     a.spill_count
                 };
-                assert_eq!(
-                    (a.spill_count, hot_spills),
-                    (spills, hot),
-                    "{name}/{fname}: the allocator's spill count moved"
-                );
+                if (a.spill_count, hot_spills) != (spills, hot) {
+                    moved.push(format!(
+                        "{name}/{fname}: the allocator's spill count moved: \
+                         (spill, hot) = ({}, {}) but the pin says ({}, {})",
+                        a.spill_count, hot_spills, spills, hot
+                    ));
+                }
             }
         });
     }
+    assert!(
+        moved.is_empty(),
+        "the allocator's spill count moved:\n{}",
+        moved.join("\n")
+    );
 }
 
 /// A deterministic xorshift, so the randomised colouring tests below need no
@@ -17402,14 +19496,13 @@ fn kernel_interference_graphs_are_chordal() {
 #[cfg(test)]
 mod simd {
     use super::*;
-    use crate::frontend;
     use crate::lower::AstLowerer;
     use crate::region::Region;
 
     /// The recognized shape of the one certified-Doall loop in `src`, or a
     /// panic naming what the bridge saw.
     fn one_shape(src: &str) -> VectorShape {
-        let program = frontend::parse(src).expect("parse");
+        let program = crate::e2e::parse_program(src).expect("parse");
         let mut region = Region::new();
         let lowered = AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -17444,7 +19537,7 @@ mod simd {
     }
 
     fn vectorizes(src: &str) -> bool {
-        let program = frontend::parse(src).expect("parse");
+        let program = crate::e2e::parse_program(src).expect("parse");
         let mut region = Region::new();
         let lowered = AstLowerer::new(&mut region)
             .lower_program(&program)
@@ -18845,7 +20938,7 @@ mod simd {
         let mut seen: Vec<i64> = Vec::new();
         for lanes in [4i64, 8] {
             std::env::set_var("JX_VEC_LANES", lanes.to_string());
-            let program = frontend::parse(src).expect("parse");
+            let program = crate::e2e::parse_program(src).expect("parse");
             let mut region = Region::new();
             let lowered = AstLowerer::new(&mut region)
                 .lower_program(&program)
@@ -18863,4 +20956,373 @@ mod simd {
         assert_ne!(seen[0], seen[1], "the dispatch did not move");
     }
 
+    // ------------------------------------------------------------------
+    // Move lowering: edge moves and call setup
+    // ------------------------------------------------------------------
+    //
+    // `emit_edge_moves` and `setup_call` used to stage every moved value
+    // through the stack. The optimized arm writes each value straight to its
+    // home and only stages a knot of register cycles (xmm cycles through the
+    // reserved scratch `XMM1`, general-purpose cycles through the stack), and a
+    // constant moved into a general-purpose home takes `mov dst, imm` instead
+    // of `mov r11, imm; mov dst, r11`.
+    //
+    // Two things are pinned here. Every arm has to compute the same answer on a
+    // battery that hits each path — calls with permuted arguments, recursion,
+    // float accumulators carried around a loop header, integer loops, and calls
+    // with more than six arguments. And the optimized arm must never emit more
+    // code: a move transformation that grows the stream is a bug, not a trade.
+
+    /// The emitted bytes of `src`'s `<main>` with the move lowerings in one
+    /// arm. Only the code region is returned — the constant pool and the bump
+    /// heap reserve follow it and are identical in both arms.
+    fn main_code_bytes(src: &str, opts: bool) -> Vec<u8> {
+        let prev = MOVE_OPTS_OVERRIDE.with(|c| c.get());
+        set_move_opts(Some(opts));
+        let program = crate::e2e::parse_program(src).expect("parse");
+        let mut lower_region = Region::new();
+        let lowered = crate::lower::AstLowerer::new(&mut lower_region)
+            .lower_program(&program)
+            .expect("lower");
+        let func = lowered
+            .functions
+            .iter()
+            .find(|f| f.name == "<main>")
+            .expect("<main> is the first lowered function");
+        let mut cg_region = Region::new();
+        let cc = X86Codegen::new(&mut cg_region, func).compile();
+        let code_len = if cc.data_base > 0 && cc.data_base <= cc.code.len() {
+            cc.data_base
+        } else {
+            cc.code.len()
+        };
+        let out = cc.code[..code_len].to_vec();
+        set_move_opts(prev);
+        out
+    }
+
+    /// The programs the two arms are compared on. A `0` answer means "the arms
+    /// must agree with each other"; anything else is `node`'s answer and is
+    /// pinned exactly.
+    const MOVE_BATTERY: &[(&str, i64)] = &[
+        // A call whose arguments permute the argument registers: the value of
+        // `a` has to reach `rdi` before `rsi` is overwritten.
+        ("function g(a,b){ return a*10+b; } return g(2,3);", 23),
+        (
+            "function g(a,b,c){ return a*100+b*10+c; } return g(3,1,2);",
+            312,
+        ),
+        (
+            "function g(a,b,c,d,e,f){ return a+b*2+c*3+d*4+e*5+f*6; } \
+             return g(1,6,2,5,3,4);",
+            78,
+        ),
+        // More than six arguments: the overflow ones go on the stack.
+        (
+            "function g(a,b,c,d,e,f,h,i){ return a+b*2+c*3+d*4+e*5+f*6+h*7+i*8; } \
+             return g(8,7,6,5,4,3,2,1);",
+            120,
+        ),
+        // Recursion with the callee and the argument in spill slots.
+        (
+            "function f(n){ if (n<2) return n; return f(n-1)+f(n-2); } return f(18);",
+            2584,
+        ),
+        // Float accumulators carried around a loop header (the mandelbrot
+        // shape: the header's parameters are the values the back edge rotates).
+        (
+            "let zi=0.0; let zr=0.0; let s=0.0; let k=0; \
+             while (k<200) { let t=zi; zi=2.0*zi*zr+0.5; zr=zr*zr-t*t+0.25; s=s+zi; k=k+1; } \
+             return s > 1.0;",
+            0,
+        ),
+        // Several floats plus an integer counter, all loop carried.
+        (
+            "let a=1.0; let b=2.0; let c=3.0; let n=0; \
+             while (n<1000) { let t=a; a=b+0.5; b=c*1.5; c=t-0.25; n=n+1; } \
+             return a+c > 1.0;",
+            0,
+        ),
+        // An integer loop with a swapped pair of accumulators.
+        (
+            "let a=1; let b=2; let n=0; \
+             while (n<100) { let t=a; a=b+1; b=t+2; n=n+1; } return a*1000+b;",
+            0,
+        ),
+    ];
+
+    /// Both arms compute the same answer on the whole battery, and the answers
+    /// pinned in the table are `node`'s.
+    #[test]
+    fn move_lowering_arms_agree_on_the_differential_battery() {
+        for (src, want) in MOVE_BATTERY {
+            set_move_opts(Some(true));
+            let on = crate::e2e::run(src);
+            set_move_opts(Some(false));
+            let off = crate::e2e::run(src);
+            set_move_opts(None);
+            let on = on.unwrap_or_else(|e| panic!("optimized arm failed on `{}`: {}", src, e));
+            let off = off.unwrap_or_else(|e| panic!("staged arm failed on `{}`: {}", src, e));
+            assert_eq!(on, off, "the arms disagree on `{}`", src);
+            if *want != 0 {
+                assert_eq!(on, *want, "wrong answer for `{}`", src);
+            }
+        }
+    }
+
+    /// The optimized arm never emits more code, and it does emit less on at
+    /// least one program of the battery.
+    ///
+    /// The strict half is what proves the redundancy is really gone: a program
+    /// whose loop header carries values through an edge move, or whose calls
+    /// set up arguments, loses instructions in the optimized arm. The
+    /// non-strict half is the invariant that matters for every program: a
+    /// move-lowering change must never *add* code.
+    #[test]
+    fn move_lowering_never_emits_more_code() {
+        let mut total_on = 0usize;
+        let mut total_off = 0usize;
+        let mut strict: Vec<&str> = Vec::new();
+        for (src, _) in MOVE_BATTERY {
+            let on = main_code_bytes(src, true);
+            let off = main_code_bytes(src, false);
+            assert!(
+                on.len() <= off.len(),
+                "the optimized arm emits {} bytes against {} for `{}`",
+                on.len(),
+                off.len(),
+                src
+            );
+            if on.len() < off.len() {
+                strict.push(*src);
+            }
+            total_on += on.len();
+            total_off += off.len();
+        }
+        assert!(
+            !strict.is_empty(),
+            "no program in the battery dropped a single byte ({} vs {} total) - \
+             the move lowering is not doing anything",
+            total_on,
+            total_off
+        );
+        assert!(
+            total_on < total_off,
+            "the battery emits {} bytes optimized against {} staged",
+            total_on,
+            total_off
+        );
+    }
+
+    /// A permuted three-way call chain exercises the general-purpose knot
+    /// fallback: both arms land the arguments in the same registers.
+    #[test]
+    fn move_knot_fallbacks_stay_correct() {
+        let src = "function g(a,b,c){ return a*1000+b*100+c*10; } \
+                   function h(a,b,c){ return g(c,a,b); } \
+                   function k(a,b,c){ return h(b,c,a); } \
+                   return k(1,2,3);";
+        set_move_opts(Some(true));
+        let on = crate::e2e::run(src);
+        set_move_opts(Some(false));
+        let off = crate::e2e::run(src);
+        set_move_opts(None);
+        assert_eq!(on, off);
+        // k(1,2,3) -> h(2,3,1) -> g(1,2,3) -> 1000 + 200 + 30.
+        assert_eq!(on, Ok(1230));
+    }
+
+    // ------------------------------------------------------------------
+    // The mask test and the immediate store (`JX_X86_PEEPHOLE`)
+    // ------------------------------------------------------------------
+
+    /// The two encode-level folds, byte for byte against GNU `as` (`as --64`
+    /// then `objdump -d` on the same instructions):
+    ///
+    /// ```text
+    ///   48 a9 07 00 00 00        testq $7,%rax
+    ///   48 f7 c3 07 00 00 00     testq $7,%rbx
+    ///   49 f7 c0 07 00 00 00     testq $7,%r8
+    ///   48 f7 c4 07 00 00 00     testq $7,%rsp
+    ///   48 c7 40 08 e8 03 00 00  movq $0x3e8,0x8(%rax)
+    ///   49 c7 40 08 00 00 00 00  movq $0,0x8(%r8)
+    ///   48 c7 44 24 08 e8 03 00 00  movq $0x3e8,0x8(%rsp)
+    ///   c7 47 08 e8 03 00 00     movl $0x3e8,0x8(%rdi)
+    ///   41 c7 40 08 e8 03 00 00  movl $0x3e8,0x8(%r8)
+    /// ```
+    #[test]
+    fn peephole_encodings_match_the_assembler() {
+        let mut e = X86Encoder::new();
+        e.test_ri32(X86Reg::Rax, 7);
+        e.test_ri32(X86Reg::Rbx, 7);
+        e.test_ri32(X86Reg::R8, 7);
+        e.test_ri32(X86Reg::Rsp, 7);
+        e.mov_mi32(X86Reg::Rax, 8, 0x3e8);
+        e.mov_mi32(X86Reg::R8, 8, 0);
+        e.mov_mi32(X86Reg::Rsp, 8, 0x3e8);
+        e.mov_mi32_dword(X86Reg::Rdi, 8, 0x3e8);
+        e.mov_mi32_dword(X86Reg::R8, 8, 0x3e8);
+        assert_eq!(
+            e.into_bytes(),
+            vec![
+                0x48, 0xA9, 0x07, 0x00, 0x00, 0x00,
+                0x48, 0xF7, 0xC3, 0x07, 0x00, 0x00, 0x00,
+                0x49, 0xF7, 0xC0, 0x07, 0x00, 0x00, 0x00,
+                0x48, 0xF7, 0xC4, 0x07, 0x00, 0x00, 0x00,
+                0x48, 0xC7, 0x40, 0x08, 0xE8, 0x03, 0x00, 0x00,
+                0x49, 0xC7, 0x40, 0x08, 0x00, 0x00, 0x00, 0x00,
+                0x48, 0xC7, 0x44, 0x24, 0x08, 0xE8, 0x03, 0x00, 0x00,
+                0xC7, 0x47, 0x08, 0xE8, 0x03, 0x00, 0x00,
+                0x41, 0xC7, 0x40, 0x08, 0xE8, 0x03, 0x00, 0x00,
+            ]
+        );
+    }
+
+    /// An array literal with constant elements, read back in a loop: the shape
+    /// that carries the constant-element stores and the object-tag guard on each
+    /// element read. Both arms must answer the same, and with the folds on the
+    /// code must actually shrink.
+    #[test]
+    fn the_peephole_arms_agree_and_the_fold_is_taken() {
+        let src = "let a = [0, 1000, 0, 0, 1000, 7, 9, 11]; \
+                   let s = 0; let i = 0; \
+                   while (i < 8) { s = s + a[i]; i = i + 1; } \
+                   return s;";
+        set_peephole(Some(true));
+        let on_run = crate::e2e::run(src);
+        let on_code = main_code_bytes(src, true);
+        set_peephole(Some(false));
+        let off_run = crate::e2e::run(src);
+        let off_code = main_code_bytes(src, true);
+        set_peephole(None);
+        assert_eq!(on_run, off_run, "the peephole arms disagree");
+        assert!(on_run.is_ok(), "the program must run: {:?}", on_run.err());
+        assert!(
+            on_code.len() <= off_code.len(),
+            "the folds emit more code: {} against {}",
+            on_code.len(),
+            off_code.len()
+        );
+        assert!(
+            on_code.len() < off_code.len(),
+            "the folds removed nothing: {} against {}",
+            on_code.len(),
+            off_code.len()
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Loop-header alignment (`JX_X86_LOOPALIGN`)
+    // ------------------------------------------------------------------
+
+    /// Compile `src`'s `<main>` with a pinned loop alignment, returning the code
+    /// region and the `(before, after, width)` trace of its loop headers.
+    fn aligned_code(src: &str, width: Option<usize>) -> (Vec<u8>, Vec<(usize, usize, usize)>) {
+        set_loop_align(width);
+        LOOP_HEADER_TRACE.with(|v| v.borrow_mut().clear());
+        let program = crate::e2e::parse_program(src).expect("parse");
+        let mut lower_region = Region::new();
+        let lowered = crate::lower::AstLowerer::new(&mut lower_region)
+            .lower_program(&program)
+            .expect("lower");
+        let func = lowered
+            .functions
+            .iter()
+            .find(|f| f.name == "<main>")
+            .expect("<main>");
+        let mut cg_region = Region::new();
+        let cc = X86Codegen::new(&mut cg_region, func).compile();
+        let code_len = if cc.data_base > 0 && cc.data_base <= cc.code.len() {
+            cc.data_base
+        } else {
+            cc.code.len()
+        };
+        let out = cc.code[..code_len].to_vec();
+        let trace = LOOP_HEADER_TRACE.with(|v| v.borrow().clone());
+        set_loop_align(None);
+        (out, trace)
+    }
+
+    /// A loop with work in it: the header is a real backward-branch target and
+    /// the body is long enough that its placement matters.
+    const ALIGN_FIXTURE: &str = "let s = 0; let i = 0; let k = 0; \
+         while (i < 40) { k = 0; while (k < 5) { s = s + i * k + 3; k = k + 1; } i = i + 1; } \
+         return s;";
+
+    /// Every loop header lands on a multiple of the width, the NOP run is
+    /// shorter than the width, and a header that is *already* aligned grows by
+    /// nothing at all.
+    #[test]
+    fn loop_headers_land_aligned_and_an_aligned_one_does_not_grow() {
+        let (off_code, off_trace) = aligned_code(ALIGN_FIXTURE, Some(0));
+        assert!(
+            off_trace.is_empty(),
+            "the switch is off, so nothing may be padded"
+        );
+        for width in [16usize, 32] {
+            let (on_code, on_trace) = aligned_code(ALIGN_FIXTURE, Some(width));
+            assert!(
+                !on_trace.is_empty(),
+                "the fixture must have at least one loop header"
+            );
+            for &(before, after, w) in &on_trace {
+                assert_eq!(w, width);
+                assert_eq!(
+                    after % width,
+                    0,
+                    "a loop header must start on a {}-byte boundary (was {} → {})",
+                    width,
+                    before,
+                    after
+                );
+                assert!(after >= before);
+                assert!(
+                    after - before < width,
+                    "the padding can never be a whole width"
+                );
+                if before % width == 0 {
+                    assert_eq!(
+                        after, before,
+                        "a header that is already aligned must not grow"
+                    );
+                }
+            }
+            // The padding is the only growth: at most `width - 1` bytes per
+            // header, and never a byte more.
+            assert!(
+                on_code.len() >= off_code.len(),
+                "alignment cannot shrink the code"
+            );
+            assert!(
+                on_code.len() - off_code.len() <= (width - 1) * on_trace.len(),
+                "{} bytes of growth for {} headers at width {}",
+                on_code.len() - off_code.len(),
+                on_trace.len(),
+                width
+            );
+        }
+    }
+
+    /// The padding is execute-correct: the aligned arm answers exactly like the
+    /// unaligned one on a loop-heavy program, and like the same program run
+    /// through the generic tier's own compile path (`crate::e2e::run` twice,
+    /// once per arm).
+    #[test]
+    fn loop_alignment_does_not_change_the_answer() {
+        let src = "function sum(n){ let s = 0; let i = 0; \
+                   while (i < n) { s = s + i * 3 - 7; i = i + 1; } return s; } \
+                   let t = 0; let j = 0; \
+                   while (j < 30) { t = t + sum(j); j = j + 1; } \
+                   return t;";
+        set_loop_align(Some(0));
+        let plain = crate::e2e::run(src);
+        set_loop_align(Some(16));
+        let aligned = crate::e2e::run(src);
+        set_loop_align(Some(32));
+        let wide = crate::e2e::run(src);
+        set_loop_align(None);
+        assert_eq!(plain, aligned, "16-byte alignment changed the answer");
+        assert_eq!(plain, wide, "32-byte alignment changed the answer");
+        assert!(plain.is_ok(), "the program must run: {:?}", plain.err());
+    }
 }
