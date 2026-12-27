@@ -10,7 +10,7 @@ use crate::vm::helpers::{heap_get,heap_get_mut};
 use crate::vm::interpreter::Interpreter;
 use crate::vm::ops_async::BuiltinOutcome;
 use crate::vm::ops_classes::{CollectionCallback,PropOutcome};
-use crate::vm::ops_set_algebra::coll_hash;
+use crate::vm::ops_set_algebra::coll_hash_heap;
 
 #[derive(Debug,Clone)]
 pub struct CollectionCtorState {
@@ -149,6 +149,18 @@ impl Interpreter {
             _=>return None,
         };
         if base!=expected{return None;}
+        // A Proxy `[[IteratedArrayLike]]` can only be stepped through a guest
+        // `get` per element, which this synchronous reader cannot run: keep
+        // the generic `next` call, which reaches the resumable stepper in
+        // `Interpreter::call_function_value`. Only an ArrayIterator can stand
+        // over a Proxy (a string/Map/Set iterator cannot).
+        if matches!(brand,"ArrayIterator"){
+            if let Some(Value::Object(t))=h.fields.first(){
+                if self.heap.get(*t).flags & crate::runtime::object::PROXY_INSTANCE != 0 {
+                    return None;
+                }
+            }
+        }
         Some(match brand{
             "ArrayIterator"=>0,
             "StringIterator"=>1,
@@ -185,11 +197,12 @@ impl Interpreter {
     }
 
     /// SameValueZero membership over the indexed entries: O(1) expected for
-    /// hashable keys, linear scan for object/BigInt keys — the exact answer
+    /// every key class, objects included (they bucket on their stable identity
+    /// hash), linear scan only for BigInt primitives — the exact answer
     /// `vm_map_method`/`vm_set_method`'s `map_find` gives, at index speed.
     fn vm_ctor_fast_find(&self,s:&CollectionCtorState,entries:ObjectRef,key:&Value)->Result<Option<usize>,String>{
         let Some(idx)=s.fast_idx.as_ref() else{return Ok(None)};
-        match coll_hash(key){
+        match coll_hash_heap(&self.heap,key){
             Some(h)=>{
                 for &slot in idx.bucket_slots(h){
                     let (eh,pos)=idx.slots()[slot as usize];
@@ -237,7 +250,7 @@ impl Interpreter {
             for (pos,slot) in heap_get(&self.heap,entries)?.fields.iter().enumerate(){
                 if let Value::Object(p)=slot{
                     if let Some(k)=heap_get(&self.heap,*p)?.fields.first(){
-                        if let Some(h)=coll_hash(k){idx.insert(h,pos);}
+                        if let Some(h)=coll_hash_heap(&self.heap,k){idx.insert(h,pos);}
                     }
                 }
             }
@@ -268,7 +281,7 @@ impl Interpreter {
         let entries=self.vm_ctor_entries(result_o)?;
         let pos=heap_get(&self.heap,entries)?.fields.len();
         heap_get_mut(&mut self.heap,entries)?.fields.push(pair);
-        if let Some(h)=coll_hash(&key){
+        if let Some(h)=coll_hash_heap(&self.heap,&key){
             if let Some(idx)=s.fast_idx.as_mut(){idx.insert(h,pos);}
         }
         Ok(())
@@ -334,6 +347,34 @@ impl Interpreter {
                 }
                 2=>{
                     let iterable=s.iterable.clone();
+                    // `GetIterator(iterable)` is `Get(iterable, @@iterator)`.
+                    // A Proxy answers that read through its `get` trap — guest
+                    // code — so the read is the resumable internal method here
+                    // and parks on this constructor's own continuation. Every
+                    // other receiver keeps the unchanged synchronous read.
+                    if self.vm_is_proxy(&iterable){
+                        s.phase=3;
+                        self.frames.last_mut().ok_or("collection constructor missing caller")?
+                            .pending_collection.push(CollectionCallback::CollectionCtor(s));
+                        match self.vm_reflect_call(module,"Reflect.get",
+                            &[iterable,Value::Symbol(crate::vm::ops_iter::SYMBOL_ITERATOR)]){
+                            Ok(BuiltinOutcome::Direct(v))=>{
+                                s=self.vm_collection_ctor_pop()?;delivered=Some(v);continue;
+                            }
+                            Ok(BuiltinOutcome::Pushed)=>return Ok(BuiltinOutcome::Pushed),
+                            Ok(BuiltinOutcome::Raise(error))=>{
+                                s=self.vm_collection_ctor_pop()?;
+                                if let Some(original)=s.pending_throw{
+                                    return Ok(BuiltinOutcome::Raise(original));
+                                }
+                                return Ok(BuiltinOutcome::Raise(error));
+                            }
+                            Err(error)=>{
+                                s=self.vm_collection_ctor_pop()?;
+                                return self.vm_collection_ctor_get_error(module,s,error,false);
+                            }
+                        }
+                    }
                     get!(iterable,Value::Symbol(crate::vm::ops_iter::SYMBOL_ITERATOR),3,false);
                 }
                 3=>{
