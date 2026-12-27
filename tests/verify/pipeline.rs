@@ -60,10 +60,6 @@
 //! uses. What is measured is the *runner's* behaviour over real pass
 //! reports, not generated code.
 
-use jx_ir::backend::llvm::pipeline::{
-    run_proof_gated_emit_stage, staged_tag, ProofGatedEmitOutcome, ProofGatedEmitReport,
-    StagedFunction,
-};
 use jx_ir::backend::mssa::{
     BinOp, ConstImm, CmpOp, MType, PcssaFunctionView, PcssaInst, PcssaOp,
 };
@@ -3479,790 +3475,800 @@ fn the_chain_never_changes_an_observable_value() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The proof-gated emit stage over a staged image
-//
-// `run_proof_gated_emit_stage` is the wiring that makes the proof-gated
-// stage reachable from artifact emission. The emit-gate round built the
-// registry and the `.jxproof` record; what this section pins is the
-// **carrying API**: that the witness tables and the established fact
-// families a stager publishes on a `StagedFunction` actually reach
-// `opt::pipeline`, so the passes fire on a staged image instead of
-// skipping it for want of anything to stand on.
-//
-// The image is the M3 kernel shape as a *machine* view that still carries
-// the pre-lowering semantic ops under `staged_tag` tags — the same
-// discipline `tests/metal_artifact.rs` uses, over the same program the
-// kernel-shaped section above feeds the runner directly. What is measured
-// is the stage's behaviour over the real chain report, not generated code:
-// a machine view carries no effect map, so a typed-memory refinement
-// installs nothing into it and the generic path is what ships.
-// ---------------------------------------------------------------------------
-
-// The staged kernel's id plan. Stated as constants so the fixture and the
-// assertions that name its sites cannot drift apart.
-//
-// The four pooled immediates (`S_POOL_*`) are phantom values: they have a
-// constant-pool definition and no instruction, and a `CONST`-tagged
-// instruction names one so the semantic image gets a `PcOp::Const` whose
-// result the allocation's length can be traced back to. That is the whole
-// point of the tag — a machine instruction carries no immediate, so
-// without it a staged view cannot name the length its allocations have and
-// the typed-memory package's re-derived length proves nothing.
-const S_N: ValueId = vid(1);
-const S_FOUR: ValueId = vid(2);
-const S_SRC: ValueId = vid(3);
-const S_DST: ValueId = vid(4);
-const S_BAD: ValueId = vid(5);
-const S_I0: ValueId = vid(6);
-const S_ONE: ValueId = vid(7);
-const S_IV: ValueId = vid(8);
-const S_COND: ValueId = vid(9);
-const S_V: ValueId = vid(10);
-const S_INC: ValueId = vid(11);
-const S_BAD_IDX: ValueId = vid(12);
-const S_BAD_V: ValueId = vid(13);
-const S_POOL_N: ValueId = vid(20);
-const S_POOL_FOUR: ValueId = vid(21);
-const S_POOL_I0: ValueId = vid(22);
-const S_POOL_ONE: ValueId = vid(23);
-
-const I_N: InstId = iid(0);
-const I_SRC: InstId = iid(1);
-const I_DST: InstId = iid(2);
-const I_FOUR: InstId = iid(3);
-const I_BAD: InstId = iid(4);
-const I_I0: InstId = iid(5);
-const I_ONE: InstId = iid(6);
-const I_BAD_LOAD: InstId = iid(7);
-const I_CMP: InstId = iid(8);
-const I_LOAD: InstId = iid(9);
-const I_STORE: InstId = iid(10);
-const I_INC: InstId = iid(11);
-/// The φ's placeholder instruction: absent from `insts` and from every
-/// block list, exactly as `bin/jx/llvm_entry` builds one.
-const I_PHI: InstId = iid(20);
-
-/// A `CONST`-tagged instruction naming pooled value `pool`.
-fn staged_const(pool: ValueId) -> PcssaOp {
-    PcssaOp::Other {
-        tag: staged_tag::CONST,
-        operands: vec![pool],
-    }
-}
-
-/// The M3 kernel shape as a machine view that still carries the
-/// pre-lowering semantic ops under staged tags.
-///
-/// `dst[i] = src[i]` over two constant-length `Float64Array`s, plus the one
-/// access no witness licenses — a parameter index into a four-element
-/// buffer — which is what shows a per-site fallback rather than a pass-wide
-/// refusal. The loop is a real loop: the header's φ is EdgeId-keyed, and
-/// the increment is a machine `Bin` that projects to `PcOp::Other`, so the
-/// arithmetic is invisible to the passes exactly as it is in a lowered
-/// image.
-fn staged_kernel_view() -> PcssaFunctionView {
-    PcssaFunctionView {
-        entry: BlockId(0),
-        ret_ty: MType::Ptr,
-        blocks: BTreeMap::from([
-            (
-                BlockId(0),
-                vec![I_N, I_SRC, I_DST, I_FOUR, I_BAD, I_I0, I_ONE, I_BAD_LOAD],
-            ),
-            (BlockId(1), vec![I_CMP]),
-            (BlockId(2), vec![I_LOAD, I_STORE, I_INC]),
-            (BlockId(3), vec![]),
-        ]),
-        insts: BTreeMap::from([
-            (
-                I_N,
-                PcssaInst {
-                    id: I_N,
-                    op: staged_const(S_POOL_N),
-                    ty: MType::I64,
-                },
-            ),
-            (
-                I_SRC,
-                PcssaInst {
-                    id: I_SRC,
-                    op: PcssaOp::Other {
-                        tag: staged_tag::ALLOC_ARRAY,
-                        operands: vec![S_N],
-                    },
-                    ty: MType::Ptr,
-                },
-            ),
-            (
-                I_DST,
-                PcssaInst {
-                    id: I_DST,
-                    op: PcssaOp::Other {
-                        tag: staged_tag::ALLOC_ARRAY,
-                        operands: vec![S_N],
-                    },
-                    ty: MType::Ptr,
-                },
-            ),
-            (
-                I_FOUR,
-                PcssaInst {
-                    id: I_FOUR,
-                    op: staged_const(S_POOL_FOUR),
-                    ty: MType::I64,
-                },
-            ),
-            (
-                I_BAD,
-                PcssaInst {
-                    id: I_BAD,
-                    op: PcssaOp::Other {
-                        tag: staged_tag::ALLOC_ARRAY,
-                        operands: vec![S_FOUR],
-                    },
-                    ty: MType::Ptr,
-                },
-            ),
-            (
-                I_I0,
-                PcssaInst {
-                    id: I_I0,
-                    op: staged_const(S_POOL_I0),
-                    ty: MType::I64,
-                },
-            ),
-            (
-                I_ONE,
-                PcssaInst {
-                    id: I_ONE,
-                    op: staged_const(S_POOL_ONE),
-                    ty: MType::I64,
-                },
-            ),
-            (
-                I_BAD_LOAD,
-                PcssaInst {
-                    id: I_BAD_LOAD,
-                    op: PcssaOp::Other {
-                        tag: staged_tag::TYPED_ARRAY_LOAD,
-                        operands: vec![S_BAD, S_BAD_IDX],
-                    },
-                    ty: MType::F64,
-                },
-            ),
-            (
-                I_CMP,
-                PcssaInst {
-                    id: I_CMP,
-                    op: PcssaOp::ICmp {
-                        op: CmpOp::Lt,
-                        ty: MType::I8,
-                        a: S_IV,
-                        b: S_N,
-                    },
-                    ty: MType::I8,
-                },
-            ),
-            (
-                I_LOAD,
-                PcssaInst {
-                    id: I_LOAD,
-                    op: PcssaOp::Other {
-                        tag: staged_tag::TYPED_ARRAY_LOAD,
-                        operands: vec![S_SRC, S_IV],
-                    },
-                    ty: MType::F64,
-                },
-            ),
-            (
-                I_STORE,
-                PcssaInst {
-                    id: I_STORE,
-                    op: PcssaOp::Other {
-                        tag: staged_tag::TYPED_ARRAY_STORE,
-                        operands: vec![S_DST, S_IV, S_V],
-                    },
-                    ty: MType::Void,
-                },
-            ),
-            (
-                I_INC,
-                PcssaInst {
-                    id: I_INC,
-                    op: PcssaOp::Bin {
-                        op: BinOp::Add,
-                        ty: MType::I64,
-                        a: S_IV,
-                        b: S_ONE,
-                    },
-                    ty: MType::I64,
-                },
-            ),
-        ]),
-        phis: BTreeMap::from([(
-            BlockId(1),
-            vec![Phi {
-                id: PhiId(0),
-                result: S_IV,
-                operands: BTreeMap::from([(EdgeId(0), S_I0), (EdgeId(3), S_INC)]),
-                state: PhiState::Completed,
-                block: BlockId(1),
-            }],
-        )]),
-        terminators: BTreeMap::from([
-            (BlockId(0), Terminator::Jump { target: BlockId(1) }),
-            (
-                BlockId(1),
-                Terminator::CondBranch {
-                    cond: S_COND,
-                    then: BlockId(2),
-                    r#else: BlockId(3),
-                },
-            ),
-            (BlockId(2), Terminator::Jump { target: BlockId(1) }),
-            (BlockId(3), Terminator::Return { value: Some(S_DST) }),
-        ]),
-        value_defs: BTreeMap::from([
-            (S_N, ValueDefinition::Instruction(I_N)),
-            (S_FOUR, ValueDefinition::Instruction(I_FOUR)),
-            (S_SRC, ValueDefinition::Instruction(I_SRC)),
-            (S_DST, ValueDefinition::Instruction(I_DST)),
-            (S_BAD, ValueDefinition::Instruction(I_BAD)),
-            (S_I0, ValueDefinition::Instruction(I_I0)),
-            (S_ONE, ValueDefinition::Instruction(I_ONE)),
-            (S_BAD_V, ValueDefinition::Instruction(I_BAD_LOAD)),
-            (S_COND, ValueDefinition::Instruction(I_CMP)),
-            (S_V, ValueDefinition::Instruction(I_LOAD)),
-            (S_INC, ValueDefinition::Instruction(I_INC)),
-            (S_IV, ValueDefinition::Instruction(I_PHI)),
-            (S_BAD_IDX, ValueDefinition::Parameter(ParamId(0))),
-            // The pooled immediates the `CONST` tags name.
-            (S_POOL_N, ValueDefinition::Constant(ConstantId(0))),
-            (S_POOL_FOUR, ValueDefinition::Constant(ConstantId(1))),
-            (S_POOL_I0, ValueDefinition::Constant(ConstantId(2))),
-            (S_POOL_ONE, ValueDefinition::Constant(ConstantId(3))),
-        ]),
-        params: vec![(S_BAD_IDX, MType::I64)],
-        constants: BTreeMap::from([
-            (ConstantId(0), (MType::I64, ConstImm::Int(KERNEL_N))),
-            (ConstantId(1), (MType::I64, ConstImm::Int(4))),
-            (ConstantId(2), (MType::I64, ConstImm::Int(0))),
-            (ConstantId(3), (MType::I64, ConstImm::Int(1))),
-        ]),
-        edges: BTreeMap::from([
-            (EdgeId(0), (BlockId(0), BlockId(1))),
-            (EdgeId(1), (BlockId(1), BlockId(2))),
-            (EdgeId(2), (BlockId(1), BlockId(3))),
-            (EdgeId(3), (BlockId(2), BlockId(1))),
-        ]),
-    }
-}
-
-/// The generic (pre-transform) effect summaries for the staged kernel.
-///
-/// The allocations and the scalar ops are pure; the typed-array accesses
-/// read (and, for the store, write) their buffer's elements and may throw —
-/// a detached buffer throws — but never re-enter, which is precisely the
-/// property the typed-memory package needs before it may replace one with
-/// a raw access. An instruction left out of the map is not the same as one
-/// left pure: the passes fill a hole conservatively, which refuses the
-/// rewrite rather than guessing.
-fn staged_kernel_effects() -> HashMap<InstId, EffectSummary> {
-    let mut e: HashMap<InstId, EffectSummary> = HashMap::new();
-    for inst in [I_N, I_SRC, I_DST, I_FOUR, I_BAD, I_I0, I_ONE, I_CMP, I_INC] {
-        e.insert(inst, EffectSummary::pure());
-    }
-    for (inst, buf) in [(I_BAD_LOAD, S_BAD), (I_LOAD, S_SRC)] {
-        let mut load = EffectSummary::pure();
-        load.may_throw = true;
-        load.reads.insert(Location::Elements(buf));
-        e.insert(inst, load);
-    }
-    let mut store = EffectSummary::pure();
-    store.may_throw = true;
-    store.reads.insert(Location::Elements(S_DST));
-    store.writes.insert(Location::Elements(S_DST));
-    e.insert(I_STORE, store);
-    e
-}
-
-/// The T1 witnesses for the staged kernel.
-///
-/// Exactly what only a caller can establish: the non-null receivers, the
-/// GC pins, and the induction variable's interval. Everything the fact
-/// producers derive on their own — the element kind, the stable backing of
-/// a constant-length allocation, the one legal kind → exact-type
-/// derivation — is deliberately left out, so the tests prove the producer
-/// path and not just the supplied one.
-fn staged_kernel_witnesses() -> HashSet<T1Fact> {
-    let mut f = HashSet::new();
-    for buf in [S_SRC, S_DST, S_BAD] {
-        f.insert(T1Fact::NonNull(buf));
-        f.insert(T1Fact::GcPin(buf));
-    }
-    // The IV's interval: inclusive `[0, N-1]`, licensed by the half-open
-    // payload `[0, N)`.
-    f.insert(T1Fact::ExactInteger(S_IV));
-    f.insert(T1Fact::IntRange(S_IV, 0, KERNEL_N - 1));
-    f.insert(T1Fact::InBounds(S_IV, 0, KERNEL_N as u64));
-    for buf in [S_SRC, S_DST] {
-        f.insert(T1Fact::NoByteOffsetOverflow(buf, S_IV, 8));
-    }
-    f
-}
-
-/// The same witnesses with one poisoned *site*: the four-element buffer's
-/// parameter index carries an interval `[0, 7]` licensed by the half-open
-/// payload `[0, 5)`.
-///
-/// T1 numeric's own gate only asks that the payload is not
-/// self-contradictory, so it *proposes* the rewrite; its independent
-/// checker then refuses it, and because a pass is adopted or refused **as a
-/// unit**, the whole T1 report — the two sound typed-memory rewrites
-/// included — is rolled back. T1-mem re-examines the sites on their own and
-/// installs the two that are sound.
-fn staged_kernel_witnesses_one_poisoned_site() -> HashSet<T1Fact> {
-    let mut f = staged_kernel_witnesses();
-    f.insert(T1Fact::ExactInteger(S_BAD_IDX));
-    f.insert(T1Fact::IntRange(S_BAD_IDX, 0, 7));
-    f.insert(T1Fact::InBounds(S_BAD_IDX, 0, 5));
-    f.insert(T1Fact::NoByteOffsetOverflow(S_BAD, S_BAD_IDX, 8));
-    f
-}
-
-/// The same witnesses with the *loop's own* payload poisoned: an index
-/// interval `[0, N-1]` licensed by the half-open payload `[0, 5)`.
-///
-/// Finding F3 in its purest form: a valid-looking fact is not a valid
-/// rewrite. Both typed-memory stages refuse it — T1 numeric's replay
-/// requires the interval to sit strictly below the payload's exclusive end,
-/// and T1-mem's replay requires the same licence within the re-derived
-/// length — so nothing is installed and the pre-chain image is what ships.
-fn staged_kernel_witnesses_forged_payload() -> HashSet<T1Fact> {
-    let mut f = staged_kernel_witnesses();
-    f.remove(&T1Fact::InBounds(S_IV, 0, KERNEL_N as u64));
-    f.insert(T1Fact::InBounds(S_IV, 0, 5));
-    f
-}
-
-/// A complete `T1Fact` → `FactId` map for the staged kernel: every fact a
-/// pass records must be nameable, or the C3/F6 packaging gate refuses the
-/// artifact. Built from the merged set the passes work with — the supplied
-/// witnesses plus what the producers derive from the image (the element
-/// kind, the stable backing of a constant-length allocation, and the one
-/// legal kind → exact-type derivation) — and sorted, so two runs name the
-/// same witness with the same `FactId`.
-fn staged_kernel_fact_ids(supplied: &HashSet<T1Fact>) -> BTreeMap<T1Fact, FactId> {
-    let mut all: Vec<T1Fact> = supplied.iter().copied().collect();
-    for buf in [S_SRC, S_DST, S_BAD] {
-        all.push(T1Fact::TypedArrayKind(buf, "Float64Array"));
-        all.push(T1Fact::StableBacking(buf));
-        all.push(T1Fact::ExactType(buf, "Float64Array"));
-    }
-    all.sort();
-    all.dedup();
-    all.into_iter()
-        .enumerate()
-        .map(|(i, f)| (f, FactId(i as u64 + 1)))
-        .collect()
-}
-
-/// The fact-family names the stage's skip check reads. Documentation only —
-/// the stage tests emptiness, never names.
-fn staged_kernel_fact_names(supplied: &HashSet<T1Fact>) -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = supplied
-        .iter()
-        .map(|f| match f {
-            T1Fact::NonNull(_) => "NonNull",
-            T1Fact::ExactType(..) => "ExactType",
-            T1Fact::ExactInteger(_) => "ExactInteger",
-            T1Fact::IntRange(..) => "IntRange",
-            T1Fact::InBounds(..) => "InBounds",
-            T1Fact::StableBacking(_) => "StableBacking",
-            T1Fact::GcPin(_) => "GcPin",
-            T1Fact::TypedArrayKind(..) => "TypedArrayKind",
-            T1Fact::NoByteOffsetOverflow(..) => "NoByteOffsetOverflow",
-            _ => "Fact",
-        })
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
-/// Stage one image with `supplied` as its T1 witnesses and `facts` as its
-/// established fact families, and run the proof-gated emit stage over it.
-///
-/// The stage is driven directly rather than through the emitter: what is
-/// under test is the carrying API — that a stager's publication reaches the
-/// runner — not the object file that comes out the other end.
-fn run_staged(
-    view: PcssaFunctionView,
-    supplied: HashSet<T1Fact>,
-    facts: Vec<&'static str>,
-) -> ProofGatedEmitOutcome {
-    let witnesses = WitnessTables {
-        t1_supplied: supplied.clone(),
-        t1_fact_ids: staged_kernel_fact_ids(&supplied),
-        ..WitnessTables::default()
+#[cfg(feature = "llvm-backend")]
+mod proof_gated_emit_stage {
+    // The proof-gated emit stage only exists when the LLVM backend is
+    // compiled in: `jx_ir::backend::llvm` is `#[cfg(feature = "llvm-backend")]`,
+    // so the import and every user of it live inside this gated module.
+    use super::*;
+    use jx_ir::backend::llvm::pipeline::{
+        run_proof_gated_emit_stage, staged_tag, ProofGatedEmitOutcome, ProofGatedEmitReport,
+        StagedFunction,
     };
-    run_proof_gated_emit_stage(vec![StagedFunction::new(
-        view,
-        staged_kernel_effects(),
-        witnesses,
-        facts,
-    )])
-}
 
-/// The declared pass account for the typed-memory pass.
-fn typed_memory_account(report: &ProofGatedEmitReport) -> (usize, usize, usize) {
-    let p = report
-        .passes
-        .iter()
-        .find(|p| p.name == "jx-typed-memory-eliminate")
-        .expect("every declared pass must be accounted for");
-    (p.applied, p.fallback, p.verified)
-}
+    // ---------------------------------------------------------------------------
+    // The proof-gated emit stage over a staged image
+    //
+    // `run_proof_gated_emit_stage` is the wiring that makes the proof-gated
+    // stage reachable from artifact emission. The emit-gate round built the
+    // registry and the `.jxproof` record; what this section pins is the
+    // **carrying API**: that the witness tables and the established fact
+    // families a stager publishes on a `StagedFunction` actually reach
+    // `opt::pipeline`, so the passes fire on a staged image instead of
+    // skipping it for want of anything to stand on.
+    //
+    // The image is the M3 kernel shape as a *machine* view that still carries
+    // the pre-lowering semantic ops under `staged_tag` tags — the same
+    // discipline `tests/metal_artifact.rs` uses, over the same program the
+    // kernel-shaped section above feeds the runner directly. What is measured
+    // is the stage's behaviour over the real chain report, not generated code:
+    // a machine view carries no effect map, so a typed-memory refinement
+    // installs nothing into it and the generic path is what ships.
+    // ---------------------------------------------------------------------------
 
-/// **A staged image with established facts applies the typed-memory pass.**
-///
-/// The publication is not decorative: the witnesses and the fact families
-/// the stager carries reach `opt::pipeline`, the typed-memory transform is
-/// applied, and it survives the independent replay. The stage also names
-/// *which* package installed it — T1 numeric's rules cover exactly this
-/// case, so it claims both sites and T1-mem re-examines only what is left,
-/// which is the one access no witness licenses. One rewrite per
-/// instruction, and the account says so.
-#[test]
-fn a_staged_typed_loop_with_established_facts_applies_the_typed_memory_transform() {
-    let supplied = staged_kernel_witnesses();
-    let outcome = run_staged(
-        staged_kernel_view(),
-        supplied.clone(),
-        staged_kernel_fact_names(&supplied),
-    );
-    let report = &outcome.report;
-    assert!(report.enabled, "the stage must have been admitted");
-    assert_eq!(report.functions, 1);
-    assert_eq!(report.skipped, 0, "the image has established facts");
-    assert_eq!(report.installed, 1);
-    assert_eq!(report.declined_installs, 0);
+    // The staged kernel's id plan. Stated as constants so the fixture and the
+    // assertions that name its sites cannot drift apart.
+    //
+    // The four pooled immediates (`S_POOL_*`) are phantom values: they have a
+    // constant-pool definition and no instruction, and a `CONST`-tagged
+    // instruction names one so the semantic image gets a `PcOp::Const` whose
+    // result the allocation's length can be traced back to. That is the whole
+    // point of the tag — a machine instruction carries no immediate, so
+    // without it a staged view cannot name the length its allocations have and
+    // the typed-memory package's re-derived length proves nothing.
+    const S_N: ValueId = vid(1);
+    const S_FOUR: ValueId = vid(2);
+    const S_SRC: ValueId = vid(3);
+    const S_DST: ValueId = vid(4);
+    const S_BAD: ValueId = vid(5);
+    const S_I0: ValueId = vid(6);
+    const S_ONE: ValueId = vid(7);
+    const S_IV: ValueId = vid(8);
+    const S_COND: ValueId = vid(9);
+    const S_V: ValueId = vid(10);
+    const S_INC: ValueId = vid(11);
+    const S_BAD_IDX: ValueId = vid(12);
+    const S_BAD_V: ValueId = vid(13);
+    const S_POOL_N: ValueId = vid(20);
+    const S_POOL_FOUR: ValueId = vid(21);
+    const S_POOL_I0: ValueId = vid(22);
+    const S_POOL_ONE: ValueId = vid(23);
 
-    // The chain's own account, per stage. T1 numeric claimed both sites;
-    // T1-mem re-examined the one access no witness licenses and refused it
-    // honestly rather than rewriting an instruction twice.
-    let chain = outcome.functions[0]
-        .report()
-        .expect("the stage ran the chain");
-    assert!(chain.t1.verified(), "T1: {:?}", chain.t1.outcome);
-    let t1 = chain.t1.report().expect("T1 ran");
-    assert_eq!(
-        t1.applied.len(),
-        2,
-        "the load and the store: {:?}",
-        t1.applied.iter().map(|t| t.inst()).collect::<Vec<_>>()
-    );
-    assert!(chain.t1_mem.verified(), "T1-mem: {:?}", chain.t1_mem.outcome);
-    let mem = chain.t1_mem.report().expect("T1-mem ran");
-    assert!(
-        mem.applied.is_empty(),
-        "no instruction may be rewritten twice: {:?}",
-        mem.applied.iter().map(|t| t.inst).collect::<Vec<_>>()
-    );
-    assert_eq!(mem.helper_calls, vec![I_BAD_LOAD]);
+    const I_N: InstId = iid(0);
+    const I_SRC: InstId = iid(1);
+    const I_DST: InstId = iid(2);
+    const I_FOUR: InstId = iid(3);
+    const I_BAD: InstId = iid(4);
+    const I_I0: InstId = iid(5);
+    const I_ONE: InstId = iid(6);
+    const I_BAD_LOAD: InstId = iid(7);
+    const I_CMP: InstId = iid(8);
+    const I_LOAD: InstId = iid(9);
+    const I_STORE: InstId = iid(10);
+    const I_INC: InstId = iid(11);
+    /// The φ's placeholder instruction: absent from `insts` and from every
+    /// block list, exactly as `bin/jx/llvm_entry` builds one.
+    const I_PHI: InstId = iid(20);
 
-    // The pass account: two transforms installed and verified. The one
-    // unlicensed access is counted once per stage that examined it, which
-    // is what the account sums.
-    assert_eq!(typed_memory_account(report), (2, 2, 2));
-
-    // The elimination is real: both accesses are pure scalar reads/writes
-    // of their buffer's elements, with no throw and no user code.
-    for (inst, buf, write) in [(I_LOAD, S_SRC, false), (I_STORE, S_DST, true)] {
-        let e = &chain.effects_after[&inst];
-        assert!(!e.may_throw, "InstId({}) still may throw", inst.0);
-        assert!(!e.may_call_user_code, "InstId({}) still may call", inst.0);
-        assert!(e.reads.contains(&Location::Elements(buf)));
-        assert_eq!(write, e.writes.contains(&Location::Elements(buf)));
+    /// A `CONST`-tagged instruction naming pooled value `pool`.
+    fn staged_const(pool: ValueId) -> PcssaOp {
+        PcssaOp::Other {
+            tag: staged_tag::CONST,
+            operands: vec![pool],
+        }
     }
 
-    // And the raw geometry the passes licensed is bit-exact against the
-    // reference evaluator.
-    assert_raw_copy_is_bit_exact_against_the_reference(KERNEL_N as usize, 8);
-
-    // The machine view carries no effect map, so a refinement installs
-    // nothing into it: the view is carried back exactly as staged, which is
-    // a success rather than a refusal, and the generic path is what ships.
-    let view = &outcome.functions[0];
-    for (id, inst) in &staged_kernel_view().insts {
-        assert_eq!(&view.view().insts[id], inst, "InstId({}) changed", id.0);
+    /// The M3 kernel shape as a machine view that still carries the
+    /// pre-lowering semantic ops under staged tags.
+    ///
+    /// `dst[i] = src[i]` over two constant-length `Float64Array`s, plus the one
+    /// access no witness licenses — a parameter index into a four-element
+    /// buffer — which is what shows a per-site fallback rather than a pass-wide
+    /// refusal. The loop is a real loop: the header's φ is EdgeId-keyed, and
+    /// the increment is a machine `Bin` that projects to `PcOp::Other`, so the
+    /// arithmetic is invisible to the passes exactly as it is in a lowered
+    /// image.
+    fn staged_kernel_view() -> PcssaFunctionView {
+        PcssaFunctionView {
+            entry: BlockId(0),
+            ret_ty: MType::Ptr,
+            blocks: BTreeMap::from([
+                (
+                    BlockId(0),
+                    vec![I_N, I_SRC, I_DST, I_FOUR, I_BAD, I_I0, I_ONE, I_BAD_LOAD],
+                ),
+                (BlockId(1), vec![I_CMP]),
+                (BlockId(2), vec![I_LOAD, I_STORE, I_INC]),
+                (BlockId(3), vec![]),
+            ]),
+            insts: BTreeMap::from([
+                (
+                    I_N,
+                    PcssaInst {
+                        id: I_N,
+                        op: staged_const(S_POOL_N),
+                        ty: MType::I64,
+                    },
+                ),
+                (
+                    I_SRC,
+                    PcssaInst {
+                        id: I_SRC,
+                        op: PcssaOp::Other {
+                            tag: staged_tag::ALLOC_ARRAY,
+                            operands: vec![S_N],
+                        },
+                        ty: MType::Ptr,
+                    },
+                ),
+                (
+                    I_DST,
+                    PcssaInst {
+                        id: I_DST,
+                        op: PcssaOp::Other {
+                            tag: staged_tag::ALLOC_ARRAY,
+                            operands: vec![S_N],
+                        },
+                        ty: MType::Ptr,
+                    },
+                ),
+                (
+                    I_FOUR,
+                    PcssaInst {
+                        id: I_FOUR,
+                        op: staged_const(S_POOL_FOUR),
+                        ty: MType::I64,
+                    },
+                ),
+                (
+                    I_BAD,
+                    PcssaInst {
+                        id: I_BAD,
+                        op: PcssaOp::Other {
+                            tag: staged_tag::ALLOC_ARRAY,
+                            operands: vec![S_FOUR],
+                        },
+                        ty: MType::Ptr,
+                    },
+                ),
+                (
+                    I_I0,
+                    PcssaInst {
+                        id: I_I0,
+                        op: staged_const(S_POOL_I0),
+                        ty: MType::I64,
+                    },
+                ),
+                (
+                    I_ONE,
+                    PcssaInst {
+                        id: I_ONE,
+                        op: staged_const(S_POOL_ONE),
+                        ty: MType::I64,
+                    },
+                ),
+                (
+                    I_BAD_LOAD,
+                    PcssaInst {
+                        id: I_BAD_LOAD,
+                        op: PcssaOp::Other {
+                            tag: staged_tag::TYPED_ARRAY_LOAD,
+                            operands: vec![S_BAD, S_BAD_IDX],
+                        },
+                        ty: MType::F64,
+                    },
+                ),
+                (
+                    I_CMP,
+                    PcssaInst {
+                        id: I_CMP,
+                        op: PcssaOp::ICmp {
+                            op: CmpOp::Lt,
+                            ty: MType::I8,
+                            a: S_IV,
+                            b: S_N,
+                        },
+                        ty: MType::I8,
+                    },
+                ),
+                (
+                    I_LOAD,
+                    PcssaInst {
+                        id: I_LOAD,
+                        op: PcssaOp::Other {
+                            tag: staged_tag::TYPED_ARRAY_LOAD,
+                            operands: vec![S_SRC, S_IV],
+                        },
+                        ty: MType::F64,
+                    },
+                ),
+                (
+                    I_STORE,
+                    PcssaInst {
+                        id: I_STORE,
+                        op: PcssaOp::Other {
+                            tag: staged_tag::TYPED_ARRAY_STORE,
+                            operands: vec![S_DST, S_IV, S_V],
+                        },
+                        ty: MType::Void,
+                    },
+                ),
+                (
+                    I_INC,
+                    PcssaInst {
+                        id: I_INC,
+                        op: PcssaOp::Bin {
+                            op: BinOp::Add,
+                            ty: MType::I64,
+                            a: S_IV,
+                            b: S_ONE,
+                        },
+                        ty: MType::I64,
+                    },
+                ),
+            ]),
+            phis: BTreeMap::from([(
+                BlockId(1),
+                vec![Phi {
+                    id: PhiId(0),
+                    result: S_IV,
+                    operands: BTreeMap::from([(EdgeId(0), S_I0), (EdgeId(3), S_INC)]),
+                    state: PhiState::Completed,
+                    block: BlockId(1),
+                }],
+            )]),
+            terminators: BTreeMap::from([
+                (BlockId(0), Terminator::Jump { target: BlockId(1) }),
+                (
+                    BlockId(1),
+                    Terminator::CondBranch {
+                        cond: S_COND,
+                        then: BlockId(2),
+                        r#else: BlockId(3),
+                    },
+                ),
+                (BlockId(2), Terminator::Jump { target: BlockId(1) }),
+                (BlockId(3), Terminator::Return { value: Some(S_DST) }),
+            ]),
+            value_defs: BTreeMap::from([
+                (S_N, ValueDefinition::Instruction(I_N)),
+                (S_FOUR, ValueDefinition::Instruction(I_FOUR)),
+                (S_SRC, ValueDefinition::Instruction(I_SRC)),
+                (S_DST, ValueDefinition::Instruction(I_DST)),
+                (S_BAD, ValueDefinition::Instruction(I_BAD)),
+                (S_I0, ValueDefinition::Instruction(I_I0)),
+                (S_ONE, ValueDefinition::Instruction(I_ONE)),
+                (S_BAD_V, ValueDefinition::Instruction(I_BAD_LOAD)),
+                (S_COND, ValueDefinition::Instruction(I_CMP)),
+                (S_V, ValueDefinition::Instruction(I_LOAD)),
+                (S_INC, ValueDefinition::Instruction(I_INC)),
+                (S_IV, ValueDefinition::Instruction(I_PHI)),
+                (S_BAD_IDX, ValueDefinition::Parameter(ParamId(0))),
+                // The pooled immediates the `CONST` tags name.
+                (S_POOL_N, ValueDefinition::Constant(ConstantId(0))),
+                (S_POOL_FOUR, ValueDefinition::Constant(ConstantId(1))),
+                (S_POOL_I0, ValueDefinition::Constant(ConstantId(2))),
+                (S_POOL_ONE, ValueDefinition::Constant(ConstantId(3))),
+            ]),
+            params: vec![(S_BAD_IDX, MType::I64)],
+            constants: BTreeMap::from([
+                (ConstantId(0), (MType::I64, ConstImm::Int(KERNEL_N))),
+                (ConstantId(1), (MType::I64, ConstImm::Int(4))),
+                (ConstantId(2), (MType::I64, ConstImm::Int(0))),
+                (ConstantId(3), (MType::I64, ConstImm::Int(1))),
+            ]),
+            edges: BTreeMap::from([
+                (EdgeId(0), (BlockId(0), BlockId(1))),
+                (EdgeId(1), (BlockId(1), BlockId(2))),
+                (EdgeId(2), (BlockId(1), BlockId(3))),
+                (EdgeId(3), (BlockId(2), BlockId(1))),
+            ]),
+        }
     }
-}
 
-/// **A unit refusal of T1 leaves the typed-memory rewrites to T1-mem.**
-///
-/// This is the evidence that the typed-memory package itself fires on a
-/// staged image: one poisoned site takes T1 numeric down as a unit, T1-mem
-/// re-examines every typed-array site on its own — T1 installed nothing, so
-/// nothing is excluded from its view — and installs the two that are sound,
-/// re-deriving the established length from the image rather than trusting
-/// any witness for it. The pass account counts what the chain shipped, per
-/// stage, so the refusal of T1 numeric does not zero T1-mem's rewrites.
-#[test]
-fn a_unit_refusal_of_t1_leaves_the_typed_memory_rewrites_to_t1_mem() {
-    let supplied = staged_kernel_witnesses_one_poisoned_site();
-    let outcome = run_staged(
-        staged_kernel_view(),
-        supplied.clone(),
-        staged_kernel_fact_names(&supplied),
-    );
-    let report = &outcome.report;
-    assert_eq!(report.skipped, 0, "the image has established facts");
-    assert_eq!(report.installed, 1);
-    assert_eq!(report.declined_installs, 0);
-
-    let chain = outcome.functions[0]
-        .report()
-        .expect("the stage ran the chain");
-    // T1's report is refused as a unit: one transform its independent
-    // checker will not license takes the whole pass down, the two sound
-    // typed-memory rewrites included. Nothing it proposed is installed.
-    assert!(chain.t1.rolled_back(), "T1: {:?}", chain.t1.outcome);
-
-    // T1-mem installs the two sound rewrites and falls back on the poisoned
-    // one, naming the interval rather than the packaging gate.
-    assert!(chain.t1_mem.verified(), "T1-mem: {:?}", chain.t1_mem.outcome);
-    let mem = chain.t1_mem.report().expect("T1-mem ran");
-    assert_eq!(mem.applied.len(), 2, "the load and the store");
-    let load = mem
-        .applied
-        .iter()
-        .find(|t| t.inst == I_LOAD)
-        .expect("the load is rewritten");
-    assert_eq!(load.kind, T1MemKind::Load);
-    assert_eq!(load.buffer, S_SRC);
-    assert_eq!(load.index, S_IV);
-    assert_eq!(load.elem_kind, "Float64Array");
-    assert_eq!(load.scale, 8, "f64 is 8 bytes");
-    assert_eq!(
-        load.established_len,
-        KERNEL_N as u64,
-        "the length is re-derived, not trusted"
-    );
-    assert!(!load.fact_refs.is_empty(), "C3 references are recorded");
-    let store = mem
-        .applied
-        .iter()
-        .find(|t| t.inst == I_STORE)
-        .expect("the store is rewritten");
-    assert_eq!(store.kind, T1MemKind::Store);
-    assert_eq!(store.buffer, S_DST);
-    assert_eq!(store.established_len, KERNEL_N as u64);
-    assert_eq!(mem.helper_calls, vec![I_BAD_LOAD]);
-    assert!(mem.unresolved_facts.is_empty());
-    match &mem.rejected[0].reason {
-        jx_ir::opt::t1_mem::T1MemRejectReason::MissingFacts(missing) => assert!(
-            missing
-                .iter()
-                .any(|f| matches!(f, T1Fact::InBounds(v, ..) if *v == S_BAD_IDX)),
-            "the out-of-bounds interval must be named: {missing:?}"
-        ),
-        other => panic!("expected MissingFacts, got {other:?}"),
+    /// The generic (pre-transform) effect summaries for the staged kernel.
+    ///
+    /// The allocations and the scalar ops are pure; the typed-array accesses
+    /// read (and, for the store, write) their buffer's elements and may throw —
+    /// a detached buffer throws — but never re-enter, which is precisely the
+    /// property the typed-memory package needs before it may replace one with
+    /// a raw access. An instruction left out of the map is not the same as one
+    /// left pure: the passes fill a hole conservatively, which refuses the
+    /// rewrite rather than guessing.
+    fn staged_kernel_effects() -> HashMap<InstId, EffectSummary> {
+        let mut e: HashMap<InstId, EffectSummary> = HashMap::new();
+        for inst in [I_N, I_SRC, I_DST, I_FOUR, I_BAD, I_I0, I_ONE, I_CMP, I_INC] {
+            e.insert(inst, EffectSummary::pure());
+        }
+        for (inst, buf) in [(I_BAD_LOAD, S_BAD), (I_LOAD, S_SRC)] {
+            let mut load = EffectSummary::pure();
+            load.may_throw = true;
+            load.reads.insert(Location::Elements(buf));
+            e.insert(inst, load);
+        }
+        let mut store = EffectSummary::pure();
+        store.may_throw = true;
+        store.reads.insert(Location::Elements(S_DST));
+        store.writes.insert(Location::Elements(S_DST));
+        e.insert(I_STORE, store);
+        e
     }
 
-    // The pass account: the two rewrites T1-mem installed are counted and
-    // verified. The poisoned site fell back once — in T1-mem, which
-    // re-examined it after T1 numeric's report was refused as a unit; T1
-    // numeric itself *proposed* that rewrite, which is why its own gate is
-    // not the last word.
-    assert_eq!(typed_memory_account(report), (2, 1, 2));
-
-    // What ships for the two sound sites is the pure raw access.
-    for (inst, buf, write) in [(I_LOAD, S_SRC, false), (I_STORE, S_DST, true)] {
-        let e = &chain.effects_after[&inst];
-        assert!(!e.may_throw && !e.may_call_user_code);
-        assert!(e.reads.contains(&Location::Elements(buf)));
-        assert_eq!(write, e.writes.contains(&Location::Elements(buf)));
+    /// The T1 witnesses for the staged kernel.
+    ///
+    /// Exactly what only a caller can establish: the non-null receivers, the
+    /// GC pins, and the induction variable's interval. Everything the fact
+    /// producers derive on their own — the element kind, the stable backing of
+    /// a constant-length allocation, the one legal kind → exact-type
+    /// derivation — is deliberately left out, so the tests prove the producer
+    /// path and not just the supplied one.
+    fn staged_kernel_witnesses() -> HashSet<T1Fact> {
+        let mut f = HashSet::new();
+        for buf in [S_SRC, S_DST, S_BAD] {
+            f.insert(T1Fact::NonNull(buf));
+            f.insert(T1Fact::GcPin(buf));
+        }
+        // The IV's interval: inclusive `[0, N-1]`, licensed by the half-open
+        // payload `[0, N)`.
+        f.insert(T1Fact::ExactInteger(S_IV));
+        f.insert(T1Fact::IntRange(S_IV, 0, KERNEL_N - 1));
+        f.insert(T1Fact::InBounds(S_IV, 0, KERNEL_N as u64));
+        for buf in [S_SRC, S_DST] {
+            f.insert(T1Fact::NoByteOffsetOverflow(buf, S_IV, 8));
+        }
+        f
     }
-    // The rollback is local: every later pass still ran, because the
-    // pre-pass image is what they were handed.
-    assert!(chain.t2.verified(), "T2: {:?}", chain.t2.outcome);
-    assert!(chain.t3.verified(), "T3: {:?}", chain.t3.outcome);
-    assert!(chain.t4.verified(), "T4: {:?}", chain.t4.outcome);
-    assert!(chain.t5.verified(), "T5: {:?}", chain.t5.outcome);
-    assert!(!chain.is_clean());
-    assert_eq!(chain.stats.passes_rolled_back, 1);
 
-    // The eliminated loop is bit-exact against the reference evaluator.
-    assert_raw_copy_is_bit_exact_against_the_reference(KERNEL_N as usize, 8);
-}
+    /// The same witnesses with one poisoned *site*: the four-element buffer's
+    /// parameter index carries an interval `[0, 7]` licensed by the half-open
+    /// payload `[0, 5)`.
+    ///
+    /// T1 numeric's own gate only asks that the payload is not
+    /// self-contradictory, so it *proposes* the rewrite; its independent
+    /// checker then refuses it, and because a pass is adopted or refused **as a
+    /// unit**, the whole T1 report — the two sound typed-memory rewrites
+    /// included — is rolled back. T1-mem re-examines the sites on their own and
+    /// installs the two that are sound.
+    fn staged_kernel_witnesses_one_poisoned_site() -> HashSet<T1Fact> {
+        let mut f = staged_kernel_witnesses();
+        f.insert(T1Fact::ExactInteger(S_BAD_IDX));
+        f.insert(T1Fact::IntRange(S_BAD_IDX, 0, 7));
+        f.insert(T1Fact::InBounds(S_BAD_IDX, 0, 5));
+        f.insert(T1Fact::NoByteOffsetOverflow(S_BAD, S_BAD_IDX, 8));
+        f
+    }
 
-/// **A staged image with no established fact is skipped.**
-///
-/// Empty is the stage's documented skip condition: a function with no fact
-/// set is never offered to a pass, because there is nothing for a pass to
-/// stand on and the passes are never asked to fabricate witnesses. The
-/// image is offered, counted, and left exactly as staged — which is also
-/// what keeps the artifact's stack maps sound by construction.
-#[test]
-fn a_staged_image_with_no_established_fact_is_skipped_before_any_pass_sees_it() {
-    let outcome = run_staged(staged_kernel_view(), staged_kernel_witnesses(), Vec::new());
-    let report = &outcome.report;
-    assert!(report.enabled, "the stage must have been admitted");
-    assert_eq!(report.functions, 1);
-    assert_eq!(report.skipped, 1, "no established fact is the skip condition");
-    assert_eq!(report.installed, 0, "a skipped function is never installed");
-    assert_eq!(report.declined_installs, 0);
-    for p in &report.passes {
-        assert_eq!(
-            (p.applied, p.fallback, p.verified),
-            (0, 0, 0),
-            "{} must not run over a function with no established fact",
-            p.name
+    /// The same witnesses with the *loop's own* payload poisoned: an index
+    /// interval `[0, N-1]` licensed by the half-open payload `[0, 5)`.
+    ///
+    /// Finding F3 in its purest form: a valid-looking fact is not a valid
+    /// rewrite. Both typed-memory stages refuse it — T1 numeric's replay
+    /// requires the interval to sit strictly below the payload's exclusive end,
+    /// and T1-mem's replay requires the same licence within the re-derived
+    /// length — so nothing is installed and the pre-chain image is what ships.
+    fn staged_kernel_witnesses_forged_payload() -> HashSet<T1Fact> {
+        let mut f = staged_kernel_witnesses();
+        f.remove(&T1Fact::InBounds(S_IV, 0, KERNEL_N as u64));
+        f.insert(T1Fact::InBounds(S_IV, 0, 5));
+        f
+    }
+
+    /// A complete `T1Fact` → `FactId` map for the staged kernel: every fact a
+    /// pass records must be nameable, or the C3/F6 packaging gate refuses the
+    /// artifact. Built from the merged set the passes work with — the supplied
+    /// witnesses plus what the producers derive from the image (the element
+    /// kind, the stable backing of a constant-length allocation, and the one
+    /// legal kind → exact-type derivation) — and sorted, so two runs name the
+    /// same witness with the same `FactId`.
+    fn staged_kernel_fact_ids(supplied: &HashSet<T1Fact>) -> BTreeMap<T1Fact, FactId> {
+        let mut all: Vec<T1Fact> = supplied.iter().copied().collect();
+        for buf in [S_SRC, S_DST, S_BAD] {
+            all.push(T1Fact::TypedArrayKind(buf, "Float64Array"));
+            all.push(T1Fact::StableBacking(buf));
+            all.push(T1Fact::ExactType(buf, "Float64Array"));
+        }
+        all.sort();
+        all.dedup();
+        all.into_iter()
+            .enumerate()
+            .map(|(i, f)| (f, FactId(i as u64 + 1)))
+            .collect()
+    }
+
+    /// The fact-family names the stage's skip check reads. Documentation only —
+    /// the stage tests emptiness, never names.
+    fn staged_kernel_fact_names(supplied: &HashSet<T1Fact>) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = supplied
+            .iter()
+            .map(|f| match f {
+                T1Fact::NonNull(_) => "NonNull",
+                T1Fact::ExactType(..) => "ExactType",
+                T1Fact::ExactInteger(_) => "ExactInteger",
+                T1Fact::IntRange(..) => "IntRange",
+                T1Fact::InBounds(..) => "InBounds",
+                T1Fact::StableBacking(_) => "StableBacking",
+                T1Fact::GcPin(_) => "GcPin",
+                T1Fact::TypedArrayKind(..) => "TypedArrayKind",
+                T1Fact::NoByteOffsetOverflow(..) => "NoByteOffsetOverflow",
+                _ => "Fact",
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// Stage one image with `supplied` as its T1 witnesses and `facts` as its
+    /// established fact families, and run the proof-gated emit stage over it.
+    ///
+    /// The stage is driven directly rather than through the emitter: what is
+    /// under test is the carrying API — that a stager's publication reaches the
+    /// runner — not the object file that comes out the other end.
+    fn run_staged(
+        view: PcssaFunctionView,
+        supplied: HashSet<T1Fact>,
+        facts: Vec<&'static str>,
+    ) -> ProofGatedEmitOutcome {
+        let witnesses = WitnessTables {
+            t1_supplied: supplied.clone(),
+            t1_fact_ids: staged_kernel_fact_ids(&supplied),
+            ..WitnessTables::default()
+        };
+        run_proof_gated_emit_stage(vec![StagedFunction::new(
+            view,
+            staged_kernel_effects(),
+            witnesses,
+            facts,
+        )])
+    }
+
+    /// The declared pass account for the typed-memory pass.
+    fn typed_memory_account(report: &ProofGatedEmitReport) -> (usize, usize, usize) {
+        let p = report
+            .passes
+            .iter()
+            .find(|p| p.name == "jx-typed-memory-eliminate")
+            .expect("every declared pass must be accounted for");
+        (p.applied, p.fallback, p.verified)
+    }
+
+    /// **A staged image with established facts applies the typed-memory pass.**
+    ///
+    /// The publication is not decorative: the witnesses and the fact families
+    /// the stager carries reach `opt::pipeline`, the typed-memory transform is
+    /// applied, and it survives the independent replay. The stage also names
+    /// *which* package installed it — T1 numeric's rules cover exactly this
+    /// case, so it claims both sites and T1-mem re-examines only what is left,
+    /// which is the one access no witness licenses. One rewrite per
+    /// instruction, and the account says so.
+    #[test]
+    fn a_staged_typed_loop_with_established_facts_applies_the_typed_memory_transform() {
+        let supplied = staged_kernel_witnesses();
+        let outcome = run_staged(
+            staged_kernel_view(),
+            supplied.clone(),
+            staged_kernel_fact_names(&supplied),
         );
+        let report = &outcome.report;
+        assert!(report.enabled, "the stage must have been admitted");
+        assert_eq!(report.functions, 1);
+        assert_eq!(report.skipped, 0, "the image has established facts");
+        assert_eq!(report.installed, 1);
+        assert_eq!(report.declined_installs, 0);
+
+        // The chain's own account, per stage. T1 numeric claimed both sites;
+        // T1-mem re-examined the one access no witness licenses and refused it
+        // honestly rather than rewriting an instruction twice.
+        let chain = outcome.functions[0]
+            .report()
+            .expect("the stage ran the chain");
+        assert!(chain.t1.verified(), "T1: {:?}", chain.t1.outcome);
+        let t1 = chain.t1.report().expect("T1 ran");
+        assert_eq!(
+            t1.applied.len(),
+            2,
+            "the load and the store: {:?}",
+            t1.applied.iter().map(|t| t.inst()).collect::<Vec<_>>()
+        );
+        assert!(chain.t1_mem.verified(), "T1-mem: {:?}", chain.t1_mem.outcome);
+        let mem = chain.t1_mem.report().expect("T1-mem ran");
+        assert!(
+            mem.applied.is_empty(),
+            "no instruction may be rewritten twice: {:?}",
+            mem.applied.iter().map(|t| t.inst).collect::<Vec<_>>()
+        );
+        assert_eq!(mem.helper_calls, vec![I_BAD_LOAD]);
+
+        // The pass account: two transforms installed and verified. The one
+        // unlicensed access is counted once per stage that examined it, which
+        // is what the account sums.
+        assert_eq!(typed_memory_account(report), (2, 2, 2));
+
+        // The elimination is real: both accesses are pure scalar reads/writes
+        // of their buffer's elements, with no throw and no user code.
+        for (inst, buf, write) in [(I_LOAD, S_SRC, false), (I_STORE, S_DST, true)] {
+            let e = &chain.effects_after[&inst];
+            assert!(!e.may_throw, "InstId({}) still may throw", inst.0);
+            assert!(!e.may_call_user_code, "InstId({}) still may call", inst.0);
+            assert!(e.reads.contains(&Location::Elements(buf)));
+            assert_eq!(write, e.writes.contains(&Location::Elements(buf)));
+        }
+
+        // And the raw geometry the passes licensed is bit-exact against the
+        // reference evaluator.
+        assert_raw_copy_is_bit_exact_against_the_reference(KERNEL_N as usize, 8);
+
+        // The machine view carries no effect map, so a refinement installs
+        // nothing into it: the view is carried back exactly as staged, which is
+        // a success rather than a refusal, and the generic path is what ships.
+        let view = &outcome.functions[0];
+        for (id, inst) in &staged_kernel_view().insts {
+            assert_eq!(&view.view().insts[id], inst, "InstId({}) changed", id.0);
+        }
     }
-    // The chain never ran, so there is no report and the view is exactly as
-    // staged.
-    let staged = &outcome.functions[0];
-    assert!(staged.report().is_none(), "no pass saw the image");
-    for (id, inst) in &staged_kernel_view().insts {
-        assert_eq!(&staged.view().insts[id], inst, "InstId({}) changed", id.0);
+
+    /// **A unit refusal of T1 leaves the typed-memory rewrites to T1-mem.**
+    ///
+    /// This is the evidence that the typed-memory package itself fires on a
+    /// staged image: one poisoned site takes T1 numeric down as a unit, T1-mem
+    /// re-examines every typed-array site on its own — T1 installed nothing, so
+    /// nothing is excluded from its view — and installs the two that are sound,
+    /// re-deriving the established length from the image rather than trusting
+    /// any witness for it. The pass account counts what the chain shipped, per
+    /// stage, so the refusal of T1 numeric does not zero T1-mem's rewrites.
+    #[test]
+    fn a_unit_refusal_of_t1_leaves_the_typed_memory_rewrites_to_t1_mem() {
+        let supplied = staged_kernel_witnesses_one_poisoned_site();
+        let outcome = run_staged(
+            staged_kernel_view(),
+            supplied.clone(),
+            staged_kernel_fact_names(&supplied),
+        );
+        let report = &outcome.report;
+        assert_eq!(report.skipped, 0, "the image has established facts");
+        assert_eq!(report.installed, 1);
+        assert_eq!(report.declined_installs, 0);
+
+        let chain = outcome.functions[0]
+            .report()
+            .expect("the stage ran the chain");
+        // T1's report is refused as a unit: one transform its independent
+        // checker will not license takes the whole pass down, the two sound
+        // typed-memory rewrites included. Nothing it proposed is installed.
+        assert!(chain.t1.rolled_back(), "T1: {:?}", chain.t1.outcome);
+
+        // T1-mem installs the two sound rewrites and falls back on the poisoned
+        // one, naming the interval rather than the packaging gate.
+        assert!(chain.t1_mem.verified(), "T1-mem: {:?}", chain.t1_mem.outcome);
+        let mem = chain.t1_mem.report().expect("T1-mem ran");
+        assert_eq!(mem.applied.len(), 2, "the load and the store");
+        let load = mem
+            .applied
+            .iter()
+            .find(|t| t.inst == I_LOAD)
+            .expect("the load is rewritten");
+        assert_eq!(load.kind, T1MemKind::Load);
+        assert_eq!(load.buffer, S_SRC);
+        assert_eq!(load.index, S_IV);
+        assert_eq!(load.elem_kind, "Float64Array");
+        assert_eq!(load.scale, 8, "f64 is 8 bytes");
+        assert_eq!(
+            load.established_len,
+            KERNEL_N as u64,
+            "the length is re-derived, not trusted"
+        );
+        assert!(!load.fact_refs.is_empty(), "C3 references are recorded");
+        let store = mem
+            .applied
+            .iter()
+            .find(|t| t.inst == I_STORE)
+            .expect("the store is rewritten");
+        assert_eq!(store.kind, T1MemKind::Store);
+        assert_eq!(store.buffer, S_DST);
+        assert_eq!(store.established_len, KERNEL_N as u64);
+        assert_eq!(mem.helper_calls, vec![I_BAD_LOAD]);
+        assert!(mem.unresolved_facts.is_empty());
+        match &mem.rejected[0].reason {
+            jx_ir::opt::t1_mem::T1MemRejectReason::MissingFacts(missing) => assert!(
+                missing
+                    .iter()
+                    .any(|f| matches!(f, T1Fact::InBounds(v, ..) if *v == S_BAD_IDX)),
+                "the out-of-bounds interval must be named: {missing:?}"
+            ),
+            other => panic!("expected MissingFacts, got {other:?}"),
+        }
+
+        // The pass account: the two rewrites T1-mem installed are counted and
+        // verified. The poisoned site fell back once — in T1-mem, which
+        // re-examined it after T1 numeric's report was refused as a unit; T1
+        // numeric itself *proposed* that rewrite, which is why its own gate is
+        // not the last word.
+        assert_eq!(typed_memory_account(report), (2, 1, 2));
+
+        // What ships for the two sound sites is the pure raw access.
+        for (inst, buf, write) in [(I_LOAD, S_SRC, false), (I_STORE, S_DST, true)] {
+            let e = &chain.effects_after[&inst];
+            assert!(!e.may_throw && !e.may_call_user_code);
+            assert!(e.reads.contains(&Location::Elements(buf)));
+            assert_eq!(write, e.writes.contains(&Location::Elements(buf)));
+        }
+        // The rollback is local: every later pass still ran, because the
+        // pre-pass image is what they were handed.
+        assert!(chain.t2.verified(), "T2: {:?}", chain.t2.outcome);
+        assert!(chain.t3.verified(), "T3: {:?}", chain.t3.outcome);
+        assert!(chain.t4.verified(), "T4: {:?}", chain.t4.outcome);
+        assert!(chain.t5.verified(), "T5: {:?}", chain.t5.outcome);
+        assert!(!chain.is_clean());
+        assert_eq!(chain.stats.passes_rolled_back, 1);
+
+        // The eliminated loop is bit-exact against the reference evaluator.
+        assert_raw_copy_is_bit_exact_against_the_reference(KERNEL_N as usize, 8);
     }
-}
 
-/// **A forged fact rolls the pass back and keeps the pre-chain image.**
-///
-/// Finding F3: a valid-looking fact is not a valid rewrite. The forged
-/// payload is accepted by the producer's own gate — it is merely not
-/// self-contradictory — and refused by *both* independent replays, so
-/// nothing is installed, the account says so, and the view the stage
-/// carries back is the pre-chain image op for op. The generic path is what
-/// ships, which is always a correct answer.
-#[test]
-fn a_forged_fact_rolls_the_pass_back_and_keeps_the_pre_chain_image() {
-    let supplied = staged_kernel_witnesses_forged_payload();
-    let names = staged_kernel_fact_names(&supplied);
-    let staged = staged_kernel_view();
-    let outcome = run_staged(staged.clone(), supplied, names);
-    let report = &outcome.report;
-    assert_eq!(report.skipped, 0, "the image still has established facts");
-
-    let chain = outcome.functions[0]
-        .report()
-        .expect("the stage ran the chain");
-    assert!(chain.t1.rolled_back(), "T1: {:?}", chain.t1.outcome);
-    assert!(chain.t1_mem.rolled_back(), "T1-mem: {:?}", chain.t1_mem.outcome);
-    assert_eq!(
-        chain.rolled_back_passes(),
-        vec!["T1", "T1-mem"],
-        "no cascade into the later passes"
-    );
-    // Nothing was installed, and the pre-chain effect map is what ships:
-    // the access still may throw, because no rewrite survived.
-    assert_eq!(typed_memory_account(report), (0, 2, 0));
-    assert!(
-        chain.effects_after[&I_LOAD].may_throw,
-        "the pre-chain summary is what ships"
-    );
-
-    // The view is the pre-chain image, op for op: the carry-back succeeded
-    // and changed nothing, because the chain's image is the image it was
-    // given.
-    assert_eq!(report.installed, 1);
-    assert_eq!(report.declined_installs, 0);
-    let after = &outcome.functions[0];
-    for (id, inst) in &staged.insts {
-        assert_eq!(&after.view().insts[id], inst, "InstId({}) changed", id.0);
+    /// **A staged image with no established fact is skipped.**
+    ///
+    /// Empty is the stage's documented skip condition: a function with no fact
+    /// set is never offered to a pass, because there is nothing for a pass to
+    /// stand on and the passes are never asked to fabricate witnesses. The
+    /// image is offered, counted, and left exactly as staged — which is also
+    /// what keeps the artifact's stack maps sound by construction.
+    #[test]
+    fn a_staged_image_with_no_established_fact_is_skipped_before_any_pass_sees_it() {
+        let outcome = run_staged(staged_kernel_view(), staged_kernel_witnesses(), Vec::new());
+        let report = &outcome.report;
+        assert!(report.enabled, "the stage must have been admitted");
+        assert_eq!(report.functions, 1);
+        assert_eq!(report.skipped, 1, "no established fact is the skip condition");
+        assert_eq!(report.installed, 0, "a skipped function is never installed");
+        assert_eq!(report.declined_installs, 0);
+        for p in &report.passes {
+            assert_eq!(
+                (p.applied, p.fallback, p.verified),
+                (0, 0, 0),
+                "{} must not run over a function with no established fact",
+                p.name
+            );
+        }
+        // The chain never ran, so there is no report and the view is exactly as
+        // staged.
+        let staged = &outcome.functions[0];
+        assert!(staged.report().is_none(), "no pass saw the image");
+        for (id, inst) in &staged_kernel_view().insts {
+            assert_eq!(&staged.view().insts[id], inst, "InstId({}) changed", id.0);
+        }
     }
-    assert_eq!(after.view().blocks, staged.blocks);
-    assert_eq!(after.view().terminators, staged.terminators);
-}
 
-/// **Two runs of one staged image agree.**
-///
-/// An AOT artifact cache is keyed on content. If the stage made its report
-/// depend on *which process* ran it — a `HashSet` iteration order leaking
-/// into a count or a `FactId` — every rebuild would miss the cache, and
-/// worse, the object a hit served would not be the object that was
-/// verified.
-#[test]
-fn the_staged_stage_is_deterministic() {
-    let supplied = staged_kernel_witnesses_one_poisoned_site();
-    let names = staged_kernel_fact_names(&supplied);
-    let a = run_staged(staged_kernel_view(), supplied.clone(), names.clone());
-    let b = run_staged(staged_kernel_view(), supplied, names);
-    assert_eq!(a.report, b.report, "two runs of the same image must agree");
-    assert_eq!(
-        a.report.record_bytes(),
-        b.report.record_bytes(),
-        "and the artifact's record must be byte-identical"
-    );
-    // The chain's image is a pure function of the staged one, too.
-    for (x, y) in a.functions.iter().zip(b.functions.iter()) {
-        assert_eq!(x.view().insts, y.view().insts);
-        assert_eq!(x.view().blocks, y.view().blocks);
+    /// **A forged fact rolls the pass back and keeps the pre-chain image.**
+    ///
+    /// Finding F3: a valid-looking fact is not a valid rewrite. The forged
+    /// payload is accepted by the producer's own gate — it is merely not
+    /// self-contradictory — and refused by *both* independent replays, so
+    /// nothing is installed, the account says so, and the view the stage
+    /// carries back is the pre-chain image op for op. The generic path is what
+    /// ships, which is always a correct answer.
+    #[test]
+    fn a_forged_fact_rolls_the_pass_back_and_keeps_the_pre_chain_image() {
+        let supplied = staged_kernel_witnesses_forged_payload();
+        let names = staged_kernel_fact_names(&supplied);
+        let staged = staged_kernel_view();
+        let outcome = run_staged(staged.clone(), supplied, names);
+        let report = &outcome.report;
+        assert_eq!(report.skipped, 0, "the image still has established facts");
+
+        let chain = outcome.functions[0]
+            .report()
+            .expect("the stage ran the chain");
+        assert!(chain.t1.rolled_back(), "T1: {:?}", chain.t1.outcome);
+        assert!(chain.t1_mem.rolled_back(), "T1-mem: {:?}", chain.t1_mem.outcome);
+        assert_eq!(
+            chain.rolled_back_passes(),
+            vec!["T1", "T1-mem"],
+            "no cascade into the later passes"
+        );
+        // Nothing was installed, and the pre-chain effect map is what ships:
+        // the access still may throw, because no rewrite survived.
+        assert_eq!(typed_memory_account(report), (0, 2, 0));
+        assert!(
+            chain.effects_after[&I_LOAD].may_throw,
+            "the pre-chain summary is what ships"
+        );
+
+        // The view is the pre-chain image, op for op: the carry-back succeeded
+        // and changed nothing, because the chain's image is the image it was
+        // given.
+        assert_eq!(report.installed, 1);
+        assert_eq!(report.declined_installs, 0);
+        let after = &outcome.functions[0];
+        for (id, inst) in &staged.insts {
+            assert_eq!(&after.view().insts[id], inst, "InstId({}) changed", id.0);
+        }
+        assert_eq!(after.view().blocks, staged.blocks);
+        assert_eq!(after.view().terminators, staged.terminators);
     }
-}
 
-/// The staged kernel with its length constant un-nameable: the `CONST` tag
-/// names a value the constant pool does not define.
-///
-/// The projection reads a staged constant's payload out of the pool through
-/// the value's definition, so a tag that names nothing projects to
-/// `PcOp::Other` — and with no `PcOp::Const` in the image, the allocation's
-/// length is not a compile-time constant. That is precisely what the
-/// typed-memory package needs before it may prove an access extent, so
-/// every site falls back rather than being rewritten on a guess.
-fn staged_kernel_view_unnamed_const() -> PcssaFunctionView {
-    let mut view = staged_kernel_view();
-    view.value_defs.remove(&S_POOL_N);
-    view
-}
+    /// **Two runs of one staged image agree.**
+    ///
+    /// An AOT artifact cache is keyed on content. If the stage made its report
+    /// depend on *which process* ran it — a `HashSet` iteration order leaking
+    /// into a count or a `FactId` — every rebuild would miss the cache, and
+    /// worse, the object a hit served would not be the object that was
+    /// verified.
+    #[test]
+    fn the_staged_stage_is_deterministic() {
+        let supplied = staged_kernel_witnesses_one_poisoned_site();
+        let names = staged_kernel_fact_names(&supplied);
+        let a = run_staged(staged_kernel_view(), supplied.clone(), names.clone());
+        let b = run_staged(staged_kernel_view(), supplied, names);
+        assert_eq!(a.report, b.report, "two runs of the same image must agree");
+        assert_eq!(
+            a.report.record_bytes(),
+            b.report.record_bytes(),
+            "and the artifact's record must be byte-identical"
+        );
+        // The chain's image is a pure function of the staged one, too.
+        for (x, y) in a.functions.iter().zip(b.functions.iter()) {
+            assert_eq!(x.view().insts, y.view().insts);
+            assert_eq!(x.view().blocks, y.view().blocks);
+        }
+    }
 
-/// **A staged constant the pool does not name proves nothing.**
-///
-/// The fail-closed limb of the `CONST` tag: the projection never invents an
-/// immediate. A tag whose pool entry is missing projects to `PcOp::Other`,
-/// the allocation's length stops being a compile-time constant, and the
-/// typed-memory package refuses every site — naming the reason — instead of
-/// trusting a witness for the length it could not re-derive.
-#[test]
-fn a_const_tag_the_pool_does_not_define_proves_no_length() {
-    let supplied = staged_kernel_witnesses();
-    let names = staged_kernel_fact_names(&supplied);
-    let outcome = run_staged(
-        staged_kernel_view_unnamed_const(),
-        supplied.clone(),
-        names,
-    );
-    let report = &outcome.report;
-    assert_eq!(report.skipped, 0, "the image has established facts");
-    assert_eq!(report.installed, 1, "an unchanged image installs cleanly");
-    assert_eq!(report.declined_installs, 0);
+    /// The staged kernel with its length constant un-nameable: the `CONST` tag
+    /// names a value the constant pool does not define.
+    ///
+    /// The projection reads a staged constant's payload out of the pool through
+    /// the value's definition, so a tag that names nothing projects to
+    /// `PcOp::Other` — and with no `PcOp::Const` in the image, the allocation's
+    /// length is not a compile-time constant. That is precisely what the
+    /// typed-memory package needs before it may prove an access extent, so
+    /// every site falls back rather than being rewritten on a guess.
+    fn staged_kernel_view_unnamed_const() -> PcssaFunctionView {
+        let mut view = staged_kernel_view();
+        view.value_defs.remove(&S_POOL_N);
+        view
+    }
 
-    let chain = outcome.functions[0]
-        .report()
-        .expect("the stage ran the chain");
-    // Both stages ran and refused every site: a fallback is a correct
-    // answer, never a silent drop, so both reports are verified.
-    assert!(chain.t1.verified(), "T1: {:?}", chain.t1.outcome);
-    assert!(chain.t1_mem.verified(), "T1-mem: {:?}", chain.t1_mem.outcome);
-    let t1 = chain.t1.report().expect("T1 ran");
-    assert!(t1.applied.is_empty(), "no transform may be installed");
-    assert_eq!(t1.helper_calls.len(), 3, "every typed-array site fell back");
-    let mem = chain.t1_mem.report().expect("T1-mem ran");
-    assert!(mem.applied.is_empty(), "no transform may be installed");
-    assert_eq!(mem.helper_calls.len(), 3, "every typed-array site fell back");
-    assert!(
-        mem.rejected.iter().any(|r| matches!(
-            &r.reason,
-            jx_ir::opt::t1_mem::T1MemRejectReason::NonConstantLength { buffer } if *buffer == S_SRC
-        )),
-        "the un-nameable length must be named: {:?}",
-        mem.rejected
-    );
-    assert_eq!(typed_memory_account(report), (0, 6, 0));
+    /// **A staged constant the pool does not name proves nothing.**
+    ///
+    /// The fail-closed limb of the `CONST` tag: the projection never invents an
+    /// immediate. A tag whose pool entry is missing projects to `PcOp::Other`,
+    /// the allocation's length stops being a compile-time constant, and the
+    /// typed-memory package refuses every site — naming the reason — instead of
+    /// trusting a witness for the length it could not re-derive.
+    #[test]
+    fn a_const_tag_the_pool_does_not_define_proves_no_length() {
+        let supplied = staged_kernel_witnesses();
+        let names = staged_kernel_fact_names(&supplied);
+        let outcome = run_staged(
+            staged_kernel_view_unnamed_const(),
+            supplied.clone(),
+            names,
+        );
+        let report = &outcome.report;
+        assert_eq!(report.skipped, 0, "the image has established facts");
+        assert_eq!(report.installed, 1, "an unchanged image installs cleanly");
+        assert_eq!(report.declined_installs, 0);
+
+        let chain = outcome.functions[0]
+            .report()
+            .expect("the stage ran the chain");
+        // Both stages ran and refused every site: a fallback is a correct
+        // answer, never a silent drop, so both reports are verified.
+        assert!(chain.t1.verified(), "T1: {:?}", chain.t1.outcome);
+        assert!(chain.t1_mem.verified(), "T1-mem: {:?}", chain.t1_mem.outcome);
+        let t1 = chain.t1.report().expect("T1 ran");
+        assert!(t1.applied.is_empty(), "no transform may be installed");
+        assert_eq!(t1.helper_calls.len(), 3, "every typed-array site fell back");
+        let mem = chain.t1_mem.report().expect("T1-mem ran");
+        assert!(mem.applied.is_empty(), "no transform may be installed");
+        assert_eq!(mem.helper_calls.len(), 3, "every typed-array site fell back");
+        assert!(
+            mem.rejected.iter().any(|r| r.reason
+                == jx_ir::opt::t1_mem::T1MemRejectReason::NonConstantLength { buffer: S_SRC }),
+            "the un-nameable length must be named: {:?}",
+            mem.rejected
+        );
+        assert_eq!(typed_memory_account(report), (0, 6, 0));
+    }
 }
 
 // ---------------------------------------------------------------------------
