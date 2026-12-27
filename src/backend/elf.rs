@@ -680,9 +680,9 @@ fn compile_runtime() -> Result<Vec<u8>, String> {
 /// address nothing defines.
 fn extern_symbols() -> Vec<(&'static str, usize)> {
     use crate::backend::x86_64::{
-        jx_eval_compile, jx_gc_safepoint_poll, jx_print_f64, jx_print_func, jx_print_func_or_int,
-        jx_print_i64, jx_print_obj, jx_print_str, jx_str_charat, jx_str_cmp, jx_str_concat,
-        jx_str_eq, jx_str_length, jx_trap_report, JX_GC_POLL_FLAG, JX_STACK_LIMIT,
+        jx_eval_compile, jx_gc_safepoint_poll, jx_now, jx_print_f64, jx_print_func,
+        jx_print_func_or_int, jx_print_i64, jx_print_obj, jx_print_str, jx_str_charat, jx_str_cmp,
+        jx_str_concat, jx_str_eq, jx_str_length, jx_trap_report, JX_GC_POLL_FLAG, JX_STACK_LIMIT,
     };
     // The Metal trap site is a Rust shim in the dispatcher rather than an
     // `x86_64` helper, so its host address comes from there. A standalone
@@ -736,6 +736,11 @@ fn extern_symbols() -> Vec<(&'static str, usize)> {
         ("jx_str_eq", jx_str_eq as *const () as usize),
         ("jx_str_cmp", jx_str_cmp as *const () as usize),
         ("jx_str_length", jx_str_length as *const () as usize),
+        // The host clock (`Date.now()`): `runtime.c` defines the standalone
+        // half as the raw `clock_gettime` syscall, so an image that baked the
+        // in-process address is rewritten to it rather than left pointing into
+        // the build machine.
+        ("jx_now", jx_now as *const () as usize),
         ("jx_eval_compile", jx_eval_compile as *const () as usize),
         // The SPP parallel-loop helper. A certified-`Doall` loop is replaced by
         // a call to it, so every program the bridge acts on bakes its host
@@ -768,10 +773,32 @@ fn extern_symbols() -> Vec<(&'static str, usize)> {
 /// by shape id; `func_names` by `fid - 1` (parallel to the emitted functions).
 /// Both are serialized into the binary's .rodata and walked by offset at run
 /// time (see `runtime.c`'s print-table section).
+///
+/// `shape_ctors` is parallel to `shape_names` and carries each shape's
+/// class-instance prefix (`Point { x: 1 }`), empty when the shape is not a
+/// named class instance — the same `Option<String>` the in-memory
+/// `JxPrintShape::ctor` holds, flattened to `""` because the offset-walked
+/// format has no tag to spend.
+///
+/// The per-shape **field-kind block** and the `extends` link are not fields
+/// here: `emit_elf` asks `backend::x86_64` for them at serialisation time
+/// (`shape_field_kind_code` / `shape_parent_shape`), so the image is built from
+/// the same per-shape table the in-process renderer reads — there is no second
+/// copy to keep in step and no new input the driver has to supply.
 pub struct PrintTables {
     pub shape_names: Vec<Vec<String>>,
+    pub shape_ctors: Vec<String>,
     pub func_names: Vec<String>,
 }
+
+/// First word of the shape table `emit_elf` writes into `.rodata`, so a reader
+/// can tell the current layout (`[u32 magic][u32 n_shapes]…`, each entry ending
+/// in a field-kind block and the shape's parent link) from the untagged
+/// `[u32 n_shapes]…` layout an older image carries. `"JXSK"` read as bytes.
+///
+/// The value is far above any real shape count, so an untagged table — whose
+/// first word *is* its count — can never be mistaken for a tagged one.
+pub const SHAPE_TABLE_MAGIC: u32 = 0x4A58_534B;
 
 // ------------------------- SPP out-of-line bodies ---------------------------
 //
@@ -1225,20 +1252,57 @@ pub fn emit_elf(
     // Two length-prefixed, offset-based tables (no embedded pointers, so no
     // relocations): the shape field-name table and the function
     // entry-address -> name table. `runtime.c` walks them by offset.
+    //
+    // The shape table leads with `SHAPE_TABLE_MAGIC` so a reader can tell this
+    // layout from the untagged one an older image carries; an untagged table is
+    // read with the legacy entry layout and **no field-kind block**, which
+    // degrades every field to the value probe instead of misparsing the table.
+    //
+    // A shape entry is `[u32 ctor_len][ctor bytes][u32 n_fields]` followed by
+    // that many `[u32 len][bytes]` field names, then the shape's **field-kind
+    // block** — one `PK_*` rendering code per field — and the shape id of the
+    // class it `extends` (`0xFFFF` for none). The constructor prefix leads the
+    // entry so the walk can reach the field names without a second table, and a
+    // shape with no prefix stores `ctor_len == 0`.
+    //
+    // The kind block is what makes a class instance's fields render the way
+    // node does in a *standalone* image. Their values are written by the
+    // constructor the lowering synthesises (`fn C(this)`) — a different
+    // function from the one that allocates the object — so `ensure_alloc_kinds`,
+    // which scans one function's stores, proves nothing for them; the image's
+    // `fmt_obj` would probe each word and print `true` as `1` and `2.5` as
+    // `4612811918334230528` (its IEEE-754 bit pattern). The in-memory renderer
+    // resolves those slots from the process-wide per-shape table
+    // (`x86_64::shape_field_kind`); this serialises exactly those answers, so
+    // the two renderers take the same decision from the same proof.
+    // `PK_UNKNOWN` means "nothing proves this slot": the image probes the value
+    // word there (`fmt_dyn`), never decoding it as an integer.
     let mut rodata: Vec<u8> = obj.rodata.clone();
     let shape_tbl_addr = rodata_base + rodata.len() as u64;
     {
         let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(&SHAPE_TABLE_MAGIC.to_le_bytes());
         b.extend_from_slice(&(tables.shape_names.len() as u32).to_le_bytes());
-        for names in &tables.shape_names {
+        for (i, names) in tables.shape_names.iter().enumerate() {
+            let ctor = tables.shape_ctors.get(i).map(String::as_str).unwrap_or("");
+            b.extend_from_slice(&(ctor.len() as u32).to_le_bytes());
+            b.extend_from_slice(ctor.as_bytes());
             b.extend_from_slice(&(names.len() as u32).to_le_bytes());
             for nm in names {
                 b.extend_from_slice(&(nm.len() as u32).to_le_bytes());
                 b.extend_from_slice(nm.as_bytes());
             }
+            // The field-kind block, one code per field, parallel to the names.
+            for slot in 0..names.len() {
+                b.push(crate::backend::x86_64::shape_field_kind_code(i as u16, slot));
+            }
+            // The shape's `extends` link (see `PrintTables::shape_*` docs).
+            let parent = crate::backend::x86_64::shape_parent_shape(i as u16).unwrap_or(u16::MAX);
+            b.extend_from_slice(&parent.to_le_bytes());
         }
         rodata.extend_from_slice(&b);
     }
+
     let func_tbl_addr = rodata_base + rodata.len() as u64;
     {
         let mut b: Vec<u8> = Vec::new();
