@@ -50,7 +50,7 @@ fn bits_of(ctor: &str, body: &str) -> String {
          var u=new Uint8Array(b); var s=''; \
          for(var j=0;j<8;j++){{s+=('0'+u[7-j].toString(16)).slice(-2);}} return s;"
     )) {
-        Ok(Value::String(s)) => s,
+        Ok(Value::String(s)) => s.to_string(),
         Ok(other) => panic!("{ctor} {body} -> {other:?}, expected a hex string"),
         Err(e) => panic!("{ctor} {body} -> error: {e}"),
     }
