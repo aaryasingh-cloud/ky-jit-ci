@@ -29,7 +29,7 @@ use super::frame::{pack_pc, CTX_OFF_REGS, CTX_OFF_UNWIND_TARGET, ST_THROWN};
 use super::{
     bump, C_DIRECT_ENV, C_DIRECT_MISS, C_DIRECT_STRICT, C_HELPER_CALLS, C_LEX_FALLBACK,
     C_LEX_FALLBACK_STRICT, C_LEX_HIT, C_LEX_NATIVE_ENV, C_LEX_NATIVE_HIT, C_LEX_NATIVE_STRICT,
-    C_LEX_READ,
+    C_LEX_READ, C_TA_ELEM_HITS,
 };
 use crate::runtime::value::Value;
 use crate::vm::exceptions::Completion;
@@ -110,6 +110,10 @@ pub struct HelperAddrs {
     pub ret: usize,
     /// `jx_bl_prop_load` — the guarded own-data load lane (IC first).
     pub prop_load: usize,
+    /// `jx_bl_str_length` — the primitive-String `length` load lane (a
+    /// `Value::String` receiver with the constant key `"length"`), tried in a
+    /// property-load site's slow path before the per-operation park.
+    pub str_length: usize,
     /// Dedicated lexical read entry (full chain walk), absent for the generic control build.
     pub lexical_read: Option<usize>,
     /// `jx_bl_lex_read` — the guarded direct native lexical slot read, with
@@ -149,6 +153,50 @@ pub struct HelperAddrs {
 /// descriptor, the field count) is re-checked on every probe, and every
 /// (shape, name) fact (ordinary shape, own data field, no accessor pair, no
 /// private/marker key) was proven when the entry was learned.
+///
+/// # The negative-descriptor proof (`neg_*`)
+///
+/// The guarded store lane must know whether the live object carries a
+/// property-attribute row for this key, because a non-writable descriptor
+/// makes the store a silently-ignored `false` (and an accessor row means the
+/// write is not an own-field write at all). Probing `Interpreter::property_attrs`
+/// costs a hashbrown lookup on the hot path even when the answer is "no row",
+/// which is the overwhelmingly common case.
+///
+/// The `neg_*` fields memorize exactly that answer:
+///
+/// > at attribute-table state `(neg_table_id, neg_epoch)`, object `neg_obj`
+/// > had **no** attribute row for the site's key.
+///
+/// ## Why this is an *object* key and never a shape key
+///
+/// A shape id proves facts about the shape, never about one object carrying
+/// it: two objects with the same immutable shape are exactly the case where
+/// one has a descriptor (`Object.defineProperty(o, "n", {writable: false})`)
+/// and the other does not. A shape-keyed negative bit would therefore answer
+/// "no descriptor" for the second object by looking at the first one, which is
+/// a **wrong answer**, not a slow one. The key is consequently
+///
+/// ```text
+/// (neg_obj, neg_key_src, neg_table_id, neg_epoch)
+/// ```
+///
+/// — the exact object index, the site's compile-time key, and the identity and
+/// mutation epoch of the attribute table the answer was observed on. Every
+/// component is re-checked against live state on every hit, and any doubt
+/// (a different object, a different table instance, any mutation at all) is a
+/// miss that re-probes the table — fail-closed.
+///
+/// ## Why `(table_id, epoch)` makes it exact
+///
+/// `AttrTable::table_id` is drawn from a process-wide monotone counter and is
+/// never reused, and `epoch` is bumped by every mutation of that table (all
+/// mutators, including the instrumented `insert`/`remove`/`clear`) and by a
+/// moving collection's `rekey`. Two states with the same `(id, epoch)` are
+/// therefore the *same* state, so a memorized absence cannot survive a write
+/// that could have created the row. The one mutator that does not bump — the
+/// sweep-only `retain_live` — can only *remove* rows, which cannot falsify an
+/// absence.
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct IcEntry {
@@ -158,7 +206,33 @@ pub struct IcEntry {
     pub shape_id: u32,
     /// Own-field slot of the site's key inside that shape.
     pub slot: u32,
+    /// The site's packed key source the negative proof was recorded for
+    /// (`pack_key_src(KEY_REG_NONE, k)`). A site that learns is a constant-key
+    /// site, and the lane additionally re-checks the `KEY_REG_NONE` half, so a
+    /// dynamic-key site can never be answered from a memorized absence.
+    pub neg_key_src: u64,
+    /// `ObjectRef` index of the object the absence was proven for. Object
+    /// indices are recycled by the collector, which is why the proof is also
+    /// tagged with the attribute table's state: a compaction re-keys that
+    /// table and advances its epoch, so the entry misses instead of naming a
+    /// different object.
+    pub neg_obj: u64,
+    /// `AttrTable::table_id` in force when the absence was observed.
+    pub neg_table_id: u64,
+    /// `AttrTable::epoch` in force when the absence was observed.
+    pub neg_epoch: u64,
 }
+
+/// Ways per guarded property site.
+///
+/// One entry per site thrashes on a site that sees more than one receiver
+/// shape: every execution of a second shape evicts the first, so *both* shapes
+/// pay the full re-learn (shape lookup, key name, lane-cache probe) on every
+/// operation and the inline cache never answers. Four ways cover the
+/// polymorphic sites real programs have (a method reading a field of two or
+/// three receiver shapes, a loop over a small array of mixed objects) while
+/// keeping a site's table a fixed-size record.
+pub const IC_WAYS: usize = 4;
 
 /// Longest scope chain a learned lexical entry re-proves on every hit.
 ///
@@ -305,11 +379,16 @@ pub struct CompiledFunction {
     /// Register-file size this code was lowered against.
     pub register_count: u32,
     /// Inline-cache slots for this function's guarded property sites,
-    /// indexed by the site number the lowering baked into the code. A unit
-    /// can be run against more than one interpreter, so an entry is only
-    /// ever used when its `(heap owner, shape id)` key matches (see
-    /// [`IcEntry`]).
-    pub ics: Vec<IcEntry>,
+    /// `IC_WAYS` per site, indexed by the site number the lowering baked into
+    /// the code. A unit can be run against more than one interpreter, so an
+    /// entry is only ever used when its `(heap owner, shape id)` key matches
+    /// (see [`IcEntry`]).
+    ///
+    /// Each slot is a `Cell` so the lanes can reach it through a shared
+    /// borrow of the owning unit (`Cell::as_ptr` is the one way to hold a
+    /// write pointer into the table for the whole probe, which is what lets
+    /// the site table's base address be cached in the native context).
+    pub ics: Vec<std::cell::Cell<IcEntry>>,
     /// Learned lexical sites, indexed exactly like `ics`: one slot per
     /// `GetEnvStrict`/`GetEnv` instruction whose guarded direct read the
     /// lowering emitted. Never resized after compilation.
@@ -496,6 +575,17 @@ impl Asm {
 
     fn mov_r_r(&mut self, dst: u8, src: u8) {
         self.rex(true, src, 0, dst);
+        self.u8(0x89);
+        self.modrm_rr(src, dst);
+    }
+
+    /// `mov r32, r/m32` (89 /r, **no** REX.W) — copies the low 32 bits and
+    /// zero-extends into the 64-bit destination. This is the unsigned view
+    /// `ToUint32` needs (`(x as u32) as u64`), and it cannot be spelled with
+    /// [`Asm::mov_r_r`]: that one is the 64-bit form and would carry the
+    /// sign-extension of the source's upper half.
+    fn mov32_r_r(&mut self, dst: u8, src: u8) {
+        self.rex(false, src, 0, dst);
         self.u8(0x89);
         self.modrm_rr(src, dst);
     }
@@ -713,8 +803,41 @@ impl Asm {
         self.sse_rr(0xF2, 0x5E, d, s);
     }
 
-    fn comisd(&mut self, d: u8, s: u8) {
-        self.sse_rr(0x66, 0x2F, d, s);
+    /// `ucomisd d, s` (66 0F 2E /r) — the ordered/unordered compare the float
+    /// lanes use, in its *quiet* form.
+    ///
+    /// Both encoders set the same flags (`ZF` for equal-or-unordered, `PF` for
+    /// unordered, `CF` for below-or-unordered), so this is a drop-in for
+    /// `comisd`. It is also the only correct one when an operand is a JS
+    /// value: `comisd` raises `#IA` for a *quiet* NaN as well as a signalling
+    /// one, and a JS `NaN` is an ordinary operand — `NaN == NaN` must answer
+    /// `false`, not fault. `emit_cmp`'s Float/Float lane used `comisd` until
+    /// this audit; every flag it read was already right, so this is a
+    /// hardening, not a fix.
+    fn ucomisd(&mut self, d: u8, s: u8) {
+        self.sse_rr(0x66, 0x2E, d, s);
+    }
+
+    /// `cvttsd2si r64, xmm` (F2 REX.W 0F 2C /r) — truncate toward zero into a
+    /// signed 64-bit integer.
+    ///
+    /// Only used behind a range guard: an out-of-range or NaN operand stores
+    /// the "integer indefinite" value (0x8000_0000_0000_0000) instead of
+    /// trapping, which would be a silent wrong answer. Every caller checks
+    /// the range with `ucomisd` first and leaves through the slow path
+    /// otherwise.
+    fn cvttsd2si(&mut self, gpr: u8, xmm: u8) {
+        self.u8(0xF2);
+        self.rex(true, gpr, 0, xmm);
+        self.u8(0x0F);
+        self.u8(0x2C);
+        self.modrm_rr(gpr, xmm);
+    }
+
+    /// `pxor d, s` (66 0F EF /r). `pxor xmm, xmm` is the canonical way to
+    /// materialise `+0.0` without a constant pool.
+    fn pxor(&mut self, d: u8, s: u8) {
+        self.sse_rr(0x66, 0xEF, d, s);
     }
 
     /// 16-byte unaligned load/store (used for the 32-byte `Value` copies).
@@ -1076,7 +1199,7 @@ pub fn compile_function(
     // register-level divergence between the emitted body and the interpreter
     // can be read off directly (`JX_BL_DEBUG=1`).
     if func.register_count <= 64 && super::baseline_debug_enabled() {
-        eprintln!(
+        bl_trace!(
             "DBG bytecode func={} regs={} blocks={} handlers={}",
             func.name,
             func.register_count,
@@ -1085,7 +1208,7 @@ pub fn compile_function(
         );
         for (bi, b) in func.blocks.iter().enumerate() {
             for (oi, i) in b.instrs.iter().enumerate() {
-                eprintln!("DBG   [{bi}:{oi}] {i:?}");
+                bl_trace!("DBG   [{bi}:{oi}] {i:?}");
             }
         }
     }
@@ -1174,7 +1297,7 @@ pub fn compile_function(
             );
             let __dt = __t0.elapsed();
             if __dt.as_millis() >= 5 {
-                eprintln!(
+                bl_trace!(
                     "DBG slow-instr func={} pc={pc:?} {:?} {}ms",
                     func.name,
                     instr,
@@ -1262,7 +1385,10 @@ pub fn compile_function(
         consts,
         pc_map,
         register_count: func.register_count,
-        ics: vec![IcEntry::default(); next_site as usize],
+        // `IC_WAYS` entries per site, laid out contiguously: site `s` owns
+        // `ics[s * IC_WAYS .. (s + 1) * IC_WAYS]`. The base pointer and the
+        // site count are what the lanes cache in `NativeCtx`.
+        ics: vec![std::cell::Cell::new(IcEntry::default()); next_site as usize * IC_WAYS],
         lex: vec![LexEntry::default(); next_lex as usize],
     })
 }
@@ -1564,6 +1690,7 @@ fn lower_instr(
                 *dst,
                 pack_key_src(*key, 0),
                 SITE_NONE,
+                false,
             );
             asm.label(done);
         }
@@ -1594,6 +1721,12 @@ fn lower_instr(
                 *dst,
                 key_reg_const(*key),
                 site,
+                // The primitive-String `length` lane is emitted only for the
+                // site whose key IS the constant `"length"`: every other site
+                // keeps byte-identical code, and a dynamic key
+                // (`Instr::GetProp`) never takes it.
+                matches!(func.constants.get(*key as usize), Some(Constant::Str(s)) if s.as_str() == "length")
+                    && super::str_length_lane_enabled(),
             )
         }
         Instr::SetProp { dst, obj, key, val } => emit_prop_store(
@@ -2010,7 +2143,17 @@ fn emit_prop_load(
     dst: Reg,
     key_src: u64,
     site: u32,
+    str_length: bool,
 ) {
+    // A site that can learn is a CONSTANT-key site (the lowering allocates a
+    // site id only for a `Constant::Str` key), which is what lets the store
+    // lane's negative-descriptor proof compare `key_src` alone and treat the
+    // site's key as fixed. Pin that invariant here instead of assuming it
+    // silently: a dynamic-key site must keep `SITE_NONE`.
+    debug_assert!(
+        site == SITE_NONE || (key_src >> 32) == KEY_REG_NONE as u64,
+        "a learned site must carry a constant key"
+    );
     asm.load_r_mem(r::RAX, r::R12, tag_off(obj));
     asm.mov_r_imm64(r::RCX, layout.tag_object);
     asm.cmp_rr(r::RAX, r::RCX);
@@ -2027,6 +2170,22 @@ fn emit_prop_load(
     // ST_OK is 0: the destination register already holds the value.
     asm.jcc_label(cc::E, done);
     asm.label(slow);
+    if str_length {
+        // `s.length` on a primitive String: the guarded own-data lane needs a
+        // `Value::Object` receiver, so a primitive one reaches only the park.
+        // The answer is a pure function of the string (the String exotic own
+        // `length` is the code-unit count and shadows the prototype), so the
+        // site whose key is the constant `"length"` answers it here, with the
+        // unchanged park as its decline.
+        asm.mov_r_r(r::RDI, r::RBX);
+        asm.mov_r_imm32(r::RSI, obj);
+        asm.mov_r_imm32(r::RDX, dst);
+        asm.mov_r_imm64(r::RCX, key_src);
+        asm.call_abs(helpers.str_length);
+        asm.test_rr(r::RAX, r::RAX);
+        // ST_OK is 0: the destination register already holds the length.
+        asm.jcc_label(cc::E, done);
+    }
     emit_gc_poll(asm, helpers);
     emit_helper_op_nolane(asm, helpers, pc, epi);
     asm.label(done);
@@ -2049,6 +2208,15 @@ fn emit_prop_store(
     key_src: u64,
     site: u32,
 ) {
+    // A site that can learn is a CONSTANT-key site (the lowering allocates a
+    // site id only for a `Constant::Str` key), which is what lets the store
+    // lane's negative-descriptor proof compare `key_src` alone and treat the
+    // site's key as fixed. Pin that invariant here instead of assuming it
+    // silently: a dynamic-key site must keep `SITE_NONE`.
+    debug_assert!(
+        site == SITE_NONE || (key_src >> 32) == KEY_REG_NONE as u64,
+        "a learned site must carry a constant key"
+    );
     asm.load_r_mem(r::RAX, r::R12, tag_off(obj));
     asm.mov_r_imm64(r::RCX, layout.tag_object);
     asm.cmp_rr(r::RAX, r::RCX);
@@ -2246,6 +2414,119 @@ fn emit_store_bool(
     asm.jmp_label(done);
 }
 
+/// Put the *double* value of one numeric operand into `xmm`, or jump to
+/// `slow`.
+///
+/// Only the three variants that ARE a double are admitted: `Int` (widened
+/// exactly — `i32 as f64` is lossless), `Float` and `Number` (their payload
+/// word is already the IEEE-754 bit pattern). Every other tag — a string, a
+/// boolean, `null`/`undefined`, a Symbol, a BigInt, an object whose
+/// `valueOf`/`toString` may run guest code, and the TDZ sentinel — leaves
+/// through `slow`, so the shared runtime handler performs the VM's exact
+/// operation. That guard is what makes the mixed lane below a re-encoding of
+/// `vm::helpers::num_binop`'s `as_f64` arm instead of a guess.
+///
+/// Clobbers `R10`, `R11` and `xmm`; leaves `RAX`/`RCX`/`RDX` untouched so it
+/// can be used while they hold live operands.
+fn emit_numeric_operand_f64(
+    asm: &mut Asm,
+    labels: &mut Labels,
+    layout: &ValueLayout,
+    src: Reg,
+    xmm: u8,
+    slow: u32,
+) {
+    let check_float = labels.fresh();
+    let check_number = labels.fresh();
+    let load_bits = labels.fresh();
+    let done = labels.fresh();
+
+    asm.load_r_mem(r::R10, r::R12, tag_off(src));
+    asm.mov_r_imm64(r::R11, layout.tag_int);
+    asm.cmp_rr(r::R10, r::R11);
+    asm.jcc_label(cc::NE, check_float);
+    // `Int(i)` → `i as f64`: exact, and sign-extends the stored i32 first.
+    asm.movsxd_r_mem32(r::R11, r::R12, pay_off(src));
+    asm.cvtsi2sd(xmm, r::R11);
+    asm.jmp_label(done);
+
+    asm.label(check_float);
+    asm.mov_r_imm64(r::R11, layout.tag_float);
+    asm.cmp_rr(r::R10, r::R11);
+    asm.jcc_label(cc::E, load_bits);
+    asm.label(check_number);
+    asm.mov_r_imm64(r::R11, layout.tag_number);
+    asm.cmp_rr(r::R10, r::R11);
+    asm.jcc_label(cc::NE, slow);
+    asm.label(load_bits);
+    asm.load_r_mem(r::R11, r::R12, pay_off(src));
+    asm.movq_xmm_r(xmm, r::R11);
+    asm.label(done);
+}
+
+/// Put `ToInt32(operand)` into `gpr` (sign-extended, canonical i32), or jump
+/// to `slow`.
+///
+/// `Int` is its own `ToInt32`. A `Float`/`Number` is admitted only inside the
+/// exact range `runtime::number::to_int32` itself answers by truncation —
+/// `-2^32 <= n < 2^32` — where the answer is `n.trunc() as i64 as i32`: the
+/// `cvttsd2si`/`movsxd` pair below *is* that expression. Everything outside
+/// the range (NaN, ±Infinity, and every magnitude at or beyond 2^32, whose
+/// `ToInt32` needs the `rem_euclid(2^32)` reduction) leaves through `slow`.
+///
+/// Clobbers `R10`, `R11` and `xmm0`/`xmm1`; leaves `RAX`/`RCX`/`RDX`
+/// untouched so a second operand can be converted while the first is live.
+fn emit_to_i32_gpr(
+    asm: &mut Asm,
+    labels: &mut Labels,
+    layout: &ValueLayout,
+    src: Reg,
+    gpr: u8,
+    slow: u32,
+) {
+    let check_float = labels.fresh();
+    let check_number = labels.fresh();
+    let as_double = labels.fresh();
+    let done = labels.fresh();
+
+    asm.load_r_mem(r::R10, r::R12, tag_off(src));
+    asm.mov_r_imm64(r::R11, layout.tag_int);
+    asm.cmp_rr(r::R10, r::R11);
+    asm.jcc_label(cc::NE, check_float);
+    asm.movsxd_r_mem32(gpr, r::R12, pay_off(src));
+    asm.jmp_label(done);
+
+    asm.label(check_float);
+    asm.mov_r_imm64(r::R11, layout.tag_float);
+    asm.cmp_rr(r::R10, r::R11);
+    asm.jcc_label(cc::E, as_double);
+    asm.label(check_number);
+    asm.mov_r_imm64(r::R11, layout.tag_number);
+    asm.cmp_rr(r::R10, r::R11);
+    asm.jcc_label(cc::NE, slow);
+
+    asm.label(as_double);
+    asm.load_r_mem(r::R11, r::R12, pay_off(src));
+    asm.movq_xmm_r(0, r::R11);
+    // n >= 2^32 → slow. `ucomisd` is the quiet compare: a NaN operand sets
+    // ZF and PF, never #IA, and `jae` would be taken on the unordered flags,
+    // so the parity test comes first.
+    asm.mov_r_imm64(r::R11, 4294967296.0f64.to_bits());
+    asm.movq_xmm_r(1, r::R11);
+    asm.ucomisd(0, 1);
+    asm.jcc_label(cc::P, slow);
+    asm.jcc_label(cc::AE, slow);
+    // n < -2^32 → slow (NaN is already gone, so CF here means "below").
+    asm.mov_r_imm64(r::R11, (-4294967296.0f64).to_bits());
+    asm.movq_xmm_r(1, r::R11);
+    asm.ucomisd(0, 1);
+    asm.jcc_label(cc::B, slow);
+    // In range: `n as i64 as i32`, exactly `to_int32`'s own fast arm.
+    asm.cvttsd2si(gpr, 0);
+    asm.movsxd_r_r(gpr, gpr);
+    asm.label(done);
+}
+
 /// Numeric binary op with the exact `vm::helpers::num_binop` semantics for
 /// the Int/Int and Float/Float cases; everything else is a runtime call.
 fn emit_arith(
@@ -2386,7 +2667,41 @@ fn emit_arith(
         }
         asm.movq_r_xmm(r::RAX, 0);
         emit_store_float(asm, labels, helpers, layout, dst, done);
+
+        // --- fast path: mixed numeric (Int with Float/Number, etc.) --------
+        //
+        // `num_binop`'s non-Int/Int arm is `as_f64(a)? op as_f64(b)?` and
+        // answers `Value::Float(r)` — ALWAYS a Float, never `int_or_float`.
+        // That is exactly what this lane computes: each operand is converted
+        // by [`emit_numeric_operand_f64`], which declines everything that is
+        // not already an Int/Float/Number (so `+`'s string-concat and
+        // ToPrimitive paths, BigInt, Symbol and object operands can never
+        // reach the SSE instruction), then the SSE operation produces the
+        // same IEEE-754 double and the tag is the Float tag.
+        //
+        // Signed zeros need no special case here: `Int` widens to the
+        // matching non-negative zero, so `0 + (-0.0)` is `+0.0` and
+        // `(-0.0) - 0` is `-0.0`, exactly as the f64 arithmetic the VM
+        // performs. `1/0` is `+Infinity` and `0/0` is NaN from `divsd`, the
+        // same as Rust's `/`.
         asm.label(not_ff);
+        {
+            let mixed_slow = labels.fresh();
+            emit_numeric_operand_f64(asm, labels, layout, a, 0, mixed_slow);
+            emit_numeric_operand_f64(asm, labels, layout, b, 1, mixed_slow);
+            match op {
+                Arith::Add => asm.addsd(0, 1),
+                Arith::Sub => asm.subsd(0, 1),
+                Arith::Mul => asm.mulsd(0, 1),
+                Arith::Div => asm.divsd(0, 1),
+                // No SSE remainder instruction: `%` on doubles stays with
+                // the runtime helper (see the note above).
+                Arith::Mod => unreachable!(),
+            }
+            asm.movq_r_xmm(r::RAX, 0);
+            emit_store_float(asm, labels, helpers, layout, dst, done);
+            asm.label(mixed_slow);
+        }
     }
 
     // --- everything else ---------------------------------------------------
@@ -2429,8 +2744,15 @@ fn emit_neg(
     asm.load_r_mem(r::RAX, r::R12, tag_off(a));
     asm.mov_r_imm64(r::RCX, layout.tag_float);
     asm.cmp_rr(r::RAX, r::RCX);
+    let as_double = labels.fresh();
     let not_float = labels.fresh();
+    asm.jcc_label(cc::E, as_double);
+    // `neg` answers `Value::Float(-f)` for BOTH double carriers, so the
+    // `Number` variant takes the same sign-bit flip and the same Float tag.
+    asm.mov_r_imm64(r::RCX, layout.tag_number);
+    asm.cmp_rr(r::RAX, r::RCX);
     asm.jcc_label(cc::NE, not_float);
+    asm.label(as_double);
     asm.load_r_mem(r::RAX, r::R12, pay_off(a));
     // IEEE-754 negation is a SIGN-BIT FLIP, not an integer two's-complement
     // `neg`: the payload is the IEEE-754 bit pattern, and `~x + 1` on those
@@ -2467,7 +2789,9 @@ fn emit_not(
     let _ = (epi, pc);
 }
 
-/// `~a` (ToInt32 then complement) for the Int case.
+/// `~a` (ToInt32 then complement) for the Int case and for a Float/Number
+/// inside `to_int32`'s exact truncation range; everything else is a runtime
+/// call.
 fn emit_bitnot(
     asm: &mut Asm,
     labels: &mut Labels,
@@ -2479,12 +2803,8 @@ fn emit_bitnot(
     epi: u32,
 ) {
     let done = labels.fresh();
-    asm.load_r_mem(r::RAX, r::R12, tag_off(a));
-    asm.mov_r_imm64(r::RCX, layout.tag_int);
-    asm.cmp_rr(r::RAX, r::RCX);
     let slow = labels.fresh();
-    asm.jcc_label(cc::NE, slow);
-    asm.movsxd_r_mem32(r::RAX, r::R12, pay_off(a));
+    emit_to_i32_gpr(asm, labels, layout, a, r::RAX, slow);
     asm.not_r(r::RAX);
     // `!x` on an i32 always fits in i32, so the result is always an Int.
     emit_release(asm, labels, helpers, layout, dst, Some(r::RAX));
@@ -2922,6 +3242,33 @@ unsafe fn lex_learn(
 }
 
 /// Zero means a side-effect-free miss. Never retain references across set_reg.
+///
+/// Two lanes, in this order:
+///
+///  1. **plain dense `Array`** — [`own_element`], unchanged: an own element
+///     that is not a hole reads as its stored value and never consults the
+///     prototype chain.
+///  2. **typed-array view** — `ta[i]` on a canonical `%TypedArray%` view is
+///     answered by the VM's own Tier-0 element reader
+///     (`Interpreter::ta_fast_get`), i.e. the *same* body the JX-VM's element
+///     dispatch runs, so the answer is the VM's answer by construction: the
+///     element for a valid integer index, and `undefined` for an out-of-range
+///     index, a detached buffer, a missing backing store or an invalid index.
+///     Before this lane existed the operation parked the whole frame on the
+///     JX-VM once per element (~9–19 µs), which made an in-function
+///     typed-array loop 14–24× slower than the same loop in the VM.
+///
+/// The typed lane is entered **only after** `own_element` missed, so the
+/// dense-array read path is untouched. Its admission is exactly the VM's
+/// own (`vm_get_elem`'s `(Value::Object(_), Value::Int(_))` arm): an object
+/// receiver and an integer key. The receiver guard (`ta_fast_elem_eligible`:
+/// a `%TypedArray%` shape name plus the canonical «buffer»/«off»/«len»
+/// triple) is the same one the VM applies before routing here, and the body
+/// re-proves it per access, so a receiver the VM would have handled
+/// differently can never be answered by this lane. Any miss — a non-view
+/// receiver, a non-integer key, a key that is not a canonical numeric index,
+/// or an undecodable backing — returns 0 with nothing observed, and the
+/// unchanged property lane (and its park) owns the answer.
 unsafe extern "C" fn load_element(
     raw: *mut super::frame::NativeCtx,
     key: u32,
@@ -2932,10 +3279,40 @@ unsafe extern "C" fn load_element(
     let (Some(base), Some(k)) = (ctx.reg_ref(obj), ctx.reg_ref(key)) else {
         return 0;
     };
-    let Some(v) = own_element(&(*ctx.interp).heap, base, k) else {
+    // Copied out of `ctx` so the interpreter borrow below is independent of
+    // the register borrows (a raw pointer field: the deref is unbounded).
+    let interp = ctx.interp;
+    if let Some(v) = own_element(&(*interp).heap, base, k) {
+        return ctx.set_reg(dst, v) as i64;
+    }
+    // ---- typed-array element lane --------------------------------------
+    let Value::Object(oref) = base else {
         return 0;
     };
-    ctx.set_reg(dst, v) as i64
+    let oref = *oref;
+    // The VM's own typed-array admission is a non-negative integer key
+    // (`vm_get_elem`'s typed route requires `i >= 0`); a negative, `Float` or
+    // `String` key is `vm_get_prop`'s route and stays a park (fail-closed,
+    // exact).
+    let Value::Int(i) = k else {
+        return 0;
+    };
+    if *i < 0 {
+        return 0;
+    }
+    // `Ok(None)` = not a canonical typed-array view (nothing observed): the
+    // unchanged property lane, and its park, own the answer.
+    match (*interp).ta_fast_get_index(oref, k) {
+        // Total for an eligible receiver: `undefined` for an out-of-range
+        // index or a detached/missing backing.
+        Ok(Some(v)) => {
+            bump(&C_TA_ELEM_HITS);
+            ctx.set_reg(dst, v) as i64
+        }
+        // An undecodable backing is the VM's own `TypeError`, which the park
+        // raises verbatim; nothing has been observed here.
+        _ => 0,
+    }
 }
 
 /// Dispatch integer keys only. Preserve the existing string IC and the
@@ -3187,17 +3564,14 @@ fn emit_bitop(
     let done = labels.fresh();
     let float_lane = labels.fresh();
 
-    asm.load_r_mem(r::RAX, r::R12, tag_off(a));
-    asm.mov_r_imm64(r::RCX, layout.tag_int);
-    asm.cmp_rr(r::RAX, r::RCX);
     let slow = labels.fresh();
-    asm.jcc_label(cc::NE, slow);
-    asm.load_r_mem(r::RAX, r::R12, tag_off(b));
-    asm.cmp_rr(r::RAX, r::RCX);
-    asm.jcc_label(cc::NE, slow);
-
-    asm.movsxd_r_mem32(r::RAX, r::R12, pay_off(a)); // x
-    asm.movsxd_r_mem32(r::RCX, r::R12, pay_off(b)); // y
+    // `ToInt32` of both operands, in place: `Int` is its own, a Float/Number
+    // inside `to_int32`'s exact truncation range is converted by
+    // [`emit_to_i32_gpr`], and every other value (NaN, ±Infinity, a
+    // magnitude at or beyond 2^32, or any non-number) takes the shared
+    // handler, which applies the modular reduction the fast path cannot.
+    emit_to_i32_gpr(asm, labels, layout, a, r::RAX, slow);
+    emit_to_i32_gpr(asm, labels, layout, b, r::RCX, slow);
     if matches!(op, BitOp::UShr) {
         // `(x as u32).wrapping_shr(y as u32)`: above i32::MAX the VM stores
         // a Float, never a wrapped Int.
@@ -3205,7 +3579,11 @@ fn emit_bitop(
         asm.mov_r_imm64(r::RCX, 31);
         asm.and_rr(r::RDX, r::RCX);
         asm.mov_r_r(r::RCX, r::RDX);
-        asm.load_r_mem32(r::RDX, r::R12, pay_off(a)); // zero-extended x
+        // `x as u32`, zero-extended: `x` is the ToInt32 result the lane
+        // above produced (which may have come from a double operand), so it
+        // must be read from RAX — not re-loaded from the slot, whose payload
+        // is only an integer when the operand's tag is Int.
+        asm.mov32_r_r(r::RDX, r::RAX);
         asm.shift_r_cl(5, r::RDX); // /5 shr (logical)
         asm.mov_r_imm64(r::RCX, i32::MAX as u64);
         asm.cmp_rr(r::RDX, r::RCX);
@@ -3308,7 +3686,9 @@ fn emit_cmp(
     asm.movq_xmm_r(0, r::RAX);
     asm.load_r_mem(r::RAX, r::R12, pay_off(b));
     asm.movq_xmm_r(1, r::RAX);
-    asm.comisd(0, 1);
+    // `ucomisd`, not `comisd`: a JS NaN is an ordinary operand, and only the
+    // quiet form leaves `#IA` for the signalling NaNs.
+    asm.ucomisd(0, 1);
     emit_cmp_result(asm, labels, helpers, layout, op, dst, done, true);
 
     // --- Bool / Bool -------------------------------------------------------
@@ -3323,6 +3703,28 @@ fn emit_cmp(
     emit_cmp_result(asm, labels, helpers, layout, op, dst, done, false);
 
     asm.label(not_bb);
+    // --- fast path: mixed numeric (one Int, the other Float/Number) --------
+    //
+    // Between two Numbers every relational operator and every equality is a
+    // numeric comparison, and widening the `Int` operand is exact (`i32 as
+    // f64` is lossless), so the `ucomisd` below is the comparison the VM
+    // performs. Both operands must carry a numeric tag to reach it: a string
+    // (relational uses code-unit order), an object (ToPrimitive may run guest
+    // code), a BigInt, or a nullish operand all leave through the slow path.
+    {
+        let mixed_slow = labels.fresh();
+        emit_numeric_operand_f64(asm, labels, layout, a, 0, mixed_slow);
+        emit_numeric_operand_f64(asm, labels, layout, b, 1, mixed_slow);
+        // Quiet compare: a NaN operand yields false for every ordering and
+        // for `==`, and true for `!=` — the `emit_cmp_result` float case.
+        asm.ucomisd(0, 1);
+        emit_cmp_result(asm, labels, helpers, layout, op, dst, done, true);
+        asm.label(mixed_slow);
+        // The strict-equality shortcut at `slow` reads the two live tags out
+        // of RAX/RDX; the lane above clobbered them, so restore both.
+        asm.load_r_mem(r::RAX, r::R12, tag_off(a));
+        asm.load_r_mem(r::RDX, r::R12, tag_off(b));
+    }
     asm.label(slow);
     if matches!(op, Cmp::StrictEq | Cmp::StrictNe) {
         // Both incoming branches still have the original tags in RAX/RDX.
@@ -3344,7 +3746,7 @@ fn emit_cmp(
 
 /// Emit the `setcc` sequence for a comparison whose flags are already set,
 /// storing `Bool` into `dst`. `float_case` selects the NaN-aware variant:
-/// `comisd` sets PF on an unordered operand and every JS ordering is false
+/// `ucomisd` sets PF on an unordered operand and every JS ordering is false
 /// for NaN (and `NaN !== NaN`).
 fn emit_cmp_result(
     asm: &mut Asm,
@@ -3361,7 +3763,7 @@ fn emit_cmp_result(
     let (true_cc, unordered_result) = match op {
         Cmp::Eq | Cmp::StrictEq => (cc::E, 0u64),
         Cmp::Ne | Cmp::StrictNe => (cc::NE, 1),
-        // CMP sees sign-extended i32 or zero-extended bool. COMISD
+        // CMP sees sign-extended i32 or zero-extended bool. UCOMISD
         // encodes ordered relations with carry/zero instead.
         Cmp::Lt if !float_case => (cc::L, 0),
         Cmp::Le if !float_case => (cc::LE, 0),
@@ -3398,7 +3800,9 @@ fn emit_cmp_result(
 ///
 /// The tag tests cover every variant whose truthiness needs no allocation:
 /// undefined/null are false, a Bool is its payload, an Int is non-zero, a
-/// Float/Number is non-zero and not NaN, and every reference type is true.
+/// Float/Number is a number that is neither zero nor `NaN` (see
+/// [`emit_float_truthiness`]: `-0` is falsy, so this can never be a test of the
+/// payload's bit pattern), and every reference type is true.
 /// A string's length lives behind a Rust `String`, so that case (and the
 /// TDZ sentinel) goes through the runtime helper.
 fn emit_to_boolean_into(
@@ -3478,7 +3882,25 @@ fn emit_to_boolean_into(
     asm.label(done);
 }
 
-/// Float truthiness: false for NaN and for both zeros.
+/// Float truthiness: false for NaN and for both zeros; true otherwise.
+///
+/// `ToBoolean(number)` (ES 7.1.2) is false exactly for `+0`, `-0` and `NaN`.
+/// The test is a *float* comparison against `+0.0`, never a test of the
+/// payload's **bit pattern**: `-0.0` is `0x8000_0000_0000_0000` as a pattern —
+/// non-zero — so a `test rdx, rdx` on the payload answered *true* for `-0`
+/// where node, the JX-VM and the compiled (Metal/MSSA, `fcmp one`) arm all
+/// answer false. Every branch form reads its answer off this one helper
+/// (`Instr::Jcc`, `Instr::Not`, `Instr::ToBoolean`), so one wrong test put
+/// `if (v)`, `v ? a : b`, `while (v)`, `v && x`, `v || x`, `!v` and `!!v` on
+/// the wrong arm whenever the condition was a float carrying `-0`.
+///
+/// `ucomisd` against a zeroed register answers with `ZF` for "equal" — which
+/// covers `+0` **and** `-0`, because `-0.0 == 0.0` — and with `PF` for
+/// "unordered", i.e. `NaN`. `PF` is tested first on purpose: an unordered
+/// compare also sets `ZF`, so an `je` alone would not separate `NaN` from `0`.
+/// This is the exact predicate the two MSSA backends lower for an `f64`
+/// condition (`backend/llvm/builder.rs`, `backend/cranelift/builder.rs`:
+/// `fcmp one <v>, 0.0`), so all three tiers agree by construction.
 fn emit_float_truthiness(
     asm: &mut Asm,
     labels: &mut Labels,
@@ -3489,12 +3911,12 @@ fn emit_float_truthiness(
 ) {
     asm.load_r_mem(r::RDX, r::R12, pay_off(src));
     asm.movq_xmm_r(0, r::RDX);
-    asm.comisd(0, 0); // PF set iff NaN
-    asm.jcc_label(cc::P, is_false);
-    asm.test_rr(r::RDX, r::RDX); // the bit pattern is 0 only for +/-0
-    asm.jcc_label(cc::NE, is_true);
-    asm.jmp_label(is_false);
-    let _ = done;
+    asm.pxor(1, 1); // xmm1 = +0.0
+    asm.ucomisd(0, 1); // xmm0 ? +0.0
+    asm.jcc_label(cc::P, is_false); // unordered: NaN is falsy
+    asm.jcc_label(cc::E, is_false); // equal: +0 and -0 are falsy
+    asm.jmp_label(is_true);
+    let _ = (labels, done);
 }
 
 /// ToBoolean into a register slot as a `Bool` value.
