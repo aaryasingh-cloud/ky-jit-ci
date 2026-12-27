@@ -680,9 +680,9 @@ fn compile_runtime() -> Result<Vec<u8>, String> {
 /// address nothing defines.
 fn extern_symbols() -> Vec<(&'static str, usize)> {
     use crate::backend::x86_64::{
-        jx_eval_compile, jx_gc_safepoint_poll, jx_print_f64, jx_print_func, jx_print_func_or_int,
-        jx_print_i64, jx_print_obj, jx_print_str, jx_str_charat, jx_str_cmp, jx_str_concat,
-        jx_str_eq, jx_str_length, jx_trap_report, JX_GC_POLL_FLAG, JX_STACK_LIMIT,
+        jx_eval_compile, jx_gc_safepoint_poll, jx_now, jx_print_f64, jx_print_func,
+        jx_print_func_or_int, jx_print_i64, jx_print_obj, jx_print_str, jx_str_charat, jx_str_cmp,
+        jx_str_concat, jx_str_eq, jx_str_length, jx_trap_report, JX_GC_POLL_FLAG, JX_STACK_LIMIT,
     };
     // The Metal trap site is a Rust shim in the dispatcher rather than an
     // `x86_64` helper, so its host address comes from there. A standalone
@@ -736,6 +736,11 @@ fn extern_symbols() -> Vec<(&'static str, usize)> {
         ("jx_str_eq", jx_str_eq as *const () as usize),
         ("jx_str_cmp", jx_str_cmp as *const () as usize),
         ("jx_str_length", jx_str_length as *const () as usize),
+        // The host clock (`Date.now()`): `runtime.c` defines the standalone
+        // half as the raw `clock_gettime` syscall, so an image that baked the
+        // in-process address is rewritten to it rather than left pointing into
+        // the build machine.
+        ("jx_now", jx_now as *const () as usize),
         ("jx_eval_compile", jx_eval_compile as *const () as usize),
         // The SPP parallel-loop helper. A certified-`Doall` loop is replaced by
         // a call to it, so every program the bridge acts on bakes its host
@@ -768,10 +773,37 @@ fn extern_symbols() -> Vec<(&'static str, usize)> {
 /// by shape id; `func_names` by `fid - 1` (parallel to the emitted functions).
 /// Both are serialized into the binary's .rodata and walked by offset at run
 /// time (see `runtime.c`'s print-table section).
+///
+/// `shape_ctors` is parallel to `shape_names` and carries each shape's
+/// class-instance prefix (`Point { x: 1 }`), empty when the shape is not a
+/// named class instance — the same `Option<String>` the in-memory
+/// `JxPrintShape::ctor` holds, flattened to `""` because the offset-walked
+/// format has no tag to spend.
+///
+/// The per-shape **field-kind block** and the `extends` link are not fields
+/// here: `emit_elf` asks `backend::x86_64` for them at serialisation time
+/// (`shape_field_kind_code` / `shape_parent_shape`), so the image is built from
+/// the same per-shape table the in-process renderer reads — there is no second
+/// copy to keep in step and no new input the driver has to supply.
 pub struct PrintTables {
     pub shape_names: Vec<Vec<String>>,
+    pub shape_ctors: Vec<String>,
     pub func_names: Vec<String>,
 }
+
+/// The bump heap `backend::x86_64` reserves at the end of every body that
+/// allocates: 8 bytes of bump pointer, then this many bytes of arena. Must match
+/// `x86_64::HEAP_SIZE` (and `runtime.c`'s `JX_DYN_HEAP_SIZE`); a body's pool
+/// length is `pool data + 8 + HEAP_SIZE` exactly, which is how the emitter
+/// recovers where the arena starts.
+const HEAP_SIZE: u64 = 16 * 1024 * 1024;
+
+/// First word of the body table `emit_elf` writes at the end of the data
+/// segment: `[u32 magic][u32 n]` then one `[u64 pool_lo][u64 pool_hi][u64
+/// heap_start]` per emitted function. `"BODY"` read as bytes.
+pub const BODY_TABLE_MAGIC: u32 = 0x5944_4F42;
+const BODY_TABLE_HEADER: u64 = 8;
+const BODY_TABLE_ENTRY: u64 = 24;
 
 // ------------------------- SPP out-of-line bodies ---------------------------
 //
@@ -1225,12 +1257,27 @@ pub fn emit_elf(
     // Two length-prefixed, offset-based tables (no embedded pointers, so no
     // relocations): the shape field-name table and the function
     // entry-address -> name table. `runtime.c` walks them by offset.
+    //
+    // A shape entry is `[u32 ctor_len][ctor bytes][u32 n_fields]` followed by
+    // that many `[u32 len][bytes]` field names. The constructor prefix leads the
+    // entry so the walk can reach the field names without a second table, and a
+    // shape with no prefix stores `ctor_len == 0`.
+    //
+    // **This layout is frozen**: a `-o` image bakes the `runtime.c` that exists
+    // at emit time, which need not be the one that matches this emitter (see
+    // `compile_runtime`), so a reader that predates a new block must keep
+    // parsing this table exactly as it always did. Everything new therefore goes
+    // in a table of its own with its own published pointer (the per-shape
+    // field-kind block below, and the body ranges in the data segment).
     let mut rodata: Vec<u8> = obj.rodata.clone();
     let shape_tbl_addr = rodata_base + rodata.len() as u64;
     {
         let mut b: Vec<u8> = Vec::new();
         b.extend_from_slice(&(tables.shape_names.len() as u32).to_le_bytes());
-        for names in &tables.shape_names {
+        for (i, names) in tables.shape_names.iter().enumerate() {
+            let ctor = tables.shape_ctors.get(i).map(String::as_str).unwrap_or("");
+            b.extend_from_slice(&(ctor.len() as u32).to_le_bytes());
+            b.extend_from_slice(ctor.as_bytes());
             b.extend_from_slice(&(names.len() as u32).to_le_bytes());
             for nm in names {
                 b.extend_from_slice(&(nm.len() as u32).to_le_bytes());
@@ -1239,6 +1286,40 @@ pub fn emit_elf(
         }
         rodata.extend_from_slice(&b);
     }
+
+    // ---- the per-shape field-kind block ------------------------------------
+    // One entry per shape id: `[u32 n_fields]`, then one `PK_*` rendering code
+    // per field, then the shape id of the class it `extends` (`0xFFFF` for
+    // none). Read by `runtime.c`'s `shape_kind_code` through
+    // `jx_shape_kinds_ptr`; a zero pointer means "no block", which degrades
+    // every field to the value probe.
+    //
+    // This is what makes a class instance's fields render the way node does in a
+    // *standalone* image. Their values are written by the constructor the
+    // lowering synthesises (`fn C(this)`) — a different function from the one
+    // that allocates the object — so `ensure_alloc_kinds`, which scans one
+    // function's stores, proves nothing for them; the image's `fmt_obj` would
+    // probe each word and print `true` as `1` and `2.5` as `4612811918334230528`
+    // (its IEEE-754 bit pattern). The in-memory renderer resolves those slots
+    // from the process-wide per-shape table (`x86_64::shape_field_kind`); this
+    // serialises exactly those answers — inherited slots included, resolved
+    // through the shape's `extends` link and the name-prefix rule — so the two
+    // renderers take the same decision from the same proof.
+    let shape_kinds_addr = rodata_base + rodata.len() as u64;
+    {
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(&(tables.shape_names.len() as u32).to_le_bytes());
+        for (i, names) in tables.shape_names.iter().enumerate() {
+            b.extend_from_slice(&(names.len() as u32).to_le_bytes());
+            for slot in 0..names.len() {
+                b.push(crate::backend::x86_64::shape_field_kind_code(i as u16, slot));
+            }
+            let parent = crate::backend::x86_64::shape_parent_shape(i as u16).unwrap_or(u16::MAX);
+            b.extend_from_slice(&parent.to_le_bytes());
+        }
+        rodata.extend_from_slice(&b);
+    }
+
     let func_tbl_addr = rodata_base + rodata.len() as u64;
     {
         let mut b: Vec<u8> = Vec::new();
@@ -1255,7 +1336,13 @@ pub fn emit_elf(
 
     let data_off = align_up(rodata_off + rodata_len, PAGE);
     let pool_total: u64 = (0..n).map(|i| pool_len[i] as u64).sum();
-    let data_payload = obj.data.len() as u64 + pool_total + globals_len as u64;
+    // The body table rides at the end of the data segment, after the pools and
+    // the globals area (see the `BODY_TABLE` block below): its entries are the
+    // pools' own addresses, which are fixed by `data_off` and the pool lengths
+    // alone, so nothing here is circular.
+    let body_tbl_rel = align_up(obj.data.len() as u64 + pool_total + globals_len as u64, 8);
+    let body_tbl_size = BODY_TABLE_HEADER + BODY_TABLE_ENTRY * n as u64;
+    let data_payload = body_tbl_rel + body_tbl_size;
 
     let data_end = data_off + data_payload;
     let bss_vaddr = align_up(BASE + data_end, PAGE);
@@ -1286,6 +1373,7 @@ pub fn emit_elf(
         pacc += pool_len[i] as u64;
     }
     let globals_addr = data_base_addr + obj.data.len() as u64 + pool_total;
+    let body_tbl_addr = data_base_addr + body_tbl_rel;
     let main_entry = func_addr[0];
     let entry = sym_addr("_start").ok_or_else(|| "runtime has no _start".to_string())?;
 
@@ -1423,9 +1511,60 @@ pub fn emit_elf(
         let dst = (a - data_base_addr) as usize;
         data[dst..dst + 8].copy_from_slice(&shape_tbl_addr.to_le_bytes());
     }
+    if let Some(a) = sym_addr("jx_shape_kinds_ptr") {
+        let dst = (a - data_base_addr) as usize;
+        data[dst..dst + 8].copy_from_slice(&shape_kinds_addr.to_le_bytes());
+    }
     if let Some(a) = sym_addr("jx_func_names_ptr") {
         let dst = (a - data_base_addr) as usize;
         data[dst..dst + 8].copy_from_slice(&func_tbl_addr.to_le_bytes());
+    }
+
+    // ---- the body table ---------------------------------------------------
+    // One entry per emitted function: its constant pool's slice of the data
+    // segment, and where its bump-heap arena starts (0 when the function never
+    // allocates). `runtime.c`'s probe classifies an unproven value word by these
+    // ranges — a live-heap pointer is an object or an array, a pool address is a
+    // string or a function — which is how the standalone renderer reproduces the
+    // in-memory helper's "which mapping is this word in" test. Two things depend
+    // on it being *exact* rather than a proximity guess:
+    //
+    //   * a value a constructor allocated lives in a *different* body from the
+    //     object being printed (its own pool and arena), which the old
+    //     ±16 MiB-around-the-container window missed — a nested object then
+    //     printed as its pointer;
+    //   * the arena is a 16 MiB zero-filled reserve inside the image's low
+    //     address range, so a plain integer such as 20 000 000 used to read a
+    //     zeroed header and print `[]`. The bump pointer (the arena's first 8
+    //     bytes, 0 until the body allocates) bounds the live part.
+    {
+        let mut b: Vec<u8> = Vec::with_capacity(body_tbl_size as usize);
+        b.extend_from_slice(&BODY_TABLE_MAGIC.to_le_bytes());
+        b.extend_from_slice(&(n as u32).to_le_bytes());
+        for i in 0..n {
+            let lo = pool_addr[i];
+            let end = lo + pool_len[i] as u64;
+            // A body that allocates carries the arena as the tail of its pool
+            // slice: `[pool data][8-byte bump][HEAP_SIZE]`. Everything before it
+            // is the constant pool.
+            let heap_start = if pool_len[i] as u64 >= 8 + HEAP_SIZE {
+                end - (8 + HEAP_SIZE)
+            } else {
+                0
+            };
+            let pool_hi = if heap_start != 0 { heap_start } else { end };
+            b.extend_from_slice(&lo.to_le_bytes());
+            b.extend_from_slice(&pool_hi.to_le_bytes());
+            b.extend_from_slice(&heap_start.to_le_bytes());
+        }
+        let dst = (body_tbl_addr - data_base_addr) as usize;
+        if dst + b.len() <= data.len() {
+            data[dst..dst + b.len()].copy_from_slice(&b);
+        }
+    }
+    if let Some(a) = sym_addr("jx_body_ranges_ptr") {
+        let dst = (a - data_base_addr) as usize;
+        data[dst..dst + 8].copy_from_slice(&body_tbl_addr.to_le_bytes());
     }
 
     // ---- assemble the file: header, phdrs, segments, shstrtab, shdrs -------
