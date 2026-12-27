@@ -739,6 +739,13 @@ unsigned char jx_echo __attribute__((section(".data"))) = 0;
 // .data so the emitter can patch the linked file image.
 u64 jx_shape_names_ptr __attribute__((section(".data"))) = 0;
 u64 jx_func_names_ptr __attribute__((section(".data"))) = 0;
+// The per-shape field-kind block, written into the image by `elf::emit_elf`
+// (see `shape_kind_code`). Zero in the host build, which never reads it, and
+// zero in an image whose writer predates the block.
+u64 jx_shape_kinds_ptr __attribute__((section(".data"))) = 0;
+// The per-function body table (pool + live-heap ranges), written into the image
+// by `elf::emit_elf`. Zero in the host build, which never reads it.
+u64 jx_body_ranges_ptr __attribute__((section(".data"))) = 0;
 
 // --------------------------- print helpers --------------------------------
 
@@ -1006,6 +1013,54 @@ i64 jx_str_length(i64 s) {
     return (i64)str_len(p);
 }
 
+// ------------------------------ the host clock -----------------------------
+// `Date.now()` — the host helper `FID_NOW` resolves to in a standalone image.
+//
+// Answers the IEEE-754 **bits** of the millisecond count since the epoch in the
+// return register, exactly as `backend::x86_64::jx_now` does in-process: a
+// double's bits in `rax`, not a double in `xmm0` (see the note beside
+// `FID_NOW`; the in-memory emitters read `rax`).
+//
+// There is no libc here, so the time comes from the raw `clock_gettime` syscall
+// (228 on x86-64), which fills a `struct timespec`. `CLOCK_REALTIME` and not
+// `CLOCK_MONOTONIC`: `Date.now` is wall-clock time since the epoch, which is the
+// value the JX-VM answers. The count is truncated to whole milliseconds
+// (`tv_nsec / 1000000`) exactly as `runtime::date::now` truncates it
+// (`Instant::as_millis`), so the two tiers answer the same number for the same
+// instant rather than differing by a fractional millisecond.
+typedef struct {
+    i64 sec;
+    i64 nsec;
+} jx_timespec;
+
+u64 jx_now(void) {
+    jx_timespec ts;
+    ts.sec = 0;
+    ts.nsec = 0;
+    i64 rc;
+    // clock_gettime(CLOCK_REALTIME, &ts): 228 = __NR_clock_gettime, 0 = the
+    // realtime clock. A failed call leaves the zeros above, which is the epoch
+    // rather than a garbage millisecond count.
+    __asm__ volatile("syscall"
+                     : "=a"(rc)
+                     : "a"(228L), "D"((i64)0), "S"(&ts)
+                     : "rcx", "r11", "memory");
+    i64 ms = 0;
+    if (rc == 0) ms = ts.sec * 1000 + ts.nsec / 1000000;
+    // The bits of the double. A signed i64 -> double is one `cvtsi2sd` (no
+    // libgcc call — the unsigned form would need one), and the union is the
+    // standard C way to read the result's bits, so no builtin and no libc
+    // `memcpy` is involved. Every millisecond count in this epoch is exactly
+    // representable as a double (< 2^53).
+    union {
+        u64 u;
+        double d;
+    } bits;
+    bits.u = 0;
+    bits.d = (double)ms;
+    return bits.u;
+}
+
 // Value equality of two strings for `===`/`==`: `1` when their bytes agree up
 // to the NUL, else `0`. The `undefined` sentinel is handled so a `s[i]`
 // out-of-range operand answers node's result (`undefined === undefined` is
@@ -1060,7 +1115,8 @@ void jx_print_f64(double v) {
 //
 // Reproduces `backend::x86_64`'s node-`util.inspect` formatting for the common
 // cases, reading the two tables the ELF writer serializes into .rodata:
-//   * jx_shape_names_ptr -- [u32 n_shapes]{ [u32 n_fields]{ [u32 len][bytes] } }
+//   * jx_shape_names_ptr -- [u32 n_shapes]{ [u32 ctor_len][ctor bytes]
+//                            [u32 n_fields]{ [u32 len][bytes] } }
 //   * jx_func_names_ptr  -- [u32 n_funcs]{ [u64 entry_addr][u32 len][bytes] }
 // The per-slot rendering codes each allocation carries in its tail slot (and
 // the object header itself) live in the constant pool, which the emitter places
@@ -1077,7 +1133,11 @@ void jx_print_f64(double v) {
 //     including a nested container that itself wraps;
 //   * int/float/string/bool/null/undefined/function element rendering, with
 //     node's single-quote string escaping and bare-vs-quoted key rules;
-//   * function names `[Function: f]` / `[Function (anonymous)]`.
+//   * function names `[Function: f]` / `[Function (anonymous)]`;
+//   * a class instance's constructor prefix `Point { x: 1 }` (and `E {}` for an
+//     empty one), from the shape table's per-shape ctor entry. An array never
+//     carries one: node's `B(0) []` form for a named array subclass is a
+//     different layout this runtime does not reproduce.
 // CLEAN-TRAP (never a silently-wrong layout):
 //   * a value too large for the fixed format buffer, or more than
 //     OBJ_MAX_ENTRIES entries/fields in one container.
@@ -1095,6 +1155,10 @@ void jx_print_f64(double v) {
 #define PK_OBJ 6
 #define PK_UNKNOWN 7
 #define PK_FUNC 8
+// Nothing proves this slot's representation: the value word is probed at print
+// time (see `fmt_dyn`) instead of being decoded as an integer, which is what
+// printed heap and pool pointers as enormous integers.
+#define PK_DYN 9
 
 #define INSPECT_DEPTH 2
 #define BREAK_LENGTH 80
@@ -1128,42 +1192,168 @@ static u16 hdr_u16(const unsigned char *p, int off) { return (u16)((u32)p[off] |
 static u32 hdr_u32(const unsigned char *p, int off) { return rd32(p + off); }
 static u64 hdr_u64(const unsigned char *p, int off) { return rd64(p + off); }
 
-// The rendering code an element-kind word proves (SMI/DOUBLE classes only).
+// The rendering code an element gets: the allocation's per-slot code when it
+// proves something, else the container's element-kind word. An object-class
+// word (PackedObject/HoleyObject) and the dictionary kind prove nothing -- a
+// string, a bool, `null`, `undefined`, an object, an array, a function and an
+// integer all share them -- so they answer PK_DYN and the value is probed.
 static u8 elem_kind_code(u16 ek) {
     if (ek == 1 || ek == 2 || ek == 5 || ek == 6) return PK_FLOAT;
-    return PK_INT;
+    if (ek == 0 || ek == 4) return PK_INT;
+    return PK_DYN;
+}
+
+// The shape table `emit_elf` serialises into .rodata:
+//
+//   [u32 n_shapes] then per shape
+//     { [u32 ctor_len][ctor][u32 n_fields]{ [u32 len][bytes] } }
+//
+// That layout is **frozen**: a `-o` image bakes whichever `runtime.c` exists when
+// it is emitted, so a reader that predates a new block must keep parsing this
+// table exactly as it always did. The per-shape field-kind block therefore lives
+// in a table of its own (`jx_shape_kinds_ptr`, read by `shape_kind_code`), and an
+// absent one answers `PK_UNKNOWN` for every field — the value probe, which is
+// exactly how an image that predates the block rendered.
+static int shape_tab_ready = 0;
+static u32 shape_tab_n = 0;
+static const unsigned char *shape_tab_entries = 0;
+
+static void shape_tab_init(void) {
+    if (shape_tab_ready) return;
+    shape_tab_ready = 1;
+    const unsigned char *t = (const unsigned char *)jx_shape_names_ptr;
+    if (!t) return;
+    shape_tab_n = rd32(t);
+    shape_tab_entries = t + 4;
+}
+
+// Pointer to shape `sid`'s entry (its `ctor_len` word), or 0 when the table does
+// not name the shape.
+static const unsigned char *shape_entry(u32 sid) {
+    shape_tab_init();
+    if (!shape_tab_entries || sid >= shape_tab_n) return 0;
+    const unsigned char *t = shape_tab_entries;
+    for (u32 s = 0; s < sid; s++) {
+        u32 cl = rd32(t); t += 4 + cl;
+        u32 nf = rd32(t); t += 4;
+        for (u32 f = 0; f < nf; f++) { u32 l = rd32(t); t += 4 + l; }
+    }
+    return t;
 }
 
 // Number of fields in shape `sid`, or 0xFFFFFFFF when the shape is not in the
 // table (the in-memory helper renders such an object as `[Object]`).
+//
+// A shape entry is `[u32 ctor_len][ctor bytes][u32 n_fields]` then one
+// `[u32 len][bytes]` per field name (see `elf::emit_elf`). The constructor
+// prefix leads the entry; `shape_ctor` reads it.
 static u32 shape_nfields(u32 sid) {
-    const unsigned char *t = (const unsigned char *)jx_shape_names_ptr;
+    const unsigned char *t = shape_entry(sid);
     if (!t) return 0xFFFFFFFFu;
-    u32 n = rd32(t); t += 4;
-    if (sid >= n) return 0xFFFFFFFFu;
-    for (u32 s = 0; s < sid; s++) {
-        u32 nf = rd32(t); t += 4;
-        for (u32 f = 0; f < nf; f++) { u32 l = rd32(t); t += 4 + l; }
-    }
-    return rd32(t);
+    return rd32(t + 4 + rd32(t));
+}
+
+// The class-instance prefix published for shape `sid` (`Point { x: 1 }`), or 0
+// when the shape is not a named class instance. `*out_len` is 0 in that case.
+static const unsigned char *shape_ctor(u32 sid, int *out_len) {
+    const unsigned char *t = shape_entry(sid);
+    *out_len = 0;
+    if (!t) return 0;
+    u32 cl = rd32(t);
+    if (cl == 0) return 0;
+    *out_len = (int)cl;
+    return t + 4;
 }
 
 // Pointer to (and length of) field `idx` of shape `sid`, or 0 if out of range.
 static const unsigned char *shape_field_name(u32 sid, u32 idx, int *out_len) {
-    const unsigned char *t = (const unsigned char *)jx_shape_names_ptr;
+    const unsigned char *t = shape_entry(sid);
     if (!t) return 0;
-    u32 n = rd32(t); t += 4;
-    if (sid >= n) return 0;
-    for (u32 s = 0; s < sid; s++) {
-        u32 nf = rd32(t); t += 4;
-        for (u32 f = 0; f < nf; f++) { u32 l = rd32(t); t += 4 + l; }
-    }
+    u32 cl = rd32(t); t += 4 + cl;
     u32 nf = rd32(t); t += 4;
     if (idx >= nf) return 0;
     for (u32 f = 0; f < idx; f++) { u32 l = rd32(t); t += 4 + l; }
     u32 l = rd32(t); t += 4;
     *out_len = (int)l;
     return t;
+}
+
+// The per-shape **field-kind block** `emit_elf` serialises next to the shape-name
+// table (`jx_shape_kinds_ptr`):
+//
+//   [u32 n_shapes] then per shape
+//     { [u32 n_fields][n_fields * u8 kind][u16 parent] }
+//
+// One `PK_*` rendering code per field — the codes the in-process renderer reads
+// from its per-shape table (`backend::x86_64::shape_field_kind`), already
+// resolved on the host through the shape's `extends` chain and its name-prefix
+// rule. `parent` is the shape id of the class this shape `extends` (0xFFFF when
+// none). A zero pointer means the image predates the block.
+static int shape_kinds_ready = 0;
+static u32 shape_kinds_n = 0;
+static const unsigned char *shape_kinds_entries = 0;
+
+static void shape_kinds_init(void) {
+    if (shape_kinds_ready) return;
+    shape_kinds_ready = 1;
+    const unsigned char *t = (const unsigned char *)jx_shape_kinds_ptr;
+    if (!t) return;
+    shape_kinds_n = rd32(t);
+    shape_kinds_entries = t + 4;
+}
+
+// Pointer to shape `sid`'s kind entry (its `n_fields` word), or 0 when the image
+// has no block or the block does not name the shape.
+static const unsigned char *shape_kind_entry(u32 sid) {
+    shape_kinds_init();
+    if (!shape_kinds_entries || sid >= shape_kinds_n) return 0;
+    const unsigned char *t = shape_kinds_entries;
+    for (u32 s = 0; s < sid; s++) {
+        u32 nf = rd32(t); t += 4 + nf + 2;
+    }
+    return t;
+}
+
+// The rendering code the compiler proved for shape `sid`'s field `slot`, or
+// `PK_UNKNOWN` when the image has no block, it names no such slot, or nothing
+// proves it.
+//
+// This is the *resolved* code: the host folded the shape's `extends` chain and
+// the name-prefix rule into it, so the image never walks a chain for a decision —
+// an in-image walk would answer a parent's code for a slot the child's own stores
+// left ambiguous, printing the integer `1` as `true`.
+static u8 shape_kind_code(u32 sid, u32 slot) {
+    const unsigned char *t = shape_kind_entry(sid);
+    if (!t) return PK_UNKNOWN;
+    u32 nf = rd32(t);
+    if (slot >= nf) return PK_UNKNOWN;
+    return t[4 + slot];
+}
+
+// The shape of the class `sid` `extends` (0xFFFF when none was recorded).
+//
+// Read by `shape_parent_consistent` below: a subclass lays its parent's fields
+// out as a prefix of its own, so a block entry whose parent is a known shape with
+// more fields than the child can only be a misparse — the check keeps a corrupted
+// block a clean refusal rather than a walk off the end.
+static u16 shape_parent(u32 sid) {
+    const unsigned char *t = shape_kind_entry(sid);
+    if (!t) return 0xFFFFu;
+    u32 nf = rd32(t);
+    t += 4 + nf;
+    return (u16)((u32)t[0] | ((u32)t[1] << 8));
+}
+
+// Is the kind block's entry for `sid` consistent with its parent link? A shape
+// whose recorded parent is a known shape with more fields than the child cannot
+// be a class layout: `fmt_obj` then renders `[Object]`, exactly as it does for a
+// shape the name table does not name.
+static int shape_parent_consistent(u32 sid) {
+    u16 parent = shape_parent(sid);
+    if (parent == 0xFFFFu || (u32)parent == sid) return 1;
+    u32 pn = shape_nfields((u32)parent);
+    if (pn == 0xFFFFFFFFu) return 1;
+    return pn <= shape_nfields(sid);
 }
 
 // The name published for entry address `addr`, or 0 if none.
@@ -1275,6 +1465,242 @@ static int cstr_at(const unsigned char *p, char *buf, int cap) {
 static void fmt_value(const unsigned char *p, u8 kind, u16 ek, int depth, int indent, sbuf *out);
 static void fmt_obj(const unsigned char *p, int depth, int indent, sbuf *out);
 
+// ------------------------- body ranges (the probe) -------------------------
+//
+// A value word nothing proved (`PK_DYN`) is classified by *where* it points,
+// never by decoding it as an integer — filing a heap or pool pointer as one is a
+// wrong answer. In the host each compiled body is its own mapping, so the
+// in-memory helper asks which of the process's mappings holds the word
+// (`backend::x86_64::dyn_kind`). A standalone image has one flat address space,
+// so the ELF writer serialises the same information: one entry per emitted
+// function, `[u64 pool_lo][u64 pool_hi][u64 heap_start]` (see `elf::emit_elf`),
+// where
+//
+//   * `pool_lo..pool_hi` is that function's slice of the data segment — its
+//     constant pool: string literals, per-object rendering-code tables,
+//     constants;
+//   * `heap_start..` is its allocation arena, whose first 8 bytes are the bump
+//     pointer (`0` = nothing allocated yet) and whose allocation space begins at
+//     `heap_start + 8`. `heap_start == 0` means the function never allocates.
+//
+// The live-heap test is what a bare address range cannot give. The arena is a
+// 16 MiB zero-filled reserve, and the image is mapped from 0x400000, so without
+// it an integer as small as 20 000 000 — inside some body's reserve — reads a
+// zeroed header (`shape 0`, `count 0`) and prints `[]`.
+//
+// A body table that is absent (an image emitted by a writer that predates it, or
+// a table whose magic is unexpected) falls back to the container-anchored ±16 MiB
+// window that such a writer's own runtime used, so the pairing keeps exactly the
+// rendering it had rather than filing every pointer as an integer.
+#define BODY_TABLE_MAGIC 0x59444F42u // "BODY" read as the four bytes B,O,D,Y
+#define BODY_NONE 0
+#define BODY_POOL 1
+#define BODY_LIVE_HEAP 2
+#define BODY_LEGACY_WINDOW 3
+
+// The window an image whose body table is absent used to be probed with: the
+// printing container's address ±16 MiB (every body carried one 16 MiB arena, so
+// everything a container could reach was assumed to lie inside it). Kept **only**
+// for that legacy pairing — an image emitted by a writer that predates the body
+// table, run by a newer runtime — so such an image keeps rendering exactly as it
+// did instead of filing every pointer as an integer. Matches `x86_64::HEAP_SIZE`.
+#define DYN_WINDOW ((u64)(16u * 1024u * 1024u))
+#define DYN_IMAGE_LO ((u64)0x400000)
+
+// The container whose printing is in progress — the anchor of the legacy window
+// above, and unused once the body table answers. Set at the outermost print entry
+// and restored on exit.
+static const unsigned char *dyn_container = 0;
+
+static int body_tab_ready = 0;
+static u32 body_tab_n = 0;
+static const unsigned char *body_tab_entries = 0;
+
+static void body_tab_init(void) {
+    if (body_tab_ready) return;
+    body_tab_ready = 1;
+    const unsigned char *t = (const unsigned char *)jx_body_ranges_ptr;
+    if (!t) return;
+    if (rd32(t) != BODY_TABLE_MAGIC) return;
+    body_tab_n = rd32(t + 4);
+    body_tab_entries = t + 8;
+}
+
+// Which body `w` lies in, and (for a pool hit) that body's pool end so a string
+// scan can stop at it. Bounded by the table's own entry count, and every range
+// is inside the image's mapped segments.
+static int body_class_of(u64 w, u64 *pool_hi_out) {
+    body_tab_init();
+    if (body_tab_n == 0) {
+        // No body table: an image from a writer that predates it. Probe against
+        // the container's ±16 MiB window, exactly as that writer's runtime did.
+        const unsigned char *c = dyn_container;
+        if (!c || w < DYN_IMAGE_LO) return BODY_NONE;
+        u64 base = (u64)c;
+        u64 lo = base > DYN_WINDOW ? base - DYN_WINDOW : DYN_IMAGE_LO;
+        if (lo < DYN_IMAGE_LO) lo = DYN_IMAGE_LO;
+        u64 hi = base + DYN_WINDOW;
+        if (w < lo || w > hi) return BODY_NONE;
+        if (pool_hi_out) *pool_hi_out = hi;
+        return BODY_LEGACY_WINDOW;
+    }
+    for (u32 i = 0; i < body_tab_n; i++) {
+        const unsigned char *e = body_tab_entries + 24u * (u64)i;
+        u64 lo = rd64(e);
+        u64 hi = rd64(e + 8);
+        u64 heap = rd64(e + 16);
+        if (w >= lo && w < hi) {
+            if (pool_hi_out) *pool_hi_out = hi;
+            return BODY_POOL;
+        }
+        if (heap != 0 && w >= heap + 8) {
+            u64 bump = rd64((const unsigned char *)heap);
+            if (w < bump) return BODY_LIVE_HEAP;
+        }
+    }
+    return BODY_NONE;
+}
+
+// Length of the NUL-terminated bytes at `w` when `w` is inside a body's constant
+// pool, or `JX_STR_MAX_LEN` when it is not a pooled string. The scan stops at
+// the pool's end, so it can never run past the image into an unmapped page.
+static u64 pool_str_len(u64 w) {
+    u64 hi = 0;
+    int cls = body_class_of(w, &hi);
+    if (cls != BODY_POOL && cls != BODY_LEGACY_WINDOW) return JX_STR_MAX_LEN;
+    const unsigned char *q = (const unsigned char *)w;
+    u64 n = 0;
+    while (w + n < hi && n < JX_STR_MAX_LEN && q[n] != 0) n++;
+    return n;
+}
+
+// Does the header at `q` describe an object or an array this renderer can walk?
+// Same net `fmt_obj` walks through: a shape the table names (or the array
+// shape), a bounded count, and a tail `kinds` slot that is absent or points into
+// a body's constant pool — which is where the writer puts every per-object
+// rendering-code table. The tail pointer is not required to be 8-aligned: it
+// addresses one `u8` code per slot, so a one-element container's table is a
+// single byte.
+static int dyn_header_ok(const unsigned char *q) {
+    u16 shape = hdr_u16(q, 0);
+    u32 count = hdr_u32(q, 4);
+    if (count > (1u << 20)) return 0;
+    if (shape == 0) {
+        if (hdr_u16(q, 2) > 8) return 0;
+    } else if (shape_nfields(shape) == 0xFFFFFFFFu) {
+        return 0;
+    }
+    u64 tail = hdr_u64(q, 8 + 8 * (u64)count);
+    return tail == 0 || body_class_of(tail, 0) == BODY_POOL;
+}
+
+// The rendering code a value slot nothing proved gets — the image's twin of
+// `backend::x86_64::dyn_kind`, in the same order:
+//
+//   1. a live-heap pointer, 8-aligned, whose header describes a container is an
+//      object or an array;
+//   2. a constant-pool address holding NUL-terminated bytes is a string, and one
+//      that names an emitted function's entry is a function;
+//   3. the same header test on this thread's stack catches an escape-analysed
+//      (stack-allocated) object, whose pointer is in no image range at all;
+//   4. the shared concatenation arena is searched the same way;
+//   5. anything else is an integer.
+//
+// Every dereference is bounded: the header test validates the shape, the count
+// and the tail pointer before anything walks the container, the string scans stop
+// at their region's end, and the stack test only reads inside this thread's own
+// stack. So no scalar is ever read as a pointer, and no pointer as a scalar.
+static u8 probe_kind(u64 w) {
+    // The two sentinels and the integers 0 and 1 share a word; an integer is the
+    // answer that keeps `[1, 2]` honest, and a proven `null`/`undefined` slot
+    // never reaches this path.
+    if (w == 0 || w == 1) return PK_INT;
+    int fl = 0;
+    if (func_name_for(w, &fl)) return PK_FUNC;
+    int cls = body_class_of(w, 0);
+    if (cls == BODY_LIVE_HEAP) {
+        if ((w & 7) == 0 && dyn_header_ok((const unsigned char *)w)) return PK_OBJ;
+        return PK_INT;
+    }
+    if (cls == BODY_POOL && pool_str_len(w) < JX_STR_MAX_LEN) return PK_STR;
+    if (cls == BODY_LEGACY_WINDOW && (w & 7) == 0) {
+        // Legacy image (no body table): a plausible word inside the container's
+        // window is a container when its header validates, else a string.
+        if (dyn_header_ok((const unsigned char *)w)) return PK_OBJ;
+        if (pool_str_len(w) < JX_STR_MAX_LEN) return PK_STR;
+    }
+    {
+        u64 here = (u64)(unsigned long)&w;
+        if ((w & 7) == 0 && w >= here && w <= here + (8u << 20)
+            && dyn_header_ok((const unsigned char *)w)) {
+            return PK_OBJ;
+        }
+    }
+    if (w >= (u64)jx_str_arena && w < (u64)(jx_str_arena + JX_STR_ARENA_SIZE)) {
+        const unsigned char *q = (const unsigned char *)w;
+        u64 n = 0;
+        while (n < JX_STR_MAX_LEN && q[n] != 0) n++;
+        if (n < JX_STR_MAX_LEN) return PK_STR;
+    }
+    return PK_INT;
+}
+
+// Render a value word nothing proved (`PK_DYN`), according to [`probe_kind`]. A
+// string is quoted when it sits inside a container (`nested`) and printed as its
+// raw text at the top level, which is what `console.log` does.
+static void fmt_dyn(u64 w, int depth, int indent, int nested, sbuf *out) {
+    u8 k = probe_kind(w);
+    if (k == PK_OBJ) {
+        fmt_obj((const unsigned char *)w, depth, indent, out);
+        return;
+    }
+    if (k == PK_FUNC) {
+        func_render(w, out);
+        return;
+    }
+    if (k == PK_STR) {
+        u64 n = pool_str_len(w);
+        if (n >= JX_STR_MAX_LEN) {
+            const unsigned char *q = (const unsigned char *)w;
+            u64 m = 0;
+            while (m < JX_STR_MAX_LEN && q[m] != 0) m++;
+            n = m;
+        }
+        if (nested) sb_quote_str(out, (const char *)w, (int)n);
+        else sb_write(out, (const char *)w, (int)n);
+        return;
+    }
+    u64 u = w;
+    char tmp[24];
+    int l = 0;
+    if ((i64)w < 0) { u = (u64)(-((i64)w + 1)) + 1u; tmp[l++] = '-'; }
+    l += utoa(u, tmp + l);
+    sb_write(out, tmp, l);
+}
+
+// The rendering code a *field* slot's value word gets when the allocation's own
+// per-slot table proves nothing: the per-shape answer from the image's shape
+// table, **honoured only where the value word confirms it**, exactly as the
+// in-process `backend::x86_64::field_kind_for` does — so a stale or over-broad
+// hint can never print a pointer as a scalar, or dereference a scalar as a
+// pointer:
+//
+//   * `PK_BOOL` only for the two words a boolean can be;
+//   * `PK_NULL` / `PK_UNDEF` only for their sentinels;
+//   * `PK_FLOAT` only when the probe found no heap object, string or function at
+//     the word, i.e. when the bits are the only reading left;
+//   * everything else — a string, an object, a function, an integer, or no
+//     answer at all — goes to the generic probe (`PK_DYN`), which classifies the
+//     word by address and never decodes a pointer as an integer.
+static u8 field_kind_for(u32 shape, u32 slot, u64 word) {
+    u8 k = shape_kind_code(shape, slot);
+    if (k == PK_BOOL && word <= 1) return PK_BOOL;
+    if (k == PK_NULL && word == 0) return PK_NULL;
+    if (k == PK_UNDEF && word == 1) return PK_UNDEF;
+    if (k == PK_FLOAT && probe_kind(word) == PK_INT) return PK_FLOAT;
+    return PK_DYN;
+}
+
 static void fmt_value(const unsigned char *p, u8 kind, u16 ek, int depth, int indent, sbuf *out) {
     u8 k = (kind == PK_UNKNOWN) ? elem_kind_code(ek) : kind;
     // An if/else chain, not a `switch`: a dense `switch` compiles to a jump
@@ -1300,9 +1726,43 @@ static void fmt_value(const unsigned char *p, u8 kind, u16 ek, int depth, int in
     } else if (k == PK_FUNC) {
         func_render(hdr_u64(p, 0), out);
     } else if (k == PK_OBJ) {
-        fmt_obj((const unsigned char *)hdr_u64(p, 0), depth, indent, out);
+        // A `PK_OBJ` slot may hold the `undefined` sentinel (or `null`) rather
+        // than a live object: a bounds-checked load is typed as an object on its
+        // in-bounds arm, but an out-of-bounds read yields the sentinel, which
+        // shares the slot. The bump heap hands out only 8-aligned pointers, so a
+        // misaligned word is a sentinel — render it as node does instead of
+        // dereferencing it, which would fault on address 1. Mirrors the
+        // in-memory `fmt_obj_or_sentinel`.
+        u64 w = hdr_u64(p, 0);
+        if (w == 0) {
+            sb_cstr(out, "null");
+        } else if ((w & 7) != 0) {
+            if (w == 1) {
+                sb_cstr(out, "undefined");
+            } else {
+                i64 sv = (i64)w;
+                char tmp[24]; int l = 0; u64 su;
+                if (sv < 0) { su = (u64)(-(sv + 1)) + 1u; tmp[l++] = '-'; } else su = (u64)sv;
+                l += utoa(su, tmp + l);
+                sb_write(out, tmp, l);
+            }
+        } else {
+            fmt_obj((const unsigned char *)w, depth, indent, out);
+        }
+    } else if (k == PK_DYN) {
+        fmt_dyn(hdr_u64(p, 0), depth, indent, 1, out);
     } else {
-        i64 v = (i64)hdr_u64(p, 0);
+        // An integer slot. Below the fast limit the word is the integer; a
+        // larger word cannot be one of this backend's integers, so it is probed
+        // — the compiled representation is integer-by-default wherever nothing
+        // proved a representation, and a pointer in such a slot is what the
+        // audit found.
+        u64 w = hdr_u64(p, 0);
+        if (w >= ((u64)1 << 32)) {
+            fmt_dyn(w, depth, indent, 1, out);
+            return;
+        }
+        i64 v = (i64)w;
         char tmp[24]; int l = 0; u64 u;
         if (v < 0) { u = (u64)(-(v + 1)) + 1u; tmp[l++] = '-'; } else u = (u64)v;
         l += utoa(u, tmp + l);
@@ -1333,10 +1793,13 @@ static double round_away(double x) {
 //     no entry already spans a line;
 //   * failing that, one entry per line -- which is also how a wide object wraps.
 // `numeric` (an all-int/float array) right-aligns the grouped columns; objects
-// and mixed arrays left-align.
+// and mixed arrays left-align. `base`/`baselen` is node's constructor prefix
+// (`Point { x: 1 }`), empty for everything that is not a named class instance;
+// it is written before the opening brace in both layouts and counted in the
+// single-line `breakLength` budget, exactly as `reduce_to_single_string` does.
 static void emit_container(const char *scratch, const int *off, const int *elen,
                            const int *cw, int m, int is_array, int indent,
-                           int numeric, sbuf *out) {
+                           int numeric, const char *base, int baselen, sbuf *out) {
     int grouped = 0, columns = 0, output_length = m;
     int maxlen[MAX_COLUMNS];
 
@@ -1386,13 +1849,14 @@ static void emit_container(const char *scratch, const int *off, const int *elen,
         for (int i = 0; i < m && !has_nl; i++)
             for (int b = 0; b < elen[i]; b++)
                 if (scratch[off[i] + b] == '\n') { has_nl = 1; break; }
-        int start = m + indent + 1 + 10; // braces.0.len() == 1, base empty
+        int start = m + indent + 1 + baselen + 10; // braces.0.len() == 1
         int total = m + start;
         int below = 1;
         if (total + m > BREAK_LENGTH) below = 0;
         if (below)
             for (int i = 0; i < m; i++) { total += cw[i]; if (total > BREAK_LENGTH) { below = 0; break; } }
         if (below && !has_nl) {
+            if (baselen) { sb_write(out, base, baselen); sb_putc(out, ' '); }
             sb_putc(out, is_array ? '[' : '{');
             sb_putc(out, ' ');
             for (int i = 0; i < m; i++) { if (i) sb_cstr(out, ", "); sb_write(out, scratch + off[i], elen[i]); }
@@ -1405,6 +1869,7 @@ static void emit_container(const char *scratch, const int *off, const int *elen,
     // Multi-line: `{`/`[`, each row on its own line indented `indent + 2`, the
     // closing brace back at `indent`. Rows are grouped columns for a grouped
     // array, else the individual entries.
+    if (baselen) { sb_write(out, base, baselen); sb_putc(out, ' '); }
     sb_putc(out, is_array ? '[' : '{');
     sb_putc(out, '\n'); sb_spaces(out, indent); sb_cstr(out, "  ");
     int first = 1;
@@ -1460,15 +1925,25 @@ static void fmt_obj(const unsigned char *p, int depth, int indent, sbuf *out) {
     int namelen[OBJ_MAX_ENTRIES];
     int m = 0;
     u16 ek = is_array ? hdr_u16(p, 2) : 0;
+    // node's constructor prefix, empty for everything that is not a named class
+    // instance. An array never carries one (node's `B(0) []` form is a
+    // different layout this runtime does not reproduce).
+    const unsigned char *base = 0;
+    int baselen = 0;
 
     if (is_array) {
         if (count > OBJ_MAX_ENTRIES) clean_trap("standalone: too many array elements to format");
         for (u32 i = 0; i < count; i++) order[m++] = (int)i;
     } else {
         u32 nf = shape_nfields(shape);
-        if (nf == 0xFFFFFFFFu) { sb_cstr(out, "[Object]"); return; }
+        if (nf == 0xFFFFFFFFu || !shape_parent_consistent(shape)) { sb_cstr(out, "[Object]"); return; }
+        base = shape_ctor(shape, &baselen);
         u32 n = nf < count ? nf : count;
-        if (n == 0) { sb_cstr(out, "{}"); return; }
+        if (n == 0) {
+            if (baselen) { sb_write(out, (const char *)base, baselen); sb_putc(out, ' '); }
+            sb_cstr(out, "{}");
+            return;
+        }
         if (n > OBJ_MAX_ENTRIES) clean_trap("standalone: too many object fields to format");
         for (u32 slot = 0; slot < n; slot++) nameptr[slot] = shape_field_name(shape, slot, &namelen[slot]);
         // node enumerates integer-index keys first (ascending), then the rest.
@@ -1506,7 +1981,18 @@ static void fmt_obj(const unsigned char *p, int depth, int indent, sbuf *out) {
         } else {
             sb_quote_key(&ent, (const char *)nameptr[slot], namelen[slot]);
             sb_cstr(&ent, ": ");
-            fmt_value(p + 8 + 8 * slot, k, 0, depth + 1, indent + 2, &ent);
+            // A field the allocation's own table could not type (a class
+            // instance's fields are written by its constructor, in another
+            // function) is resolved from the image's per-shape kind block when
+            // that block proves the slot — honoured only where the value word
+            // confirms it — and otherwise probed, rather than read as an
+            // integer, which is what printed `true` as `1`, a double as its
+            // IEEE-754 bits and a field's pointer as an enormous number.
+            u8 fk = k;
+            if (fk == PK_UNKNOWN) {
+                fk = field_kind_for((u32)shape, (u32)slot, hdr_u64(p, 8 + 8 * slot));
+            }
+            fmt_value(p + 8 + 8 * slot, fk, 0, depth + 1, indent + 2, &ent);
         }
         elen[i] = ent.len - off[i];
     }
@@ -1518,7 +2004,8 @@ static void fmt_obj(const unsigned char *p, int depth, int indent, sbuf *out) {
         for (int b = 0; b < elen[i]; b++) if (((unsigned char)scratch[off[i] + b] & 0xC0) != 0x80) w++;
         cw[i] = w;
     }
-    emit_container(scratch, off, elen, cw, m, is_array, indent, is_array ? numeric : 0, out);
+    emit_container(scratch, off, elen, cw, m, is_array, indent, is_array ? numeric : 0,
+                   (const char *)base, baselen, out);
 }
 
 // print of a value the static type proves to be an object or an array. A value
@@ -1527,15 +2014,29 @@ static void fmt_obj(const unsigned char *p, int depth, int indent, sbuf *out) {
 void jx_print_obj(i64 pp) {
     const unsigned char *p = (const unsigned char *)pp;
     if (p == 0 || ((u64)p & 7) != 0) {
-        char buf[24]; int len = 0; u64 u; i64 v = pp;
-        if (v < 0) { u = (u64)(-(v + 1)) + 1u; buf[len++] = '-'; } else u = (u64)v;
-        len += utoa(u, buf + len); buf[len++] = '\n';
-        sys_write(1, buf, (u64)len);
+        // Not a heap object: probe the word instead of decoding it. The type
+        // this path was entered on can be wrong (an element load whose stores
+        // join to an object holds a string pointer now and then), and a pool
+        // string printed as an integer is a wrong answer. A small integer and
+        // the `undefined` sentinel still render as they did.
+        char buf[OBJ_SCRATCH];
+        sbuf out = { buf, 0, OBJ_SCRATCH };
+        // Anchor the legacy (body-table-less) probe, as the writer that emitted
+        // such an image did.
+        const unsigned char *prev = dyn_container;
+        if (prev == 0 && (u64)p >= DYN_IMAGE_LO) dyn_container = p;
+        fmt_dyn((u64)pp, 0, 0, 0, &out);
+        dyn_container = prev;
+        sb_putc(&out, '\n');
+        sys_write(1, buf, (u64)out.len);
         return;
     }
     char buf[OBJ_SCRATCH];
     sbuf out = { buf, 0, OBJ_SCRATCH };
+    const unsigned char *prev = dyn_container;
+    if (prev == 0) dyn_container = p;
     fmt_obj(p, 0, 0, &out);
+    dyn_container = prev;
     sb_putc(&out, '\n');
     sys_write(1, buf, (u64)out.len);
 }
@@ -1550,18 +2051,13 @@ void jx_print_func(i64 addr) {
 }
 
 // print of a call result whose return kind the table could not prove: a known
-// function address renders as a function, anything else as the integer it is.
+// function address renders as a function, a heap object (a factory or a builder
+// returning an array) as that object, and anything else as the integer it is.
+// Nothing that is a pointer is ever printed as an integer.
 void jx_print_func_or_int(i64 v) {
     int len = 0;
     const unsigned char *nm = func_name_for((u64)v, &len);
-    if (nm == 0) {
-        char buf[24]; int l = 0; u64 u; i64 vv = v;
-        if (vv < 0) { u = (u64)(-(vv + 1)) + 1u; buf[l++] = '-'; } else u = (u64)vv;
-        l += utoa(u, buf + l); buf[l++] = '\n';
-        sys_write(1, buf, (u64)l);
-    } else if (is_anon(nm, len)) {
-        sys_write(1, "[Function (anonymous)]\n", 24);
-    } else {
+    if (nm != 0 && !is_anon(nm, len)) {
         char buf[256];
         sbuf out = { buf, 0, 256 };
         sb_cstr(&out, "[Function: ");
@@ -1569,7 +2065,23 @@ void jx_print_func_or_int(i64 v) {
         sb_putc(&out, ']');
         sb_putc(&out, '\n');
         sys_write(1, buf, (u64)out.len);
+        return;
     }
+    if (nm != 0) {
+        sys_write(1, "[Function (anonymous)]\n", 24);
+        return;
+    }
+    char buf[OBJ_SCRATCH];
+    sbuf out = { buf, 0, OBJ_SCRATCH };
+    // The value itself anchors the legacy probe (see `jx_print_obj`).
+    const unsigned char *prev = dyn_container;
+    if (prev == 0 && (u64)v >= DYN_IMAGE_LO) {
+        dyn_container = (const unsigned char *)v;
+    }
+    fmt_dyn((u64)v, 0, 0, 0, &out);
+    dyn_container = prev;
+    sb_putc(&out, '\n');
+    sys_write(1, buf, (u64)out.len);
 }
 
 
