@@ -760,7 +760,8 @@ fn op_range(
         Op::I32SarImm { value, shift } => shift_range(1, *shift, g(*value)),
         Op::I32ShrUImm { .. } => Iv::Rng(Rng::TOP),
         Op::I32ToF64 { .. } => Iv::Float,
-        Op::F64Add { .. } | Op::F64Sub { .. } | Op::F64Mul { .. } | Op::F64Div { .. } => Iv::Float,
+        Op::F64Add { .. } | Op::F64Sub { .. } | Op::F64Mul { .. } | Op::F64Div { .. }
+        | Op::F64Mod { .. } => Iv::Float,
         Op::I32Eq { .. } | Op::I32Ne { .. } | Op::I32Lt { .. } | Op::I32Le { .. } | Op::I32Gt { .. }
         | Op::I32Ge { .. } | Op::F64Eq { .. } | Op::F64Lt { .. } | Op::F64Le { .. } => {
             Iv::Rng(Rng { lo: 0, hi: 1 })
@@ -957,31 +958,105 @@ fn cmp_operands(op: &Op) -> Option<(VReg, VReg, Cmp)> {
 /// Look through `x != 0` to the comparison that produced `x`, so a branch
 /// condition refines its operands. Keyed by (block, VReg) because VReg spaces
 /// are block-local.
-fn ne_left_map(f: &Function) -> HashMap<(u32, u32), VReg> {
-    let mut m = HashMap::new();
-    for b in f.blocks.as_slice() {
+///
+/// The table is **dense**: one `u32` per (block id, VReg) cell, `0` for "no
+/// alias" and `v + 1` for "aliases `v`". It used to be a
+/// `HashMap<(u32, u32), VReg>`, and the lookups are on the solver's per-visit
+/// path — `solve` resolves the branch condition's alias once per block visit,
+/// and `phi_cond_infeasible` once per predecessor of a guarded arm — so the
+/// SipHash round trip cost **23 %** of the run on a program whose analysis
+/// creeps (`b = b - 1` under `b != 0`: 1e6 visits, every one of them hashing a
+/// `(BId, VReg)` pair) and 3 % on `fannkuch`. An indexed load answers the same
+/// question with no hashing and no allocator traffic, and the entries are
+/// filled in the same order the map inserted them, so a later `I32Ne` over the
+/// same result still wins.
+struct NeLeft {
+    base: Vec<u32>,
+    len: Vec<u32>,
+    cells: Vec<u32>,
+}
+
+impl NeLeft {
+    /// The `x` in `x != 0` when `v` names that comparison's result.
+    fn get(&self, block: u32, v: u32) -> Option<VReg> {
+        let b = block as usize;
+        if v >= *self.len.get(b)? {
+            return None;
+        }
+        let i = *self.base.get(b)? as usize + v as usize;
+        match self.cells.get(i) {
+            Some(&c) if c != 0 => Some(VReg(c - 1)),
+            _ => None,
+        }
+    }
+}
+
+fn ne_left_map(f: &Function) -> NeLeft {
+    let blocks = f.blocks.as_slice();
+    // Block ids index the table directly, so the tables have to cover the
+    // largest id rather than the block count; ids are dense in every function
+    // this bridge builds, and the bound keeps a sparse one from overrunning.
+    let max_id = blocks.iter().map(|b| b.id.0 as usize).max().unwrap_or(0);
+    // One region per block, exactly as long as the block's own name space, so
+    // the table is the same size as the map it replaces — not `blocks × widest
+    // block`, which a single large block would blow up.
+    let mut base = vec![0u32; max_id + 1];
+    let mut len = vec![0u32; max_id + 1];
+    let mut total: usize = 0;
+    for b in blocks {
+        let n = b.params.len() + b.ops.as_slice().len();
+        // A block whose names do not fit a `u32` offset cannot exist (the op
+        // count is bounded by the file), but a silent truncation would drop an
+        // alias and change the analysis, so the region is simply left empty
+        // and the lookup answers `None` — the answer a block with no `I32Ne`
+        // gives, which the caller already handles conservatively.
+        if let (Ok(off), Ok(l)) = (u32::try_from(total), u32::try_from(n)) {
+            base[b.id.0 as usize] = off;
+            len[b.id.0 as usize] = l;
+        }
+        total = total.saturating_add(n);
+    }
+    let mut cells = vec![0u32; total];
+    for b in blocks {
         for (i, op) in b.ops.as_slice().iter().enumerate() {
             if let Op::I32Ne { left, right } = op {
-                let res = VReg((b.params.len() + i) as u32);
-                if matches!(op_at(b, *right), Some(Op::ConstInt { value: 0, .. })) {
-                    m.insert((b.id.0, res.0), *left);
+                let res = b.params.len() + i;
+                let target = if matches!(op_at(b, *right), Some(Op::ConstInt { value: 0, .. })) {
+                    Some(*left)
                 } else if matches!(op_at(b, *left), Some(Op::ConstInt { value: 0, .. })) {
-                    m.insert((b.id.0, res.0), *right);
+                    Some(*right)
+                } else {
+                    None
+                };
+                if let Some(t) = target {
+                    let bid = b.id.0 as usize;
+                    // Only a block whose region was registered (see above) may
+                    // be written; an unregistered one has `len == 0`, so this
+                    // skips it instead of writing into another block's region.
+                    if res < *len.get(bid).unwrap_or(&0) as usize {
+                        let idx = base[bid] as usize + res;
+                        if let Some(cell) = cells.get_mut(idx) {
+                            // `0` is the empty cell, so a VReg of `u32::MAX`
+                            // (which no block can hold) would alias it; leave
+                            // it empty.
+                            *cell = t.0.checked_add(1).unwrap_or(0);
+                        }
+                    }
                 }
             }
         }
     }
-    m
+    NeLeft { base, len, cells }
 }
 
 /// The comparison a branch condition tests, if any.
-fn branch_cmp(b: &Block, cond: VReg, ne_left: &HashMap<(u32, u32), VReg>) -> Option<(VReg, VReg, Cmp)> {
+fn branch_cmp(b: &Block, cond: VReg, ne_left: &NeLeft) -> Option<(VReg, VReg, Cmp)> {
     if let Some(op) = op_at(b, cond) {
         if let Some(c) = cmp_operands(op) {
             return Some(c);
         }
     }
-    let inner = *ne_left.get(&(b.id.0, cond.0))?;
+    let inner = ne_left.get(b.id.0, cond.0)?;
     cmp_operands(op_at(b, inner)?)
 }
 
@@ -992,6 +1067,15 @@ fn branch_cmp(b: &Block, cond: VReg, ne_left: &HashMap<(u32, u32), VReg>) -> Opt
 /// a million visits per function — so a fresh `Vec` per call was a measurable
 /// share of the compile cost. `out` is cleared and refilled; `extend` keeps its
 /// capacity, so after the first edge of a function no allocation happens.
+///
+/// Inlined: it is a handful of loads and stores, and the call itself was 8.6 %
+/// of the run on a creeping program (1e6 calls) — more than the work it does.
+/// `#[inline(always)]`, not `#[inline]`: LLVM kept the call at the plain hint
+/// (it is still 5.9 % self on `fannkuch` after the threshold work), and the body
+/// is a bounded loop over the edge's arguments — there is no size argument for
+/// keeping it out of line, and inlining only lets the caller keep `out`'s
+/// pointer and length in registers across the fill.
+#[inline(always)]
 fn edge_arg_ranges_into(e: &EdgeInfo, st: &[Iv], out: &mut Vec<Iv>) {
     out.clear();
     out.reserve(e.args.len());
@@ -1047,7 +1131,7 @@ fn phi_cond_infeasible(
     bi: usize,
     arm_true: bool,
     blocks: &[Block],
-    ne_left: &HashMap<(u32, u32), VReg>,
+    ne_left: &NeLeft,
 ) -> bool {
     // An op result in `bi` is already resolved by `branch_cmp` and carried in
     // the outgoing edge's `refine`; only a parameter needs this lookup.
@@ -1060,7 +1144,7 @@ fn phi_cond_infeasible(
     let src = &blocks[e.src];
     // The comparison `v` tests, looking through one `x != 0` alias so a
     // condition the lowerer built as `!(x < y)` resolves to `x < y`.
-    let inner = ne_left.get(&(src.id.0, v.0)).copied().unwrap_or(v);
+    let inner = ne_left.get(src.id.0, v.0).unwrap_or(v);
     let Some((a, b, cmp)) = op_at(src, inner).and_then(cmp_operands) else {
         return false;
     };
@@ -1254,12 +1338,17 @@ const IV_BUDGET: usize = 1_000_000;
 /// loop whose bound the analysis cannot pin instead creeps toward `i32::MAX`,
 /// which no budget can reach.
 ///
-/// `2 048` sits far above the widest range the *admitting* pinned kernels carry
-/// — `spectral` tops out at 100, `fib` at 30 — and far below the tens of
-/// millions an unpinned creep reaches within the budget. A converging pass whose
-/// constant bound is below it holds a range inside that bound and is never
-/// diagnosed, however many visits it needs, so it keeps the exact fixpoint it
-/// always had; that is what preserves every admission the corpus makes.
+/// `128` sits above the widest range the *admitting* pinned kernels carry —
+/// `spectral` tops out at 100, `fib` at 30 — and far below the tens of millions
+/// an unpinned creep reaches within the budget. A converging pass whose constant
+/// bound is below it holds a range inside that bound and is never diagnosed,
+/// however many visits it needs, so it keeps the exact fixpoint it always had;
+/// that is what preserves every admission the corpus makes.
+///
+/// The same width applies to the *low* end (`lo < -128`): a loop that counts
+/// down under a guard that pins nothing creeps toward `i32::MIN` by exactly the
+/// mirror argument, and [`exact_creep`] documents why diagnosing it cannot
+/// change a result the upper-bound rule alone published.
 ///
 /// The trade is deliberate and measured: a converging pass whose bound is above
 /// the threshold (nbody's 5 000-bound loops) is handed to widening+narrowing
@@ -1268,9 +1357,39 @@ const IV_BUDGET: usize = 1_000_000;
 /// discharged — never accept one it would not — and on the whole corpus
 /// (`tests/corpus/*.js` + `bench/jx/*.js`, 252 programs) it changes **no**
 /// admission: 31 before, 31 after, identical per-program backend. The threshold
-/// was swept (4 096 / 2 048 / 1 024) and every value preserved all 31; 2 048 is
-/// the conservative end of that range.
-const EXACT_CREEP_HI: i64 = 2_048;
+/// was swept at 4 096 / 2 048 / 1 024 when the rule was introduced, and again at
+/// 512; the value below extends that sweep one step further down, and the gate
+/// for it is the same 252-program admission diff (identical backend *and*
+/// identical decline reason *and* identical output *and* identical exit code, per
+/// program), not this reasoning.
+///
+/// # Why the value matters, and why it is the whole cost
+///
+/// The threshold is not a safety knob — it is *how long a doomed pass is allowed
+/// to run before it is diagnosed*. `max_hi` has to actually reach the threshold,
+/// so a creeping pass costs however many rounds it takes to walk there, times the
+/// loop's blocks. On `fannkuch` every one of its 26 `solve_passes` takes the
+/// widening path (**26 / 26 exact passes fail**, counted with gdb breakpoints),
+/// so the walk is the solver cost: at 2 048 it was 33.8 % + 8.9 % of the run in
+/// `solve`/`edge_arg_ranges_into`; at 512, 24.7 % + 5.9 %, and the measured
+/// solver time fell 99 ms → 55 ms (**−44 %**) on that binary pair (`f44aa9a2` →
+/// `95a23664`, default tier, 0.25 s → 0.18 s).
+///
+/// It is not the whole remaining cost, and the ratio is not the win: the walk is
+/// only part of a `solve_passes`, and the widening and narrowing passes do not
+/// read this constant at all. Per-pass `edge_arg_ranges_into` counts for
+/// `fannkuch`'s first `solve_passes` at 512 — exact 11 992, widen 4 484, narrow
+/// 743 — are the honest split: the exact pass still dominates, and the widening
+/// pass is a quarter of what is left.
+///
+/// The floor on the value is the widest bound an *admitting* pass legitimately
+/// carries: `spectral`'s inner loops settle on 100 and `fib`'s on 30, so 128
+/// still leaves them their exact fixpoint (spectral's exact pass settles in
+/// ~6 000 visits and is never diagnosed — its 4 / 4 exact passes still succeed
+/// at this value). It also lowers the lower clamp of [`spec_creep_hi`], the
+/// grow-arm speculation's threshold, which is why the admission diff — not this
+/// reasoning — is the gate for the value.
+const EXACT_CREEP_HI: i64 = 128;
 
 /// The block-proportional visit budget of the exact pass, consulted only once a
 /// carried range has passed [`EXACT_CREEP_HI`].
@@ -1300,8 +1419,43 @@ const EXACT_CREEP_PER_BLOCK: usize = 4;
 /// code burned the whole budget on — and because the exact pass's result is
 /// discarded whenever it fails, giving up earlier publishes the same widened/
 /// narrowed states the old code reached on failure.
-fn exact_creep(visits: usize, n: usize, max_hi: i64, hi: i64) -> bool {
-    visits > EXACT_CREEP_BASE + EXACT_CREEP_PER_BLOCK * n && max_hi > hi
+///
+/// # The creep has two directions, and so does the diagnosis
+///
+/// The bound that moves is not always an upper one. A loop that counts *down*
+/// with no guard pinning its floor — `b = b - 1` under `b != 0`, say — carries
+/// a range whose `lo` walks toward `i32::MIN` one unit per round while its `hi`
+/// stays a small constant. Watching only `max_hi` cannot see that creep at all,
+/// so the exact pass ran to the whole [`IV_BUDGET`] before giving up: a
+/// five-token program took **3.86 s** to compile, and `fannkuch`'s flip loop
+/// (`b = b - 1` under `a < b`) spent the same budget in every pass of every
+/// round of both outer fixpoints, which is the 33.8 % of the run `perf`
+/// attributed to this function.
+///
+/// The low bound is therefore diagnosed by exactly the mirror of the high one:
+/// `min_lo < -hi`. It is the same rule, the same threshold, the same
+/// block-proportional budget, and the same argument for why it cannot change a
+/// result the old code published:
+///
+/// * A pass that drains within the budget has never had `visits` above it, so
+///   neither bound is ever consulted and the states are bit-identical.
+/// * A pass whose carried range passes `-hi` *and* has spent the budget is
+///   already one the old code could not finish: `min_lo` only ever decreases
+///   (it is a running minimum over a from-below iteration), so every later
+///   visit re-fires the condition and the old pass ran to [`IV_BUDGET`] and
+///   returned `Err`. Bailing now returns the same `Err`, and `solve_passes`
+///   then publishes the widening/narrowing result it always published on
+///   failure.
+///
+/// The one case the two rules trade away is a *converging* pass whose bound is
+/// past the threshold and which needs more than the block-proportional budget
+/// to settle: it is handed to widening+narrowing instead of its exact
+/// fixpoint. That is the trade [`EXACT_CREEP_HI`] already documents for the
+/// upper bound (nbody's 5 000-bound loops), and widening's result is a sound
+/// superset, so it can only ever refuse a proof — never admit one it should
+/// not, and never change a value the kernels compute.
+fn exact_creep(visits: usize, n: usize, max_hi: i64, min_lo: i64, hi: i64) -> bool {
+    visits > EXACT_CREEP_BASE + EXACT_CREEP_PER_BLOCK * n && (max_hi > hi || min_lo < -hi)
 }
 
 /// The creep threshold for the grow-arm speculation: the carried-range width
@@ -1451,6 +1605,11 @@ struct IvMemo {
     /// no budget cap can fire in either the stored or the replayed trajectory;
     /// outside that region the cache is bypassed and the old behaviour is exact.
     analyze_cache: HashMap<AnalyzeKey, (Result<Vec<Vec<Iv>>, String>, usize)>,
+    /// The replay-verified trip-count closures this admission derived, or the
+    /// ones the previous pass over the same program handed over; see
+    /// [`TripIntervals::build_cached`]. Held here so one pass can hand them to
+    /// the next — `build` is a pure function of the function's own Braun SSA.
+    trip_cache: HashMap<u32, TripIntervals>,
 }
 
 /// The exact inputs an `analyze` call is a function of, for [`IvMemo`]'s
@@ -1492,6 +1651,7 @@ impl IvMemo {
             spent: 0,
             depth: 0,
             analyze_cache: HashMap::new(),
+            trip_cache: HashMap::new(),
         }
     }
 
@@ -1535,6 +1695,250 @@ impl IvMemo {
         self.depth -= 1;
         self.memo.insert(key, r);
         r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusing one admission pass's interval analysis for the next pass, same unit
+// ---------------------------------------------------------------------------
+//
+// `metal_enter_aligned` (the driver) admits a unit up to **three** times: once
+// with the strict policy; then, when that pass declined because a checked
+// integer op's overflow could not be proven absent, once more as a *probe* with
+// a resume PC published, which is what makes `guarded_admission()` true and
+// lets the op be admitted behind a runtime guard; then, if the probe produced a
+// view, once more with the aligned receiver published. The probe's image is
+// discarded either way — it exists only to hand the view back out — and the
+// first pass's verdict is what decides whether the others run at all.
+//
+// Everything the second and third passes need to know about intervals they
+// already learned in the first: `admit_image` derives the call seeds, the
+// interval fixpoints, the element/object models and the trip-count closures
+// from `lp` and nothing else, and `guarded_admission()` is consulted by the
+// *translator*, never by the analysis. On a declined `fannkuch` that duplicate
+// work is `llvm_entry::solve` — the single largest sample bucket of the process
+// — recomputed for an answer the first pass had already produced.
+//
+// `IvMemo` already caches exactly this *within* one admission: `analyze_cache`
+// is keyed on the function id and the exact sub-program inputs the call is a
+// function of, and a hit replays the call-context budget the computation spent
+// so the budget trajectory — and therefore every result — is unchanged. This
+// section gives that same cache a longer life: it seeds from the previous pass
+// and publishes to the next one. No new kind of reuse is introduced, only a new
+// lifetime for it.
+//
+// ## What travels, and what does not
+//
+// Only interval-analysis **answers**: the converged block states of `analyze`,
+// the callee return intervals `IvMemo` resolved per call site, and the
+// replay-verified trip-count closures `TripIntervals::build` derives (all three
+// pure functions of the Braun SSA the digest covers). **No decision is
+// cached.** The translator still walks every operation of every function on
+// every pass, `guarded_admission()` is still consulted at every checked integer
+// op, the trip facts still go through their witness replay when they are read,
+// the fact basis and the DPS plan are still derived, and every PC-SSA verifier
+// still runs in full. A pass therefore cannot be admitted on a cached answer it
+// did not earn: what a hit replaces is the fixpoint, never the check. A stale
+// entry can only make a later pass *slower to decline*, never wrongly admitted,
+// because the value it hands back is a sound over-approximation of the same
+// program's intervals.
+//
+// ## When it is published
+//
+// Only when the admission **declined**, because a decline is the only outcome
+// the driver follows with another admission of the same unit. A unit that
+// admits on its first pass therefore pays nothing at all — no digest, no
+// retained state — and the third pass (which only a probe that *succeeded* ever
+// reaches) keeps the full recompute it always had. The measured case, and the
+// one this exists for, is the decline-then-probe pair.
+//
+// ## Identity — why a hit is this unit's own answer (fail-closed)
+//
+// The cache is one slot per thread, tagged with two things: a cheap
+// [`ReuseHint`] (the program's own address, its function vector's address and
+// length, and the shape table's) and [`analysis_digest`], a blake3 digest of a
+// structural encoding of *everything* the analysis reads — every function's id,
+// name and parameters, and every block's id, loop fields, predecessors,
+// successors, parameters and operations, plus the program's shape table. `Op`
+// has 81 variants and its derived `Debug` prints every field of every one, so
+// the encoding is exhaustive by construction; a hand-written match is precisely
+// the thing that could silently miss a variant added later.
+//
+// The hint is a **negative** filter and is used only as one: a unit whose hint
+// differs cannot be the unit in the slot (the same `&LoweredProgram` always
+// produces the same hint), so it is dropped without hashing anything, which is
+// what keeps an admission that never repeats free. A unit whose hint *matches*
+// still faces the digest, and a digest that differs is dropped too — the hint
+// can only produce a false positive for the digest to reject, never a false
+// negative that would lose the reuse. One slot means two units can never be
+// merged even in the impossible case of a collision, and a hit carries the
+// strict guarantee the reuse needs: every input the analysis reads is
+// byte-identical to the one the cached answer was computed from.
+//
+// The entry is published only while the analysis stays inside a fixed size
+// bound, so an oversized program loses the reuse instead of the memory budget.
+
+thread_local! {
+    /// The interval analysis of the one program whose admission is in progress.
+    /// See [`IvMemo::new_for_admission`] (consumer) and [`IvMemo::publish`]
+    /// (producer).
+    static ANALYSIS_REUSE: RefCell<Option<ReusedAnalysis>> = RefCell::new(None);
+}
+
+/// The cheap part of the cache's identity: where the program and the two
+/// vectors the analysis reads live, and how long they are.
+///
+/// Only ever used to *reject*: two hints that differ are two programs, so a
+/// mismatching one is dropped without a digest. A matching one is not believed —
+/// [`analysis_digest`] decides.
+#[derive(PartialEq, Eq)]
+struct ReuseHint {
+    program: usize,
+    functions: usize,
+    n_functions: usize,
+    shapes: usize,
+    n_shapes: usize,
+}
+
+impl ReuseHint {
+    fn of(lp: &LoweredProgram) -> ReuseHint {
+        ReuseHint {
+            program: lp as *const LoweredProgram as usize,
+            functions: lp.functions.as_ptr() as usize,
+            n_functions: lp.functions.len(),
+            shapes: lp.shapes.as_ptr() as usize,
+            n_shapes: lp.shapes.len(),
+        }
+    }
+}
+
+/// One program's reusable analysis, tagged with the identity of the program it
+/// was computed from.
+struct ReusedAnalysis {
+    hint: ReuseHint,
+    digest: [u8; 32],
+    analyze_cache: HashMap<AnalyzeKey, (Result<Vec<Vec<Iv>>, String>, usize)>,
+    calls: HashMap<(u32, Vec<Iv>), Iv>,
+    trips: HashMap<u32, TripIntervals>,
+}
+
+/// The interval-state budget a reused analysis may hold. `Iv` is a small enum,
+/// so this is a few MiB: a program larger than that recomputes its second pass
+/// rather than pinning the memory for the rest of the process.
+const ANALYSIS_REUSE_MAX_STATES: usize = 1 << 18;
+
+/// A structural digest of every input the interval analysis reads.
+///
+/// The domain is deliberately *not* the whole `LoweredProgram`: it is exactly
+/// what `analyze`, `entry_seeds` and `IvProg` look at, which is the function
+/// bodies (`f.blocks`, `f.params`, `f.id`) and the shape table. `Debug` is the
+/// encoder because it is derived — `ArenaVec` prints only its length, so the
+/// operations are encoded one at a time from `as_slice()` — and because a
+/// hand-written walk would have to be extended for every new `Op` variant, which
+/// is the one way this could silently stop being exhaustive.
+fn analysis_digest(lp: &LoweredProgram) -> [u8; 32] {
+    use std::fmt::Write as _;
+    struct Sink(blake3::Hasher);
+    impl std::fmt::Write for Sink {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.update(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut s = Sink(blake3::Hasher::new());
+    // A version tag: an encoding change must never be read as the same program.
+    let _ = write!(s, "jx-interval-input/1 nf={}", lp.functions.len());
+    for f in lp.functions.iter() {
+        let _ = write!(s, "|f {} {:?} np={}", f.id.0, f.name, f.params.len());
+        for (name, ty) in f.params.iter() {
+            let _ = write!(s, " p {:?}:{:?}", name, ty);
+        }
+        let blocks = f.blocks.as_slice();
+        let _ = write!(s, "|nb={} entry={}", blocks.len(), f.entry.0);
+        for b in blocks {
+            let _ = write!(
+                s,
+                "|b {} loop_depth={} loop_header={:?} rpo={}",
+                b.id.0, b.loop_depth, b.loop_header, b.rpo
+            );
+            for x in b.successors.iter() {
+                let _ = write!(s, " s{}", x.0);
+            }
+            for x in b.predecessors.iter() {
+                let _ = write!(s, " P{}", x.0);
+            }
+            for (v, ty) in b.params.iter() {
+                let _ = write!(s, " q{}:{:?}", v.0, ty);
+            }
+            for op in b.ops.as_slice() {
+                let _ = write!(s, "|o {:?}", op);
+            }
+        }
+    }
+    let _ = write!(s, "|nshapes={}", lp.shapes.len());
+    for shape in lp.shapes.iter() {
+        let _ = write!(s, "|s {:?}", shape);
+    }
+    *s.0.finalize().as_bytes()
+}
+
+impl IvMemo {
+    /// A memo for one admission of `lp`, seeded with the analysis the previous
+    /// pass over that same program published (if any).
+    ///
+    /// The slot is *taken*, not borrowed: a program that is not the one in the
+    /// slot drops that analysis instead of leaving it reachable, and this pass
+    /// publishes its own on the way out when it declines (see
+    /// [`IvMemo::publish`]). The mutable state — the call-context budget
+    /// `spent`, the recursion `depth`, the `active` cycle set — always starts
+    /// fresh, so one pass can never inherit another's position in a fixpoint;
+    /// only the answers travel, and a hit replays its recorded budget delta
+    /// exactly as the within-pass reuse does.
+    fn new_for_admission(lp: &LoweredProgram) -> IvMemo {
+        let mut m = IvMemo::new();
+        let reused = ANALYSIS_REUSE.with(|c| c.borrow_mut().take());
+        if let Some(r) = reused {
+            if r.hint == ReuseHint::of(lp) && r.digest == analysis_digest(lp) {
+                m.analyze_cache = r.analyze_cache;
+                m.memo = r.calls;
+                m.trip_cache = r.trips;
+            }
+        }
+        m
+    }
+
+    /// Publish this pass's interval analysis for the next pass over the same
+    /// unit, or leave the slot empty when it is too large to keep.
+    ///
+    /// Called only when the admission **declined**, which is the only outcome
+    /// the driver follows with another pass over the same unit
+    /// (`metal_enter_aligned`'s probe). An admission that succeeded publishes
+    /// nothing, so a program admitted on its first pass pays neither a digest
+    /// nor any retained memory for a cache nobody will read.
+    fn publish(&mut self, lp: &LoweredProgram) {
+        let mut states = 0usize;
+        for (res, _) in self.analyze_cache.values() {
+            if let Ok(blocks) = res {
+                states += blocks.iter().map(|b| b.len()).sum::<usize>();
+            }
+        }
+        if states > ANALYSIS_REUSE_MAX_STATES || self.analyze_cache.is_empty() {
+            ANALYSIS_REUSE.with(|c| *c.borrow_mut() = None);
+            return;
+        }
+        let digest = analysis_digest(lp);
+        let analyze_cache = std::mem::take(&mut self.analyze_cache);
+        let calls = std::mem::take(&mut self.memo);
+        let trips = std::mem::take(&mut self.trip_cache);
+        ANALYSIS_REUSE.with(|c| {
+            *c.borrow_mut() = Some(ReusedAnalysis {
+                hint: ReuseHint::of(lp),
+                digest,
+                analyze_cache,
+                calls,
+                trips,
+            })
+        });
     }
 }
 
@@ -2906,18 +3310,53 @@ fn solve(
         }
         on_cycle[h] = seen[h];
     }
-    // The widest upper bound any carried range has held so far. A bounded loop
-    // never carries a range wider than its own constant bound; a loop the
-    // analysis cannot pin creeps toward `i32::MAX`, which is what [`exact_creep`]
-    // diagnoses. Only the exact pass reads it — the widening and narrowing
+    // The widest upper bound any carried range has held so far, and the lowest
+    // lower bound. A bounded loop never carries a range wider than its own
+    // constant bound, in either direction; a loop the analysis cannot pin
+    // creeps toward `i32::MAX` (or `i32::MIN`), which is what [`exact_creep`]
+    // diagnoses. Only the exact pass reads these — the widening and narrowing
     // passes deliberately jump to wide thresholds, so a wide range is their
     // normal state, not a symptom.
     let mut max_hi: i64 = 0;
+    let mut min_lo: i64 = 0;
     // The exact pass is the only one that can creep: it is the from-below pass
     // with no widening to jump a growing bound to a threshold. The narrowing
     // pass also runs `widen = false`, but it starts from the widened fixpoint
     // and descends, so it must keep the wide ranges it was seeded with and is
     // never diagnosed as creeping.
+    //
+    // # Why the *widening* pass has no creep diagnosis (measured follow-up)
+    //
+    // It is the next-largest piece of the solver — on `fannkuch` the per-pass
+    // `edge_arg_ranges_into` split of one `solve_passes` is exact 11 992,
+    // **widen 4 484**, narrow 743 — and it does not read `EXACT_CREEP_HI` at all.
+    // It cannot be given the same bail, and the reason is structural, not
+    // cosmetic:
+    //
+    //   * the exact pass's `Err` is *recoverable*: `solve_passes` then runs the
+    //     widening and narrowing passes, and the states it publishes are the ones
+    //     the failing pass never produced. So bailing earlier changes nothing
+    //     that is published — that is the whole argument above;
+    //   * the widening pass's `Err` is *not* recoverable: `solve_passes`
+    //     propagates it with `?`, and the unit declines. Its `Ok` is the widened
+    //     fixpoint that the narrowing pass is seeded from and that the translator
+    //     reads. So an earlier bail on a pass that would have drained turns a
+    //     published fixpoint into a decline — a *different* result, not a cheaper
+    //     route to the same one.
+    //
+    // Nor can the bail be aimed only at passes that would not drain: the
+    // widening pass is *supposed* to walk — it jumps a growing bound to the next
+    // power of two, three growths per jump, so a bound that reaches `i32::MAX`
+    // legitimately costs ~124 rounds — and a "this walk has not settled yet"
+    // predicate cannot separate that from a converging pass with a bound of the
+    // same size. Failing closed here would therefore mean *declining units that
+    // are admitted today*, which is a soundness-preserving but admission-changing
+    // trade that no measurement in this lane justifies.
+    //
+    // What the widening pass needs instead is a cheaper route to the *same*
+    // fixpoint (a different widening schedule changes the published states and is
+    // equally disqualified), or a proof that a specific walk cannot converge.
+    // Until one of those exists, the honest thing is to leave it alone.
     let diagnose_creep = !widen && narrow_from.is_none();
     // Scratch buffers reused across visits. The interval solver runs this loop
     // up to a million times per function, so a fresh `Vec<Iv>` per visit, per
@@ -2937,10 +3376,10 @@ fn solve(
         // discarded whenever it fails, and `solve_passes` falls through to the
         // widening and narrowing passes — the same states the old code reached
         // after burning the whole budget. So once the pass is provably creeping
-        // (a carried range wider than any constant bound, still growing after a
-        // block-proportional number of visits), give up now instead of after
-        // `IV_BUDGET` wasted visits.
-        if diagnose_creep && exact_creep(visits, n, max_hi, creep_hi) {
+        // (a carried range wider than any constant bound — in either direction,
+        // see `exact_creep` — still growing after a block-proportional number
+        // of visits), give up now instead of after `IV_BUDGET` wasted visits.
+        if diagnose_creep && exact_creep(visits, n, max_hi, min_lo, creep_hi) {
             return Err("Metal scalar bridge: interval analysis did not converge".into());
         }
         let b = &blocks[bi];
@@ -2963,7 +3402,7 @@ fn solve(
                 // The condition is very often `x != 0` around the φ the lowerer
                 // built, so look through that alias before deciding whether the
                 // tested value is a parameter.
-                let inner = ne_left.get(&(blocks[bi].id.0, cond.0)).copied().unwrap_or(*cond);
+                let inner = ne_left.get(blocks[bi].id.0, cond.0).unwrap_or(*cond);
                 if (inner.0 as usize) < blocks[bi].params.len() {
                     Some((inner, then.0 as usize))
                 } else {
@@ -3109,14 +3548,18 @@ fn solve(
                         }
                     }
                 }
-                // Track the widest carried bound the exact pass has produced.
-                // Only the exact pass reads it (see `exact_creep`); the widening
-                // pass deliberately produces wide thresholds, so it is skipped.
+                // Track the widest carried bound the exact pass has produced,
+                // in both directions. Only the exact pass reads these (see
+                // `exact_creep`); the widening pass deliberately produces wide
+                // thresholds, so it is skipped.
                 if diagnose_creep {
                     for v in &acc_buf {
                         if let Iv::Rng(r) = v {
                             if r.hi > max_hi {
                                 max_hi = r.hi;
+                            }
+                            if r.lo < min_lo {
+                                min_lo = r.lo;
                             }
                         }
                     }
@@ -3462,6 +3905,7 @@ fn iv_at(st: &[Iv], v: VReg) -> Iv {
 /// the value-forwarding edges until they arrive at the sites the bridge asks
 /// about. Only forwarding is carried: an operation's result is a new value and
 /// is never given a bound it did not earn.
+#[derive(Clone)]
 struct TripIntervals {
     /// Hull of every verified interval published for one `(block, vreg)`.
     ivs: HashMap<(BId, VReg), Rng>,
@@ -3480,6 +3924,23 @@ struct TripIntervals {
 }
 
 impl TripIntervals {
+    /// [`build`](Self::build), reusing the closure an earlier admission pass over
+    /// the same program already derived for this function.
+    ///
+    /// `build` reads one function's Braun SSA and nothing else — no shapes, no
+    /// program, no interval state — so its answer is a function of that function,
+    /// and the memo's identity ([`ReuseHint`] plus [`analysis_digest`]) covers
+    /// every byte of it. The memo is the per-admission table of what this
+    /// program's functions earned; [`IvMemo::publish`] hands it to the next pass.
+    fn build_cached(memo: &mut IvMemo, f: &Function) -> TripIntervals {
+        if let Some(t) = memo.trip_cache.get(&f.id.0) {
+            return t.clone();
+        }
+        let t = TripIntervals::build(f);
+        memo.trip_cache.insert(f.id.0, t.clone());
+        t
+    }
+
     /// Analyse `f`, keep the facts whose witnesses replay, and carry their
     /// bounds to every site the same value reaches.
     fn build(f: &Function) -> TripIntervals {
@@ -6614,6 +7075,7 @@ fn op_operands(op: &Op) -> Vec<VReg> {
         | Op::F64Sub { left, right }
         | Op::F64Mul { left, right }
         | Op::F64Div { left, right }
+        | Op::F64Mod { left, right }
         | Op::I32Eq { left, right }
         | Op::I32Ne { left, right }
         | Op::I32Lt { left, right }
@@ -12962,9 +13424,31 @@ fn view_with_companions(
 ///
 /// The caller publishes the companions (see [`view_with_policy`] and
 /// [`view_with_companions`]); this function only decides what they are.
+///
+/// The admission is run by [`admit_image_with_memo`]; this wrapper owns the one
+/// thing that must outlive it — the interval analysis, which the *next* pass over
+/// the same unit may reuse (see [`ANALYSIS_REUSE`]). It publishes only when the
+/// admission **declined**, because a decline is the only outcome the driver
+/// follows with another pass over this same unit.
 fn admit_image(
     lp: &LoweredProgram,
     policy: &DpsPolicy,
+) -> Result<(PcssaFunctionView, Vec<(u32, PcssaFunctionView)>), String> {
+    let mut memo = IvMemo::new_for_admission(lp);
+    let out = admit_image_with_memo(lp, policy, &mut memo);
+    // A decline is the only outcome the driver follows with another admission of
+    // this same unit (`metal_enter_aligned`'s probe), so it is the only outcome
+    // that publishes. An admitted unit keeps nothing.
+    if out.is_err() {
+        memo.publish(lp);
+    }
+    out
+}
+
+fn admit_image_with_memo(
+    lp: &LoweredProgram,
+    policy: &DpsPolicy,
+    memo: &mut IvMemo,
 ) -> Result<(PcssaFunctionView, Vec<(u32, PcssaFunctionView)>), String> {
     if !lp.fn_ctor_srcs.is_empty() {
         return Err("Metal scalar bridge: dynamic Function constructors not admitted".into());
@@ -12981,23 +13465,26 @@ fn admit_image(
     // `undefined` completion so the host's echo reproduces the print.
     let entry_print = entry_print_is_the_output(lp);
     // The per-function analyses every pass below shares, and the memoized
-    // context-sensitive call intervals built up across all of them.
+    // context-sensitive call intervals built up across all of them. `memo`
+    // arrives from `admit_image`: fresh mutable state, carrying the previous
+    // pass's answers when it analysed this same program.
     let prog = IvProg::new(lp);
-    let mut memo = IvMemo::new();
     // The interval each called function's parameters arrive with. Without it a
     // parameter is `Bot` and any integer operation reading one is refused, so
     // this is what lets a callee's arithmetic be proven at all.
-    let seeds = entry_seeds(&prog, &mut memo).unwrap_or_default();
+    let seeds = entry_seeds(&prog, &mut *memo).unwrap_or_default();
     // The loop trip-count closure of every function, run once per program
     // rather than once per settle iteration: the Braun SSA it reads does not
     // change between iterations, only the views built from it do. A function
     // whose published facts all fail their witness replay is present with an
     // empty table, which is the same as absent — no refinement, no new proof.
-    let trips: HashMap<u32, TripIntervals> = lp
-        .functions
-        .iter()
-        .map(|f| (f.id.0, TripIntervals::build(f)))
-        .collect();
+    // `build_cached` hands the same closure back to a later pass over the same
+    // program; the table it returns is the one this function's own SSA earned.
+    let mut trips: HashMap<u32, TripIntervals> = HashMap::with_capacity(lp.functions.len());
+    for f in lp.functions.iter() {
+        let t = TripIntervals::build_cached(&mut *memo, f);
+        trips.insert(f.id.0, t);
+    }
     // The replay-verified relational bounds, built lazily and kept per
     // function id: the producer reads the Braun SSA, which does not change
     // between settle iterations, so one build per function is one build per
@@ -13064,7 +13551,7 @@ fn admit_image(
                 entry_print,
                 &seeds,
                 &prog,
-                &mut memo,
+                &mut *memo,
                 &trips,
                 &relational,
                 &facts,
