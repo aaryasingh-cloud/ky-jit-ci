@@ -867,28 +867,27 @@ fn classes_object_literal_methods() {
 #[test]
 fn classes_printing_an_instance() {
     let Some(jx) = binary() else { return };
-    // node renders `C { a: 5 }` — it names the class. The driver's object
-    // printer reads only the shape's field names, so it renders `{ a: 5 }`:
-    // the same fields, in the same order, with the same formatting, minus the
-    // constructor's name. That is a driver-side gap (the shape's `name` is
-    // recorded and simply not consulted), not a lowering one, and it is pinned
-    // here at the measured value so the divergence is visible rather than
-    // silently asserted away.
+    // node renders `C { a: 5 }` — it names the class. The printer now does the
+    // same: the shape's constructor name is carried to the print table
+    // (`JxPrintShape::ctor`, from the lowering's own `ShapeInfo::name`) on the
+    // compiled tier, and read off `proto.constructor`'s own `name` on the VM
+    // tier, so both tiers answer node's text.
     expect_out(
         &jx,
         "print_instance",
         "class C { constructor(a) { this.a = a; } m() { return this.a; } }\n\
          let o = new C(5);\nprint(o);\nprint(new C(7));",
-        "{ a: 5 } { a: 7 }",
+        "C { a: 5 } C { a: 7 }",
     );
-    // A derived instance carries both fields.
+    // A derived instance carries both fields, and the *immediate* constructor's
+    // name — never the base class's.
     expect_out(
         &jx,
         "print_derived_instance",
         "class A { constructor(a){ this.a=a; } }\n\
          class B extends A { constructor(a,b){ super(a); this.b=b; } }\n\
          print(new B(1,2));",
-        "{ a: 1, b: 2 }",
+        "B { a: 1, b: 2 }",
     );
 }
 
