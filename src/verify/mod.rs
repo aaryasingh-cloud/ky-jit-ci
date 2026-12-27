@@ -197,6 +197,7 @@ mod derived_pointer {
             | Op::F64Sub { left, right }
             | Op::F64Mul { left, right }
             | Op::F64Div { left, right }
+            | Op::F64Mod { left, right }
             | Op::I32Eq { left, right }
             | Op::I32Ne { left, right }
             | Op::I32Lt { left, right }
