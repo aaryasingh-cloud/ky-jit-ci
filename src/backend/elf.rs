@@ -680,9 +680,9 @@ fn compile_runtime() -> Result<Vec<u8>, String> {
 /// address nothing defines.
 fn extern_symbols() -> Vec<(&'static str, usize)> {
     use crate::backend::x86_64::{
-        jx_eval_compile, jx_gc_safepoint_poll, jx_print_f64, jx_print_func, jx_print_func_or_int,
-        jx_print_i64, jx_print_obj, jx_print_str, jx_str_charat, jx_str_cmp, jx_str_concat,
-        jx_str_eq, jx_str_length, jx_trap_report, JX_GC_POLL_FLAG, JX_STACK_LIMIT,
+        jx_eval_compile, jx_gc_safepoint_poll, jx_now, jx_print_f64, jx_print_func,
+        jx_print_func_or_int, jx_print_i64, jx_print_obj, jx_print_str, jx_str_charat, jx_str_cmp,
+        jx_str_concat, jx_str_eq, jx_str_length, jx_trap_report, JX_GC_POLL_FLAG, JX_STACK_LIMIT,
     };
     // The Metal trap site is a Rust shim in the dispatcher rather than an
     // `x86_64` helper, so its host address comes from there. A standalone
@@ -736,6 +736,11 @@ fn extern_symbols() -> Vec<(&'static str, usize)> {
         ("jx_str_eq", jx_str_eq as *const () as usize),
         ("jx_str_cmp", jx_str_cmp as *const () as usize),
         ("jx_str_length", jx_str_length as *const () as usize),
+        // The host clock (`Date.now()`): `runtime.c` defines the standalone
+        // half as the raw `clock_gettime` syscall, so an image that baked the
+        // in-process address is rewritten to it rather than left pointing into
+        // the build machine.
+        ("jx_now", jx_now as *const () as usize),
         ("jx_eval_compile", jx_eval_compile as *const () as usize),
         // The SPP parallel-loop helper. A certified-`Doall` loop is replaced by
         // a call to it, so every program the bridge acts on bakes its host
@@ -768,8 +773,15 @@ fn extern_symbols() -> Vec<(&'static str, usize)> {
 /// by shape id; `func_names` by `fid - 1` (parallel to the emitted functions).
 /// Both are serialized into the binary's .rodata and walked by offset at run
 /// time (see `runtime.c`'s print-table section).
+///
+/// `shape_ctors` is parallel to `shape_names` and carries each shape's
+/// class-instance prefix (`Point { x: 1 }`), empty when the shape is not a
+/// named class instance — the same `Option<String>` the in-memory
+/// `JxPrintShape::ctor` holds, flattened to `""` because the offset-walked
+/// format has no tag to spend.
 pub struct PrintTables {
     pub shape_names: Vec<Vec<String>>,
+    pub shape_ctors: Vec<String>,
     pub func_names: Vec<String>,
 }
 
@@ -1225,12 +1237,20 @@ pub fn emit_elf(
     // Two length-prefixed, offset-based tables (no embedded pointers, so no
     // relocations): the shape field-name table and the function
     // entry-address -> name table. `runtime.c` walks them by offset.
+    //
+    // A shape entry is `[u32 ctor_len][ctor bytes][u32 n_fields]` followed by
+    // that many `[u32 len][bytes]` field names. The constructor prefix leads
+    // the entry so the walk can reach the field names without a second table,
+    // and a shape with no prefix stores `ctor_len == 0`.
     let mut rodata: Vec<u8> = obj.rodata.clone();
     let shape_tbl_addr = rodata_base + rodata.len() as u64;
     {
         let mut b: Vec<u8> = Vec::new();
         b.extend_from_slice(&(tables.shape_names.len() as u32).to_le_bytes());
-        for names in &tables.shape_names {
+        for (i, names) in tables.shape_names.iter().enumerate() {
+            let ctor = tables.shape_ctors.get(i).map(String::as_str).unwrap_or("");
+            b.extend_from_slice(&(ctor.len() as u32).to_le_bytes());
+            b.extend_from_slice(ctor.as_bytes());
             b.extend_from_slice(&(names.len() as u32).to_le_bytes());
             for nm in names {
                 b.extend_from_slice(&(nm.len() as u32).to_le_bytes());
