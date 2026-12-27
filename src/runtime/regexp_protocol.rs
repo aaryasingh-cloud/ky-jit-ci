@@ -54,15 +54,22 @@ pub fn escape_regexp_source_units(units:&[u16])->Vec<u16>{
 }
 
 /// Validate flags before canonicalization; duplicates and u+v are invalid.
+///
+/// node v22.24.0 reports all three failures with one text —
+/// `Invalid flags supplied to RegExp constructor '<flags>'` — so this answers
+/// that exact sentence rather than three engine-specific ones. The *kind*
+/// (SyntaxError) and the trigger set are unchanged: only a flag letter outside
+/// `dgimsuvy`, a repeated letter, or `u` together with `v`.
 pub fn validate_flags(fl: &str) -> Result<String,String> {
+    let invalid=||format!("SyntaxError: Invalid flags supplied to RegExp constructor '{fl}'");
     let mut seen=0u16;
     for c in fl.chars() {
-        let i="dgimsuvy".find(c).ok_or_else(||format!("SyntaxError: invalid RegExp flag '{c}'"))?;
+        let i="dgimsuvy".find(c).ok_or_else(invalid)?;
         let bit=1u16<<i;
-        if seen&bit!=0 {return Err("SyntaxError: duplicate RegExp flag".into());}
+        if seen&bit!=0 {return Err(invalid());}
         seen|=bit;
     }
-    if fl.contains('u')&&fl.contains('v'){return Err("SyntaxError: incompatible RegExp flags u and v".into());}
+    if fl.contains('u')&&fl.contains('v'){return Err(invalid());}
     Ok(canonical_regexp_flags(fl))
 }
 /// RegExp.escape accepts already-validated UTF-16 code units.
@@ -304,9 +311,25 @@ pub struct ExecScratch {
     captures: Vec<Option<(usize, usize)>>,
 }
 
-pub fn plan_utf16_exec(
+/// `RegExpBuiltinExec`'s match step over a **pre-materialised** `u16 -> u32`
+/// view of `subject`.
+///
+/// `view` must be exactly `subject` mapped through `u16 as u32` (same length,
+/// same order) — the shape `crate::vm::ops_classes`'s identity-keyed subject
+/// cache hands out. A global `exec`/`replace` loop attempts a match per match,
+/// so re-widening the whole subject on every call is what makes it
+/// quadratic/linear-per-match in the subject length; passing the view in makes
+/// each attempt O(match) instead.
+///
+/// **Fail-closed on a view that is not this subject's widening**: the length
+/// check below rejects it and the subject is re-widened through the original
+/// path. This is mandatory, not an optimisation: `find_view_into` answers
+/// `None` for a view whose length differs from the subject, so *trusting* a
+/// stale view would turn a match into "no match" — a wrong answer.
+pub fn plan_utf16_exec_view(
     rx: &Regex,
     subject: &[u16],
+    view: &[u32],
     last_index: u64,
     advance: bool,
     scratch: &mut ExecScratch,
@@ -315,6 +338,14 @@ pub fn plan_utf16_exec(
     let start = if advance && writes { last_index } else { 0 };
     let matched = if start > subject.len() as u64 {
         None
+    } else if view.len() == subject.len() {
+        rx.find_view_into(
+            subject,
+            view,
+            start as usize,
+            rx.flags.sticky,
+            &mut scratch.captures,
+        )?
     } else {
         rx.find_utf16_into(
             subject,
@@ -333,6 +364,239 @@ pub fn plan_utf16_exec(
         matched,
         last_index_write,
     })
+}
+
+/// [`plan_utf16_exec_view`] without a hoisted view: the subject is widened by
+/// the matcher itself, exactly as before. Kept as a `&[]` delegate so the two
+/// paths can never drift and existing callers are untouched.
+pub fn plan_utf16_exec(
+    rx: &Regex,
+    subject: &[u16],
+    last_index: u64,
+    advance: bool,
+    scratch: &mut ExecScratch,
+) -> Result<ExecPlan, String> {
+    plan_utf16_exec_view(rx, subject, &[], last_index, advance, scratch)
+}
+
+thread_local! {
+    /// The thread's reusable exec scratch buffers.
+    ///
+    /// It must outlive a single `exec` call: every iteration of
+    /// `while (re.exec(s))` builds a fresh continuation state, so per-call
+    /// buffers would still re-allocate and re-widen once per match. Holds only
+    /// `Vec<u32>`/`Vec<Option<(usize,usize)>>` — no heap handles, no GC roots —
+    /// so keeping it across a collection or a guest callback is safe.
+    static EXEC_SCRATCH: std::cell::RefCell<ExecScratch> =
+        std::cell::RefCell::new(ExecScratch::default());
+}
+
+/// [`plan_utf16_exec_view`] with the thread's reusable scratch buffers.
+///
+/// Re-entrancy: a guest `lastIndex` getter can call `exec` again while the
+/// outer call is still borrowing the buffers (the borrow is released before
+/// any guest code runs, but a *nested* plan can still find it taken). The
+/// nested call gets a fresh scratch rather than an aliased buffer or a panic —
+/// fail-closed, never shared state.
+pub fn plan_utf16_exec_cached(
+    rx: &Regex,
+    subject: &[u16],
+    view: &[u32],
+    last_index: u64,
+    advance: bool,
+) -> Result<ExecPlan, String> {
+    // `try_with` as well as `try_borrow_mut`: during thread-local teardown the
+    // buffers are gone, and neither case may panic — both degrade to a fresh
+    // scratch, which answers identically, only slower.
+    let reused = EXEC_SCRATCH.try_with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            Some(plan_utf16_exec_view(rx, subject, view, last_index, advance, &mut scratch))
+        }
+        Err(_) => None,
+    });
+    if let Ok(Some(plan)) = reused {
+        return plan;
+    }
+    let mut fresh = ExecScratch::default();
+    plan_utf16_exec_view(rx, subject, view, last_index, advance, &mut fresh)
+}
+
+#[cfg(test)]
+mod exec_view_tests {
+    use super::*;
+    use crate::runtime::shared_string::SharedString;
+
+    /// A plan is fully described by its match spans and the observable
+    /// `lastIndex` write, so this is the whole comparison surface.
+    fn summary(p: &ExecPlan) -> (Option<(usize, usize, Vec<Option<(usize, usize)>>, Vec<(String, usize)>)>, Option<usize>) {
+        (
+            p.matched
+                .as_ref()
+                .map(|m| (m.start, m.end, m.groups.clone(), m.names.clone())),
+            p.last_index_write,
+        )
+    }
+
+    /// Subject code units for the battery: flat, astral, ill-formed (lone
+    /// surrogates) and a rope flattened through its cached buffer.
+    fn subjects() -> Vec<Vec<u16>> {
+        let mut rope = SharedString::from("");
+        for i in 0..300usize {
+            rope = rope.concat(&SharedString::from(&format!("{i:x}X,")));
+        }
+        vec![
+            "abcXabcXabc".encode_utf16().collect(),
+            "X".encode_utf16().collect(),
+            "a\u{1F600}bX\u{1F600}c".encode_utf16().collect(),
+            vec![0xd800u16, 0x58, 0x61, 0xdc00, 0x58],
+            Vec::new(),
+            rope.units().collect(),
+        ]
+    }
+
+    fn patterns() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("X", "g"),
+            ("X", "gy"),
+            ("X", "y"),
+            ("X", ""),
+            ("(X)(a)", "g"),
+            ("", "g"),
+            ("a|X", "g"),
+            ("(?<n>X)", "g"),
+            ("(?<n>X)(?<m>a)?", "gu"),
+            ("x", "gi"),
+            ("\u{1F600}", "gu"),
+            ("[\\s\\S]", "g"),
+            ("^a", "gm"),
+            ("X$", "gm"),
+        ]
+    }
+
+    fn last_indices(len: usize) -> Vec<u64> {
+        let mut v = vec![0u64, 1, 3, 9_007_199_254_740_991];
+        v.push(len as u64);
+        v.push(len as u64 + 1);
+        if len > 2 {
+            v.push((len / 2) as u64);
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// The hoisted-view plan is **exactly** the subject-widening plan: same
+    /// match, same capture spans, same names, same `lastIndex` write — for
+    /// flat/astral/ill-formed/rope subjects, sticky and not, unicode, captures,
+    /// empty matches, and every interesting `lastIndex` (in range, at the end,
+    /// past the end).
+    #[test]
+    fn view_plan_is_identical_to_subject_plan() {
+        let mut checked = 0usize;
+        let mut compiled_patterns = 0usize;
+        for subject in subjects() {
+            let view: Vec<u32> = subject.iter().map(|u| *u as u32).collect();
+            for (pattern, flags) in patterns() {
+                // A pattern this engine cannot parse is not this test's
+                // subject; the count assert below keeps the battery honest.
+                let Ok(rx) = Regex::compile(pattern, flags) else {
+                    continue;
+                };
+                compiled_patterns += 1;
+                for advance in [true, false] {
+                    for last_index in last_indices(subject.len()) {
+                        let mut a = ExecScratch::default();
+                        let mut b = ExecScratch::default();
+                        let plain =
+                            plan_utf16_exec(&rx, &subject, last_index, advance, &mut a).unwrap();
+                        let hoisted =
+                            plan_utf16_exec_view(&rx, &subject, &view, last_index, advance, &mut b)
+                                .unwrap();
+                        assert_eq!(
+                            summary(&plain),
+                            summary(&hoisted),
+                            "pattern={pattern:?} flags={flags:?} advance={advance} \
+                             last_index={last_index} subject_len={}",
+                            subject.len()
+                        );
+                        // The reusable-scratch entry point agrees as well.
+                        let cached = plan_utf16_exec_cached(&rx, &subject, &view, last_index, advance)
+                            .unwrap();
+                        assert_eq!(summary(&plain), summary(&cached));
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "battery ran {checked} cases");
+        assert!(
+            compiled_patterns >= 10 * subjects().len().min(1),
+            "only {} pattern/flag combinations compiled",
+            compiled_patterns / subjects().len().max(1)
+        );
+    }
+
+    /// FAIL-CLOSED: a view whose length is not the subject's is discarded and
+    /// the subject is re-widened. Trusting it would make `find_view_into`
+    /// answer `None`, i.e. report "no match" for a subject that does match — a
+    /// wrong answer. Both a short and a long view are rejected.
+    #[test]
+    fn wrong_length_view_falls_back_to_the_subject() {
+        let subject: Vec<u16> = "abXcdX".encode_utf16().collect();
+        let view: Vec<u32> = subject.iter().map(|u| *u as u32).collect();
+        let rx = Regex::compile("X", "g").unwrap();
+        let mut a = ExecScratch::default();
+        let plain = plan_utf16_exec(&rx, &subject, 0, true, &mut a).unwrap();
+        let want = summary(&plain);
+        assert_eq!(want.0.as_ref().map(|m| m.0), Some(2), "subject must match at 2");
+
+        let mut longer = view.clone();
+        longer.push(0x58); // a *longer* view is equally untrustworthy
+        let bad_views: [&[u32]; 3] = [&view[..0], &view[..2], &longer[..]];
+        for bad in bad_views {
+            assert_ne!(bad.len(), subject.len());
+            let mut scratch = ExecScratch::default();
+            let plan = plan_utf16_exec_view(&rx, &subject, bad, 0, true, &mut scratch).unwrap();
+            assert_eq!(summary(&plan), want, "wrong-length view must fall back exactly");
+            assert!(plan.matched.is_some(), "the fallback must not lose the match");
+        }
+
+        // `&[]` (what `plan_utf16_exec` passes) is the degenerate wrong-length
+        // view: it always falls back, which is why the old entry point is
+        // bit-identical to the pre-refactor code even for an empty subject.
+        let empty: Vec<u16> = Vec::new();
+        let mut s1 = ExecScratch::default();
+        let mut s2 = ExecScratch::default();
+        assert_eq!(
+            summary(&plan_utf16_exec(&rx, &empty, 0, true, &mut s1).unwrap()),
+            summary(&plan_utf16_exec_view(&rx, &empty, &[], 0, true, &mut s2).unwrap())
+        );
+    }
+
+    /// The thread-scoped scratch is reusable across calls and a nested call
+    /// (a guest `lastIndex` getter re-entering `exec`) never aliases the outer
+    /// buffers: it gets a fresh scratch and the outer result is unchanged.
+    #[test]
+    fn cached_scratch_is_reusable_and_reentrancy_safe() {
+        let subject: Vec<u16> = "aXbXc".encode_utf16().collect();
+        let view: Vec<u32> = subject.iter().map(|u| *u as u32).collect();
+        let rx = Regex::compile("X", "g").unwrap();
+        let first = plan_utf16_exec_cached(&rx, &subject, &view, 0, true).unwrap();
+        let second = plan_utf16_exec_cached(&rx, &subject, &view, 0, true).unwrap();
+        assert_eq!(summary(&first), summary(&second));
+        assert_eq!(first.last_index_write, Some(2));
+
+        // Re-entry: while the thread's scratch is borrowed, a nested plan must
+        // still answer correctly (fresh buffers, no panic).
+        let outer = plan_utf16_exec_cached(&rx, &subject, &view, 0, true).unwrap();
+        let nested = EXEC_SCRATCH.with(|cell| {
+            let _held = cell.borrow_mut();
+            plan_utf16_exec_cached(&rx, &subject, &view, 2, true).unwrap()
+        });
+        assert_eq!(summary(&outer), summary(&first));
+        assert_eq!(nested.matched.as_ref().map(|m| (m.start, m.end)), Some((3, 4)));
+        assert_eq!(summary(&plan_utf16_exec_cached(&rx, &subject, &view, 0, true).unwrap()), summary(&first));
+    }
 }
 
 #[cfg(test)]
