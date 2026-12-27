@@ -184,19 +184,39 @@ fn import_meta_url_is_absolute_file_url_of_the_module() {
 // ---------------------------------------------------------------- failure modes
 
 #[test]
-fn missing_relative_specifier_rejects_with_type_error() {
+fn missing_relative_specifier_rejects_with_a_coded_module_not_found_error() {
+    // node v22.24.0: a dynamic `import()` of a path that does not exist rejects
+    // with an `Error` — NOT a `TypeError` — whose `code` is
+    // "ERR_MODULE_NOT_FOUND", whose own `url` is the target's file URL, and
+    // whose message is `Cannot find module '<resolved>' imported from
+    // <importer>`. `catch (e) { if (e.code === 'ERR_MODULE_NOT_FOUND') … }` is
+    // the standard guest idiom; a handle-less TypeError breaks it.
     let (dir, entry) = case(&[(
         "main.js",
-        "import('./nope.js').then(() => print('bad'), e => print('miss:' + e.name));\
-         import('../outside/nope.js').then(() => print('bad'), e => print('up-miss:' + e.name));\
+        "import('./nope.js').then(() => print('bad'), e => print('miss:' + [e.name, e instanceof Error, \
+             e.code, e.url.startsWith('file://') && e.url.endsWith('/nope.js'), e.message].join('|')));\
+         import('./sub/../up.js').then(() => print('bad'), e => print('up:' + e.code + '|' + e.message));\
          print('continued');",
     )]);
     let o = run_entry(&entry);
     let e = err(&o);
     fs::remove_dir_all(&dir).ok();
     assert!(o.status.success(), "rc!=0 stderr:\n{e}");
+    let text = out(&o);
     // Synchronous code runs before promise jobs — node-identical order.
-    assert_eq!(out(&o), "continued\nmiss:TypeError\nup-miss:TypeError\n");
+    assert!(text.starts_with("continued\n"), "out: {text}");
+    assert!(
+        text.contains("miss:Error|true|ERR_MODULE_NOT_FOUND|true|Cannot find module '"),
+        "out: {text}"
+    );
+    assert!(text.contains("nope.js' imported from "), "out: {text}");
+    // A `..` specifier names the NORMALISED path, never the specifier itself.
+    assert!(
+        text.contains("up:ERR_MODULE_NOT_FOUND|Cannot find module '"),
+        "out: {text}"
+    );
+    assert!(text.contains("up.js' imported from "), "out: {text}");
+    assert!(!text.contains("/sub/../"), "specifier must not be echoed: {text}");
 }
 
 #[test]
@@ -238,9 +258,12 @@ fn bare_specifier_rejects_cleanly() {
 
 #[test]
 fn directory_specifier_rejects_and_continues() {
+    // node v22.24.0: a specifier that resolves to a directory is
+    // `ERR_UNSUPPORTED_DIR_IMPORT` — ES modules have no directory or index
+    // resolution — and the reason is an `Error`, not a `TypeError`.
     let (dir, entry) = case(&[(
         "main.js",
-        "import('./dir').then(() => print('bad'), e => print('dir:' + (e instanceof TypeError)));print('continued');",
+        "import('./dir').then(() => print('bad'), e => print('dir:' + [e.name, e instanceof Error, e.code].join('|')));print('continued');",
     )]);
     fs::create_dir(dir.join("dir")).unwrap();
     let o = run_entry(&entry);
@@ -248,7 +271,7 @@ fn directory_specifier_rejects_and_continues() {
     fs::remove_dir_all(&dir).ok();
     assert!(o.status.success(), "rc!=0 stderr:\n{e}");
     // Synchronous code runs before promise jobs — node-identical order.
-    assert_eq!(out(&o), "continued\ndir:true\n");
+    assert_eq!(out(&o), "continued\ndir:Error|true|ERR_UNSUPPORTED_DIR_IMPORT\n");
 }
 
 // ---------------------------------------------------------------- cycles
