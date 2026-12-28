@@ -38,6 +38,47 @@ pub(crate) fn coll_hash(v: &Value) -> Option<u64> {
     key_hash(v).map(coll_mix)
 }
 
+/// Mixed key hash **including object keys and BigInt primitives**, for
+/// callers that hold the heap.
+///
+/// `coll_hash` declines every object (it has no heap to ask for an identity),
+/// which is why an object-keyed `Map`/`Set` had to treat a bucket miss as
+/// non-authoritative and therefore scanned the whole entries array on every
+/// `set`/`add` of a fresh object (O(n^2) over n inserts). With the heap in
+/// hand the object's stable identity hash is available, so an object key gets
+/// the same "equal keys hash equal, and a miss is a proof of absence"
+/// property primitives already had. `collections::key_hash_heap` carries the
+/// relocation-safety argument.
+///
+/// BigInt primitives are the one object representation `key_hash_heap` still
+/// declines: their SameValueZero relation is decimal-DIGIT equality, not
+/// identity (`helpers::same_value_heap` compares the digits string). That
+/// digits string therefore *is* the equality key, so hashing it under a
+/// domain tag disjoint from `String` gives the same "equal keys hash equal"
+/// property and turns a bucket miss into a proof of absence. Without it a
+/// BigInt-keyed `Map`/`Set` scanned the whole entries array on every insert
+/// (`Map.set(BigInt(i))` was O(n^2): 4 000 inserts took 668 ms vs node's
+/// 2 ms, growing 4x per doubling). Boxed `BigInt` OBJECTS are not primitives
+/// and keep their ordinary identity hash. This is the same refinement
+/// `ops_group_by::group_key_hash` already applies locally; centralising it
+/// here makes `Map`/`Set`/the collection constructor agree with it.
+#[inline]
+pub(crate) fn coll_hash_heap(heap: &crate::runtime::value::Heap, v: &Value) -> Option<u64> {
+    if let Some(h) = crate::runtime::collections::key_hash_heap(heap, v) {
+        return Some(coll_mix(h));
+    }
+    // BigInt primitive: `same_value_heap` equates two BigInts exactly when
+    // their digits strings are equal, so hashing that string is consistent
+    // with the equality relation. Domain tag 0x9 is disjoint from every tag
+    // in `key_hash`/`key_hash_heap`.
+    let digits = crate::vm::helpers::bigint_digits(heap, v)?;
+    use std::hash::Hasher;
+    let mut h = crate::vm::fast_hash::FxHasher::default();
+    h.write_u64(0x9);
+    h.write(digits.as_bytes());
+    Some(coll_mix(h.finish()))
+}
+
 /// Build a [`KeyIndex`] over `items` keyed on the MIXED hash, so numeric and
 /// string keys distribute uniformly across buckets. Equivalent to
 /// `KeyIndex::build` for membership; only the bucket layout differs.
