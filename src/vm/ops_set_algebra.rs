@@ -38,6 +38,22 @@ pub(crate) fn coll_hash(v: &Value) -> Option<u64> {
     key_hash(v).map(coll_mix)
 }
 
+/// Mixed key hash **including object keys**, for callers that hold the heap.
+///
+/// `coll_hash` declines every object (it has no heap to ask for an identity),
+/// which is why an object-keyed `Map`/`Set` had to treat a bucket miss as
+/// non-authoritative and therefore scanned the whole entries array on every
+/// `set`/`add` of a fresh object (O(n^2) over n inserts). With the heap in
+/// hand the object's stable identity hash is available, so an object key gets
+/// the same "equal keys hash equal, and a miss is a proof of absence"
+/// property primitives already had. `collections::key_hash_heap` carries the
+/// relocation-safety argument and keeps BigInt primitives (digit equality)
+/// on the exact linear scan.
+#[inline]
+pub(crate) fn coll_hash_heap(heap: &crate::runtime::value::Heap, v: &Value) -> Option<u64> {
+    crate::runtime::collections::key_hash_heap(heap, v).map(coll_mix)
+}
+
 /// Build a [`KeyIndex`] over `items` keyed on the MIXED hash, so numeric and
 /// string keys distribute uniformly across buckets. Equivalent to
 /// `KeyIndex::build` for membership; only the bucket layout differs.
