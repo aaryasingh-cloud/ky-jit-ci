@@ -12,7 +12,7 @@ impl Interpreter {
             return Err("TypeError: Cannot convert BigInt to Number".into());
         }
         crate::runtime::coercion::primitive_to_number(x)
-            .ok_or_else(||"VM continuation required for atomic operand ToNumber".to_string())?
+            .ok_or_else(||"TypeError: atomic operand conversion requires a continuation".to_string())?
     }
 
     fn atomics_integer_bits(&mut self,view:ObjectRef,ty:ElemType,input:Option<&Value>)
@@ -224,7 +224,7 @@ impl Interpreter {
             // Main-isolate behavior retains its preexisting bounded refusal;
             // no unverified main-thread deadlock is introduced.
             if self.agent_id.is_none() && (!timeout.is_finite()||timeout>250.0){
-                return Err("VM agent-backed Atomics.wait continuation required".into());
+                return Err("RangeError: Atomics.wait cannot block indefinitely in this context".into());
             }
             let backing=shared.ok_or("TypeError: Atomics.wait requires SharedArrayBuffer")?;
             let delay=timeout.is_finite().then(||
