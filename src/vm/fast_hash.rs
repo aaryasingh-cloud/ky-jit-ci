@@ -86,15 +86,23 @@ pub type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 /// VM descriptor side table. Unlike std::HashMap, hashbrown permits a
 /// heterogeneous lookup key, so a hot property read/write never needs to
 /// allocate a temporary String merely to find (object index, key).
-pub type PropertyAttrs = hashbrown::HashMap<(usize, String), (bool, bool, bool), FxBuildHasher>;
+///
+/// The table itself is `runtime::value::AttrTable`: the same hashbrown map,
+/// with an exact negative memo for the overwhelmingly common "no attribute
+/// recorded for this (object, key)" answer, and an epoch that is bumped by
+/// every mutable access so a memoised absence can never outlive a mutation.
+pub type PropertyAttrs = crate::runtime::value::AttrTable;
 
 /// Heterogeneous borrowed query for PropertyAttrs. The Hash implementation
 /// intentionally hashes the SAME two fields, in the SAME order, as the owned
 /// (usize, String) tuple. Equality always checks both the object and the
 /// entire property name; it never uses a probabilistic fingerprint.
 pub struct PropertyAttrQuery<'a> {
-    object: usize,
-    name: &'a str,
+    /// Read by `runtime::value::AttrTable::get` to address its negative memo.
+    pub(crate) object: usize,
+    /// Ditto. Both fields are the exact key the map is probed with, never a
+    /// fingerprint.
+    pub(crate) name: &'a str,
 }
 
 impl std::hash::Hash for PropertyAttrQuery<'_> {
