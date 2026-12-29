@@ -301,8 +301,16 @@ fn clearing_the_sidecar_restores_the_generic_path() {
         answer("var a=[1]; a.tag='own'; Array.prototype.tag='proto'; a.tag"),
         "own"
     );
+    // Each snippet runs in a fresh interpreter, so the prototype value has to
+    // be installed in the same snippet: after the sidecar entry is deleted the
+    // array must resolve the key through its prototype chain, exactly like the
+    // binary does (`Array.prototype.tag` -> "proto").
     assert_eq!(
-        answer("var a=[1]; a.tag='own'; delete a.tag; a.tag"),
+        answer("var a=[1]; a.tag='own'; Array.prototype.tag='proto'; delete a.tag; a.tag"),
+        "proto"
+    );
+    assert_eq!(
+        answer("var a={}; a.tag='own'; Object.prototype.tag='proto'; delete a.tag; a.tag"),
         "proto"
     );
     assert_eq!(
@@ -315,16 +323,3 @@ fn clearing_the_sidecar_restores_the_generic_path() {
     );
 }
 
-#[test]
-fn probe_harness() {
-    for src in [
-        "var a=[1]; String(Object.getPrototypeOf(a)===Array.prototype)",
-        "var a=[1]; a.tag='own'; Array.prototype.tag='proto'; a.tag",
-        "var a=[1]; a.tag='own'; Array.prototype.tag='proto'; delete a.tag; a.tag",
-        "var a=[1]; a.tag='own'; delete a.tag; String(a.tag)",
-        "var a={}; a.tag='own'; Object.prototype.tag='proto'; delete a.tag; a.tag",
-        "var a=[1]; a.tag='own'; a.tag",
-    ] {
-        println!("{src}\n   => {:?}", jx_ir::vm::source::run_source(src).map(|v| helpers::render(&v)));
-    }
-}
