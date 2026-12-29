@@ -128,8 +128,11 @@ fn find_kernel(stem: &str) -> Option<PathBuf> {
 
 /// Compile and run the kernel at `path`. The metric prints by default, so no
 /// flag is passed.
+/// `--pins` asks for the pinned-set report; the default run keeps stderr empty
+/// (node parity), so the gate has to request the metric it ratchets on.
 fn run_jx(jx: &Path, path: &Path) -> Run {
     let mut cmd = Command::new(jx);
+    cmd.arg("--pins");
     cmd.arg(path).stdout(Stdio::piped()).stderr(Stdio::piped());
     spawn(&mut cmd)
 }
