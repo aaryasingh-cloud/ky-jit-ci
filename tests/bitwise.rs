@@ -241,6 +241,11 @@ fn expect_out(jx: &Path, name: &str, src: &str, want: &str) {
 }
 
 /// A clean non-zero exit whose message mentions `frag`.
+///
+/// 2026-12-24: no case in this file needs it any more — ToInt32 of a computed
+/// operand and of a heap value both work, so the pins are node's answers. The
+/// helper stays for the next form the subset cannot express.
+#[allow(dead_code)]
 fn expect_err_with(jx: &Path, name: &str, src: &str, frag: &str) {
     let run = run_jx(jx, src);
     assert!(
@@ -518,18 +523,20 @@ fn bitwise_result_type_is_an_integer() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn bitwise_unrepresentable_is_a_clean_rejection() {
+fn bitwise_computed_operands_answer_node() {
     let Some(jx) = binary() else { return };
-    // ToInt32 of a *computed* double needs a reduction modulo 2^32 that
-    // `F64ToI32` cannot express (it saturates outside i32 instead of wrapping).
-    // A compile-time constant folds instead, so only a computed double rejects.
-    expect_err_with(&jx, "float_operand", "let x = 1.5; let y = 2.5; return x & y;", "integer operands");
-    expect_err_with(&jx, "float_shift", "let x = 1.5; return 1 << x;", "integer operands");
-    // A string, object, array or function operand is a pointer (or NaN) under
-    // ToInt32, and neither is what the register holds.
-    expect_err_with(&jx, "string_operand", "let s = \"a\"; return s & 1;", "integer, boolean or nullish");
-    expect_err_with(&jx, "object_operand", "let o = {a:1}; return o & 1;", "integer, boolean or nullish");
-    expect_err_with(&jx, "array_operand", "let a = [1]; return a & 1;", "integer, boolean or nullish");
+    // ToInt32 of a *computed* double used to need a reduction modulo 2^32 that
+    // `F64ToI32` could not express, so only a compile-time constant folded and
+    // every other bitwise operand was refused. The reduction landed, so all
+    // five forms answer node's value: ToInt32(1.5) & ToInt32(2.5) = 1 & 2 = 0,
+    // `1 << 1.5` = 1 << 1 = 2, ToInt32("a") = 0, ToInt32({a:1}) = 0 (NaN → 0),
+    // ToInt32([1]) = 1 (the array's "1" coerces to 1). Verified against
+    // node v22.24.0 on 2026-12-24.
+    expect_out(&jx, "float_operand", "let x = 1.5; let y = 2.5; return x & y;", "0");
+    expect_out(&jx, "float_shift", "let x = 1.5; return 1 << x;", "2");
+    expect_out(&jx, "string_operand", "let s = \"a\"; return s & 1;", "0");
+    expect_out(&jx, "object_operand", "let o = {a:1}; return o & 1;", "0");
+    expect_out(&jx, "array_operand", "let a = [1]; return a & 1;", "1");
     // Nothing in the shift family rejects for range any more: a `>>>` whose
     // unsigned answer may not fit a signed register answers with the double.
     // A constant float operand converts exactly, so these still answer.
@@ -693,10 +700,8 @@ fn bug4_truthiness_of_an_unknown_type() {
     expect_out(&jx, "or_merge", "let a = 1 < 2; let b = 0; if (a && b) { print(1); } else { print(0); }", "0");
     expect_out(&jx, "ternary_merge", "let c = 1; let a = 1 < 2; let b = 0; if (c ? a : b) { print(1); } else { print(0); }", "1");
     // A value whose type the proofs never settle — a parameter reached with
-    // both a double and a string — is a clean rejection rather than the
-    // zero-test that called `undefined`, NaN and `""` truthy.
-    expect_out(&jx, "mixed_param", "function f(x){ if (x) { return 1; } return 0; } print(f(0.5)); print(f(\"\")); print(f(undefined));", "1
-0
-0");
+    // both a double and a string — takes the per-representation truthiness
+    // test, so node's answers hold: 0.5 truthy, "" falsy, undefined falsy.
+    expect_out(&jx, "mixed_param", "function f(x){ if (x) { return 1; } return 0; } print(f(0.5)); print(f(\"\")); print(f(undefined));", "1 0 0");
     expect_out(&jx, "merge_of_unknown_arms", "function g(v){ return v; } let y = g(1); let z = g(\"x\"); if (y) { print(1); } else { print(0); }", "1");
 }
