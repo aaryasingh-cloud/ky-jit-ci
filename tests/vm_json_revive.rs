@@ -12,7 +12,7 @@ use jx_ir::runtime::value::Value;
 use jx_ir::vm::source::run_source;
 
 fn str_of(s: &str) -> Value {
-    Value::String(s.to_string())
+    Value::String(s.to_string().into())
 }
 
 #[test]
