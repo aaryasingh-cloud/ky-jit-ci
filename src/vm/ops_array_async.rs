@@ -96,23 +96,55 @@ impl Interpreter {
                 let async_key=Value::Symbol(
                     crate::runtime::symbol::well_known_symbol("asyncIterator").unwrap());
                 let sync_key=Value::Symbol(crate::vm::ops_iter::SYMBOL_ITERATOR);
-                matches!(self.vm_get_prop_or_accessor(input.clone(),async_key),
-                    Ok(PropOutcome::Value(Value::Undefined))) &&
-                matches!(self.vm_get_prop_or_accessor(input.clone(),sync_key),
-                    Ok(PropOutcome::Value(Value::BuiltinMethod{method,..}))
-                        if method=="ArrayProto.values")
+                let mut standard=matches!(self.vm_get_prop_or_accessor(input.clone(),async_key),
+                    Ok(PropOutcome::Value(Value::Undefined)));
+                if standard{
+                    standard=matches!(self.vm_get_prop_or_accessor(input.clone(),sync_key),
+                        Ok(PropOutcome::Value(Value::BuiltinMethod{method,..}))
+                            if method=="ArrayProto.values");
+                }
+                // The primed step runs INSIDE this builtin call, so its first
+                // await resolves here too: an object-valued element would need
+                // a `then` read (a getter, or a Proxy `get` trap), whose frame
+                // `finish_call` would resume by delivering the result to the
+                // caller's register — one this builtin has already answered
+                // with the returned promise. Such inputs take the ordinary
+                // queued path instead; a primitive element cannot suspend.
+                standard && matches!(
+                    crate::vm::helpers::heap_get(&self.heap,*o).ok()
+                        .and_then(|h|h.fields.first().cloned()),
+                    None|Some(Value::Undefined)|Some(Value::TdzSentinel)|Some(Value::Null)
+                        |Some(Value::Bool(_))|Some(Value::Int(_))|Some(Value::Float(_))
+                        |Some(Value::Number(_))|Some(Value::String(_))
+                        |Some(Value::Utf16String(_))|Some(Value::Symbol(_)))
             }else{false}
         }else{false};
         let mapper=args.get(1).cloned().unwrap_or(Value::Undefined);
         let this_arg=args.get(2).cloned().unwrap_or(Value::Undefined);
         let promise=self.vm_pending_promise()?;
         if !matches!(mapper,Value::Undefined)&&!self.reflect_callable(&mapper){
-            let e=self.vm_make_error("TypeError","Array.fromAsync mapper must be callable")?;
+            // node/V8 words this as a call on a non-callable (`5 is not a
+            // function`), describing the value without running guest code.
+            let described=match &mapper{
+                Value::Int(i)=>format!("{i}"),
+                Value::Float(f)|Value::Number(f)=>crate::runtime::number::js_number_to_string(*f),
+                Value::Bool(b)=>format!("{b}"),
+                Value::Null=>"null".to_string(),
+                Value::String(t)=>t.as_str().to_string(),
+                Value::Utf16String(t)=>String::from_utf16_lossy(t),
+                Value::Symbol(_)=>self.render_val(&mapper),
+                _=>"#<Object>".to_string(),
+            };
+            let e=self.vm_make_error("TypeError",&format!("{described} is not a function"))?;
             self.vm_settle_job_promise(promise.clone(),true,e)?;
             return Ok(BuiltinOutcome::Direct(promise));
         }
         if matches!(input,Value::Null|Value::Undefined){
-            let e=self.vm_make_error("TypeError","Array.fromAsync input is nullish")?;
+            // V8: the `@@asyncIterator` read fails on the nullish value.
+            let word=if matches!(input,Value::Null){"null"}else{"undefined"};
+            let msg=format!(
+                "Cannot read properties of {word} (reading 'Symbol(Symbol.asyncIterator)')");
+            let e=self.vm_make_error("TypeError",&msg)?;
             self.vm_settle_job_promise(promise.clone(),true,e)?;
             return Ok(BuiltinOutcome::Direct(promise));
         }
@@ -181,6 +213,33 @@ impl Interpreter {
         ->Result<(),String>{
         self.active_promise_job.take();
         self.vm_settle_job_promise(s.promise,rejected,value)
+    }
+    /// Deliver the answer of a frame-free Proxy `[[Get]]` (see
+    /// `ops_async`'s `ProxyGetState` machine) back to the drive.
+    ///
+    /// `ok` carries the read's completion: the property value, or the value
+    /// the `[[Get]]` threw with. The drive's own error handling (`get!`'s
+    /// `Err` arm) decides whether the iterator must be closed, using the
+    /// phase the read was started from, so the phases are the same.
+    pub(crate) fn vm_array_async_read_resume(&mut self,module:&BytecodeModule,
+        cell:Value,ok:bool,value:Value)->Result<(),String>{
+        if ok{
+            // The drive's parking discipline expects an active job carrying
+            // its own marker; restore it before re-entering.
+            self.active_promise_job=Some(PromiseJob{
+                source:Value::Undefined,target:Value::Undefined,
+                fulfill:Self::vm_from_async_marker(cell.clone(),"guest"),
+                reject:Value::Undefined,finally:false,adopt:false,thenable:false,
+                restore:None,await_frame:None});
+            return self.vm_array_async_drive(module,cell,false,Some(value));
+        }
+        let s=self.vm_from_async_state(&cell)?;
+        if (40..=43).contains(&s.phase){
+            let original=s.error.clone();
+            return self.vm_from_async_finish(s,true,original);
+        }
+        let close=matches!(s.phase,22|23|25);
+        self.vm_from_async_error(module,cell,s,value,close)
     }
     fn vm_from_async_error(&mut self,module:&BytecodeModule,cell:Value,
         mut s:AsyncFromState,reason:Value,should_close:bool)->Result<(),String>{
@@ -256,7 +315,44 @@ impl Interpreter {
             }
         }};}
         macro_rules! get {($receiver:expr,$key:expr,$phase:expr)=>{{
-            match self.vm_get_prop_or_accessor($receiver,$key){
+            let receiver=$receiver;let key=$key;
+            if self.vm_is_proxy(&receiver){
+                // A Proxy `[[Get]]` is a guest `get` trap, so it must run
+                // exactly once through the engine's resumable `[[Get]]`. This
+                // drive runs from a Promise job with NO bytecode frame below
+                // it, so the read parks on the active job (`ops_async`'s
+                // `ProxyGetState` machine) instead of a ReflectContinuation.
+                // Before this, the synchronous walk answered the Proxy's own
+                // `«proxyTarget»/«proxyHandler»` slots, so no trap ran at all.
+                s.phase=$phase;
+                self.vm_from_async_save(&cell,&s)?;
+                match self.proxy_get_start(module,receiver.clone(),key.clone(),"fromAsync",
+                    [cell.clone(),Value::Undefined,Value::Undefined,Value::Undefined],[false;2]){
+                    Ok(crate::vm::ops_async::PgOutcome::Value(v))=>{received=Some(v);continue;}
+                    Ok(crate::vm::ops_async::PgOutcome::Parked)=>return Ok(()),
+                    Ok(crate::vm::ops_async::PgOutcome::Raise(reason))=>{
+                        if (40..=43).contains(&s.phase){
+                            let original=s.error.clone();
+                            return self.vm_from_async_finish(s,true,original);
+                        }
+                        let close=matches!(s.phase,22|23|25);
+                        return self.vm_from_async_error(module,cell,s,reason,close);
+                    }
+                    Err(e)=>{
+                        if let Some((kind,msg))=crate::vm::helpers::js_exception(&e){
+                            let error=self.vm_make_error(kind,msg)?;
+                            if (40..=43).contains(&s.phase){
+                                let original=s.error.clone();
+                                return self.vm_from_async_finish(s,true,original);
+                            }
+                            let close=matches!(s.phase,22|23|25);
+                            return self.vm_from_async_error(module,cell,s,error,close);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            match self.vm_get_prop_or_accessor(receiver,key){
                 Ok(PropOutcome::Value(v))=>{s.phase=$phase;received=Some(v);continue;}
                 Ok(PropOutcome::Getter(f,this_arg))=>guest!(f,this_arg,Vec::new(),$phase),
                 Err(e)=>{
@@ -283,7 +379,9 @@ impl Interpreter {
                     let method=received.take().ok_or("Array.fromAsync asyncIterator missing")?;
                     if !matches!(method,Value::Null|Value::Undefined){
                         if !self.reflect_callable(&method){
-                            let e=self.vm_make_error("TypeError","@@asyncIterator not callable")?;
+                            let e=self.vm_make_error("TypeError",
+                                "Array.fromAsync requires that the property of the first argument, \
+items[Symbol.asyncIterator], when exists, be a function")?;
                             return self.vm_from_async_error(module,cell,s,e,false);
                         }
                         s.mode="async".into();
@@ -301,8 +399,27 @@ impl Interpreter {
                         s.mode="arraylike".into();s.phase=12;continue;
                     }
                     if !self.reflect_callable(&method){
-                        let e=self.vm_make_error("TypeError","@@iterator not callable")?;
+                        let e=self.vm_make_error("TypeError",
+                            "Array.fromAsync requires that the property of the first argument, \
+items[Symbol.iterator], when exists, be a function")?;
                         return self.vm_from_async_error(module,cell,s,e,false);
+                    }
+                    // A Proxy input whose `@@iterator` is the pristine
+                    // `%Array.prototype.values%` is iterated HERE instead of
+                    // through the `ArrayIterator` record `values()` would
+                    // return: that record's `next` is a synchronous reader and
+                    // this drive has no frame to park its Proxy `get` trap on
+                    // (`ops_iter::array_iterator_step_lane` declines when the
+                    // frame stack is empty), so the elements would never be
+                    // read. The observable effects are identical — ES
+                    // §23.1.5.2.1 reads `length` and then the element on EVERY
+                    // step, through the proxy — and the record is never
+                    // reachable from guest code here.
+                    let pristine_values=matches!(&method,Value::BuiltinMethod{method,..}
+                        if match crate::vm::realms::split_realm_builtin(method)
+                            {Some((_,base))=>base,None=>method.as_str()}=="ArrayProto.values");
+                    if pristine_values && self.vm_is_proxy(&s.input) {
+                        s.mode="proxyarray".into();s.phase=30;continue;
                     }
                     s.mode="sync".into();
                     let input=s.input.clone();guest!(method,input,Vec::new(),3);
@@ -310,7 +427,8 @@ impl Interpreter {
                 3=>{
                     let iter=received.take().ok_or("Array.fromAsync missing iterator")?;
                     if !self.reflect_object(&iter){
-                        let e=self.vm_make_error("TypeError","Array.fromAsync iterator is not object")?;
+                        let e=self.vm_make_error("TypeError",
+                            "Result of the Symbol.iterator method is not an object")?;
                         return self.vm_from_async_error(module,cell,s,e,false);
                     }
                     s.iter=iter;s.phase=4;continue;
@@ -433,7 +551,45 @@ impl Interpreter {
                         }
                         return Err(e);
                     }
-                    s.index+=1;s.phase=if s.mode=="arraylike"{17}else{5};continue;
+                    s.index+=1;
+                    s.phase=match s.mode.as_str(){"arraylike"=>17,"proxyarray"=>30,_=>5};
+                    continue;
+                }
+                // ── Proxy input stepped by this drive (`mode=="proxyarray"`):
+                //    ES §23.1.5.2.1 in its own order, one `[[Get]]` per read.
+                //    `length` is re-read on EVERY step, exactly like
+                //    `%ArrayIteratorPrototype%.next`, so a shrinking or
+                //    growing proxy array stops/continues where node does.
+                30=>{
+                    let input=s.input.clone();
+                    get!(input,Value::String("length".into()),31);
+                }
+                31=>{
+                    let length=received.take().ok_or("Array.fromAsync proxy length missing")?;
+                    let n=match crate::runtime::coercion::primitive_to_number(&length){
+                        Some(Ok(n))=>n,Some(Err(_))=>0.,
+                        None=>{
+                            let e=self.vm_make_error("TypeError","length needs ToPrimitive")?;
+                            return self.vm_from_async_error(module,cell,s,e,false);
+                        }
+                    };
+                    if n.is_nan()||n<=0.{s.length=0;}
+                    else if n>1_000_000.{
+                        let e=self.vm_make_error("RangeError","Array.fromAsync length exceeds VM allocation limit")?;
+                        return self.vm_from_async_error(module,cell,s,e,false);
+                    }else{s.length=n.floor() as usize;}
+                    if s.index>=s.length{
+                        let output=s.output.clone();
+                        return self.vm_from_async_finish(s,false,output);
+                    }
+                    let input=s.input.clone();
+                    let key=Value::String(s.index.to_string().into());
+                    get!(input,key,32);
+                }
+                32=>{
+                    let value=received.take().ok_or("Array.fromAsync proxy element missing")?;
+                    s.phase=20;
+                    return self.vm_from_async_await(cell,&s,value);
                 }
                 40=>{
                     let iter=s.iter.clone();
