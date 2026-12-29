@@ -263,7 +263,8 @@ fn compile_program(source: &str) -> Result<*mut u8, String> {
     // 2c. Publish the print table the object/array/function print helper reads,
     //     and retype the `Load`/`LoadElem` that defines an object-typed `print`
     //     argument so the backend can recognise it.
-    let print_table = build_print_table(&lowered.functions, &lowered.shapes);
+    let var_names = inferred_var_names(&program, lowered.functions.as_slice());
+    let print_table = build_print_table(&lowered.functions, &lowered.shapes, &var_names);
     retype_object_prints(&mut lowered.functions, &lowered.shapes, &print_table.rets);
     let print_table: &'static x86_64::JxPrintTable = Box::leak(Box::new(print_table));
     x86_64::set_print_table(print_table);
@@ -606,7 +607,9 @@ fn op_result_type(op: &Op) -> Option<crate::Type> {
         CheckedI32Add { .. } | CheckedI32Sub { .. } | CheckedI32Mul { .. } => {
             crate::Type::I32 { range: None }
         }
-        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } => crate::Type::F64,
+        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } | F64Mod { .. } => {
+            crate::Type::F64
+        }
         I32ToF64 { .. } => crate::Type::F64,
         F64ToI32 { .. } | I32Wrap { .. }
         | I32ShlImm { .. } | I32SarImm { .. } | I32ShrUImm { .. } => crate::Type::I32 { range: None },
@@ -777,7 +780,8 @@ fn map_op_vregs(op: &mut crate::Op, f: &mut dyn FnMut(&mut crate::VReg)) {
         | I32Div { left, right } | I32Mod { left, right } | CheckedI32Add { left, right, .. }
         | CheckedI32Sub { left, right, .. } | CheckedI32Mul { left, right, .. }
         | F64Add { left, right } | F64Sub { left, right } | F64Mul { left, right }
-        | F64Div { left, right } | I32Eq { left, right } | I32Ne { left, right }
+        | F64Div { left, right } | F64Mod { left, right } | I32Eq { left, right }
+        | I32Ne { left, right }
         | I32Lt { left, right } | I32Le { left, right } | I32Gt { left, right }
         | I32Ge { left, right } | F64Eq { left, right } | F64Lt { left, right }
         | F64Le { left, right } => {
@@ -1411,13 +1415,15 @@ fn transform_bool_null_print(
 
 /// Build the print table from the lowered program.
 ///
-/// Only the field *names* come from here: how a field or element is rendered is
-/// per-allocation, because two literals with the same field names share one
+/// The field *names* and each shape's class-instance prefix (`Point { x: 1 }`,
+/// see `shape_ctor_names`) come from here: how a field or element is rendered
+/// is per-allocation, because two literals with the same field names share one
 /// shape whatever they hold (`{a:1}` and `{a:"s"}` are both shape 1), so the
 /// backend derives the codes from each allocation's own stores instead.
 fn build_print_table(
     functions: &[crate::Function],
     shapes: &[crate::lower::ShapeInfo],
+    var_names: &std::collections::HashMap<u32, String>,
 ) -> x86_64::JxPrintTable {
     use x86_64::JxPrintShape;
 
@@ -1429,6 +1435,8 @@ fn build_print_table(
             names[i] = s.field_names.clone();
         }
     }
+    // The class-instance prefix each shape prints with (node's `Point { x: 1 }`).
+    let ctors = shape_ctor_names(functions, shapes, var_names);
 
     let max_fid = functions.iter().map(|f| f.id.0).max().unwrap_or(1) as usize;
     let mut funcs: Vec<String> = vec![String::new(); max_fid.max(1)];
@@ -1505,6 +1513,7 @@ fn build_print_table(
     let shapes_out: Vec<JxPrintShape> = (0..names.len())
         .map(|i| JxPrintShape {
             names: names[i].clone(),
+            ctor: ctors.get(i).cloned().flatten(),
         })
         .collect();
     x86_64::JxPrintTable {
@@ -1513,6 +1522,78 @@ fn build_print_table(
         rets,
         ret_fids,
     }
+}
+
+/// The constructor name node's printer puts before a class instance's brace.
+///
+/// The lowering already knows it: `ShapeInfo::name` is the class's own name for
+/// an instance shape, `"Object"` for an object literal, `$…` for an engine
+/// shape (`$closure`, `$proxy`, `$descriptor`). A class *expression* that is
+/// anonymous in the source (`const A = class { w = 2 }`) is the one gap: the
+/// lowering binds it under a synthetic `$class<N>` and records no name, so
+/// `ShapeInfo::name` is empty there. node answers that case by inference
+/// (`SetFunctionName`: an anonymous class expression takes the name of the
+/// variable it initialises), which `inferred_var_names` already computes for
+/// the *function* print helper — the same traversal, the same `fid` space.
+///
+/// The shape reaches its constructor through the receiver parameter the class
+/// lowering types with the shape (`("this", ShapeObject(sid))`, set from
+/// `PendingFn::recv_shape`), so the name is looked up rather than guessed.
+///
+/// Every case that is not exactly attributable answers `None`, which the
+/// renderer prints as the plain `{ … }` form: an engine or literal shape, a
+/// shape with more than one anonymous receiver function, and a class
+/// expression nothing names. A name is never inferred from the IR body — a
+/// class constructor and an object-literal method are indistinguishable there
+/// (`queue_method` serves both), and guessing would print `m { m: … }` for a
+/// plain `{ m() {} }`.
+fn shape_ctor_names(
+    functions: &[crate::Function],
+    shapes: &[crate::lower::ShapeInfo],
+    var_names: &std::collections::HashMap<u32, String>,
+) -> Vec<Option<String>> {
+    let max_shape = shapes.iter().map(|s| s.id.0).max().unwrap_or(0) as usize;
+    let mut ctors: Vec<Option<String>> = vec![None; max_shape + 1];
+
+    // `sid -> the one anonymous function whose receiver is `sid``, or `None`
+    // when there is more than one (an ambiguous shape never names itself).
+    let mut anon_ctor: std::collections::HashMap<u16, Option<u32>> =
+        std::collections::HashMap::new();
+    for f in functions {
+        let Some((pname, crate::Type::ShapeObject(sid))) = f.params.first() else {
+            continue;
+        };
+        if pname.as_str() != "this" || !(f.name.is_empty() || f.name == "<anonymous>") {
+            continue;
+        }
+        let slot = anon_ctor.entry(*sid).or_insert(Some(f.id.0));
+        if *slot != Some(f.id.0) {
+            *slot = None;
+        }
+    }
+
+    for s in shapes {
+        let i = s.id.0 as usize;
+        if i >= ctors.len() {
+            continue;
+        }
+        ctors[i] = match s.name.as_str() {
+            // An anonymous class expression: node's own inference, when the
+            // traversal recovered it.
+            "" => anon_ctor
+                .get(&s.id.0)
+                .copied()
+                .flatten()
+                .and_then(|fid| var_names.get(&fid).cloned())
+                .filter(|n| !n.is_empty()),
+            // The lowering's marker for an object literal, and every engine
+            // shape. Neither is a class instance.
+            "Object" => None,
+            n if n.starts_with('$') => None,
+            n => Some(n.to_string()),
+        };
+    }
+    ctors
 }
 
 /// The `fid` a `Return` value denotes when it is a `FuncAddr`, else `None`.
