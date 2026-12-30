@@ -21,6 +21,7 @@
 
 use super::bytecode::{BytecodeFunction, BytecodeModule};
 use super::opcodes::FuncIdx;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Load and compile an explicitly requested local JavaScript module graph.
@@ -32,6 +33,18 @@ pub enum GraphLoadError {
     // Local host resolution failures reject a dynamic import capability.
     // Keep these distinct from internal/unsupported implementation failures.
     HostResolution(String),
+    /// A module URL the host cannot provide. `code` is node's
+    /// "ERR_MODULE_NOT_FOUND" / "ERR_UNSUPPORTED_DIR_IMPORT". The legacy
+    /// `Display` text keeps the CLI's static-graph diagnostic (which names the
+    /// specifier, the importing module and the resolved path); a *dynamic*
+    /// `import(…)` rebuilds node's wording from these fields and sets the
+    /// `code`, so the guest observes node's error instead of a host one.
+    Unresolvable {
+        spec: String,
+        importer: std::path::PathBuf,
+        resolved: std::path::PathBuf,
+        code: &'static str,
+    },
     Unsupported(String),
 }
 impl From<String> for GraphLoadError {
@@ -42,7 +55,18 @@ impl From<&str> for GraphLoadError {
 }
 impl std::fmt::Display for GraphLoadError {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
-        match self{Self::ResolutionSyntax(s)=>write!(f,"SyntaxError: {s}"),Self::HostResolution(s)=>write!(f,"TypeError: {s}"),Self::Unsupported(s)=>f.write_str(s)}
+        match self{
+            Self::ResolutionSyntax(s)=>write!(f,"SyntaxError: {s}"),
+            Self::HostResolution(s)=>write!(f,"TypeError: {s}"),
+            Self::Unresolvable{spec,importer,resolved,code}=>match *code{
+                "ERR_UNSUPPORTED_DIR_IMPORT"=>write!(f,
+                    "TypeError: directory import {spec} requested by {} is not supported",
+                    importer.display()),
+                _=>write!(f,"TypeError: cannot resolve module {spec} requested by {} (resolved to {})",
+                    importer.display(),resolved.display()),
+            },
+            Self::Unsupported(s)=>f.write_str(s),
+        }
     }
 }
 pub fn load_source_graph(path:&std::path::Path,root_program:&crate::frontend::ast::Program)->Result<(ModuleRegistry,ModuleId),GraphLoadError>{
@@ -139,7 +163,18 @@ pub fn extend_source_graph(registry:&mut ModuleRegistry,path:&std::path::Path,ro
             let target=resolve(&path,source)?;
             let kind=attrs.iter().find(|(k,_)|k=="type")
                 .map(|(_,v)|v.as_str()).unwrap_or("javascript");
-            let physical=target.canonicalize().map_err(|e|GraphLoadError::HostResolution(format!("cannot resolve module {source} requested by {} (resolved to {}): {e}",path.display(),clean_display(&target).display())))?;
+            let physical=target.canonicalize().map_err(|_e|GraphLoadError::Unresolvable{
+                spec:source.clone(),importer:path.clone(),resolved:clean_display(&target),
+                code:"ERR_MODULE_NOT_FOUND"})?;
+            // A resolved directory is its own failure: ES modules have no
+            // directory/index resolution (node: ERR_UNSUPPORTED_DIR_IMPORT).
+            // Reported here rather than at the read, which would only produce a
+            // raw host errno string.
+            if physical.is_dir(){
+                return Err(GraphLoadError::Unresolvable{
+                    spec:source.clone(),importer:path.clone(),resolved:clean_display(&target),
+                    code:"ERR_UNSUPPORTED_DIR_IMPORT"});
+            }
             let identity=if kind=="javascript"{physical}
                 else{PathBuf::from(format!("{}#jx-import-{kind}",physical.display()))};
             let child=if let Some(id)=ids.get(&identity){*id}else{
@@ -256,6 +291,9 @@ pub fn extend_source_graph(registry:&mut ModuleRegistry,path:&std::path::Path,ro
     if result.is_err(){
         registry.records.retain(|id,_|id.0<start);
         registry.next=start;
+        // Ids at/above `start` are removed and `next` rewinds, so a later load
+        // can reuse them; drop every memoized resolution that named a removed id.
+        registry.resolve_cache.borrow_mut().retain(|id,_|id.0<start);
     }
     result
 }
@@ -336,6 +374,90 @@ pub struct ModuleRecord {
     pub deferred_only_edges: BTreeSet<ModuleId>,
     /// Name bindings created by `import defer * as name from ...`.
     pub deferred_import_bindings: BTreeSet<String>,
+    /// Fast `exported_name -> position in exports`. Populated by
+    /// [`ModuleRegistry::add_export`]; consult through [`ModuleRecord::find_export`],
+    /// which revalidates the slot and falls back to a linear scan on any miss.
+    export_index: BTreeMap<String, usize>,
+    /// Same, for `indirect_exports` (checked after explicit exports).
+    indirect_index: BTreeMap<String, usize>,
+    /// Fast `local_binding -> position in imports` for the imported-local
+    /// re-export hop in `resolve_binding`.
+    import_index: BTreeMap<String, usize>,
+}
+
+/// Fail-closed diagnostic switch: `JX_MODULE_EXPORT_INDEX=0` disables the
+/// by-name index fast path in one binary (falling back to the exact original
+/// linear scan) so the two arms can be A/B'd without a second build. The
+/// default (index on) is the shipped path.
+fn export_index_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("JX_MODULE_EXPORT_INDEX") {
+        Ok(v) => v != "0",
+        Err(_) => true,
+    })
+}
+
+/// Fail-closed diagnostic switch: `JX_MODULE_RESOLVE_CACHE=0` disables the
+/// top-level `resolve_binding` memo in one binary (falling back to the exact
+/// recursive ResolveExport) so the two arms can be A/B'd without a second build.
+/// The default (memo on) is the shipped path.
+fn resolve_cache_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("JX_MODULE_RESOLVE_CACHE") {
+        Ok(v) => v != "0",
+        Err(_) => true,
+    })
+}
+
+impl ModuleRecord {
+    /// Fast equivalent of `exports.iter().find(|e| e.exported_name == name)`.
+    /// The cached slot is trusted only while it still carries `name`, so a
+    /// table populated directly (legacy callers and the unit tests) or a stale
+    /// index degrades to the exact linear scan instead of a wrong answer.
+    fn find_export(&self, name: &str) -> Option<&ExportEntry> {
+        if export_index_enabled() {
+            if let Some(&position) = self.export_index.get(name) {
+                if let Some(entry) = self.exports.get(position) {
+                    if entry.exported_name == name {
+                        return Some(entry);
+                    }
+                }
+            }
+        }
+        self.exports.iter().find(|entry| entry.exported_name == name)
+    }
+
+    fn find_indirect(&self, name: &str) -> Option<&IndirectExport> {
+        if export_index_enabled() {
+            if let Some(&position) = self.indirect_index.get(name) {
+                if let Some(entry) = self.indirect_exports.get(position) {
+                    if entry.exported_name == name {
+                        return Some(entry);
+                    }
+                }
+            }
+        }
+        self.indirect_exports
+            .iter()
+            .find(|entry| entry.exported_name == name)
+    }
+
+    fn find_import(&self, local_binding: &str) -> Option<&ImportEntry> {
+        if export_index_enabled() {
+            if let Some(&position) = self.import_index.get(local_binding) {
+                if let Some(entry) = self.imports.get(position) {
+                    if entry.local_binding == local_binding {
+                        return Some(entry);
+                    }
+                }
+            }
+        }
+        self.imports
+            .iter()
+            .find(|entry| entry.local_binding == local_binding)
+    }
 }
 
 /// The module registry: every module the VM has loaded, keyed by id.
@@ -343,6 +465,14 @@ pub struct ModuleRecord {
 pub struct ModuleRegistry {
     pub records: BTreeMap<ModuleId, ModuleRecord>,
     next: u32,
+    /// Memoized top-level `resolve_binding` answers, keyed by module then export
+    /// name. Only a top-level call (empty resolve-set) is stored: that is the
+    /// canonical ECMAScript ResolveExport result and does not depend on any
+    /// caller's cycle set, so a hit is exactly what a fresh recursive call would
+    /// return. Cleared on the one graph path that reuses module ids (rollback
+    /// after a failed load); the export/import tables cannot change once a
+    /// module leaves `Unlinked`, so the cache cannot otherwise go stale.
+    resolve_cache: RefCell<BTreeMap<ModuleId, BTreeMap<String, ExportResolution>>>,
 }
 
 impl ModuleRegistry {
@@ -370,6 +500,9 @@ impl ModuleRegistry {
                 has_import_meta:false,has_dynamic_import:false,
                 deferred_only_edges:BTreeSet::new(),
                 deferred_import_bindings:BTreeSet::new(),
+                export_index:BTreeMap::new(),
+                indirect_index:BTreeMap::new(),
+                import_index:BTreeMap::new(),
             },
         );
         id
@@ -402,6 +535,8 @@ impl ModuleRegistry {
             .ok_or_else(|| format!("add_import: unknown module {id:?}"))?;
         if r.status!=ModuleStatus::Unlinked {return Err("cannot mutate a linked module".into());}
         if !r.requested_modules.contains(&entry.module){r.requested_modules.push(entry.module);}
+        let position=r.imports.len();
+        r.import_index.entry(entry.local_binding.clone()).or_insert(position);
         r.imports.push(entry);
         Ok(())
     }
@@ -413,6 +548,8 @@ impl ModuleRegistry {
             .get_mut(&id)
             .ok_or_else(|| format!("add_export: unknown module {id:?}"))?;
         if r.status!=ModuleStatus::Unlinked {return Err("cannot mutate a linked module".into());}
+        let position=r.exports.len();
+        r.export_index.entry(entry.exported_name.clone()).or_insert(position);
         r.exports.push(entry);
         Ok(())
     }
@@ -429,7 +566,7 @@ impl ModuleRegistry {
         if name == "*" {
             return Ok(None);
         }
-        Ok(r.exports.iter().find(|e| e.exported_name == name))
+        Ok(r.find_export(name))
     }
 
     pub fn add_request(&mut self,id:ModuleId,target:ModuleId)->Result<(),String>{
@@ -441,7 +578,10 @@ impl ModuleRegistry {
 
     pub fn add_indirect_export(&mut self,id:ModuleId,entry:IndirectExport)->Result<(),String>{
         self.add_request(id,entry.module)?;
-        self.records.get_mut(&id).ok_or("missing module record")?.indirect_exports.push(entry);
+        let r=self.records.get_mut(&id).ok_or("missing module record")?;
+        let position=r.indirect_exports.len();
+        r.indirect_index.entry(entry.exported_name.clone()).or_insert(position);
+        r.indirect_exports.push(entry);
         Ok(())
     }
 
@@ -473,15 +613,29 @@ impl ModuleRegistry {
     /// that branch, not the entire graph. Imported-local re-exports are
     /// followed to the original live binding.
     pub fn resolve_binding(&self,id:ModuleId,name:&str)->Result<ExportResolution,String>{
-        self.resolve_binding_inner(id,name,&mut BTreeSet::new())
+        let cache_on=resolve_cache_enabled();
+        if cache_on{
+            if let Some(hit)=self.resolve_cache.borrow().get(&id).and_then(|m|m.get(name)){
+                return Ok(hit.clone());
+            }
+        }
+        let resolved=self.resolve_binding_inner(id,name,&mut BTreeSet::new())?;
+        if cache_on{
+            self.resolve_cache
+                .borrow_mut()
+                .entry(id)
+                .or_default()
+                .insert(name.to_string(),resolved.clone());
+        }
+        Ok(resolved)
     }
 
     fn resolve_binding_inner(&self,id:ModuleId,name:&str,seen:&mut BTreeSet<(ModuleId,String)>)->Result<ExportResolution,String>{
         use ExportResolution::*;
         let r=self.records.get(&id).ok_or_else(||format!("resolve export: unknown module {id:?}"))?;
         if !seen.insert((id,name.to_owned())){return Ok(Missing);}
-        if let Some(e)=r.exports.iter().find(|e|e.exported_name==name){
-            if let Some(i)=r.imports.iter().find(|i|i.local_binding==e.local_binding){
+        if let Some(e)=r.find_export(name){
+            if let Some(i)=r.find_import(&e.local_binding){
                 return if i.imported_name=="*" {
                     if !self.records.contains_key(&i.module){return Err(format!("unknown module {:?}",i.module));}
                     if r.deferred_import_bindings.contains(&i.local_binding){
@@ -491,7 +645,7 @@ impl ModuleRegistry {
             }
             return Ok(Binding(ResolvedBinding::Local{module:id,name:e.local_binding.clone()}));
         }
-        if let Some(e)=r.indirect_exports.iter().find(|e|e.exported_name==name){
+        if let Some(e)=r.find_indirect(name){
             return if e.imported_name=="*" {
                 if !self.records.contains_key(&e.module){return Err(format!("unknown module {:?}",e.module));}
                 Ok(Binding(ResolvedBinding::Namespace(e.module)))
