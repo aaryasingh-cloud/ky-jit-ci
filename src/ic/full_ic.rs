@@ -69,6 +69,13 @@ pub struct FullIc {
     max_transition_log: usize,
 }
 
+/// The megamorphic hub: one hashed bucket array both probe directions share.
+///
+/// A bucket is keyed on `(shape, epoch)` (see `hash`), so the shape-keyed
+/// `lookup` and the guard-word `lookup_guard` for one shape walk the same
+/// chain. Inserts memoise: a `(guard, epoch)` already present is rewritten in
+/// place rather than duplicated, so a chain stays bounded by the number of
+/// distinct words that hash to its bucket, never by the miss count.
 #[derive(Debug)]
 pub struct MegaIcTable {
     /// Hash table: (shape, epoch) → target
@@ -393,23 +400,29 @@ impl MegaIcTable {
         }
     }
 
-    fn hash(&self, guard: GuardWord, epoch: u32) -> usize {
-        ((guard.bits() as usize).wrapping_mul(31) + epoch as usize) % self.size
+    /// The hub's bucket index. Keyed on the *shape half* and the epoch, never
+    /// the flags half, so the shape-keyed probe ([`lookup`]) and the guard-word
+    /// probe ([`lookup_guard`]) for one shape land in the same bucket. That
+    /// sharing is what makes a shape-keyed probe a single-bucket walk instead
+    /// of a scan of every bucket in the hub.
+    #[inline]
+    fn hash(&self, shape: ShapeId, epoch: u32) -> usize {
+        ((shape.0 as usize).wrapping_mul(31).wrapping_add(epoch as usize)) % self.size
     }
 
     fn lookup(&self, shape: ShapeId, epoch: u32) -> Option<FId> {
-        // The shape-keyed probe: the bucket's shape half is the shape, so a
-        // caller that knows only the shape still finds the entry.
-        for idx in 0..self.size {
-            let mut ptr = self.buckets[idx].load(Ordering::Acquire);
-            while !ptr.is_null() {
-                let bucket = unsafe { &*ptr };
-                if bucket.key_shape == shape && bucket.key_epoch == epoch {
-                    unsafe { (*ptr).age = self.global_age.load(Ordering::Relaxed); }
-                    return Some(bucket.target);
-                }
-                ptr = bucket.next.load(Ordering::Acquire);
+        // Every entry for a shape lands in the one bucket its shape hashes to
+        // (`hash` is shape-keyed), so walking that bucket sees them all without
+        // scanning the rest of the hub.
+        let idx = self.hash(shape, epoch);
+        let mut ptr = self.buckets[idx].load(Ordering::Acquire);
+        while !ptr.is_null() {
+            let bucket = unsafe { &*ptr };
+            if bucket.key_shape == shape && bucket.key_epoch == epoch {
+                unsafe { (*ptr).age = self.global_age.load(Ordering::Relaxed); }
+                return Some(bucket.target);
             }
+            ptr = bucket.next.load(Ordering::Acquire);
         }
         None
     }
@@ -417,7 +430,7 @@ impl MegaIcTable {
     /// The megamorphic fast path: hash the real guard word and compare it,
     /// one word per bucket — the same compare the inline probe makes.
     fn lookup_guard(&self, guard: GuardWord, epoch: u32) -> Option<FId> {
-        let idx = self.hash(guard, epoch);
+        let idx = self.hash(ShapeId(guard.shape_id()), epoch);
         let mut ptr = self.buckets[idx].load(Ordering::Acquire);
         while !ptr.is_null() {
             let bucket = unsafe { &*ptr };
@@ -436,8 +449,27 @@ impl MegaIcTable {
     }
 
     fn insert(&mut self, guard: GuardWord, target: FId, epoch: u32) {
-        let idx = self.hash(guard, epoch);
+        let idx = self.hash(ShapeId(guard.shape_id()), epoch);
         let age = self.global_age.load(Ordering::Relaxed);
+        // The memo: if this exact (guard, epoch) is already recorded, rewrite
+        // its target and refresh its age in place instead of appending a second
+        // node for it. A site that keeps missing on a word it has already
+        // learned then holds one node per distinct word, not one per miss, so a
+        // bucket chain stays bounded by the number of distinct words that hash
+        // to it. It also makes a re-recorded target win, rather than the stale
+        // first-inserted one a duplicate chain would have returned.
+        let mut probe = self.buckets[idx].load(Ordering::Acquire);
+        while !probe.is_null() {
+            if unsafe { (*probe).key_guard == guard && (*probe).key_epoch == epoch } {
+                unsafe {
+                    (*probe).target = target;
+                    (*probe).age = age;
+                }
+                self.global_age.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            probe = unsafe { (*probe).next.load(Ordering::Acquire) };
+        }
         let bucket = Box::new(MegaBucket {
             key_shape: ShapeId(guard.shape_id()),
             key_guard: guard,
@@ -460,6 +492,12 @@ impl MegaIcTable {
         }
     }
 
+    /// Drop every node whose shape half is `shape` — all of them, not just the
+    /// first one in a chain. The hub is shape-keyed, so one shape may hold
+    /// several guard words in the same bucket (the element-kind variants of one
+    /// array shape, or the same shape recorded at more than one epoch); a
+    /// prototype mutation must clear all of them or a stale target survives the
+    /// invalidation and the site keeps answering from it.
     fn remove(&mut self, shape: ShapeId) {
         let mut removed = 0;
         for idx in 0..self.size {
@@ -467,15 +505,17 @@ impl MegaIcTable {
             let mut curr = unsafe { (*prev_ptr).load(Ordering::Acquire) };
             while !curr.is_null() {
                 let bucket = unsafe { &*curr };
+                let next = bucket.next.load(Ordering::Acquire);
                 if bucket.key_shape == shape {
-                    let next = bucket.next.load(Ordering::Acquire);
                     unsafe { (*prev_ptr).store(next, Ordering::Release); }
                     removed += 1;
                     // Note: not deallocating bucket (memory leak in this simplified version)
-                    break;
+                    // `prev_ptr` stays on the predecessor so the next node, if any,
+                    // is re-linked into it.
+                } else {
+                    prev_ptr = &bucket.next as *const AtomicPtr<MegaBucket> as *mut AtomicPtr<MegaBucket>;
                 }
-                prev_ptr = &bucket.next as *const AtomicPtr<MegaBucket> as *mut AtomicPtr<MegaBucket>;
-                curr = bucket.next.load(Ordering::Acquire);
+                curr = next;
             }
         }
         if removed > 0 {
@@ -1320,5 +1360,78 @@ mod tests {
         assert_eq!(ic1.hit_count.load(Ordering::Relaxed), ic2.hit_count.load(Ordering::Relaxed));
         assert_eq!(ic1.miss_count.load(Ordering::Relaxed), ic2.miss_count.load(Ordering::Relaxed));
         assert_eq!(ic1.entry_count(), ic2.entry_count());
+    }
+
+    // --- Megamorphic hub: shared bucket + insert memo ---
+
+    #[test]
+    fn test_mega_shape_probe_finds_a_recorded_shape() {
+        // The shape-keyed probe hashes on the shape half and walks one bucket,
+        // not the whole hub. Every shape recorded through the guard-word path
+        // must still be found by its shape alone.
+        let mut heap = gc_heap();
+        let mut ic = FullIc::new();
+        for i in 0..17u16 {
+            let w = real_guard_word(&mut heap, i + 1, 0);
+            runtime::ic_miss_load(&mut ic, w, FId(i as u32 + 1));
+        }
+        assert_eq!(ic.state, IcState::Megamorphic);
+        for i in 0..17u16 {
+            assert_eq!(ic.lookup(ShapeId(i + 1), 0, &[]), Some(FId(i as u32 + 1)));
+        }
+    }
+
+    #[test]
+    fn test_mega_insert_memoises_duplicate_records() {
+        // Re-recording a word the hub already holds rewrites that node in
+        // place: the live count does not grow and the newest target wins.
+        let mut ic = FullIc::new();
+        for i in 0..17 {
+            ic.add_entry(ShapeId(i as u16), FId(i as u32), 0, vec![]);
+        }
+        assert_eq!(ic.state, IcState::Megamorphic);
+        let len_before = ic.mega_table.as_ref().unwrap().len();
+        for t in 100..110u32 {
+            ic.add_entry(ShapeId(0), FId(t), 0, vec![]);
+        }
+        let len_after = ic.mega_table.as_ref().unwrap().len();
+        assert_eq!(len_after, len_before, "a duplicate record must not grow the hub");
+        assert_eq!(ic.lookup(ShapeId(0), 0, &[]), Some(FId(109)));
+    }
+
+    #[test]
+    fn test_mega_remove_drops_every_word_of_a_shape() {
+        // A megamorphic site that saw two element kinds of ONE array shape holds
+        // two nodes for that shape (same shape half, different guard words) in
+        // the same bucket. A prototype mutation invalidates the shape, and EVERY
+        // node of it must go — otherwise a stale target survives the
+        // invalidation and the site answers from it (a wrong answer).
+        let mut heap = gc_heap();
+        let mut ic = FullIc::new();
+        for i in 0..17u16 {
+            let w = real_guard_word(&mut heap, i + 1, 0);
+            runtime::ic_miss_load(&mut ic, w, FId(i as u32 + 1));
+        }
+        assert_eq!(ic.state, IcState::Megamorphic);
+
+        // Two arrays of shape 0 whose element kinds differ: different guard
+        // words, same shape half, so the hub keeps both under shape 0.
+        let smi = real_guard_word(&mut heap, 0, ElemKind::PackedSmi as u16);
+        let obj = real_guard_word(&mut heap, 0, ElemKind::PackedObject as u16);
+        assert_eq!(smi.shape_id(), 0);
+        assert_eq!(obj.shape_id(), 0);
+        assert_ne!(smi, obj);
+        runtime::ic_miss_load(&mut ic, smi, FId(900));
+        runtime::ic_miss_load(&mut ic, obj, FId(901));
+        assert_eq!(ic.lookup_guard_word(smi, 0, &[]), Some(FId(900)));
+        assert_eq!(ic.lookup_guard_word(obj, 0, &[]), Some(FId(901)));
+
+        ic.invalidate_epoch(ShapeId(0), 1);
+
+        // Both words of shape 0 are gone — not just the first one in the chain.
+        assert_eq!(ic.lookup_guard_word(smi, 0, &[]), None);
+        assert_eq!(ic.lookup_guard_word(obj, 0, &[]), None);
+        // The other shapes are untouched by the invalidation.
+        assert!(ic.lookup_guard_word(GuardWord::new(3, 0), 0, &[]).is_some());
     }
 }
