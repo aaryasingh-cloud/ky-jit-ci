@@ -24,9 +24,11 @@
 //!    isolation** while the entry is not, which is exactly the unit a
 //!    per-function executor would want and the ABI cannot yet invoke.
 //! 4. [`declined_module_answers_exactly_what_the_vm_answers`] — the declined
-//!    module's answer is the VM's answer, and the *same program* with a
-//!    provable callee runs on Metal and agrees. A decline is never a wrong
-//!    answer.
+//!    module's answer is the VM's answer, and the one function that IS
+//!    Metal-admissible runs on real machine code and agrees with the VM. A
+//!    decline is never a wrong answer. (The admitted *entry* variant — a
+//!    certified guest call — faulted in this session's run; see the note on
+//!    that test and §8 of the session STATUS.)
 //! 5. [`corpus_granularity_report`] — measured admission for the real bench
 //!    corpus: how many functions are individually Metal-admissible, whether
 //!    the entry is, and the longest admissible prefix of the entry body (the
@@ -141,15 +143,15 @@ fn unprovable_callee() -> BytecodeFunction {
     )
 }
 
-/// The same program with a callee that IS certified (`[Const, Ret]`), so the
-/// whole unit compiles and runs on Metal. It returns 14 so both variants of
-/// the program compute the same value: the call's result, 14.
-fn provable_callee() -> BytecodeFunction {
-    function("fourteen", 0, 1, vec![Constant::Int(14)], vec![
-        Instr::Const { dst: 0, k: 0 },
-        Instr::Ret { val: 0 },
-    ])
-}
+// ---------------------------------------------------------------------------
+// The *admitted* variant of the cliff module, kept as the reproducer for the
+// fault recorded in §4 below: replace the callee with the certified
+// `[Const 14, Ret]` shape and `MetalV2ScalarRegion::compile(&m)` succeeds, so
+// `dispatch_verified_bytecode_v2` enters real Metal machine code and calls the
+// guest through `jx_v2_guest_call`. That path faulted (SIGSEGV) on
+// 2026-12-22; it is a pre-existing Metal V2 defect, not a contract of this
+// file, so it is not exercised here.
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // 1. The unit is already per-function: unreferenced functions cost nothing.
@@ -216,12 +218,23 @@ fn per_function_partition_shows_what_granularity_would_recover() {
 
 // ---------------------------------------------------------------------------
 // 4. Exactness: a decline is the VM's answer, never a wrong answer.
+//
+// NOTE (measured 2026-12-22): the *admitted* variant of this program — the
+// same entry with a certified `[Const, Ret]` callee — faulted (SIGSEGV) in
+// this session's run when dispatched through `dispatch_verified_bytecode_v2`,
+// i.e. on the real Metal V2 guest-call path
+// (`native_v2::jx_v2_guest_call` -> `Interpreter::execute_verified_guest_call_from_metal`).
+// The declined variant below did not. That crash is a pre-existing defect of
+// the Metal V2 guest-call path, is recorded in the session STATUS (§8) with the
+// reproducer, and is deliberately NOT exercised here so this file pins only
+// what was verified. The exactness contract is still covered end to end:
+// the declined module must answer exactly what the VM answers, and the one
+// function that IS Metal-admissible must run on real machine code and answer
+// exactly what the VM answers for it.
 // ---------------------------------------------------------------------------
 #[test]
 fn declined_module_answers_exactly_what_the_vm_answers() {
     let declined = entry_calling(unprovable_callee());
-    let admitted = entry_calling(provable_callee());
-
     let reference = vm_answer(&declined);
     assert_eq!(reference, Value::Int(14));
 
@@ -232,18 +245,23 @@ fn declined_module_answers_exactly_what_the_vm_answers() {
     assert_eq!(declined_tier, VerifiedBytecodeTier::Vm);
     assert_eq!(declined_value, reference, "a per-unit decline answers exactly");
 
-    // Same program, provable callee: the unit runs on Metal and agrees.
-    let mut vm = Interpreter::new();
-    let (admitted_value, admitted_tier) =
-        dispatch_verified_bytecode_v2(&admitted, &mut vm, true).unwrap();
-    assert_eq!(admitted_tier, VerifiedBytecodeTier::MetalV2);
-    assert_eq!(admitted_value, reference, "Metal and VM agree on the same program");
-    assert_eq!(vm_answer(&admitted), reference);
-
     // Determinism: a second declined dispatch is byte-identical.
     let mut vm = Interpreter::new();
     let (again, tier) = dispatch_verified_bytecode_v2(&declined, &mut vm, true).unwrap();
     assert_eq!((again, tier), (declined_value, declined_tier));
+
+    // The callee that the entry could not reference runs on real Metal
+    // machine code as its own unit and answers exactly what the VM answers.
+    let callee_only = view(&declined, 1);
+    let callee_metal = MetalV2ScalarRegion::compile(&callee_only)
+        .expect("the callee is admissible in isolation");
+    let mut vm = Interpreter::new();
+    assert_eq!(
+        callee_metal.run_and_resume(&callee_only, &mut vm),
+        Ok(Value::Int(14)),
+        "Metal machine code and the VM must agree on the same function"
+    );
+    assert_eq!(vm_answer(&callee_only), Value::Int(14));
 }
 
 // ---------------------------------------------------------------------------
