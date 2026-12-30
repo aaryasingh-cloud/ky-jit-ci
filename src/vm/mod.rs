@@ -26,6 +26,7 @@ pub mod native_transfer;
 pub mod native_root_bridge;
 pub mod dispatch;
 pub mod eval;
+pub mod fn_source;
 pub mod exceptions;
 pub mod fast_hash;
 pub mod frame;
@@ -47,6 +48,7 @@ pub mod intl_segmenter;
 
 pub mod opcodes;
 pub mod ops_arrays;
+pub mod ops_bigint;
 pub mod ops_async;
 pub mod ops_atomics;
 pub mod agent_host;
