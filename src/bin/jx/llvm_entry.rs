@@ -760,7 +760,8 @@ fn op_range(
         Op::I32SarImm { value, shift } => shift_range(1, *shift, g(*value)),
         Op::I32ShrUImm { .. } => Iv::Rng(Rng::TOP),
         Op::I32ToF64 { .. } => Iv::Float,
-        Op::F64Add { .. } | Op::F64Sub { .. } | Op::F64Mul { .. } | Op::F64Div { .. } => Iv::Float,
+        Op::F64Add { .. } | Op::F64Sub { .. } | Op::F64Mul { .. } | Op::F64Div { .. }
+        | Op::F64Mod { .. } => Iv::Float,
         Op::I32Eq { .. } | Op::I32Ne { .. } | Op::I32Lt { .. } | Op::I32Le { .. } | Op::I32Gt { .. }
         | Op::I32Ge { .. } | Op::F64Eq { .. } | Op::F64Lt { .. } | Op::F64Le { .. } => {
             Iv::Rng(Rng { lo: 0, hi: 1 })
@@ -957,31 +958,105 @@ fn cmp_operands(op: &Op) -> Option<(VReg, VReg, Cmp)> {
 /// Look through `x != 0` to the comparison that produced `x`, so a branch
 /// condition refines its operands. Keyed by (block, VReg) because VReg spaces
 /// are block-local.
-fn ne_left_map(f: &Function) -> HashMap<(u32, u32), VReg> {
-    let mut m = HashMap::new();
-    for b in f.blocks.as_slice() {
+///
+/// The table is **dense**: one `u32` per (block id, VReg) cell, `0` for "no
+/// alias" and `v + 1` for "aliases `v`". It used to be a
+/// `HashMap<(u32, u32), VReg>`, and the lookups are on the solver's per-visit
+/// path — `solve` resolves the branch condition's alias once per block visit,
+/// and `phi_cond_infeasible` once per predecessor of a guarded arm — so the
+/// SipHash round trip cost **23 %** of the run on a program whose analysis
+/// creeps (`b = b - 1` under `b != 0`: 1e6 visits, every one of them hashing a
+/// `(BId, VReg)` pair) and 3 % on `fannkuch`. An indexed load answers the same
+/// question with no hashing and no allocator traffic, and the entries are
+/// filled in the same order the map inserted them, so a later `I32Ne` over the
+/// same result still wins.
+struct NeLeft {
+    base: Vec<u32>,
+    len: Vec<u32>,
+    cells: Vec<u32>,
+}
+
+impl NeLeft {
+    /// The `x` in `x != 0` when `v` names that comparison's result.
+    fn get(&self, block: u32, v: u32) -> Option<VReg> {
+        let b = block as usize;
+        if v >= *self.len.get(b)? {
+            return None;
+        }
+        let i = *self.base.get(b)? as usize + v as usize;
+        match self.cells.get(i) {
+            Some(&c) if c != 0 => Some(VReg(c - 1)),
+            _ => None,
+        }
+    }
+}
+
+fn ne_left_map(f: &Function) -> NeLeft {
+    let blocks = f.blocks.as_slice();
+    // Block ids index the table directly, so the tables have to cover the
+    // largest id rather than the block count; ids are dense in every function
+    // this bridge builds, and the bound keeps a sparse one from overrunning.
+    let max_id = blocks.iter().map(|b| b.id.0 as usize).max().unwrap_or(0);
+    // One region per block, exactly as long as the block's own name space, so
+    // the table is the same size as the map it replaces — not `blocks × widest
+    // block`, which a single large block would blow up.
+    let mut base = vec![0u32; max_id + 1];
+    let mut len = vec![0u32; max_id + 1];
+    let mut total: usize = 0;
+    for b in blocks {
+        let n = b.params.len() + b.ops.as_slice().len();
+        // A block whose names do not fit a `u32` offset cannot exist (the op
+        // count is bounded by the file), but a silent truncation would drop an
+        // alias and change the analysis, so the region is simply left empty
+        // and the lookup answers `None` — the answer a block with no `I32Ne`
+        // gives, which the caller already handles conservatively.
+        if let (Ok(off), Ok(l)) = (u32::try_from(total), u32::try_from(n)) {
+            base[b.id.0 as usize] = off;
+            len[b.id.0 as usize] = l;
+        }
+        total = total.saturating_add(n);
+    }
+    let mut cells = vec![0u32; total];
+    for b in blocks {
         for (i, op) in b.ops.as_slice().iter().enumerate() {
             if let Op::I32Ne { left, right } = op {
-                let res = VReg((b.params.len() + i) as u32);
-                if matches!(op_at(b, *right), Some(Op::ConstInt { value: 0, .. })) {
-                    m.insert((b.id.0, res.0), *left);
+                let res = b.params.len() + i;
+                let target = if matches!(op_at(b, *right), Some(Op::ConstInt { value: 0, .. })) {
+                    Some(*left)
                 } else if matches!(op_at(b, *left), Some(Op::ConstInt { value: 0, .. })) {
-                    m.insert((b.id.0, res.0), *right);
+                    Some(*right)
+                } else {
+                    None
+                };
+                if let Some(t) = target {
+                    let bid = b.id.0 as usize;
+                    // Only a block whose region was registered (see above) may
+                    // be written; an unregistered one has `len == 0`, so this
+                    // skips it instead of writing into another block's region.
+                    if res < *len.get(bid).unwrap_or(&0) as usize {
+                        let idx = base[bid] as usize + res;
+                        if let Some(cell) = cells.get_mut(idx) {
+                            // `0` is the empty cell, so a VReg of `u32::MAX`
+                            // (which no block can hold) would alias it; leave
+                            // it empty.
+                            *cell = t.0.checked_add(1).unwrap_or(0);
+                        }
+                    }
                 }
             }
         }
     }
-    m
+    NeLeft { base, len, cells }
 }
 
 /// The comparison a branch condition tests, if any.
-fn branch_cmp(b: &Block, cond: VReg, ne_left: &HashMap<(u32, u32), VReg>) -> Option<(VReg, VReg, Cmp)> {
+fn branch_cmp(b: &Block, cond: VReg, ne_left: &NeLeft) -> Option<(VReg, VReg, Cmp)> {
     if let Some(op) = op_at(b, cond) {
         if let Some(c) = cmp_operands(op) {
             return Some(c);
         }
     }
-    let inner = *ne_left.get(&(b.id.0, cond.0))?;
+    let inner = ne_left.get(b.id.0, cond.0)?;
     cmp_operands(op_at(b, inner)?)
 }
 
@@ -992,6 +1067,15 @@ fn branch_cmp(b: &Block, cond: VReg, ne_left: &HashMap<(u32, u32), VReg>) -> Opt
 /// a million visits per function — so a fresh `Vec` per call was a measurable
 /// share of the compile cost. `out` is cleared and refilled; `extend` keeps its
 /// capacity, so after the first edge of a function no allocation happens.
+///
+/// Inlined: it is a handful of loads and stores, and the call itself was 8.6 %
+/// of the run on a creeping program (1e6 calls) — more than the work it does.
+/// `#[inline(always)]`, not `#[inline]`: LLVM kept the call at the plain hint
+/// (it is still 5.9 % self on `fannkuch` after the threshold work), and the body
+/// is a bounded loop over the edge's arguments — there is no size argument for
+/// keeping it out of line, and inlining only lets the caller keep `out`'s
+/// pointer and length in registers across the fill.
+#[inline(always)]
 fn edge_arg_ranges_into(e: &EdgeInfo, st: &[Iv], out: &mut Vec<Iv>) {
     out.clear();
     out.reserve(e.args.len());
@@ -1047,7 +1131,7 @@ fn phi_cond_infeasible(
     bi: usize,
     arm_true: bool,
     blocks: &[Block],
-    ne_left: &HashMap<(u32, u32), VReg>,
+    ne_left: &NeLeft,
 ) -> bool {
     // An op result in `bi` is already resolved by `branch_cmp` and carried in
     // the outgoing edge's `refine`; only a parameter needs this lookup.
@@ -1060,7 +1144,7 @@ fn phi_cond_infeasible(
     let src = &blocks[e.src];
     // The comparison `v` tests, looking through one `x != 0` alias so a
     // condition the lowerer built as `!(x < y)` resolves to `x < y`.
-    let inner = ne_left.get(&(src.id.0, v.0)).copied().unwrap_or(v);
+    let inner = ne_left.get(src.id.0, v.0).unwrap_or(v);
     let Some((a, b, cmp)) = op_at(src, inner).and_then(cmp_operands) else {
         return false;
     };
@@ -1178,8 +1262,8 @@ fn thresh_below(v: i64) -> i64 {
 /// not an approximation of anything.
 ///
 /// It is also what retired a grow arm it should have retired. A buffer store
-/// `a[i] = v` lowers to `i >= a.length ? grow : store`, and the grow arm
-/// threads `i` onward refined by `i >= a.length` — an interval that is empty
+/// `a[i] = v` lowers to `i == a.length ? grow : store`, and the grow arm
+/// threads `i` onward refined by `i == a.length` — an interval that is empty
 /// the moment the loop guard pins `i` below the length. The merge behind the
 /// store then joined that empty interval with the store's own `[0, 7]`, and
 /// widening turned the pair into `[0, 16]`: the *next* grow test on the same
@@ -1254,12 +1338,17 @@ const IV_BUDGET: usize = 1_000_000;
 /// loop whose bound the analysis cannot pin instead creeps toward `i32::MAX`,
 /// which no budget can reach.
 ///
-/// `2 048` sits far above the widest range the *admitting* pinned kernels carry
-/// — `spectral` tops out at 100, `fib` at 30 — and far below the tens of
-/// millions an unpinned creep reaches within the budget. A converging pass whose
-/// constant bound is below it holds a range inside that bound and is never
-/// diagnosed, however many visits it needs, so it keeps the exact fixpoint it
-/// always had; that is what preserves every admission the corpus makes.
+/// `128` sits above the widest range the *admitting* pinned kernels carry —
+/// `spectral` tops out at 100, `fib` at 30 — and far below the tens of millions
+/// an unpinned creep reaches within the budget. A converging pass whose constant
+/// bound is below it holds a range inside that bound and is never diagnosed,
+/// however many visits it needs, so it keeps the exact fixpoint it always had;
+/// that is what preserves every admission the corpus makes.
+///
+/// The same width applies to the *low* end (`lo < -128`): a loop that counts
+/// down under a guard that pins nothing creeps toward `i32::MIN` by exactly the
+/// mirror argument, and [`exact_creep`] documents why diagnosing it cannot
+/// change a result the upper-bound rule alone published.
 ///
 /// The trade is deliberate and measured: a converging pass whose bound is above
 /// the threshold (nbody's 5 000-bound loops) is handed to widening+narrowing
@@ -1268,9 +1357,39 @@ const IV_BUDGET: usize = 1_000_000;
 /// discharged — never accept one it would not — and on the whole corpus
 /// (`tests/corpus/*.js` + `bench/jx/*.js`, 252 programs) it changes **no**
 /// admission: 31 before, 31 after, identical per-program backend. The threshold
-/// was swept (4 096 / 2 048 / 1 024) and every value preserved all 31; 2 048 is
-/// the conservative end of that range.
-const EXACT_CREEP_HI: i64 = 2_048;
+/// was swept at 4 096 / 2 048 / 1 024 when the rule was introduced, and again at
+/// 512; the value below extends that sweep one step further down, and the gate
+/// for it is the same 252-program admission diff (identical backend *and*
+/// identical decline reason *and* identical output *and* identical exit code, per
+/// program), not this reasoning.
+///
+/// # Why the value matters, and why it is the whole cost
+///
+/// The threshold is not a safety knob — it is *how long a doomed pass is allowed
+/// to run before it is diagnosed*. `max_hi` has to actually reach the threshold,
+/// so a creeping pass costs however many rounds it takes to walk there, times the
+/// loop's blocks. On `fannkuch` every one of its 26 `solve_passes` takes the
+/// widening path (**26 / 26 exact passes fail**, counted with gdb breakpoints),
+/// so the walk is the solver cost: at 2 048 it was 33.8 % + 8.9 % of the run in
+/// `solve`/`edge_arg_ranges_into`; at 512, 24.7 % + 5.9 %, and the measured
+/// solver time fell 99 ms → 55 ms (**−44 %**) on that binary pair (`f44aa9a2` →
+/// `95a23664`, default tier, 0.25 s → 0.18 s).
+///
+/// It is not the whole remaining cost, and the ratio is not the win: the walk is
+/// only part of a `solve_passes`, and the widening and narrowing passes do not
+/// read this constant at all. Per-pass `edge_arg_ranges_into` counts for
+/// `fannkuch`'s first `solve_passes` at 512 — exact 11 992, widen 4 484, narrow
+/// 743 — are the honest split: the exact pass still dominates, and the widening
+/// pass is a quarter of what is left.
+///
+/// The floor on the value is the widest bound an *admitting* pass legitimately
+/// carries: `spectral`'s inner loops settle on 100 and `fib`'s on 30, so 128
+/// still leaves them their exact fixpoint (spectral's exact pass settles in
+/// ~6 000 visits and is never diagnosed — its 4 / 4 exact passes still succeed
+/// at this value). It also lowers the lower clamp of [`spec_creep_hi`], the
+/// grow-arm speculation's threshold, which is why the admission diff — not this
+/// reasoning — is the gate for the value.
+const EXACT_CREEP_HI: i64 = 128;
 
 /// The block-proportional visit budget of the exact pass, consulted only once a
 /// carried range has passed [`EXACT_CREEP_HI`].
@@ -1300,8 +1419,43 @@ const EXACT_CREEP_PER_BLOCK: usize = 4;
 /// code burned the whole budget on — and because the exact pass's result is
 /// discarded whenever it fails, giving up earlier publishes the same widened/
 /// narrowed states the old code reached on failure.
-fn exact_creep(visits: usize, n: usize, max_hi: i64, hi: i64) -> bool {
-    visits > EXACT_CREEP_BASE + EXACT_CREEP_PER_BLOCK * n && max_hi > hi
+///
+/// # The creep has two directions, and so does the diagnosis
+///
+/// The bound that moves is not always an upper one. A loop that counts *down*
+/// with no guard pinning its floor — `b = b - 1` under `b != 0`, say — carries
+/// a range whose `lo` walks toward `i32::MIN` one unit per round while its `hi`
+/// stays a small constant. Watching only `max_hi` cannot see that creep at all,
+/// so the exact pass ran to the whole [`IV_BUDGET`] before giving up: a
+/// five-token program took **3.86 s** to compile, and `fannkuch`'s flip loop
+/// (`b = b - 1` under `a < b`) spent the same budget in every pass of every
+/// round of both outer fixpoints, which is the 33.8 % of the run `perf`
+/// attributed to this function.
+///
+/// The low bound is therefore diagnosed by exactly the mirror of the high one:
+/// `min_lo < -hi`. It is the same rule, the same threshold, the same
+/// block-proportional budget, and the same argument for why it cannot change a
+/// result the old code published:
+///
+/// * A pass that drains within the budget has never had `visits` above it, so
+///   neither bound is ever consulted and the states are bit-identical.
+/// * A pass whose carried range passes `-hi` *and* has spent the budget is
+///   already one the old code could not finish: `min_lo` only ever decreases
+///   (it is a running minimum over a from-below iteration), so every later
+///   visit re-fires the condition and the old pass ran to [`IV_BUDGET`] and
+///   returned `Err`. Bailing now returns the same `Err`, and `solve_passes`
+///   then publishes the widening/narrowing result it always published on
+///   failure.
+///
+/// The one case the two rules trade away is a *converging* pass whose bound is
+/// past the threshold and which needs more than the block-proportional budget
+/// to settle: it is handed to widening+narrowing instead of its exact
+/// fixpoint. That is the trade [`EXACT_CREEP_HI`] already documents for the
+/// upper bound (nbody's 5 000-bound loops), and widening's result is a sound
+/// superset, so it can only ever refuse a proof — never admit one it should
+/// not, and never change a value the kernels compute.
+fn exact_creep(visits: usize, n: usize, max_hi: i64, min_lo: i64, hi: i64) -> bool {
+    visits > EXACT_CREEP_BASE + EXACT_CREEP_PER_BLOCK * n && (max_hi > hi || min_lo < -hi)
 }
 
 /// The creep threshold for the grow-arm speculation: the carried-range width
@@ -1451,6 +1605,11 @@ struct IvMemo {
     /// no budget cap can fire in either the stored or the replayed trajectory;
     /// outside that region the cache is bypassed and the old behaviour is exact.
     analyze_cache: HashMap<AnalyzeKey, (Result<Vec<Vec<Iv>>, String>, usize)>,
+    /// The replay-verified trip-count closures this admission derived, or the
+    /// ones the previous pass over the same program handed over; see
+    /// [`TripIntervals::build_cached`]. Held here so one pass can hand them to
+    /// the next — `build` is a pure function of the function's own Braun SSA.
+    trip_cache: HashMap<u32, TripIntervals>,
 }
 
 /// The exact inputs an `analyze` call is a function of, for [`IvMemo`]'s
@@ -1492,6 +1651,7 @@ impl IvMemo {
             spent: 0,
             depth: 0,
             analyze_cache: HashMap::new(),
+            trip_cache: HashMap::new(),
         }
     }
 
@@ -1535,6 +1695,250 @@ impl IvMemo {
         self.depth -= 1;
         self.memo.insert(key, r);
         r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusing one admission pass's interval analysis for the next pass, same unit
+// ---------------------------------------------------------------------------
+//
+// `metal_enter_aligned` (the driver) admits a unit up to **three** times: once
+// with the strict policy; then, when that pass declined because a checked
+// integer op's overflow could not be proven absent, once more as a *probe* with
+// a resume PC published, which is what makes `guarded_admission()` true and
+// lets the op be admitted behind a runtime guard; then, if the probe produced a
+// view, once more with the aligned receiver published. The probe's image is
+// discarded either way — it exists only to hand the view back out — and the
+// first pass's verdict is what decides whether the others run at all.
+//
+// Everything the second and third passes need to know about intervals they
+// already learned in the first: `admit_image` derives the call seeds, the
+// interval fixpoints, the element/object models and the trip-count closures
+// from `lp` and nothing else, and `guarded_admission()` is consulted by the
+// *translator*, never by the analysis. On a declined `fannkuch` that duplicate
+// work is `llvm_entry::solve` — the single largest sample bucket of the process
+// — recomputed for an answer the first pass had already produced.
+//
+// `IvMemo` already caches exactly this *within* one admission: `analyze_cache`
+// is keyed on the function id and the exact sub-program inputs the call is a
+// function of, and a hit replays the call-context budget the computation spent
+// so the budget trajectory — and therefore every result — is unchanged. This
+// section gives that same cache a longer life: it seeds from the previous pass
+// and publishes to the next one. No new kind of reuse is introduced, only a new
+// lifetime for it.
+//
+// ## What travels, and what does not
+//
+// Only interval-analysis **answers**: the converged block states of `analyze`,
+// the callee return intervals `IvMemo` resolved per call site, and the
+// replay-verified trip-count closures `TripIntervals::build` derives (all three
+// pure functions of the Braun SSA the digest covers). **No decision is
+// cached.** The translator still walks every operation of every function on
+// every pass, `guarded_admission()` is still consulted at every checked integer
+// op, the trip facts still go through their witness replay when they are read,
+// the fact basis and the DPS plan are still derived, and every PC-SSA verifier
+// still runs in full. A pass therefore cannot be admitted on a cached answer it
+// did not earn: what a hit replaces is the fixpoint, never the check. A stale
+// entry can only make a later pass *slower to decline*, never wrongly admitted,
+// because the value it hands back is a sound over-approximation of the same
+// program's intervals.
+//
+// ## When it is published
+//
+// Only when the admission **declined**, because a decline is the only outcome
+// the driver follows with another admission of the same unit. A unit that
+// admits on its first pass therefore pays nothing at all — no digest, no
+// retained state — and the third pass (which only a probe that *succeeded* ever
+// reaches) keeps the full recompute it always had. The measured case, and the
+// one this exists for, is the decline-then-probe pair.
+//
+// ## Identity — why a hit is this unit's own answer (fail-closed)
+//
+// The cache is one slot per thread, tagged with two things: a cheap
+// [`ReuseHint`] (the program's own address, its function vector's address and
+// length, and the shape table's) and [`analysis_digest`], a blake3 digest of a
+// structural encoding of *everything* the analysis reads — every function's id,
+// name and parameters, and every block's id, loop fields, predecessors,
+// successors, parameters and operations, plus the program's shape table. `Op`
+// has 81 variants and its derived `Debug` prints every field of every one, so
+// the encoding is exhaustive by construction; a hand-written match is precisely
+// the thing that could silently miss a variant added later.
+//
+// The hint is a **negative** filter and is used only as one: a unit whose hint
+// differs cannot be the unit in the slot (the same `&LoweredProgram` always
+// produces the same hint), so it is dropped without hashing anything, which is
+// what keeps an admission that never repeats free. A unit whose hint *matches*
+// still faces the digest, and a digest that differs is dropped too — the hint
+// can only produce a false positive for the digest to reject, never a false
+// negative that would lose the reuse. One slot means two units can never be
+// merged even in the impossible case of a collision, and a hit carries the
+// strict guarantee the reuse needs: every input the analysis reads is
+// byte-identical to the one the cached answer was computed from.
+//
+// The entry is published only while the analysis stays inside a fixed size
+// bound, so an oversized program loses the reuse instead of the memory budget.
+
+thread_local! {
+    /// The interval analysis of the one program whose admission is in progress.
+    /// See [`IvMemo::new_for_admission`] (consumer) and [`IvMemo::publish`]
+    /// (producer).
+    static ANALYSIS_REUSE: RefCell<Option<ReusedAnalysis>> = RefCell::new(None);
+}
+
+/// The cheap part of the cache's identity: where the program and the two
+/// vectors the analysis reads live, and how long they are.
+///
+/// Only ever used to *reject*: two hints that differ are two programs, so a
+/// mismatching one is dropped without a digest. A matching one is not believed —
+/// [`analysis_digest`] decides.
+#[derive(PartialEq, Eq)]
+struct ReuseHint {
+    program: usize,
+    functions: usize,
+    n_functions: usize,
+    shapes: usize,
+    n_shapes: usize,
+}
+
+impl ReuseHint {
+    fn of(lp: &LoweredProgram) -> ReuseHint {
+        ReuseHint {
+            program: lp as *const LoweredProgram as usize,
+            functions: lp.functions.as_ptr() as usize,
+            n_functions: lp.functions.len(),
+            shapes: lp.shapes.as_ptr() as usize,
+            n_shapes: lp.shapes.len(),
+        }
+    }
+}
+
+/// One program's reusable analysis, tagged with the identity of the program it
+/// was computed from.
+struct ReusedAnalysis {
+    hint: ReuseHint,
+    digest: [u8; 32],
+    analyze_cache: HashMap<AnalyzeKey, (Result<Vec<Vec<Iv>>, String>, usize)>,
+    calls: HashMap<(u32, Vec<Iv>), Iv>,
+    trips: HashMap<u32, TripIntervals>,
+}
+
+/// The interval-state budget a reused analysis may hold. `Iv` is a small enum,
+/// so this is a few MiB: a program larger than that recomputes its second pass
+/// rather than pinning the memory for the rest of the process.
+const ANALYSIS_REUSE_MAX_STATES: usize = 1 << 18;
+
+/// A structural digest of every input the interval analysis reads.
+///
+/// The domain is deliberately *not* the whole `LoweredProgram`: it is exactly
+/// what `analyze`, `entry_seeds` and `IvProg` look at, which is the function
+/// bodies (`f.blocks`, `f.params`, `f.id`) and the shape table. `Debug` is the
+/// encoder because it is derived — `ArenaVec` prints only its length, so the
+/// operations are encoded one at a time from `as_slice()` — and because a
+/// hand-written walk would have to be extended for every new `Op` variant, which
+/// is the one way this could silently stop being exhaustive.
+fn analysis_digest(lp: &LoweredProgram) -> [u8; 32] {
+    use std::fmt::Write as _;
+    struct Sink(blake3::Hasher);
+    impl std::fmt::Write for Sink {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.update(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut s = Sink(blake3::Hasher::new());
+    // A version tag: an encoding change must never be read as the same program.
+    let _ = write!(s, "jx-interval-input/1 nf={}", lp.functions.len());
+    for f in lp.functions.iter() {
+        let _ = write!(s, "|f {} {:?} np={}", f.id.0, f.name, f.params.len());
+        for (name, ty) in f.params.iter() {
+            let _ = write!(s, " p {:?}:{:?}", name, ty);
+        }
+        let blocks = f.blocks.as_slice();
+        let _ = write!(s, "|nb={} entry={}", blocks.len(), f.entry.0);
+        for b in blocks {
+            let _ = write!(
+                s,
+                "|b {} loop_depth={} loop_header={:?} rpo={}",
+                b.id.0, b.loop_depth, b.loop_header, b.rpo
+            );
+            for x in b.successors.iter() {
+                let _ = write!(s, " s{}", x.0);
+            }
+            for x in b.predecessors.iter() {
+                let _ = write!(s, " P{}", x.0);
+            }
+            for (v, ty) in b.params.iter() {
+                let _ = write!(s, " q{}:{:?}", v.0, ty);
+            }
+            for op in b.ops.as_slice() {
+                let _ = write!(s, "|o {:?}", op);
+            }
+        }
+    }
+    let _ = write!(s, "|nshapes={}", lp.shapes.len());
+    for shape in lp.shapes.iter() {
+        let _ = write!(s, "|s {:?}", shape);
+    }
+    *s.0.finalize().as_bytes()
+}
+
+impl IvMemo {
+    /// A memo for one admission of `lp`, seeded with the analysis the previous
+    /// pass over that same program published (if any).
+    ///
+    /// The slot is *taken*, not borrowed: a program that is not the one in the
+    /// slot drops that analysis instead of leaving it reachable, and this pass
+    /// publishes its own on the way out when it declines (see
+    /// [`IvMemo::publish`]). The mutable state — the call-context budget
+    /// `spent`, the recursion `depth`, the `active` cycle set — always starts
+    /// fresh, so one pass can never inherit another's position in a fixpoint;
+    /// only the answers travel, and a hit replays its recorded budget delta
+    /// exactly as the within-pass reuse does.
+    fn new_for_admission(lp: &LoweredProgram) -> IvMemo {
+        let mut m = IvMemo::new();
+        let reused = ANALYSIS_REUSE.with(|c| c.borrow_mut().take());
+        if let Some(r) = reused {
+            if r.hint == ReuseHint::of(lp) && r.digest == analysis_digest(lp) {
+                m.analyze_cache = r.analyze_cache;
+                m.memo = r.calls;
+                m.trip_cache = r.trips;
+            }
+        }
+        m
+    }
+
+    /// Publish this pass's interval analysis for the next pass over the same
+    /// unit, or leave the slot empty when it is too large to keep.
+    ///
+    /// Called only when the admission **declined**, which is the only outcome
+    /// the driver follows with another pass over the same unit
+    /// (`metal_enter_aligned`'s probe). An admission that succeeded publishes
+    /// nothing, so a program admitted on its first pass pays neither a digest
+    /// nor any retained memory for a cache nobody will read.
+    fn publish(&mut self, lp: &LoweredProgram) {
+        let mut states = 0usize;
+        for (res, _) in self.analyze_cache.values() {
+            if let Ok(blocks) = res {
+                states += blocks.iter().map(|b| b.len()).sum::<usize>();
+            }
+        }
+        if states > ANALYSIS_REUSE_MAX_STATES || self.analyze_cache.is_empty() {
+            ANALYSIS_REUSE.with(|c| *c.borrow_mut() = None);
+            return;
+        }
+        let digest = analysis_digest(lp);
+        let analyze_cache = std::mem::take(&mut self.analyze_cache);
+        let calls = std::mem::take(&mut self.memo);
+        let trips = std::mem::take(&mut self.trip_cache);
+        ANALYSIS_REUSE.with(|c| {
+            *c.borrow_mut() = Some(ReusedAnalysis {
+                hint: ReuseHint::of(lp),
+                digest,
+                analyze_cache,
+                calls,
+                trips,
+            })
+        });
     }
 }
 
@@ -1827,7 +2231,7 @@ fn analyze_uncached(
     // outer fixpoint: the table feeds the interval analysis (a load's range),
     // and the analysis feeds the table (a store's value). Both are
     // over-approximations, so the loop only ever grows the table and settles.
-    let (alias, table, counts) =
+    let (alias, table, counts, elem_states) =
         elem_model_maps(f, edges, bufs, seed, prog, memo, grows, lens, creep_hi);
     let elem = ElemModel { alias: &alias, table: &table, counts: &counts };
     // The per-slot own-data intervals the `Load` arm reads, converged the same
@@ -1836,10 +2240,66 @@ fn analyze_uncached(
     // element model's own rounds see an empty object model: a field load
     // inside them stays `Float`, which is the answer today's analysis gives,
     // so the element table is exactly what it was.
-    let (obj_table, obj_loads) =
+    let (obj_table, obj_loads, obj_states) =
         obj_model_maps(f, edges, bufs, shapes, seed, prog, memo, &elem, creep_hi);
     let obj = ObjModel { table: &obj_table, loads: &obj_loads };
-    solve_passes(f, edges, bufs, seed, prog, memo, &elem, &obj, creep_hi)
+    // The last fixpoint round of whichever model is the outer one already ran
+    // `solve_passes` against the final tables, so those states are this
+    // function's converged answer and re-running the same three passes would
+    // recompute them byte-for-byte. Reuse the object model's converged round
+    // when it has one (an object alloc made its table non-empty); otherwise the
+    // object model is empty — every covered load is `Float`, exactly the model
+    // the element rounds ran with — so the element model's converged round is
+    // the same answer. A model that did not converge (an `Err` round or a
+    // budget-cut table) publishes no states and the final pass runs as before.
+    if let Some(states) = obj_states {
+        return Ok(states);
+    }
+    if obj_table.is_empty() {
+        if let Some(states) = elem_states {
+            return Ok(states);
+        }
+    }
+    solve_passes(
+        f, edges, bufs, seed, prog, memo, &elem, &obj, creep_hi, &mut ExactPass::default(),
+    )
+}
+
+/// Whether a model fixpoint's exact interval pass is still worth running, and
+/// the call-context budget its last attempt spent when it is not.
+///
+/// Both model fixpoints ([`elem_model_maps`], [`obj_model_maps`]) re-run
+/// [`solve_passes`] once per round against a table that only ever *grows*, so
+/// each round's model is a superset of the previous round's: a load ranged off
+/// it can only come back wider, and a wider carried range cannot make an
+/// unpinned creep settle. The exact pass of a function whose loop bound no
+/// constant pins therefore fails on every round of the fixpoint, and each
+/// attempt walks its whole block-proportional creep budget first (see
+/// [`exact_creep`]) — measured at 9 of the 12 `solve_passes` on
+/// `bench/jx/fannkuch`, 27 of its 36 `solve` calls, every one discarded.
+/// The diagnosis is carried to the next round so the doomed walk is paid once.
+///
+/// Nothing a round publishes can change: the exact pass's `Err` is discarded
+/// either way (`solve_passes` publishes the widened/narrowed fixpoint), and the
+/// budget the skipped attempt spent is replayed into `IvMemo::spent`, so the
+/// call-context trajectory every later answer reads is the one it read before.
+/// `JX_IV_EXACT_MEMO=0` restores the per-round attempt in one binary.
+#[derive(Default)]
+struct ExactPass {
+    /// The `IvMemo::spent` delta the skipped attempt spent.
+    skip: Option<usize>,
+}
+
+thread_local! {
+    /// Exact passes [`ExactPass`] skipped in this admission, reported under
+    /// `JX_METAL_COST_TRACE=1`.
+    static EXACT_SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the doomed-exact-pass memo is on (the default). `JX_IV_EXACT_MEMO=0`
+/// restores the per-round attempt, which is the in-binary A/B arm.
+fn iv_exact_memo_enabled() -> bool {
+    !matches!(std::env::var("JX_IV_EXACT_MEMO").as_deref(), Ok("0"))
 }
 
 /// The converged interval states of `f`, by the three passes in order.
@@ -1875,9 +2335,26 @@ fn solve_passes(
     // grow-arm speculation uses a threshold derived from this function's buffer
     // lengths (see [`spec_creep_hi`]).
     creep_hi: i64,
+    // This fixpoint's exact-pass state (see [`ExactPass`]).
+    exact: &mut ExactPass,
 ) -> Result<Vec<Vec<Iv>>, String> {
-    if let Ok(s) = solve(f, edges, bufs, false, seed, prog, memo, elem, obj, None, creep_hi) {
-        return Ok(s);
+    let skipped = if iv_exact_memo_enabled() { exact.skip } else { None };
+    match skipped {
+        Some(delta) => {
+            // An earlier round of this same fixpoint already ran the exact pass
+            // and it did not settle; this round's model is a superset of that
+            // one, so it would not settle here either. Replay what it spent and
+            // go straight to the passes whose result is the one published.
+            memo.spent = memo.spent.saturating_add(delta);
+            EXACT_SKIPS.with(|c| c.set(c.get() + 1));
+        }
+        None => {
+            let before = memo.spent;
+            match solve(f, edges, bufs, false, seed, prog, memo, elem, obj, None, creep_hi) {
+                Ok(s) => return Ok(s),
+                Err(_) => exact.skip = Some(memo.spent.saturating_sub(before)),
+            }
+        }
     }
     let w = solve(f, edges, bufs, true, seed, prog, memo, elem, obj, None, creep_hi)?;
     // The narrowing pass. The widening pass converges to a fixpoint of the
@@ -1937,6 +2414,11 @@ fn elem_model_maps(
     HashMap<(u32, u32), (u32, u32)>,
     HashMap<(u32, u32), Vec<Iv>>,
     HashMap<(u32, u32), u32>,
+    // The states of the last fixpoint round when it converged on the final
+    // table, so the caller can reuse them instead of re-running the same
+    // `solve_passes`; `None` when it did not converge (an `Err` round, or the
+    // budget cut a still-moving table) and the caller must run its own.
+    Option<Vec<Vec<Iv>>>,
 ) {
     // Which slots name an admitted packed-smi buffer, and that buffer's root
     // and count. A packed-double buffer's element is a double, so it gets no
@@ -1998,6 +2480,10 @@ fn elem_model_maps(
     let empty_obj_table: HashMap<(u32, u32), Iv> = HashMap::new();
     let empty_obj_loads: HashMap<(u32, u32, u32), (u32, u32)> = HashMap::new();
     let empty_obj = ObjModel { table: &empty_obj_table, loads: &empty_obj_loads };
+    let mut converged: Option<Vec<Vec<Iv>>> = None;
+    // One exact-pass diagnosis for the whole fixpoint: every round's model is a
+    // superset of the previous one's (see [`ExactPass`]).
+    let mut exact = ExactPass::default();
     for _ in 0..ELEM_BUDGET {
         let elem = ElemModel { alias: &alias, table: &table, counts: &counts };
         // The same three passes `analyze` runs, so the table is re-derived
@@ -2006,7 +2492,9 @@ fn elem_model_maps(
         // state is looser than the one the narrowed state gives — which is
         // what keeps a swap loop's `b = p[0]` inside the buffer it indexes.
         let states =
-            match solve_passes(f, edges, bufs, seed, prog, memo, &elem, &empty_obj, creep_hi) {
+            match solve_passes(
+                f, edges, bufs, seed, prog, memo, &elem, &empty_obj, creep_hi, &mut exact,
+            ) {
             Ok(s) => s,
             // Neither pass settled: the table cannot be re-derived soundly
             // from a non-converged state, so the round is abandoned and the
@@ -2018,8 +2506,11 @@ fn elem_model_maps(
         if next == table {
             // Nothing moved: every buffer has reached its fixpoint, so the
             // table is an over-approximation of every value any execution can
-            // store and nothing has to be failed closed.
+            // store and nothing has to be failed closed. These states were
+            // computed against this very table, so they are the analysis's
+            // answer for the final model and the caller can reuse them.
             moving.clear();
+            converged = Some(states);
             break;
         }
         // The fixpoint is a growth, not a replacement. A round whose states
@@ -2034,6 +2525,17 @@ fn elem_model_maps(
         // only ever make the table a larger over-approximation.
         let before = table.clone();
         table = join_elem_tables(&table, &next);
+        if table == before {
+            // The round's own derivation came out below the table it ran
+            // against, so the join added nothing: the next round would recompute
+            // exactly these states from exactly this table and derive exactly
+            // this answer, which is the fixpoint. Nothing moved, so nothing is
+            // failed closed, and `states` were computed against this very table,
+            // which is what lets the caller reuse them.
+            moving.clear();
+            converged = Some(states);
+            break;
+        }
         moving = table
             .iter()
             .filter(|(root, elems)| before.get(*root) != Some(*elems))
@@ -2052,7 +2554,7 @@ fn elem_model_maps(
             }
         }
     }
-    (alias, table, counts)
+    (alias, table, counts, converged)
 }
 
 /// The element-wise join of two per-buffer element tables.
@@ -2127,7 +2629,12 @@ fn obj_model_maps(
     // The exact-pass creep threshold (see [`spec_creep_hi`]); passed through to
     // `solve_passes`.
     creep_hi: i64,
-) -> (HashMap<(u32, u32), Iv>, HashMap<(u32, u32, u32), (u32, u32)>) {
+) -> (
+    HashMap<(u32, u32), Iv>,
+    HashMap<(u32, u32, u32), (u32, u32)>,
+    // As in [`elem_model_maps`]: the last converged round's states, or `None`.
+    Option<Vec<Vec<Iv>>>,
+) {
     let blocks = f.blocks.as_slice();
     // The early-out: a program that allocates no object at all — every kernel,
     // and every buffer-only program — pays exactly what it paid before,
@@ -2143,7 +2650,7 @@ fn obj_model_maps(
         .iter()
         .any(|b| b.ops.as_slice().iter().any(|op| matches!(op, Op::AllocObject { .. })));
     if !any_object_alloc {
-        return (HashMap::new(), HashMap::new());
+        return (HashMap::new(), HashMap::new(), None);
     }
     // The handles that never leave this function: the soundness core of the
     // whole model, since it is what makes every collected store this
@@ -2179,16 +2686,24 @@ fn obj_model_maps(
     // that would be empty.
     let seed_table = obj_seed_table(blocks, &objs, shapes);
     if seed_table.is_empty() {
-        return (seed_table, loads);
+        return (seed_table, loads, None);
     }
     let mut table = seed_table.clone();
     // The slots whose entry moved in the round just executed, failed closed
     // below — the same per-slot rule, and the same reason, as the element
     // model's.
     let mut moving: HashSet<(u32, u32)> = HashSet::new();
+    let mut converged: Option<Vec<Vec<Iv>>> = None;
+    // One exact-pass diagnosis for the whole fixpoint, exactly as the element
+    // model keeps one (see [`ExactPass`]) — and a fresh one, because this
+    // fixpoint's model also carries the element table, which is *more* than the
+    // element rounds knew, so a creep diagnosed there does not transfer here.
+    let mut exact = ExactPass::default();
     for _ in 0..OBJ_BUDGET {
         let obj = ObjModel { table: &table, loads: &loads };
-        let states = match solve_passes(f, edges, bufs, seed, prog, memo, elem, &obj, creep_hi) {
+        let states = match solve_passes(
+            f, edges, bufs, seed, prog, memo, elem, &obj, creep_hi, &mut exact,
+        ) {
             Ok(s) => s,
             // Neither pass settled: the table cannot be re-derived soundly
             // from a non-converged state, so the round is abandoned and the
@@ -2200,8 +2715,10 @@ fn obj_model_maps(
         if next == table {
             // Nothing moved: every slot has reached its fixpoint, so the table
             // is an over-approximation of every value any execution can store
-            // and nothing has to be failed closed.
+            // and nothing has to be failed closed. As in the element model,
+            // these states answer the final model and the caller may reuse them.
             moving.clear();
+            converged = Some(states);
             break;
         }
         // The fixpoint is a growth, not a replacement: a join over the round's
@@ -2209,6 +2726,13 @@ fn obj_model_maps(
         // over-approximation.
         let before = table.clone();
         table = join_obj_tables(&table, &next);
+        if table == before {
+            // Same fixpoint test as the element model's: a join that added
+            // nothing means the next round would repeat this one exactly.
+            moving.clear();
+            converged = Some(states);
+            break;
+        }
         moving = table
             .iter()
             .filter(|(key, iv)| before.get(*key) != Some(*iv))
@@ -2231,7 +2755,7 @@ fn obj_model_maps(
             }
         }
     }
-    (table, loads)
+    (table, loads, converged)
 }
 
 /// The per-slot join of two own-data tables.
@@ -2906,18 +3430,53 @@ fn solve(
         }
         on_cycle[h] = seen[h];
     }
-    // The widest upper bound any carried range has held so far. A bounded loop
-    // never carries a range wider than its own constant bound; a loop the
-    // analysis cannot pin creeps toward `i32::MAX`, which is what [`exact_creep`]
-    // diagnoses. Only the exact pass reads it — the widening and narrowing
+    // The widest upper bound any carried range has held so far, and the lowest
+    // lower bound. A bounded loop never carries a range wider than its own
+    // constant bound, in either direction; a loop the analysis cannot pin
+    // creeps toward `i32::MAX` (or `i32::MIN`), which is what [`exact_creep`]
+    // diagnoses. Only the exact pass reads these — the widening and narrowing
     // passes deliberately jump to wide thresholds, so a wide range is their
     // normal state, not a symptom.
     let mut max_hi: i64 = 0;
+    let mut min_lo: i64 = 0;
     // The exact pass is the only one that can creep: it is the from-below pass
     // with no widening to jump a growing bound to a threshold. The narrowing
     // pass also runs `widen = false`, but it starts from the widened fixpoint
     // and descends, so it must keep the wide ranges it was seeded with and is
     // never diagnosed as creeping.
+    //
+    // # Why the *widening* pass has no creep diagnosis (measured follow-up)
+    //
+    // It is the next-largest piece of the solver — on `fannkuch` the per-pass
+    // `edge_arg_ranges_into` split of one `solve_passes` is exact 11 992,
+    // **widen 4 484**, narrow 743 — and it does not read `EXACT_CREEP_HI` at all.
+    // It cannot be given the same bail, and the reason is structural, not
+    // cosmetic:
+    //
+    //   * the exact pass's `Err` is *recoverable*: `solve_passes` then runs the
+    //     widening and narrowing passes, and the states it publishes are the ones
+    //     the failing pass never produced. So bailing earlier changes nothing
+    //     that is published — that is the whole argument above;
+    //   * the widening pass's `Err` is *not* recoverable: `solve_passes`
+    //     propagates it with `?`, and the unit declines. Its `Ok` is the widened
+    //     fixpoint that the narrowing pass is seeded from and that the translator
+    //     reads. So an earlier bail on a pass that would have drained turns a
+    //     published fixpoint into a decline — a *different* result, not a cheaper
+    //     route to the same one.
+    //
+    // Nor can the bail be aimed only at passes that would not drain: the
+    // widening pass is *supposed* to walk — it jumps a growing bound to the next
+    // power of two, three growths per jump, so a bound that reaches `i32::MAX`
+    // legitimately costs ~124 rounds — and a "this walk has not settled yet"
+    // predicate cannot separate that from a converging pass with a bound of the
+    // same size. Failing closed here would therefore mean *declining units that
+    // are admitted today*, which is a soundness-preserving but admission-changing
+    // trade that no measurement in this lane justifies.
+    //
+    // What the widening pass needs instead is a cheaper route to the *same*
+    // fixpoint (a different widening schedule changes the published states and is
+    // equally disqualified), or a proof that a specific walk cannot converge.
+    // Until one of those exists, the honest thing is to leave it alone.
     let diagnose_creep = !widen && narrow_from.is_none();
     // Scratch buffers reused across visits. The interval solver runs this loop
     // up to a million times per function, so a fresh `Vec<Iv>` per visit, per
@@ -2937,10 +3496,10 @@ fn solve(
         // discarded whenever it fails, and `solve_passes` falls through to the
         // widening and narrowing passes — the same states the old code reached
         // after burning the whole budget. So once the pass is provably creeping
-        // (a carried range wider than any constant bound, still growing after a
-        // block-proportional number of visits), give up now instead of after
-        // `IV_BUDGET` wasted visits.
-        if diagnose_creep && exact_creep(visits, n, max_hi, creep_hi) {
+        // (a carried range wider than any constant bound — in either direction,
+        // see `exact_creep` — still growing after a block-proportional number
+        // of visits), give up now instead of after `IV_BUDGET` wasted visits.
+        if diagnose_creep && exact_creep(visits, n, max_hi, min_lo, creep_hi) {
             return Err("Metal scalar bridge: interval analysis did not converge".into());
         }
         let b = &blocks[bi];
@@ -2963,7 +3522,7 @@ fn solve(
                 // The condition is very often `x != 0` around the φ the lowerer
                 // built, so look through that alias before deciding whether the
                 // tested value is a parameter.
-                let inner = ne_left.get(&(blocks[bi].id.0, cond.0)).copied().unwrap_or(*cond);
+                let inner = ne_left.get(blocks[bi].id.0, cond.0).unwrap_or(*cond);
                 if (inner.0 as usize) < blocks[bi].params.len() {
                     Some((inner, then.0 as usize))
                 } else {
@@ -3109,14 +3668,18 @@ fn solve(
                         }
                     }
                 }
-                // Track the widest carried bound the exact pass has produced.
-                // Only the exact pass reads it (see `exact_creep`); the widening
-                // pass deliberately produces wide thresholds, so it is skipped.
+                // Track the widest carried bound the exact pass has produced,
+                // in both directions. Only the exact pass reads these (see
+                // `exact_creep`); the widening pass deliberately produces wide
+                // thresholds, so it is skipped.
                 if diagnose_creep {
                     for v in &acc_buf {
                         if let Iv::Rng(r) = v {
                             if r.hi > max_hi {
                                 max_hi = r.hi;
+                            }
+                            if r.lo < min_lo {
+                                min_lo = r.lo;
                             }
                         }
                     }
@@ -3462,6 +4025,7 @@ fn iv_at(st: &[Iv], v: VReg) -> Iv {
 /// the value-forwarding edges until they arrive at the sites the bridge asks
 /// about. Only forwarding is carried: an operation's result is a new value and
 /// is never given a bound it did not earn.
+#[derive(Clone)]
 struct TripIntervals {
     /// Hull of every verified interval published for one `(block, vreg)`.
     ivs: HashMap<(BId, VReg), Rng>,
@@ -3480,6 +4044,23 @@ struct TripIntervals {
 }
 
 impl TripIntervals {
+    /// [`build`](Self::build), reusing the closure an earlier admission pass over
+    /// the same program already derived for this function.
+    ///
+    /// `build` reads one function's Braun SSA and nothing else — no shapes, no
+    /// program, no interval state — so its answer is a function of that function,
+    /// and the memo's identity ([`ReuseHint`] plus [`analysis_digest`]) covers
+    /// every byte of it. The memo is the per-admission table of what this
+    /// program's functions earned; [`IvMemo::publish`] hands it to the next pass.
+    fn build_cached(memo: &mut IvMemo, f: &Function) -> TripIntervals {
+        if let Some(t) = memo.trip_cache.get(&f.id.0) {
+            return t.clone();
+        }
+        let t = TripIntervals::build(f);
+        memo.trip_cache.insert(f.id.0, t.clone());
+        t
+    }
+
     /// Analyse `f`, keep the facts whose witnesses replay, and carry their
     /// bounds to every site the same value reaches.
     fn build(f: &Function) -> TripIntervals {
@@ -6482,13 +7063,20 @@ fn callee_map(f: &Function, edges: &[EdgeInfo]) -> HashMap<(u32, u32), u32> {
 /// The functions the entry can reach through `FuncAddr` references, plus the
 /// entry itself. A function nothing calls is not part of the native image.
 fn reachable_fids(lp: &LoweredProgram) -> HashSet<u32> {
+    // Index the functions by id once. The walk below pops each reachable id
+    // exactly once, so the previous `functions.iter().find(...)` per pop was
+    // O(F^2) in the number of functions -- a quadratic on the admission probe's
+    // own path, paid by every over-budget unit before it declines. The map
+    // makes the lookup O(1), so the probe is O(F + ops) like the rest of it.
+    let by_id: HashMap<u32, &Function> =
+        lp.functions.iter().map(|f| (f.id.0, f)).collect();
     let mut out: HashSet<u32> = HashSet::new();
     let mut stack = vec![lp.functions[0].id.0];
     while let Some(fid) = stack.pop() {
         if !out.insert(fid) {
             continue;
         }
-        let Some(f) = lp.functions.iter().find(|f| f.id.0 == fid) else {
+        let Some(f) = by_id.get(&fid).copied() else {
             continue;
         };
         for b in f.blocks.as_slice() {
@@ -6614,6 +7202,7 @@ fn op_operands(op: &Op) -> Vec<VReg> {
         | Op::F64Sub { left, right }
         | Op::F64Mul { left, right }
         | Op::F64Div { left, right }
+        | Op::F64Mod { left, right }
         | Op::I32Eq { left, right }
         | Op::I32Ne { left, right }
         | Op::I32Lt { left, right }
@@ -6724,9 +7313,10 @@ enum BufSlot {
     /// with its own base's `Root` without mixing — under the speculation the
     /// capacity split runs (no grow arm executes) the slot provably holds only
     /// the base — but it is deliberately *not* a root of its own: the arm's
-    /// copy and gap-fill stores must not be attributed to the base's element
-    /// table, because the gap fill writes the `undefined` sentinel and would
-    /// poison a packed-smi table with `Float`.
+    /// copy stores must not be attributed to the base's element table. (A gap
+    /// fill would poison a packed-smi table too — the `undefined` sentinel is
+    /// the integer 1 there — which is why the lowering no longer emits one: a
+    /// growth that could leave a hole traps to the interpreter instead.)
     Grow((u32, u32)),
     /// Observed to hold two different things: it names no single buffer.
     Mixed,
@@ -7434,18 +8024,20 @@ fn buf_decline_reason(
 /// The `(branch block, array slot)` each grow-arm allocation grows from.
 ///
 /// The lowering emits a store whose index only the run can name as a *pair* of
-/// arms behind one test — `key >= array.length ? grow : store` — because the
+/// arms behind one test — `key == array.length ? grow : store` — because the
 /// bump allocator has no realloc: growing means allocating a fresh, longer
 /// array, copying, and re-pointing the binding. The grow arm's own allocation
 /// is therefore `AllocArray { length: key + 1 }` in the arm's first block,
 /// reached straight from the test.
 ///
 /// This recognises exactly that shape and nothing else: a `Branch` whose
-/// condition is `key >= ArrayLength(arr)`, whose then-target holds an
-/// `AllocArray` whose length is `key + 1` with `key` the very operand the test
-/// compared. Anything else — an unconditional `push`, a growth whose index is
-/// a different value — is not recognised, and its allocation keeps an unknown
-/// length, which only ever makes the analysis more conservative.
+/// condition compares `key` with `ArrayLength(arr)` — `key == ArrayLength(arr)`
+/// is the lowering's no-gap append test, and `key >= ArrayLength(arr)` is the
+/// older form — and whose then-target holds an `AllocArray` whose length is
+/// `key + 1` with `key` the very operand the test compared. Anything else — an
+/// unconditional `push`, a growth whose index is a different value — is not
+/// recognised, and its allocation keeps an unknown length, which only ever
+/// makes the analysis more conservative.
 fn grow_bases(f: &Function, edges: &[EdgeInfo]) -> HashMap<(u32, u32), (u32, u32)> {
     let blocks = f.blocks.as_slice();
     let mut out: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
@@ -7453,11 +8045,15 @@ fn grow_bases(f: &Function, edges: &[EdgeInfo]) -> HashMap<(u32, u32), (u32, u32
         let Some(Op::Branch { cond, then, then_args: _, .. }) = b.ops.as_slice().last() else {
             continue;
         };
-        // The test: `key >= len`, with `len` this block's own `ArrayLength`.
-        let Some(Op::I32Ge { left: key, right: len }) = op_at(b, *cond) else {
-            continue;
+        // The test: `key == len` (the append) or `key >= len` (the older
+        // form), with `len` this block's own `ArrayLength`.
+        let (key, len) = match op_at(b, *cond) {
+            Some(Op::I32Eq { left, right }) | Some(Op::I32Ge { left, right }) => {
+                (*left, *right)
+            }
+            _ => continue,
         };
-        let Some(Op::ArrayLength { array: arr }) = op_at(b, *len) else {
+        let Some(Op::ArrayLength { array: arr }) = op_at(b, len) else {
             continue;
         };
         let g = &blocks[then.0 as usize];
@@ -7477,7 +8073,7 @@ fn grow_bases(f: &Function, edges: &[EdgeInfo]) -> HashMap<(u32, u32), (u32, u32
                 continue;
             };
             let np = g.params.len();
-            if (x.0 as usize) < np && edge_args.get(x.0 as usize) == Some(key) {
+            if (x.0 as usize) < np && edge_args.get(x.0 as usize) == Some(&key) {
                 out.insert((g.id.0, (np + i) as u32), (b.id.0, arr.0));
             }
         }
@@ -7659,16 +8255,74 @@ fn block_dominates(f: &Function, edges: &[EdgeInfo], a: usize, b: usize) -> bool
     !seen[b]
 }
 
-/// Whether every element of each admitted buffer is written before any read
-/// of it.
+/// Which elements one element access touches, as far as the initialization
+/// proof can name them.
+///
+/// `Exact(k)` — the access names element `k` and only `k`. `Any` — no proof
+/// pins the index, so the access may touch any element and the proof falls
+/// back to requiring all of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ElemSlots {
+    Exact(i32),
+    Any,
+}
+
+/// The elements one element access touches.
+///
+/// Two independent sources, both of which the bridge already trusts for
+/// strictly stronger claims: the front end's own `ConstInt` in the same block
+/// (the operand *is* that constant), and the probe's interval analysis, which
+/// is the proof that retires grow arms in [`oob_dead_edges`]. A range pinned to
+/// one value names that element; anything else (a value, a hole in the state,
+/// `Float`, `Bot`) names nothing and the caller stays conservative.
+///
+/// Only the element form names an element: `offset` is the base the lowering
+/// writes element zero at (`object + offset + index * 8`), and every other
+/// offset belongs to some other part of the object layout, so the access is not
+/// an element access this protocol models.
+fn elem_slots(b: &Block, state: &[Iv], index: VReg, offset: u32) -> ElemSlots {
+    if offset != 8 {
+        return ElemSlots::Any;
+    }
+    if let Some(Op::ConstInt { value, .. }) = op_at(b, index) {
+        return ElemSlots::Exact(*value);
+    }
+    match iv_at(state, index) {
+        Iv::Rng(r) if r.lo == r.hi => ElemSlots::Exact(r.lo as i32),
+        _ => ElemSlots::Any,
+    }
+}
+
+/// Whether every element a read of an admitted buffer touches is written before
+/// that read.
 ///
 /// A stack slot starts as stack garbage, so the element protocol has to prove
-/// that no read observes an unwritten element. The proof is per buffer: every
-/// element-initializing store — a fixed-offset store, which is the shape the
-/// array-literal lowering emits — must sit in a block that dominates every
-/// block that reads the buffer, and inside one block it must sit ahead of the
-/// read. A store whose index is a value updates an element the literal already
-/// wrote, so it is not an initializing store and proves nothing.
+/// that no read observes an unwritten element. The proof is per buffer and per
+/// read: every element-initializing store must sit in a block that dominates the
+/// read (or ahead of it in the same block), and it must write *the element the
+/// read names*. A store whose index is a value updates an element the literal
+/// already wrote, so it is not an initializing store and proves nothing.
+///
+/// Two things this check deliberately no longer demands, and why:
+///
+/// * **Full coverage of a buffer that nothing reads.** The obligation is that no
+///   *read* observes garbage, and `private` already confines every use of an
+///   admitted buffer to this function's own element protocol — [`alloc_use_is_private`]
+///   admits `Store`, `LoadElem`, `StoreElem`, `ArrayLength` and `GuardElemKind`
+///   and nothing else, so a buffer printed, returned, stored into an object or
+///   passed to a call loses its privacy and never reaches this check. The only
+///   other reader is `ArrayLength`, which reads the header count the allocation
+///   wrote. A slot that no `LoadElem` reaches is therefore unobservable, and a
+///   frame slot is a typed `MOp::Alloc` (`F64`/`I32` per element kind), not a
+///   GC-scanned word, so leaving it unwritten cannot be seen by the collector
+///   either. Demanding it anyway refused the whole unit for a grown array whose
+///   copy writes exactly those slots — a counted loop names no element, while
+///   the small counts a compile-time index produces are copied with one
+///   fixed-offset store per element, which is the form this check can see.
+/// * **All elements before *every* read.** A read of element `k` needs element
+///   `k`; requiring `0..count` was a convenience that made a grown buffer
+///   unprovable at the one slot a call site actually named. A read whose index
+///   no proof pins still requires all of them.
 ///
 /// This is what replaced the old "the allocation must be in the entry block"
 /// rule: the entry block was a proxy for exactly this dominance fact, and a
@@ -7679,53 +8333,101 @@ fn buf_init_order(
     edges: &[EdgeInfo],
     bufs: &HashMap<(u32, u32), BufInfo>,
     private: &HashMap<(u32, u32), (u32, u32)>,
+    states: &[Vec<Iv>],
+    live: &[bool],
 ) -> Result<(), String> {
     let blocks = f.blocks.as_slice();
     // Per buffer root: the element-initializing stores, and the reads.
     let mut inits: HashMap<(u32, u32), Vec<(usize, usize, u32)>> = HashMap::new();
-    let mut reads: HashMap<(u32, u32), Vec<(usize, usize)>> = HashMap::new();
+    let mut reads: HashMap<(u32, u32), Vec<(usize, usize, ElemSlots)>> = HashMap::new();
     for (bi, b) in blocks.iter().enumerate() {
+        // A block no execution reaches contributes neither a store nor a read.
+        // Skipping it is fail-closed in both directions: a dead store can no
+        // longer be mistaken for an initializer (it is in no block any path to a
+        // read passes through, so `block_dominates` would answer "yes" for it
+        // precisely because removing an unreachable block provably changes
+        // nothing), and a dead read asks for nothing.
+        if !live.get(bi).copied().unwrap_or(false) {
+            continue;
+        }
+        let st = states.get(bi).map(|s| s.as_slice()).unwrap_or(&[]);
         for (pos, op) in b.ops.as_slice().iter().enumerate() {
             let root_of = |v: VReg| private.get(&(bi as u32, v.0)).copied();
             match op {
                 Op::Store { object, offset, .. } => {
                     let Some(root) = root_of(*object) else { continue };
-                    let Some(info) = bufs.get(&root) else { continue };
-                    if *offset < 8 || (*offset - 8) % 8 != 0 {
+                    if !bufs.contains_key(&root) {
                         continue;
                     }
-                    inits
-                        .entry(root)
-                        .or_default()
-                        .push((bi, pos, (*offset - 8) / 8));
-                    let _ = info;
+                    let Some(k) = store_offset_elem(*offset) else { continue };
+                    inits.entry(root).or_default().push((bi, pos, k));
                 }
-                Op::LoadElem { object, .. } => {
+                // An element store the proof pins to one element initializes
+                // that element exactly as a fixed-offset store does.
+                Op::StoreElem { object, index, offset, .. } => {
+                    let Some(root) = root_of(*object) else { continue };
+                    let Some(info) = bufs.get(&root) else { continue };
+                    let ElemSlots::Exact(k) = elem_slots(b, st, *index, *offset) else {
+                        continue;
+                    };
+                    if k < 0 || k as u32 >= info.count {
+                        continue;
+                    }
+                    inits.entry(root).or_default().push((bi, pos, k as u32));
+                }
+                Op::LoadElem { object, index, offset, .. } => {
                     let Some(root) = root_of(*object) else { continue };
                     if !bufs.contains_key(&root) {
                         continue;
                     }
-                    reads.entry(root).or_default().push((bi, pos));
+                    reads
+                        .entry(root)
+                        .or_default()
+                        .push((bi, pos, elem_slots(b, st, *index, *offset)));
+                }
+                // A fixed-offset load reads one element whenever its offset sits
+                // on the element grid — the array-literal and rebox paths read
+                // their elements exactly this way. It was never in the read set
+                // before, so a fixed-offset read of an unwritten element was
+                // covered by nothing but the full-coverage rule; with that rule
+                // gone this is where the obligation moves to.
+                Op::Load { object, offset, .. } => {
+                    let Some(root) = root_of(*object) else { continue };
+                    if !bufs.contains_key(&root) {
+                        continue;
+                    }
+                    // A load below the element base reads the header — the count
+                    // word and the element-kind word, both written by the
+                    // allocation itself — so it is not an element read at all. An
+                    // offset off the element grid is not an access this protocol
+                    // models, and it is skipped rather than read as "any element":
+                    // the lowering emits no such offset, and refusing on a shape
+                    // that cannot occur would only cost admissions.
+                    let Some(k) = store_offset_elem(*offset) else { continue };
+                    reads
+                        .entry(root)
+                        .or_default()
+                        .push((bi, pos, ElemSlots::Exact(k as i32)));
                 }
                 _ => {}
             }
         }
     }
-    for (root, info) in bufs {
+    for (root, rd) in &reads {
+        let Some(info) = bufs.get(root) else { continue };
         let stores = inits.get(root).map(|v| v.as_slice()).unwrap_or(&[]);
-        // Full coverage first: a slot nothing ever writes is stack garbage.
-        let written: BTreeSet<u32> = stores.iter().map(|&(_, _, k)| k).collect();
-        if written.len() as u32 != info.count {
-            return Err(format!(
-                "Metal scalar bridge: buffer of {} elements has {} initialized",
-                info.count,
-                written.len()
-            ));
-        }
-        // Then order: at every read, every element must already be written by
+        // At every read, every element it can touch must already be written by
         // a store that dominates the read (or sits ahead of it in its block).
-        for &(rb, rp) in reads.get(root).map(|v| v.as_slice()).unwrap_or(&[]) {
-            for k in 0..info.count {
+        for &(rb, rp, slots) in rd {
+            // An access the proof pins outside the buffer is one the bounds
+            // guard above it answers with `undefined`; it reads no element of
+            // this buffer, so there is nothing to have initialized for it.
+            let need: Vec<u32> = match slots {
+                ElemSlots::Exact(k) if k < 0 || k as u32 >= info.count => Vec::new(),
+                ElemSlots::Exact(k) => vec![k as u32],
+                ElemSlots::Any => (0..info.count).collect(),
+            };
+            for k in need {
                 let covered = stores.iter().any(|&(sb, sp, ek)| {
                     ek == k && (sb == rb && sp < rp || block_dominates(f, edges, sb, rb))
                 });
@@ -7743,7 +8445,7 @@ fn buf_init_order(
 /// The edges that provably carry no execution, because the arm they enter
 /// tests an index against a length the index cannot reach.
 ///
-/// Three shapes, all emitted by the lowering around a buffer element access:
+/// Four shapes, all emitted by the lowering around a buffer element access:
 ///
 /// * the grow test `key >= array.length`, whose then-arm allocates a longer
 ///   array — dead once the index is proven below the buffer's count, because
@@ -7751,7 +8453,14 @@ fn buf_init_order(
 /// * the element read's bounds test `index < array.length`, whose else-arm
 ///   yields `undefined` — dead for the same reason;
 /// * the read's negative-index test `index >= 0`, whose else-arm also yields
-///   `undefined` — dead once the index is proven non-negative.
+///   `undefined` — dead once the index is proven non-negative;
+/// * a counted loop's own test `i < bound` whose **then**-arm is entered by no
+///   execution because `i` already starts at or past `bound` — the copy loop a
+///   growth emits is exactly this test, and growing an empty array copies
+///   `0 .. 0`, so its body is dead code. Left live, those
+///   bodies are refused as "buffer access on an infeasible path" (their index
+///   has an empty interval there) and the whole unit declines; pruned, the
+///   growth is the straight-line shape it really is.
 ///
 /// An edge dropped here is dropped everywhere downstream: the privacy scan,
 /// the parameter typing, the interval analysis and the lowering all read the
@@ -7779,6 +8488,21 @@ fn oob_dead_edges(
         let Some(cmp) = op_at(b, *cond) else { continue };
         let rng = |v: VReg| iv_at(states.get(bi).map(|s| s.as_slice()).unwrap_or(&[]), v).rng();
         match cmp {
+            // `key == len`: the then-arm is the grow arm (the lowering enters
+            // it only for the append itself). It is dead under the same proof
+            // as the `key >= len` shape below: an index that cannot reach the
+            // length can never equal it.
+            Op::I32Eq { left: idx, right: len } => {
+                if let Some(Op::ArrayLength { array: arr }) = op_at(b, *len) {
+                    if let Some(&lb) = lbs.get(&(b.id.0, arr.0)) {
+                        if rng(*idx).map(|r| r.hi) < Some(lb as i64) {
+                            if let Some(i) = edge_to(bi, then.0 as usize) {
+                                dead.insert(i);
+                            }
+                        }
+                    }
+                }
+            }
             // `key >= len`: the then-arm is the grow arm.
             Op::I32Ge { left: idx, right: len } => {
                 if let Some(Op::ArrayLength { array: arr }) = op_at(b, *len) {
@@ -7810,6 +8534,21 @@ fn oob_dead_edges(
                         }
                     }
                 }
+                // The then-arm, when the test is provably false for every value
+                // the predecessors can produce: `lo(left) >= hi(right)` makes
+                // `left < right` impossible. This is a counted loop whose body
+                // is never entered — an empty growth's copy loop, above all —
+                // and it is exactly the case the "infeasible path" refusal would
+                // otherwise catch downstream. An empty interval on either side
+                // says nothing here (it is the other shape's proof, and it would
+                // make `lo >= hi` trivially true), so both must be non-empty.
+                if let (Some(l), Some(r)) = (rng(*idx), rng(*len)) {
+                    if !l.is_empty() && !r.is_empty() && l.lo >= r.hi {
+                        if let Some(i) = edge_to(bi, then.0 as usize) {
+                            dead.insert(i);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -7828,8 +8567,8 @@ fn edge_is_dead(src: usize, dst: usize, edges: &[EdgeInfo], dead: &HashSet<usize
 /// The blocks an execution can reach, over the edges that are not dead.
 ///
 /// A block every path to which runs through a dead edge is dead with it: the
-/// grow arm, its copy loop and its gap fill all sit behind the one test that
-/// retires them, and nothing else reaches them.
+/// grow arm and its copy loop sit behind the one test that retires them, and
+/// nothing else reaches them.
 fn live_blocks(f: &Function, edges: &[EdgeInfo], dead: &HashSet<usize>) -> Vec<bool> {
     let n = f.blocks.len();
     let mut live = vec![false; n];
@@ -8835,12 +9574,28 @@ impl StrWire {
 /// Deterministic by construction — same program, same table — so no cache, no
 /// side channel and no second opinion is involved in what the host prints.
 pub fn string_identity_contents(lp: &LoweredProgram) -> Vec<String> {
+    // `JX_STR_ID_LINEAR=1` restores the pre-fix O(strings^2) rescan -- the
+    // `contents.iter().any(..)` below -- for an in-binary A/B on one build.
+    // The default is O(ops): a membership set answers "does the table already
+    // hold this text" in constant time, and only a first occurrence is pushed,
+    // so the result is the same first-occurrence order with the same content
+    // equality the linear rescan used.
+    let linear = matches!(std::env::var("JX_STR_ID_LINEAR").as_deref(), Ok("1"));
     let mut contents: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for f in lp.functions.iter() {
         for b in f.blocks.as_slice() {
             for op in b.ops.as_slice() {
                 if let Op::ConstString { value } = op {
-                    if !contents.iter().any(|s| s == value) {
+                    let fresh = if linear {
+                        !contents.iter().any(|s| s == value)
+                    } else {
+                        !seen.contains(value.as_str())
+                    };
+                    if fresh {
+                        if !linear {
+                            seen.insert(value.clone());
+                        }
                         contents.push(value.clone());
                     }
                 }
@@ -9199,8 +9954,8 @@ fn view_one(
     } else {
         // The interval states the proof reads, computed with the length bounds
         // standing in for the counts. That is what lets the exact pass settle:
-        // a grow arm's own copy and gap-fill loops are bounded by the length
-        // they read, and without a bound for it they creep until the widening
+        // a grow arm's own copy loop is bounded by the length it reads, and
+        // without a bound for it it creeps until the widening
         // pass takes over and every range on the cycle collapses to the top of
         // the lattice — which is precisely the answer the proof needs to *not*
         // get. Under the speculation the proof is testing — no grow arm runs —
@@ -9243,8 +9998,8 @@ fn view_one(
     let dead = oob_dead_edges(f, &edges, &lbs, &prov_states);
     let live = live_blocks(f, &edges, &dead);
     // An edge into or out of a block no execution reaches is dead with it: the
-    // grow arm's own copy loop and gap fill sit entirely behind the one test
-    // that retires them, and their internal edges must go too or the alias walk
+    // grow arm's own copy loop sits entirely behind the one test that retires
+    // it, and its internal edges must go too or the alias walk
     // would still thread the arm's allocation into the merge behind it.
     let mut dead = dead;
     for (i, e) in edges.iter().enumerate() {
@@ -9272,10 +10027,51 @@ fn view_one(
     // allocation's own result, so the count must resolve at every slot the
     // alias table covers — not only at the definition.
     let counts = buf_counts(&private_allocs, &bufs);
-    // A stack slot starts as stack garbage: every element must be written
-    // before any read of the buffer, which is what the entry-block rule used
-    // to assume and this checks directly.
-    buf_init_order(f, &edges_live, &bufs, &private_allocs)?;
+    // A stack slot starts as stack garbage: every element a read of the buffer
+    // names must be written before that read, which is what the entry-block rule
+    // used to assume and this checks directly.
+    buf_init_order(f, &edges_live, &bufs, &private_allocs, &prov_states, &live)?;
+
+    // ---- Fail-closed early: an allocation this admission does not cover -----
+    //
+    // The lowering walk below refuses the first `AllocArray` whose site is not
+    // an admitted private buffer, and that decision reads nothing the
+    // production interval analysis in between produces. Taking it here costs
+    // one pass over the ops instead of the whole analysis plus the walk.
+    //
+    // The scan mirrors the walk exactly, which is what makes it a pure
+    // reordering: same block order, same op order, the same skip of a block no
+    // execution reaches (`live`), and the same lookup `buf_kind` performs. So
+    // it fires on the op the walk would refuse, with the message
+    // `buf_decline_reason` gives for it. A unit the walk would have declined
+    // earlier for an unrelated reason now declines with this reason instead;
+    // that is a different diagnostic for the same decline, never a different
+    // tier.
+    //
+    // It also cannot cost an admission: `guarded_admission()` is consulted at
+    // checked integer ops only, so a walk that refuses an allocation refuses it
+    // under every policy, and the driver's guarded probe cannot admit the unit
+    // either.
+    if let Some((bi, site, elem_kind, length)) = blocks
+        .iter()
+        .enumerate()
+        .filter(|(bi, _)| live[*bi])
+        .find_map(|(bi, b)| {
+            b.ops.as_slice().iter().enumerate().find_map(|(i, op)| {
+                let Op::AllocArray { elem_kind, length } = op else { return None };
+                let site = VReg((b.params.len() + i) as u32);
+                let admitted = private_allocs
+                    .get(&(bi as u32, site.0))
+                    .is_some_and(|root| bufs.contains_key(root));
+                (!admitted).then_some((bi, site, *elem_kind, *length))
+            })
+        })
+    {
+        return Err(format!(
+            "Metal scalar bridge: {}",
+            buf_decline_reason(f, &edges_live, bi, site, elem_kind, length, &lens)
+        ));
+    }
 
     // ---- T2: private ordinary objects --------------------------------------
     // Which object handles never leave this function, and therefore keep the
@@ -9375,6 +10171,42 @@ fn view_one(
         facts.get(&f.id.0).map(|b| &b.identities);
     let fact_basis: Option<&FactBasis> = facts.get(&f.id.0);
     let facts: Option<&FactIndex> = fact_basis.map(|b| &b.index);
+
+    // ---- Can the guarded probe admit this unit at all? ---------------------
+    //
+    // `guarded_admission()` is consulted at exactly one place in the walk: the
+    // checked integer arm, and only to admit an op whose operands *are* integer
+    // intervals but whose result may overflow i32. An op whose operand has no
+    // interval at all is refused under every policy, so a unit with one is a
+    // unit the driver's guarded probe cannot admit either — the probe re-walks
+    // the whole unit with a resume PC published and would decline at this very
+    // op.
+    //
+    // The test is the arm's own: the interval each operand is ranged by, from
+    // the same converged states and the same re-witnessed facts, at the same
+    // site, over the same blocks the walk lowers. It only ever *records*, on
+    // the strict pass (the pass whose answer the driver follows with the
+    // probe); see `admit_image`.
+    if !guarded_admission()
+        && blocks.iter().enumerate().filter(|(bi, _)| live[*bi]).any(|(bi, b)| {
+            let at = b.id;
+            b.ops.as_slice().iter().any(|op| {
+                let (left, right) = match op {
+                    Op::I32Add { left, right, .. }
+                    | Op::I32Sub { left, right, .. }
+                    | Op::I32Mul { left, right, .. }
+                    | Op::CheckedI32Add { left, right, .. }
+                    | Op::CheckedI32Sub { left, right, .. }
+                    | Op::CheckedI32Mul { left, right, .. } => (*left, *right),
+                    _ => return false,
+                };
+                fact_interval(facts, at, left, iv_at(&states[bi], left).rng()).is_none()
+                    || fact_interval(facts, at, right, iv_at(&states[bi], right).rng()).is_none()
+            })
+        })
+    {
+        CHECKED_OPERAND_UNRANGED.with(|c| c.set(true));
+    }
 
     // ---- Heap buffers ------------------------------------------------------
     // Which admitted buffers cannot be a frame slot: a base that can be live at
@@ -12934,7 +13766,14 @@ fn view(lp: &LoweredProgram) -> Result<PcssaFunctionView, String> {
 /// pass. Everything else — the views, the witnesses, the verifier — is the
 /// production path.
 fn view_with_policy(lp: &LoweredProgram, policy: &DpsPolicy) -> Result<PcssaFunctionView, String> {
-    let (v, companions) = admit_image(lp, policy)?;
+    let admitted = admit_image(lp, policy);
+    if std::env::var("JX_METAL_COST_TRACE").is_ok() {
+        eprintln!(
+            "JX-METAL-COST-SKIPS: exact_pass_skips={}",
+            EXACT_SKIPS.with(|c| c.replace(0))
+        );
+    }
+    let (v, companions) = admitted?;
     // The companions travel beside the view (the dispatcher lowers one view
     // per unit); publish them for the compile that follows.
     jx_ir::backend::mssa::set_image_companions(companions);
@@ -12957,14 +13796,138 @@ fn view_with_companions(
     Ok((v, companions))
 }
 
+/// The most whole-pipeline admission work a unit may cost.
+///
+/// One unit of work is one `(Braun op)^2`. The two quadratic terms of native
+/// admission both scale with a function's op count squared: the fact producer
+/// clones that function's effect summary once per emitted fact
+/// (`EffectSummary::clone`, ~one fact per op), and the DPS planner scans the
+/// whole fact set once per op (`dps::declared` / `candidate`). A single
+/// declaration-heavy block therefore makes admission quadratic — ~24 s to
+/// compile a 10 000-statement script that runs in milliseconds.
+///
+/// The gate reads the leading term of that cost before any of it is paid and,
+/// over budget, declines the unit so the verified JX-VM runs it. That is the
+/// fail-closed direction (BASELINE F7 whole-pipeline cost): admission can only
+/// select a faster path, never change an answer, so a decline keeps the program
+/// correct. Every kernel and `bench/jx` program (largest ~900 ops) sits far
+/// below the gate, so none of them changes tier.
+///
+/// `JX_METAL_COST_BUDGET` overrides the number; `JX_METAL_COST_ADMISSION=0`
+/// restores the ungated path; `JX_METAL_COST_TRACE=1` prints the measured work.
+const METAL_ADMISSION_WORK_BUDGET: u64 = 12_000_000;
+
+fn metal_admission_work_budget() -> u64 {
+    match std::env::var("JX_METAL_COST_BUDGET") {
+        Ok(s) => s.trim().parse().unwrap_or(METAL_ADMISSION_WORK_BUDGET),
+        Err(_) => METAL_ADMISSION_WORK_BUDGET,
+    }
+}
+
+fn metal_cost_admission_enabled() -> bool {
+    !matches!(std::env::var("JX_METAL_COST_ADMISSION").as_deref(), Ok("0"))
+}
+
+/// The whole-pipeline admission work of the functions this admission would
+/// actually lower: the sum of squared Braun op counts over the reachable set.
+fn admission_work(lp: &LoweredProgram, reachable: &HashSet<u32>) -> u64 {
+    lp.functions
+        .iter()
+        .filter(|f| reachable.contains(&f.id.0))
+        .map(|f| {
+            let n = f.blocks.as_slice().iter().map(|b| b.ops.len() as u64).sum::<u64>();
+            n.saturating_mul(n)
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+thread_local! {
+    /// Whether this pass's production interval states refuse to range a checked
+    /// integer operand (see the test in [`view_one`]).
+    static CHECKED_OPERAND_UNRANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// The unit whose strict admission declined with
+    /// [`CHECKED_OPERAND_UNRANGED`] set, and the reason it declined with. One
+    /// slot, tagged with the identity [`IvMemo`]'s reuse is tagged with, so a
+    /// hit is this unit's own answer and nothing else's.
+    static GUARDED_PROBE_DOOMED: RefCell<Option<(ReuseHint, [u8; 32], String)>> =
+        RefCell::new(None);
+}
+
+/// The decline a guarded probe over this unit would reproduce, when the strict
+/// pass already proved the guard shape cannot help it.
+///
+/// The identity check is [`IvMemo`]'s: the cheap [`ReuseHint`] rejects a
+/// different program without hashing, and [`analysis_digest`] — a structural
+/// digest of every input the walk reads — confirms it. A miss costs one digest,
+/// which is what an admission that never repeats pays anyway.
+fn doomed_probe_reason(lp: &LoweredProgram) -> Option<String> {
+    let hint = ReuseHint::of(lp);
+    GUARDED_PROBE_DOOMED.with(|c| {
+        let slot = c.borrow();
+        let (h, digest, why) = slot.as_ref()?;
+        if *h != hint || *digest != analysis_digest(lp) {
+            return None;
+        }
+        Some(why.clone())
+    })
+}
+
+fn record_doomed_probe(lp: &LoweredProgram, why: &str) {
+    let hint = ReuseHint::of(lp);
+    let digest = analysis_digest(lp);
+    GUARDED_PROBE_DOOMED.with(|c| {
+        *c.borrow_mut() = Some((hint, digest, why.to_string()));
+    });
+}
+
 /// Admit `lp` as a native image: the entry's settled view plus every
 /// companion view the whole-program plan keeps.
 ///
 /// The caller publishes the companions (see [`view_with_policy`] and
 /// [`view_with_companions`]); this function only decides what they are.
+///
+/// The admission is run by [`admit_image_with_memo`]; this wrapper owns the one
+/// thing that must outlive it — the interval analysis, which the *next* pass over
+/// the same unit may reuse (see [`ANALYSIS_REUSE`]). It publishes only when the
+/// admission **declined**, because a decline is the only outcome the driver
+/// follows with another pass over this same unit.
 fn admit_image(
     lp: &LoweredProgram,
     policy: &DpsPolicy,
+) -> Result<(PcssaFunctionView, Vec<(u32, PcssaFunctionView)>), String> {
+    // The driver's guarded probe asks one question: would the guard shape admit
+    // a unit the strict pass declined? For a unit with an unrangeable checked
+    // integer operand the answer is already known — no policy ranges it — so
+    // answer it here rather than re-walk the whole unit.
+    if guarded_admission() {
+        if let Some(reason) = doomed_probe_reason(lp) {
+            return Err(reason);
+        }
+    }
+    CHECKED_OPERAND_UNRANGED.with(|c| c.set(false));
+    let mut memo = IvMemo::new_for_admission(lp);
+    let out = admit_image_with_memo(lp, policy, &mut memo);
+    // A decline is the only outcome the driver follows with another admission of
+    // this same unit (`metal_enter_aligned`'s probe), so it is the only outcome
+    // that publishes. An admitted unit keeps nothing.
+    if out.is_err() {
+        memo.publish(lp);
+        // And it is the only outcome a probe follows, so it is also the only
+        // one that records whether that probe could ever succeed.
+        if CHECKED_OPERAND_UNRANGED.with(|c| c.get()) {
+            if let Err(why) = &out {
+                record_doomed_probe(lp, why);
+            }
+        }
+    }
+    out
+}
+
+fn admit_image_with_memo(
+    lp: &LoweredProgram,
+    policy: &DpsPolicy,
+    memo: &mut IvMemo,
 ) -> Result<(PcssaFunctionView, Vec<(u32, PcssaFunctionView)>), String> {
     if !lp.fn_ctor_srcs.is_empty() {
         return Err("Metal scalar bridge: dynamic Function constructors not admitted".into());
@@ -12974,6 +13937,27 @@ fn admit_image(
     }
     let main_fid = lp.functions[0].id.0;
     let reachable = reachable_fids(lp);
+    // Whole-pipeline admission cost (see [`METAL_ADMISSION_WORK_BUDGET`]).
+    // Paid before any of the quadratic work below, so a literal-bloated unit
+    // declines in O(ops) instead of O(ops^2).
+    let work = admission_work(lp, &reachable);
+    let budget = metal_admission_work_budget();
+    if std::env::var("JX_METAL_COST_TRACE").is_ok() {
+        eprintln!("JX-METAL-COST: work={work} budget={budget} decline={}", work > budget);
+    }
+    if metal_cost_admission_enabled() && work > budget {
+        return Err(format!(
+            "Metal scalar bridge: admission work {work} exceeds budget {budget}"
+        ));
+    }
+    // `view_one` always lowers the entry's block 0 and refuses `GlobalBase`, so
+    // such a unit is declined either way. Say so before the interval and fact
+    // analyses, which can cost as much as the whole run that follows.
+    if lp.functions[0].blocks.as_slice().first().is_some_and(|b| {
+        b.ops.as_slice().iter().any(|op| matches!(op, Op::GlobalBase))
+    }) {
+        return Err("Metal scalar bridge: global variable area not admitted".into());
+    }
     let mut sigs = provisional_sigs(lp);
     sigs.retain(|fid, _| reachable.contains(fid));
     // Whether the program's entire output is the entry's own single scalar
@@ -12981,23 +13965,26 @@ fn admit_image(
     // `undefined` completion so the host's echo reproduces the print.
     let entry_print = entry_print_is_the_output(lp);
     // The per-function analyses every pass below shares, and the memoized
-    // context-sensitive call intervals built up across all of them.
+    // context-sensitive call intervals built up across all of them. `memo`
+    // arrives from `admit_image`: fresh mutable state, carrying the previous
+    // pass's answers when it analysed this same program.
     let prog = IvProg::new(lp);
-    let mut memo = IvMemo::new();
     // The interval each called function's parameters arrive with. Without it a
     // parameter is `Bot` and any integer operation reading one is refused, so
     // this is what lets a callee's arithmetic be proven at all.
-    let seeds = entry_seeds(&prog, &mut memo).unwrap_or_default();
+    let seeds = entry_seeds(&prog, &mut *memo).unwrap_or_default();
     // The loop trip-count closure of every function, run once per program
     // rather than once per settle iteration: the Braun SSA it reads does not
     // change between iterations, only the views built from it do. A function
     // whose published facts all fail their witness replay is present with an
     // empty table, which is the same as absent — no refinement, no new proof.
-    let trips: HashMap<u32, TripIntervals> = lp
-        .functions
-        .iter()
-        .map(|f| (f.id.0, TripIntervals::build(f)))
-        .collect();
+    // `build_cached` hands the same closure back to a later pass over the same
+    // program; the table it returns is the one this function's own SSA earned.
+    let mut trips: HashMap<u32, TripIntervals> = HashMap::with_capacity(lp.functions.len());
+    for f in lp.functions.iter() {
+        let t = TripIntervals::build_cached(&mut *memo, f);
+        trips.insert(f.id.0, t);
+    }
     // The replay-verified relational bounds, built lazily and kept per
     // function id: the producer reads the Braun SSA, which does not change
     // between settle iterations, so one build per function is one build per
@@ -13064,7 +14051,7 @@ fn admit_image(
                 entry_print,
                 &seeds,
                 &prog,
-                &mut memo,
+                &mut *memo,
                 &trips,
                 &relational,
                 &facts,
@@ -14446,6 +15433,44 @@ pub fn emit_artifact(lp: &LoweredProgram) -> Result<MetalArtifact, String> {
                 return Err(reason);
             }
         };
+        // The deployed artifact shim (`bin/jx/emit_artifact.rs`) receives the
+        // entry's `NativeScalar` return and prints an I64 word as an integer
+        // (`printf("%lld")`). That is exact for an integer completion, and for
+        // an F64 completion the shim implements JS Number::toString exactly —
+        // but a boolean or string output is carried in the I64 slot as a raw
+        // witness word (0/1 for a `print(<bool>)` or boolean completion, an
+        // interned string identity for a single `print(<string>)`). The
+        // in-memory Metal driver re-tags those words through
+        // `native_bool_completion` / `native_string_completion`; a standalone
+        // shim has no lowering to consult, so it printed `1`/`0` (and the
+        // identity token) where node prints `true`/`false` (and the text).
+        // Refuse those admitted-output shapes at emit time instead of writing
+        // an image that answers a different program. This is fail-closed and
+        // leaves no file behind; the in-memory tiers still run them correctly.
+        if entry_output_is_bool(lp) {
+            jx_ir::backend::mssa::set_image_companions(Vec::new());
+            let reason = "Metal scalar bridge: standalone artifact cannot render a boolean output \
+                 (a boolean completion or a single `print(<bool>)`): the deployed C shim prints \
+                 the raw I64 completion word as an integer, so the image would print `1`/`0` \
+                 instead of `true`/`false`. Run the program with `jx <file>` (or \
+                 `--tier=vm-only`) to execute it on the in-memory tiers"
+                .to_string();
+            metal_ledger_decline(METAL_ENTRY_FUNC_ID, &reason);
+            metal_ledger_dump();
+            return Err(reason);
+        }
+        if entry_output_is_string(lp) {
+            jx_ir::backend::mssa::set_image_companions(Vec::new());
+            let reason = "Metal scalar bridge: standalone artifact cannot render a string output \
+                 (a single `print(<string>)`): the deployed C shim prints the raw I64 completion \
+                 word as an integer rather than resolving the interned string identity, so the \
+                 image would print the token instead of the text. Run the program with \
+                 `jx <file>` (or `--tier=vm-only`) to execute it on the in-memory tiers"
+                .to_string();
+            metal_ledger_decline(METAL_ENTRY_FUNC_ID, &reason);
+            metal_ledger_dump();
+            return Err(reason);
+        }
         // PC-SSA → JX-MSSA (the companions the admission published are
         // consumed here and lowered into the same machine function).
         let mfunc = MssaBuilder::lower_function(&v);
