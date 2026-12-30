@@ -1,17 +1,12 @@
 //! Throwaway: run the smallest possible Tier-1 program under gdb so a crash
 //! can be localised to one emitted instruction.
 
-#[path = "../src/backend/baseline/mod.rs"]
-mod baseline;
-
-mod vm {
-    pub use jx_ir::vm::*;
-}
-mod runtime {
-    pub use jx_ir::runtime::*;
-}
-
-use baseline::CompiledUnit;
+// The library already exposes this module as `jx_ir::backend::baseline`
+// (`src/lib.rs`: `pub mod baseline;`). Use it directly instead of
+// `#[path]`-including the source into this external crate: that trick
+// re-compiles the module outside `jx_ir`, so every internal `pub(crate)`
+// helper it calls becomes unreachable (E0624 × 61).
+use jx_ir::backend::baseline::CompiledUnit;
 use jx_ir::frontend::lexer::tokenize;
 use jx_ir::frontend::parser::Parser;
 use jx_ir::lower::semantic_to_bytecode::BytecodeLowerer;
