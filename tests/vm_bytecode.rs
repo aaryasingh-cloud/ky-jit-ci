@@ -729,8 +729,9 @@ fn call_method_const_only_for_plain_literal_keys() {
         "computed key / spread must stay dynamic: {instrs:?}"
     );
     assert!(
-        instrs.iter().any(|i| matches!(i, Instr::CallMethodSpread { .. })),
-        "the spread call must still be CallMethodSpread: {instrs:?}"
+        instrs.iter().any(|i| matches!(i, Instr::CallMethodSpread { .. } | Instr::CallThisSpread { .. })),
+        "the spread call must stay a dynamic spread call (CallMethodSpread or the \
+         `this`-binding CallThisSpread the lowerer now emits): {instrs:?}"
     );
     // Private names (`#m`) are not string properties: the call site must keep
     // the computed-key `CallMethod` (the key is built at runtime), while the
