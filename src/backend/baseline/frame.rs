@@ -65,7 +65,7 @@ pub const CTX_OFF_THROWN: usize = 112;
 /// [`ST_OK`].
 pub const CTX_OFF_UNWIND_TARGET: usize = 144;
 /// `size_of::<NativeCtx>()`.
-pub const CTX_SIZE: usize = 152;
+pub const CTX_SIZE: usize = 168;
 
 /// The per-invocation context a Tier-1 native function receives in `rdi`.
 ///
@@ -108,6 +108,28 @@ pub struct NativeCtx {
     /// reads it to branch to that block's label.
     pub unwind_target: u32,
     pub _pad2: u32,
+    /// This function's guarded-property site table: `ic_sites_len` sites of
+    /// [`super::emitter::IC_WAYS`] [`super::emitter::IcEntry`] records each,
+    /// laid out contiguously, so site `s` starts at `s * IC_WAYS`.
+    ///
+    /// It is cached here because re-deriving it per property operation costs
+    /// four dependent loads through the unit (`funcs[fid]` → the `Option` →
+    /// the `Vec` header → the element), and the guarded load/store lanes run
+    /// it on every operation they answer. Null when the function has no site
+    /// table (or is not compiled at all), which the lane reads as "no site".
+    ///
+    /// It points into the owning [`super::CompiledUnit`]'s function table, so
+    /// it is re-derived by [`NativeCtx::refresh_frame`] (every nested call and
+    /// every park re-derives the frame pointer anyway) and it is validated
+    /// against [`super::CompiledUnit::site_generation`] before each use: a
+    /// unit that rebuilt its function table (the realm bootstrap adopting the
+    /// environment) has moved every site table, and the generation mismatch
+    /// re-derives instead of dereferencing a freed buffer.
+    pub ic_sites: *mut super::emitter::IcEntry,
+    /// Number of sites in `ic_sites` (not entries — see [`super::emitter::IC_WAYS`]).
+    pub ic_sites_len: u32,
+    /// The `CompiledUnit::site_generation` this `ic_sites` was derived for.
+    pub ic_gen: u32,
 }
 
 impl NativeCtx {
@@ -130,6 +152,11 @@ impl NativeCtx {
     ) -> NativeCtx {
         let regs = (*frame).regs.as_mut_ptr();
         let regs_len = (*frame).regs.len() as u32;
+        let (ic_sites, ic_sites_len, ic_gen) = if unit.is_null() {
+            (std::ptr::null_mut(), 0, 0)
+        } else {
+            (*unit).site_table((*frame).func as usize)
+        };
         NativeCtx {
             interp,
             module,
@@ -147,6 +174,9 @@ impl NativeCtx {
             thrown: Value::Undefined,
             unwind_target: 0,
             _pad2: 0,
+            ic_sites,
+            ic_sites_len,
+            ic_gen,
         }
     }
 
@@ -240,7 +270,39 @@ impl NativeCtx {
         self.frame = f as *mut Frame;
         self.regs = f.regs.as_mut_ptr();
         self.regs_len = f.regs.len() as u32;
+        // A nested call or a park can have rebuilt the unit's function table
+        // (the realm bootstrap), which moves every site table; re-derive the
+        // cached pointer from the same place `new` took it.
+        if !self.unit.is_null() {
+            let (sites, len, gen) = (*self.unit).site_table(f.func as usize);
+            self.ic_sites = sites;
+            self.ic_sites_len = len;
+            self.ic_gen = gen;
+        }
         true
+    }
+
+    /// The guarded-property site table of the function this activation runs,
+    /// re-derived if the unit rebuilt its function table since the pointer was
+    /// cached.
+    ///
+    /// The generation check is what makes the cached pointer safe to keep in
+    /// the context at all: `CompiledUnit::rebuild` replaces the whole
+    /// `funcs` vector (moving every site table), and it is legal for it to run
+    /// while an outer activation's context exists. A mismatch costs one
+    /// re-derivation (never a wrong answer, never a stale dereference).
+    #[inline]
+    pub unsafe fn site_table_ptr(&mut self) -> (*mut super::emitter::IcEntry, u32) {
+        if self.unit.is_null() || self.frame.is_null() {
+            return (std::ptr::null_mut(), 0);
+        }
+        if (*self.unit).site_generation() != self.ic_gen {
+            let (sites, len, gen) = (*self.unit).site_table((*self.frame).func as usize);
+            self.ic_sites = sites;
+            self.ic_sites_len = len;
+            self.ic_gen = gen;
+        }
+        (self.ic_sites, self.ic_sites_len)
     }
 }
 
