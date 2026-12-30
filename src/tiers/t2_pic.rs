@@ -720,7 +720,7 @@ fn op_result_type(op: &Op) -> Option<Type> {
         I32Add { ty, .. } | I32Sub { ty, .. } | I32Mul { ty, .. } => ty.clone(),
         I32Div { .. } | I32Mod { .. } => Type::I32 { range: None },
         CheckedI32Add { .. } | CheckedI32Sub { .. } | CheckedI32Mul { .. } => Type::I32 { range: None },
-        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } => Type::F64,
+        F64Add { .. } | F64Sub { .. } | F64Mul { .. } | F64Div { .. } | F64Mod { .. } => Type::F64,
         I32ToF64 { .. } => Type::F64,
         F64ToI32 { .. } => Type::I32 { range: None },
         I32Eq { .. } | I32Ne { .. } | I32Lt { .. } | I32Le { .. } | I32Gt { .. }
@@ -759,6 +759,7 @@ fn visit_operands(op: &Op, f: &mut dyn FnMut(VReg)) {
         F64Sub { left, right } => { f(*left); f(*right); }
         F64Mul { left, right } => { f(*left); f(*right); }
         F64Div { left, right } => { f(*left); f(*right); }
+        F64Mod { left, right } => { f(*left); f(*right); }
         I32Eq { left, right } => { f(*left); f(*right); }
         I32Ne { left, right } => { f(*left); f(*right); }
         I32Lt { left, right } => { f(*left); f(*right); }
@@ -1615,6 +1616,7 @@ impl<'a> LinearScan<'a> {
             F64Sub { left, right } => { f(*left); f(*right); }
             F64Mul { left, right } => { f(*left); f(*right); }
             F64Div { left, right } => { f(*left); f(*right); }
+            F64Mod { left, right } => { f(*left); f(*right); }
             I32Eq { left, right } => { f(*left); f(*right); }
             I32Ne { left, right } => { f(*left); f(*right); }
             I32Lt { left, right } => { f(*left); f(*right); }
@@ -2441,6 +2443,17 @@ impl<'a> LinearScan<'a> {
                 self.g(block_idx, *right),
                 F64Op::Div,
             ),
+            // The exact truncated remainder has no SSE instruction: the encoder
+            // runs the x87 `fprem` sequence, which is `fmod`. Both operands are
+            // read into the scratch xmm registers first, so the result may land
+            // in any of the three.
+            F64Mod { left, right } => {
+                let a = self.xmm_operand(self.g(block_idx, *left), SCR_X0);
+                let b = self.xmm_operand(self.g(block_idx, *right), SCR_X1);
+                let dx = self.dst_xmm(dst_g);
+                self.encoder.f64_mod_xmm(a, b, dx);
+                self.store_from_xmm(dst_g, dx);
+            }
             I32ToF64 { value } => {
                 let v = self.operand1(self.g(block_idx, *value));
                 let dx = self.dst_xmm(dst_g);
