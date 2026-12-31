@@ -1,8 +1,11 @@
 //! Sound backtracking RegExp engine for the JX-IR reference interpreter.
 //!
 //! Soundness contract: `Regex::compile` rejects unsupported syntax with an
-//! `Err` (never a wrong parse), and matching aborts with an `Err` when a step
-//! cap is exceeded (never a wrong match). Matching runs on UTF-16 code units
+//! `Err` (never a wrong parse). The matcher's step/recursion caps are resource
+//! guards against catastrophic backtracking, **not** program failures: a
+//! pattern that exhausts them answers "no match", exactly like the reference
+//! engine's backtrack limit, so a valid pattern can never abort the process.
+//! Matching runs on UTF-16 code units
 //! (so `.` consumes exactly one unit without the `u` flag, per ES §22.2.2.9);
 //! `Regex::find` translates the resulting boundaries back to character indices
 //! for the public `Match`, refusing a half-surrogate boundary rather than
@@ -213,10 +216,25 @@ pub struct Regex {
     pub root: Node,
     pub flags: Flags,
     pub ngroups: usize,
+    /// The exact `source` text and `flags` text this program was compiled
+    /// from. They are kept only so a search that the internal matcher has to
+    /// abandon at a resource cap can be re-decided on the pinned spec engine
+    /// (`spec_retry`), which needs the pattern text: without them a cap hit
+    /// could only answer "no match", and that is a wrong *value* whenever the
+    /// pattern does match (`^(a?){20}a{20}$` over 20 `a`s).
+    source: String,
+    flags_text: String,
     /// An external ECMAScript engine is used only if the existing parser
     /// rejects a pattern that the external full-spec parser accepts.
     /// The existing successful parser and fast matcher remain unchanged.
     external: Option<corvus_regex_ecma262::Regex>,
+    /// For a program that is exactly one literal character or a sequence of
+    /// only literal characters in non-Unicode, non-ignore-case mode (`/foo/`,
+    /// `/a/`), the UTF-16 units that must appear, precomputed once at compile
+    /// time. `try_literal_scan` uses it to skip the per-start `Engine` build
+    /// and the O(pattern) compare at positions that cannot start a match.
+    /// `None` for every other program.
+    lit: Option<Vec<u32>>,
     /// Named capture groups: `(name, group_index)` in source order. Duplicate
     /// names (legal across alternatives in non-unicode mode) are all recorded;
     /// the consumer decides which wins.
@@ -525,10 +543,17 @@ impl Parser {
         };
         // A quantifier may not apply to an assertion. Lookbehind is never
         // quantifiable; lookahead only via the Annex B extension, i.e. not
-        // in unicode mode (ES 22.2.1 early errors).
+        // in unicode mode (ES 22.2.1 early errors). `^`, `$`, `\b` and `\B`
+        // are never quantifiable in *any* mode: Annex B admits
+        // `QuantifiableAssertion` for `(?=…)`/`(?!…)` only, so `\B?`, `^?`,
+        // `$*`, `\b{2}` and `\B{0,2}` are "Nothing to repeat" (V8 rejects all
+        // of them) while this parser used to accept and run them.
         match &atom {
             Node::LookBehind { .. } => {
                 return Err("SyntaxError: lookbehind cannot be quantified".into())
+            }
+            Node::Start | Node::End | Node::WordBoundary(_) => {
+                return Err("SyntaxError: nothing to repeat".into())
             }
             Node::Look { .. } if self.unicode => {
                 return Err("SyntaxError: assertion cannot be quantified in unicode mode".into())
@@ -848,6 +873,21 @@ impl Parser {
             Some(c) if self.unicode && matches!(c, ']' | '{' | '}') => Err(format!(
                 "SyntaxError: invalid pattern character '{c}' in unicode mode"
             )),
+            // Annex B: a lone `{` or `}` is a literal outside unicode mode —
+            // but only when it does not open a well-formed quantifier. `{1}`
+            // and `{1,2}` are quantifiers with nothing to repeat, which is an
+            // early SyntaxError (V8: "Nothing to repeat"); reading them as
+            // literals made `new RegExp("{1}")` compile where node throws.
+            Some('{') if !self.unicode => {
+                let save = self.pos;
+                self.pos -= 1;
+                let quantifier = self.try_quantifier()?;
+                self.pos = save;
+                if quantifier.is_some() {
+                    return Err("SyntaxError: nothing to repeat".into());
+                }
+                Ok(Node::Char('{'))
+            }
             // Annex B: a lone `{` or `}` is a literal outside unicode mode.
             Some(c) => Ok(Node::Char(c)),
         }
@@ -1440,6 +1480,166 @@ impl Parser {
 const STEP_CAP: u64 = 5_000_000;
 const DEPTH_CAP: u32 = 10_000;
 
+/// Upper bound on cached programs. A program that compiles more than this many
+/// distinct patterns drops the table once (deterministic; the hot patterns
+/// refill it) instead of growing without limit.
+const PROGRAM_CACHE_CAP: usize = 1024;
+
+thread_local! {
+    /// `flags` → (`source` → compiled program), behind `Regex::compile_shared`.
+    /// Two levels so both keys are borrowed as `&str`: a hit allocates nothing.
+    /// Per-thread rather than global because a compiled program is pure syntax
+    /// (no realm or heap identity), and the interpreter is single-threaded per
+    /// thread — no lock on the hot path.
+    static PROGRAM_CACHE: std::cell::RefCell<
+        std::collections::HashMap<String, std::collections::HashMap<String, std::sync::Arc<Regex>>>
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+
+    /// Whether the top-level single-class-repetition direct scan
+    /// (`try_repeat_scan`) is used. Default on; `JX_REGEXP_SCAN=0` restores the
+    /// recursive engine in one binary (for A/B measurement and as a kill switch).
+    /// A `Cell` so tests can toggle it in-process. Per-thread, like the cache.
+    static SCAN_ON: std::cell::Cell<bool> = std::cell::Cell::new(
+        match std::env::var("JX_REGEXP_SCAN") { Ok(v) => v != "0", Err(_) => true });
+
+    /// Whether a single capturing group wrapping the repeated one-unit atom is
+    /// also handled by `try_repeat_scan` (`/([a-z]+)/`, `/(\w+)/`, ...). Default
+    /// on; `JX_REGEXP_SCAN_GROUP=0` restricts the scan to bare repetitions.
+    static SCAN_GROUP_ON: std::cell::Cell<bool> = std::cell::Cell::new(
+        match std::env::var("JX_REGEXP_SCAN_GROUP") { Ok(v) => v != "0", Err(_) => true });
+
+    /// Whether a pattern whose first element is a non-multiline `^` is tried at
+    /// position 0 only (no O(len) start sweep). Default on; `JX_REGEXP_ANCHOR=0`
+    /// restores the full sweep in one binary (A/B and kill switch).
+    static ANCHOR_ON: std::cell::Cell<bool> = std::cell::Cell::new(
+        match std::env::var("JX_REGEXP_ANCHOR") { Ok(v) => v != "0", Err(_) => true });
+
+    /// Whether a pure literal pattern (`/foo/`, `/a/`) uses the direct
+    /// substring scan (`try_literal_scan`). Default on; `JX_REGEXP_LITERAL=0`
+    /// restores the engine in one binary (A/B and kill switch).
+    static LITERAL_ON: std::cell::Cell<bool> = std::cell::Cell::new(
+        match std::env::var("JX_REGEXP_LITERAL") { Ok(v) => v != "0", Err(_) => true });
+
+    /// Whether a *fixed-length* run of single-unit atoms (`/[a-z][0-9]/`,
+    /// `/a.b/`, `/0x[0-9a-f][0-9a-f]/`, optionally one capturing group around
+    /// it) uses the direct length-equality scan (`try_fixed_scan`) instead of
+    /// the per-start `Engine` sweep. Default on; `JX_REGEXP_FIXED=0` restores
+    /// the engine in one binary (A/B and kill switch).
+    static FIXED_ON: std::cell::Cell<bool> = std::cell::Cell::new(
+        match std::env::var("JX_REGEXP_FIXED") { Ok(v) => v != "0", Err(_) => true });
+
+    /// Whether the general engine sweep first skips start positions where the
+    /// program's *first consuming atom* provably cannot match (`first_atom_node`
+    /// + the engine's own `atom_len`). A pattern whose first atom is a literal
+    /// or a narrow class (`/the [a-z]+/`, `/0x[0-9a-f]+/`, `/\d+px/`) then
+    /// jumps over non-candidates instead of building an `Engine` and calling
+    /// `m` at every offset. Default on; `JX_REGEXP_FIRSTU=0` restores the full
+    /// sweep in one binary (A/B and kill switch).
+    static FIRSTU_ON: std::cell::Cell<bool> = std::cell::Cell::new(
+        match std::env::var("JX_REGEXP_FIRSTU") { Ok(v) => v != "0", Err(_) => true });
+}
+
+fn program_cache_lookup(pattern:&str,flags:&str)->Option<std::sync::Arc<Regex>>{
+    PROGRAM_CACHE.with(|c|{
+        c.borrow().get(flags).and_then(|m|m.get(pattern)).cloned()
+    })
+}
+
+fn program_cache_insert(pattern:&str,flags:&str,re:std::sync::Arc<Regex>){
+    PROGRAM_CACHE.with(|c|{
+        let mut c=c.borrow_mut();
+        let total:usize=c.values().map(|m|m.len()).sum();
+        if total>=PROGRAM_CACHE_CAP{c.clear();}
+        c.entry(flags.to_string()).or_default().insert(pattern.to_string(),re);
+    });
+}
+
+#[inline]
+fn scan_on()->bool{SCAN_ON.with(|c|c.get())}
+#[inline]
+fn scan_group_on()->bool{SCAN_GROUP_ON.with(|c|c.get())}
+#[inline]
+fn anchor_on()->bool{ANCHOR_ON.with(|c|c.get())}
+#[inline]
+fn literal_on()->bool{LITERAL_ON.with(|c|c.get())}
+#[inline]
+fn fixed_on()->bool{FIXED_ON.with(|c|c.get())}
+#[inline]
+fn first_atom_on()->bool{FIRSTU_ON.with(|c|c.get())}
+
+/// The atom a program *must* consume first, or `None`.
+///
+/// Returns the first `Char`/`Class`/`Any` reached from the root through only
+/// zero-width nodes (`Start`, `End`, `WordBoundary`, `Look`, `LookBehind`,
+/// `Empty`), single-path wrappers (`Group`, `NonCap`) and a non-empty
+/// `Rep` (min ≥ 1, whose first iteration consumes its body's first atom). Any
+/// construct that could make a *different* unit be consumed first — alternation,
+/// a possibly-empty `Rep` (min 0), a backreference, an inline-modifier group
+/// (whose flags `atom_len` does not model), a bare zero-width root — returns
+/// `None`, so the caller keeps the full engine sweep. Purely structural; never
+/// reads the subject.
+///
+/// Why this is a *necessary* condition: a match starting at `p` consumes its
+/// first unit via exactly this atom, so if the atom does not match at `p` the
+/// engine cannot match at `p` either. Skipping such `p` therefore cannot drop a
+/// real match; the atom test itself is `Engine::atom_len`, the engine's own
+/// single-atom predicate, so the two can never disagree.
+fn first_atom_node<'n>(n:&'n Node)->Option<&'n Node>{
+    #[inline]
+    fn zero_width(n:&Node)->bool{
+        matches!(n,Node::Start|Node::End|Node::WordBoundary(_)|Node::Look{..}|Node::LookBehind{..}|Node::Empty)
+    }
+    match n{
+        Node::Char(_)|Node::Class{..}|Node::Any=>Some(n),
+        Node::Group{body,..}|Node::NonCap(body)=>first_atom_node(body),
+        Node::Rep{body,min,..} if *min>=1=>first_atom_node(body),
+        Node::Seq(items)=>{
+            for it in items{
+                if zero_width(it){continue;}
+                return first_atom_node(it);
+            }
+            None
+        }
+        _=>None,
+    }
+}
+
+/// Marker for the two *resource* limits (steps, recursion depth).
+///
+/// The caps bound catastrophic backtracking; they are not program errors. A
+/// cap hit does **not** mean "no match", though: `^(a?){20}a{20}$` exhausts the
+/// step cap on a 20-`a` subject and *does* match (node answers `true` in about
+/// a millisecond), so translating the marker into `Ok(None)` reported a wrong
+/// value — the one failure mode the soundness contract forbids. Both public
+/// matchers (`find_utf16_into`, `find`) therefore re-decide a capped search on
+/// the pinned spec engine (`Regex::spec_retry`): a match there is that match,
+/// and a genuine absence is `Ok(None)`. Only a search that even the spec engine
+/// cannot finish inside its hang-guard budget is undecided, and that answers a
+/// catchable `RangeError` — never a silent `null`/`false`, never a process
+/// exit. The marker itself still never escapes this module.
+const LIMIT_MARK: &str = "RegExp: resource limit";
+
+#[inline]
+fn is_limit_error(e: &str) -> bool {
+    e == LIMIT_MARK
+}
+
+/// True for a diagnostic that is an **early error in every mode** of
+/// ECMAScript, so no second parser can legitimately accept the pattern.
+///
+/// `Regex::compile` normally re-tries a pattern the internal parser rejected on
+/// the pinned spec engine (it accepts syntax this parser does not implement).
+/// The pinned engine is lenient about quantified assertions and about a lone
+/// `{n}`, so that fallback would accept `\B?`, `^?`, `$*`, `\b{2}`, `\B{0,2}`
+/// and `{1}` — all of which V8 rejects as "Nothing to repeat". These four
+/// diagnostics are therefore final.
+fn is_definite_early_error(e: &str) -> bool {
+    e.starts_with("SyntaxError: nothing to repeat")
+        || e.starts_with("SyntaxError: lookbehind cannot be quantified")
+        || e.starts_with("SyntaxError: assertion cannot be quantified")
+        || e.starts_with("SyntaxError: numbers out of order in {} quantifier")
+}
+
 type Cont<'a> = dyn FnMut(&mut Engine, usize) -> Result<Option<usize>, String> + 'a;
 
 /// The code point at unit index `p`, combining a surrogate pair when `unicode`
@@ -1471,6 +1671,18 @@ fn pair_to_cp(hi: u32, lo: u32) -> Option<u32> {
     }
 }
 
+/// ES §11.3 LineTerminator: LF, CR, LS and PS — the set `.` refuses to match
+/// without the `s` flag **and** the set `^`/`$` anchor at with the `m` flag.
+///
+/// Both uses must share this one predicate. Recognising only `\n` made `m`
+/// mode blind to `\r`: `/^b/m.test("a\rb")` answered `false` (node: `true`) and
+/// `"a\r\nb".match(/^/gm).length` answered `2` (node: `3` — one anchor after
+/// `\r` and one after `\n`, so a CRLF pair contributes two positions, not one).
+#[inline]
+fn is_line_terminator(u: u32) -> bool {
+    matches!(u, 0x0A | 0x0D | 0x2028 | 0x2029)
+}
+
 pub struct Engine<'a> {
     re: &'a Regex,
     /// The subject as a flat UTF-16 code-unit sequence. **Every position in
@@ -1494,7 +1706,7 @@ impl<'a> Engine<'a> {
     fn step(&mut self) -> Result<(), String> {
         self.steps += 1;
         if self.steps > STEP_CAP {
-            return Err("RegExp: complexity limit exceeded".to_string());
+            return Err(LIMIT_MARK.to_string());
         }
         Ok(())
     }
@@ -1554,7 +1766,7 @@ impl<'a> Engine<'a> {
                 let (cp, len) = unit_at(self.units, p, unicode)?;
                 // Line terminators are all BMP, so testing the first unit is
                 // enough even when the atom spans a surrogate pair.
-                let is_term = cp == 0x0A || cp == 0x0D || cp == 0x2028 || cp == 0x2029;
+                let is_term = is_line_terminator(cp);
                 if self.eff_flags.dot_all || !is_term {
                     Some(len)
                 } else {
@@ -1583,7 +1795,7 @@ impl<'a> Engine<'a> {
         self.depth += 1;
         if self.depth > DEPTH_CAP {
             self.depth -= 1;
-            return Err("RegExp: recursion limit exceeded".to_string());
+            return Err(LIMIT_MARK.to_string());
         }
         let r = self.m_inner(n, pos, cont);
         self.depth -= 1;
@@ -1604,7 +1816,7 @@ impl<'a> Engine<'a> {
                 if pos == 0
                     || (self.eff_flags.multiline
                         && pos > 0
-                        && self.units[pos - 1] == '\n' as u32)
+                        && is_line_terminator(self.units[pos - 1]))
                 {
                     cont(self, pos)
                 } else {
@@ -1615,7 +1827,7 @@ impl<'a> Engine<'a> {
                 if pos == self.units.len()
                     || (self.eff_flags.multiline
                         && pos < self.units.len()
-                        && self.units[pos] == '\n' as u32)
+                        && is_line_terminator(self.units[pos]))
                 {
                     cont(self, pos)
                 } else {
@@ -1937,33 +2149,72 @@ impl<'a> Engine<'a> {
                 ends.push(p);
             }
         }
-        let order: Vec<u32> = if greedy {
-            (0..=extra).rev().collect()
-        } else {
-            (0..=extra).collect()
-        };
-        for j in order {
+        // Walk the admissible lengths in backtracking order (longest first for
+        // greedy, shortest first for lazy) without materialising an index Vec:
+        // this runs once per attempted start position, so an allocation here is
+        // an allocation on the O(len) scan of an unanchored search.
+        let mut j: u32 = if greedy { extra } else { 0 };
+        loop {
             let n = count + j;
-            if n < min {
-                continue;
-            }
-            let at = if self.re.flags.unicode {
-                // `ends[j-1]` is the position after `j` repetitions; `j == 0`
-                // is `start`, which `ends` does not record.
-                if j == 0 {
-                    start
+            if n >= min {
+                let at = if self.re.flags.unicode {
+                    // `ends[j-1]` is the position after `j` repetitions;
+                    // `j == 0` is `start`, which `ends` does not record.
+                    if j == 0 {
+                        start
+                    } else {
+                        ends[j as usize - 1]
+                    }
                 } else {
-                    ends[j as usize - 1]
+                    start + j as usize
+                };
+                let r = cont(self, at)?;
+                if r.is_some() {
+                    return Ok(r);
                 }
+            }
+            if greedy {
+                if j == 0 {
+                    break;
+                }
+                j -= 1;
             } else {
-                start + j as usize
-            };
-            let r = cont(self, at)?;
-            if r.is_some() {
-                return Ok(r);
+                if j == extra {
+                    break;
+                }
+                j += 1;
             }
         }
         Ok(None)
+    }
+}
+
+/// A program shape that consumes a *constant* number of code units and has no
+/// groups, anchors, alternation or repetition inside it: a single one-unit
+/// atom, or a `Seq` of only one-unit atoms (BMP literals, `Class`, `Any`).
+/// Seen through `FixedAtoms`, every such program is "match unit `i` at
+/// `p + i` for `i` in `0..len`", so a match starting at `p` exists iff all
+/// atoms match there — the same test the recursive engine performs, without
+/// building an `Engine` per start position.
+enum FixedAtoms<'n> {
+    One(&'n Node),
+    Many(&'n [Node]),
+}
+
+impl<'n> FixedAtoms<'n> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            FixedAtoms::One(_) => 1,
+            FixedAtoms::Many(items) => items.len(),
+        }
+    }
+    #[inline]
+    fn atom(&self, i: usize) -> &'n Node {
+        match self {
+            FixedAtoms::One(n) => n,
+            FixedAtoms::Many(items) => &items[i],
+        }
     }
 }
 
@@ -2019,7 +2270,10 @@ impl Regex {
         Ok(Self{
             root:Node::Empty,flags:fl,ngroups:external.captures_len().saturating_sub(1),
             names:Self::fallback_group_names(pattern,flags.contains('v')),
-            external:Some(external)
+            source:pattern.to_string(),
+            flags_text:flags.to_string(),
+            external:Some(external),
+            lit:None
         })
     }
 
@@ -2112,7 +2366,17 @@ impl Regex {
         let names = p.names;
         let mut root = root;
         resolve_named_backrefs(&mut root, &names)?;
-        Ok(Regex { root, flags: fl, ngroups: p.ngroups, names, external:None })
+        let lit = Self::literal_units(&root, fl.unicode, fl.ignore_case);
+        Ok(Regex {
+            root,
+            flags: fl,
+            ngroups: p.ngroups,
+            names,
+            source: pattern.to_string(),
+            flags_text: flags.to_string(),
+            external: None,
+            lit,
+        })
         })();
         match parsed {
             Ok(custom)=>{
@@ -2135,11 +2399,38 @@ impl Regex {
                 }else{Ok(custom)}
             },
             Err(old_error)=>{
+                // A definite early error is never re-tried on the pinned
+                // engine: it accepts a few shapes ECMAScript forbids in every
+                // mode (`\B?`, `^?`, `{1}`, `a**`), so falling back would
+                // resurrect exactly the patterns the parser just rejected.
+                if is_definite_early_error(&old_error) {
+                    return Err(old_error);
+                }
                 // The original error is authoritative if both parsers reject:
                 // this preserves existing negative Test262 behavior.
                 Self::external_compile(pattern,flags,fl).or(Err(old_error))
             }
         }
+    }
+
+    /// `Regex::compile` with **program reuse**: the parsed/compiled program for
+    /// `(source, flags)` is cached process-wide and handed back as a shared
+    /// `Arc`, so repeated evaluation of the same pattern — a regex literal in a
+    /// loop (`/x+g` evaluates `new RegExp("x+","g")` on every iteration), or
+    /// `new RegExp(sameSource)` — does not re-parse and re-analyse it.
+    ///
+    /// **What is shared is only the immutable program.** A `Regex` holds no
+    /// mutable state: `lastIndex`, `global`, `sticky` behaviour and the match
+    /// results all live in the RegExp *object's* own slots and in the
+    /// per-call `Engine`. Two distinct objects produced from the same literal
+    /// therefore still have independent `lastIndex` and independent identity
+    /// (ES §22.2.3.1: a literal creates a new object on each evaluation).
+    pub fn compile_shared(pattern:&str,flags:&str)->Result<std::sync::Arc<Regex>,String>{
+        use std::sync::Arc;
+        if let Some(hit)=program_cache_lookup(pattern,flags){return Ok(hit);}
+        let compiled=Arc::new(Self::compile(pattern,flags)?);
+        program_cache_insert(pattern,flags,compiled.clone());
+        Ok(compiled)
     }
 
     /// `find_utf16` with caller-owned scratch buffers.
@@ -2168,23 +2459,382 @@ impl Regex {
         }
         units_buf.clear();
         units_buf.extend(text.iter().map(|u|*u as u32));
-        let units:&[u32]=units_buf;
+        self.find_view_into(text,units_buf,start,sticky,caps_buf)
+    }
+
+    /// Re-decide, on the pinned spec engine, a search the internal matcher had
+    /// to abandon at `STEP_CAP`/`DEPTH_CAP`.
+    ///
+    /// The spec engine is the one the `v` flag and every unsupported construct
+    /// already route to (`external_compile`), so this is not a second matcher:
+    /// it is the same fallback, reached from the cap instead of from the
+    /// parser. It answers the question the cap left open — a match is returned
+    /// as that match and an absence as `Ok(None)` — which is exactly what the
+    /// old `Ok(None)` translation got wrong for `^(a?){20}a{20}$`.
+    ///
+    /// A pattern the fallback engine also cannot finish is genuinely
+    /// undecided: it answers a catchable `RangeError` (never a silent
+    /// `null`/`false`, never an abort). Node has no match deadline at all, so
+    /// for such a pattern it either answers eventually or never; an engine
+    /// that must stay responsive reports the resource failure instead of
+    /// inventing an answer.
+    fn spec_retry(&self,text:&[u16],start:usize,sticky:bool)->Result<Option<Match>,String>{
+        let wrapper=Self::external_compile(&self.source,&self.flags_text,self.flags)
+            .map_err(|e|format!(
+                "RangeError: RegExp match exceeded the engine step limit and the fallback engine rejected the pattern ({e})"))?;
+        let Some(native)=wrapper.external.as_ref() else{
+            return Err(
+                "RangeError: RegExp match exceeded the engine step limit (no fallback engine)".into()
+            );
+        };
+        let caps=native.captures_at_utf16(text,start)
+            .map_err(|e|format!("RangeError: RegExp match exceeded the engine step limit ({e})"))?;
+        let Some(caps)=caps else{return Ok(None)};
+        let full=caps.get_match();
+        if sticky&&full.start()!=start{return Ok(None);}
+        let groups=caps.iter().map(|c|c.map(|g|(g.start(),g.end()))).collect();
+        Ok(Some(Match{start:full.start(),end:full.end(),groups,names:self.names.clone()}))
+    }
+
+    /// Units of a program that is exactly one literal character, or a
+    /// non-empty sequence of only literal characters, under non-Unicode,
+    /// non-ignore-case matching. Every such atom consumes exactly one code
+    /// unit, so the whole program is a fixed unit string to search for.
+    /// `None` otherwise (compositions, anchors, quantifiers, astral, `i`/`u`).
+    fn literal_units(root:&Node,unicode:bool,icase:bool)->Option<Vec<u32>>{
+        if unicode||icase{return None;}
+        let one=|c:char|->Option<u32>{
+            let u=c as u32;
+            if u>=0x10000{None}else{Some(u)}
+        };
+        match root{
+            Node::Char(c)=>Some(vec![one(*c)?]),
+            Node::Seq(items) if !items.is_empty()=>{
+                let mut v=Vec::with_capacity(items.len());
+                for n in items{
+                    match n{Node::Char(c)=>v.push(one(*c)?),_=>return None}
+                }
+                Some(v)
+            }
+            _=>None,
+        }
+    }
+
+    /// Direct scan for a pure literal pattern (see `Regex::literal_units`).
+    ///
+    /// A literal has no groups, anchors, alternation or repetition, so the
+    /// match at start `p` exists iff `units[p..p+n]` equals the literal, and
+    /// the leftmost match at or after `start` is the first such `p`. Finding
+    /// it with a tight first-unit skip stops the engine's O(pattern) compare
+    /// from running at every non-candidate position, and never builds an
+    /// `Engine`, a `Cont` closure or does step accounting. The answer is the
+    /// same `Match` the engine would return (`groups[0]` only).
+    ///
+    /// `None` means "shape does not apply — use the engine"; the decision is
+    /// purely structural (the compile-time `lit`) and never depends on the
+    /// subject.
+    fn try_literal_scan(&self,units:&[u32],start:usize,sticky:bool)->Option<Option<Match>>{
+        let lit=self.lit.as_deref()?;
+        let n=lit.len();
+        if n==0{return None;}
+        let make=|p:usize|->Match{
+            let end=p+n;
+            let mut groups=vec![None;self.ngroups+1];
+            groups[0]=Some((p,end));
+            let names=if self.names.is_empty(){Vec::new()}else{self.names.clone()};
+            Match{start:p,end,groups,names}
+        };
+        if sticky{
+            if start+n<=units.len()&&&units[start..start+n]==lit{
+                return Some(Some(make(start)));
+            }
+            return Some(None);
+        }
+        if units.len()<n{return Some(None);}
+        let last=units.len()-n; // highest index at which a match can start
+        let first=lit[0];
+        let mut p=start;
+        while p<=last{
+            while p<=last&&units[p]!=first{p+=1;}
+            if p>last{return Some(None);}
+            if &units[p..p+n]==lit{return Some(Some(make(p)));}
+            p+=1;
+        }
+        Some(None)
+    }
+
+    /// View a program as a fixed run of single-unit atoms, or `None`.
+    ///
+    /// Accepted shapes (all in *non-Unicode* mode, where every atom below
+    /// consumes exactly one code unit):
+    ///   * one bare atom: `Char` (BMP), `Class`, `Any`;
+    ///   * a non-empty `Seq` whose every element is such an atom;
+    ///   * either of the above wrapped in exactly one capturing group
+    ///     (`/([a-z][0-9])/`), whose index is returned alongside.
+    ///
+    /// Anything else — a quantifier, an anchor, a lookaround, a backreference,
+    /// an alternation, a non-capturing group, an astral literal, or Unicode
+    /// mode — returns `None`, so `try_fixed_scan` never applies and the engine
+    /// keeps the semantics. The check is purely structural (program shape and
+    /// flags); it never depends on the subject.
+    fn fixed_run<'n>(&'n self) -> Option<(FixedAtoms<'n>, Option<usize>)> {
+        fn one_unit_atom(n: &Node) -> bool {
+            match n {
+                // An astral `Char` spans two units even without `u`, so it is
+                // not a one-unit atom; only BMP literals qualify.
+                Node::Char(c) => (*c as u32) < 0x10000,
+                Node::Any | Node::Class { .. } => true,
+                _ => false,
+            }
+        }
+        fn run<'n>(n: &'n Node) -> Option<FixedAtoms<'n>> {
+            match n {
+                Node::Seq(items)
+                    if !items.is_empty()
+                        && items.iter().all(one_unit_atom) =>
+                {
+                    Some(FixedAtoms::Many(items.as_slice()))
+                }
+                _ if one_unit_atom(n) => Some(FixedAtoms::One(n)),
+                _ => None,
+            }
+        }
+        match &self.root {
+            Node::Group { idx, body } => run(body).map(|a| (a, Some(*idx))),
+            other => run(other).map(|a| (a, None)),
+        }
+    }
+
+    /// Direct scan for a fixed-length run of one-unit atoms (see
+    /// `Regex::fixed_run`): `/[a-z][0-9]/`, `/a.b/`, `/0x[0-9a-f][0-9a-f]/`,
+    /// `/[0-9]/`, and the single-capture forms of these.
+    ///
+    /// Such a program matches at `p` iff atom `i` matches `units[p + i]` for
+    /// every `i`, and the leftmost match at or after `start` is the first such
+    /// `p`. That is exactly `Engine::m_seq` followed by the accepting
+    /// continuation, computed here with one reused `atom_len` and no
+    /// per-start `Engine` construction, no `Cont` closures and no step/depth
+    /// accounting. When the leading atom is a literal `Char` and matching is
+    /// case-sensitive, the scan first skips to the next position holding that
+    /// unit — the same first-unit skip `try_literal_scan` uses.
+    ///
+    /// `None` means "shape does not apply — use the engine". Both results are
+    /// identical: `atom_len` is the engine's own single-atom test, and the
+    /// fixed length means the only success end is `p + len`.
+    fn try_fixed_scan(&self,units:&[u32],start:usize,sticky:bool)->Option<Option<Match>>{
+        if !fixed_on()||self.external.is_some()||self.flags.unicode{return None;}
+        let (atoms,group_idx)=self.fixed_run()?;
+        let k=atoms.len();
+        // The per-position work is O(k); keep it bounded so an absurdly long
+        // fixed program sweeps nothing worse than the engine would.
+        if k==0||k>256{return None;}
+        // One throwaway engine (no caps, no steps) only to reuse `atom_len`,
+        // the single definition of "does this one-unit atom match here".
+        let eng=Engine{re:self,units,caps:Vec::new(),steps:0,depth:0,eff_flags:self.flags};
+        let matches_at=|p:usize|->bool{
+            (0..k).all(|i| eng.atom_len(atoms.atom(i), p+i).is_some())
+        };
+        let make=|p:usize|->Match{
+            let end=p+k;
+            let mut groups=vec![None;self.ngroups+1];
+            groups[0]=Some((p,end));
+            if let Some(idx)=group_idx{groups[idx]=Some((p,end));}
+            let names=if self.names.is_empty(){Vec::new()}else{self.names.clone()};
+            Match{start:p,end,groups,names}
+        };
+        if units.len()<k{return Some(None);}
+        let last=units.len()-k;
+        if sticky{
+            if start<=last&&matches_at(start){return Some(Some(make(start)));}
+            return Some(None);
+        }
+        if start>last{return Some(None);}
+        // First-unit skip is only sound when the leading atom is a literal and
+        // matching is case-sensitive (with `i`, other units can equal it).
+        if !self.flags.ignore_case {
+            if let Node::Char(c)=atoms.atom(0){
+                let first=*c as u32;
+                let mut p=start;
+                while p<=last{
+                    while p<=last&&units[p]!=first{p+=1;}
+                    if p>last{return Some(None);}
+                    if matches_at(p){return Some(Some(make(p)));}
+                    p+=1;
+                }
+                return Some(None);
+            }
+        }
+        let mut p=start;
+        while p<=last{
+            if matches_at(p){return Some(Some(make(p)));}
+            p+=1;
+        }
+        Some(None)
+    }
+
+    /// Direct scan for the common top-level shapes "one repeated one-unit atom":
+    /// `/[a-z]+/g`, `/\d+/`, `/\s+/g`, `/[^"]*/`, and a *single capturing group*
+    /// wrapping one (`/([a-z]+)/`, `/(\w+)/`, ...). Such a root is a `Rep`
+    /// whose body is a `Class` or `Any` (which in non-Unicode mode always
+    /// consumes exactly one code unit), or a `Group` directly over such a `Rep`.
+    /// The whole program is then "the longest/shortest run of matching units at
+    /// the leftmost admissible start" — precisely what `Engine::m_rep_char`
+    /// yields at the top level, whose continuation accepts the first admissible
+    /// length. Computing it directly skips building an `Engine`, the per-node
+    /// dynamic dispatch, and the per-attempt bookkeeping for every start
+    /// position of an unanchored scan. For a group root the group's capture is
+    /// the whole matched run (the same `(start,end)` the engine records under
+    /// `idx`), so both forms reduce to the same scan.
+    ///
+    /// `None` means "shape does not apply — use the engine"; the decision is
+    /// purely structural (root kind, flags) and never depends on the subject.
+    /// Both results are identical: the unit lengths are 1 by construction, so a
+    /// run of `n` matching units is a run of `n` atoms.
+    fn try_repeat_scan(&self,units:&[u32],start:usize,sticky:bool)->Option<Option<Match>>{
+        if self.external.is_some()||self.flags.unicode{return None;}
+        let (rep_body,min,max,greedy,group_idx)=match &self.root{
+            Node::Rep{body,min,max,greedy}=>{
+                if !matches!(&**body,Node::Class{..}|Node::Any){return None;}
+                (body,*min,*max,*greedy,None)
+            }
+            Node::Group{idx,body}=>{
+                if !scan_group_on(){return None;}
+                let Node::Rep{body:rep,min,max,greedy}=&**body else{return None;};
+                if !matches!(&**rep,Node::Class{..}|Node::Any){return None;}
+                (rep,*min,*max,*greedy,Some(*idx))
+            }
+            _=>return None,
+        };
+        // A throwaway engine (no caps, no steps) only to reuse `atom_len`, the
+        // single definition of "does this one-unit atom match here".
+        let eng=Engine{re:self,units,caps:Vec::new(),steps:0,depth:0,eff_flags:self.flags};
+        let run_at=|p:usize|->usize{
+            let mut q=p;
+            let mut n:u32=0;
+            while max.map_or(true,|m|n<m){
+                match eng.atom_len(rep_body,q){
+                    Some(1)=>{q+=1;n+=1;}
+                    _=>break,
+                }
+            }
+            n as usize
+        };
+        let need=min as usize;
+        let (mstart,count)=if need==0{
+            // An empty match is admissible everywhere, so the leftmost start is
+            // `start` itself.
+            (start,run_at(start))
+        }else{
+            let mut p=start;
+            loop{
+                if p>=units.len(){return Some(None);}
+                let c=run_at(p);
+                if c>=need{break (p,c);}
+                if sticky{return Some(None);}
+                p+=1;
+            }
+        };
+        let end=if greedy{mstart+count}else{mstart+need};
+        let mut groups=vec![None;self.ngroups+1];
+        groups[0]=Some((mstart,end));
+        if let Some(idx)=group_idx{groups[idx]=Some((mstart,end));}
+        let names=if self.names.is_empty(){Vec::new()}else{self.names.clone()};
+        Some(Some(Match{start:mstart,end,groups,names}))
+    }
+
+    /// `find_utf16_into` over a code-unit view the caller materialised once.
+    ///
+    /// `units` must be exactly `text` mapped through `u16 as u32` (same
+    /// length, same order). Regex loops that attempt a match many times on
+    /// one subject — `@@split`'s per-position sticky attempts, a global
+    /// replace/`exec` loop — must hoist the view and call this, because
+    /// `find_utf16_into` rebuilds the whole view on every call, which makes
+    /// such a loop quadratic in the subject length.
+    ///
+    /// Matching behaviour is identical to `find_utf16_into` for the same
+    /// `text`/`start`/`sticky`: the view is only a cache of the `u16 -> u32`
+    /// widening, never a different subject.
+    pub fn find_view_into(
+        &self,
+        text:&[u16],
+        units:&[u32],
+        start:usize,
+        sticky:bool,
+        caps_buf:&mut Vec<Option<(usize,usize)>>,
+    )->Result<Option<Match>,String>{
+        if start>text.len()||units.len()!=text.len(){return Ok(None);}
+        if let Some(native)=&self.external{
+            let caps=native.captures_at_utf16(text,start).map_err(|e|format!("RangeError: RegExp match failed: {e}"))?;
+            let Some(caps)=caps else{return Ok(None)};
+            let full=caps.get_match();
+            if sticky&&full.start()!=start{return Ok(None);}
+            let groups=caps.iter().map(|c|c.map(|g|(g.start(),g.end()))).collect();
+            return Ok(Some(Match{start:full.start(),end:full.end(),groups,names:self.names.clone()}));
+        }
+        if scan_on(){
+            if let Some(r)=self.try_repeat_scan(units,start,sticky){return Ok(r);}
+        }
+        if literal_on(){
+            if let Some(r)=self.try_literal_scan(units,start,sticky){return Ok(r);}
+        }
+        if let Some(r)=self.try_fixed_scan(units,start,sticky){return Ok(r);}
         let mut from=start;
         // In Unicode mode a starting low surrogate that follows a high
         // surrogate identifies the same code point (RegExpBuiltinExec).
         if self.flags.unicode&&from>0&&from<units.len()&&
             (0xd800..=0xdbff).contains(&units[from-1])&&(0xdc00..=0xdfff).contains(&units[from]){from-=1;}
+        // A pattern whose first element is a non-multiline `^` can only match at
+        // position 0. The spec search still begins at `start`, so any start past
+        // 0 has no answer; try position 0 at most once instead of sweeping every
+        // offset. (The surrogate rule above may have moved `from` back to 0.)
+        let anchored_start=anchor_on()&&!self.flags.multiline&&match &self.root{
+            Node::Start=>true,
+            Node::Seq(items)=>matches!(items.first(),Some(Node::Start)),
+            _=>false,
+        };
+        if anchored_start&&from!=0{return Ok(None);}
+        // First-atom skip (`JX_REGEXP_FIRSTU`): a start where the program's
+        // first consuming atom cannot match can never begin a match, so jump
+        // over it instead of building an `Engine` and calling `m` there. The
+        // predicate is the engine's own `atom_len`, so it can never disagree
+        // with the matcher. Restricted to non-Unicode mode (the +1 sweep here
+        // is unit-aligned) and to the unanchored case (`anchored_start` already
+        // tries only position 0). Fail-closed: `first_atom_node` returns `None`
+        // for any shape it cannot prove, leaving the full sweep.
+        let first_node=if first_atom_on()&&!self.flags.unicode&&!anchored_start{first_atom_node(&self.root)}else{None};
+        // The first-atom probe is STATELESS: `atom_len` takes `&self` and never
+        // touches `steps`/`depth`/`caps`. Build it ONCE for the whole scan
+        // instead of once per start position — on an unanchored non-match scan
+        // this loop advances `from` up to `units.len()` times, so the per-
+        // position `Engine` build was pure O(len) overhead (the "O(len) compare"
+        // on a scan the brief names) with no answer to change.
+        let probe=first_node.map(|_|Engine{re:self,units,caps:Vec::new(),steps:0,depth:0,eff_flags:self.flags});
         loop{
+            if let (Some(node),Some(probe))=(first_node,probe.as_ref()){
+                if sticky{
+                    if from>=units.len()||probe.atom_len(node,from).is_none(){return Ok(None);}
+                }else{
+                    while from<units.len()&&probe.atom_len(node,from).is_none(){from+=1;}
+                    if from>=units.len(){return Ok(None);}
+                }
+            }
             caps_buf.clear();
             caps_buf.resize(self.ngroups+1,None);
             let mut eng=Engine{re:self,units,caps:std::mem::take(caps_buf),steps:0,depth:0,eff_flags:self.flags};
-            if let Some(end)=eng.m(&self.root,from,&mut |_s,end|Ok(Some(end)))?{
+            // A resource-limit hit is NOT "no match" (see `LIMIT_MARK`): the
+            // capped search is re-decided on the spec engine instead.
+            let hit=match eng.m(&self.root,from,&mut |_s,end|Ok(Some(end))){
+                Ok(hit)=>hit,
+                Err(e) if is_limit_error(&e)=>return self.spec_retry(text,start,sticky),
+                Err(e)=>return Err(e),
+            };
+            if let Some(end)=hit{
                 eng.caps[0]=Some((from,end));
                 return Ok(Some(Match{start:from,end,groups:std::mem::take(&mut eng.caps),names:self.names.clone()}));
             }
             // Hand the buffer back so the next attempt reuses its capacity.
             *caps_buf=eng.caps;
-            if sticky||from>=units.len(){return Ok(None);}
+            if sticky||anchored_start||from>=units.len(){return Ok(None);}
             from+=if self.flags.unicode&&(0xd800..=0xdbff).contains(&units[from])&&units.get(from+1).is_some_and(|u|(0xdc00..=0xdfff).contains(u)){2}else{1};
         }
     }
@@ -2338,7 +2988,31 @@ impl Regex {
                 depth: 0,
                 eff_flags: self.flags,
             };
-            let r = eng.m(&self.root, from, &mut |_s, end| Ok(Some(end)))?;
+            let r = match eng.m(&self.root, from, &mut |_s, end| Ok(Some(end))) {
+                Ok(r) => r,
+                // A capped search is re-decided on the spec engine (see
+                // `LIMIT_MARK`), never translated into "no match".
+                Err(e) if is_limit_error(&e) => {
+                    let unit_text: Vec<u16> = text.encode_utf16().collect();
+                    let Some(m) = self.spec_retry(&unit_text, from, sticky)? else {
+                        return Ok(None);
+                    };
+                    let mut groups = Vec::with_capacity(m.groups.len());
+                    for g in &m.groups {
+                        groups.push(match g {
+                            Some((a, b)) => Some((floor(*a), ceil(*b))),
+                            None => None,
+                        });
+                    }
+                    return Ok(Some(Match {
+                        start: floor(m.start),
+                        end: ceil(m.end),
+                        groups,
+                        names: m.names,
+                    }));
+                }
+                Err(e) => return Err(e),
+            };
             if let Some(end) = r {
                 eng.caps[0] = Some((from, end));
                 // `Vec::new()` does not allocate, so patterns without named
@@ -2385,6 +3059,71 @@ mod tests {
                 .collect();
             (m.start, m.end, g)
         })
+    }
+
+    /// A resource-cap hit must never become a *wrong* answer.
+    ///
+    /// `^(a?){20}a{20}$` over 20 `a`s exhausts the step cap in the internal
+    /// matcher and **does** match (node: `true`, ~1 ms), so translating the cap
+    /// into "no match" answered `false` — a silently wrong value. A capped
+    /// search is now re-decided on the pinned spec engine: a match there is
+    /// that match, a genuine absence is `None`, and only a search the fallback
+    /// engine also cannot finish reports a catchable `RangeError`.
+    #[test]
+    fn resource_limits_never_change_an_answer() {
+        // A reachable match behind the step cap must be reported as the match.
+        let rx = Regex::compile("^(a?){20}a{20}$", "").unwrap();
+        let subject: Vec<u16> = "a".repeat(20).encode_utf16().collect();
+        let hit = rx.find_utf16(&subject, 0, false)
+            .expect("an undecided search must not surface as an error here")
+            .expect("^(a?){20}a{20}$ matches 20 a");
+        assert_eq!((hit.start, hit.end), (0, 20));
+
+        // Catastrophic backtracking on a non-matching subject: the answer is
+        // "no match" (node's answer) when the fallback engine can decide it,
+        // and a catchable RangeError when it cannot — never `Some`, never a
+        // process failure.
+        let rx = Regex::compile("^(a+)+$", "").unwrap();
+        let bad: Vec<u16> = "a".repeat(24).encode_utf16().chain([b'X' as u16]).collect();
+        match rx.find_utf16(&bad, 0, false) {
+            Ok(None) => {}
+            Err(e) => assert!(
+                e.starts_with("RangeError: "),
+                "an undecided search must report RangeError, got {e}"
+            ),
+            Ok(Some(m)) => panic!("^(a+)+$ must not match a trailing X: {m:?}"),
+        }
+
+        // The same subject without the trailing `X` still matches.
+        let good: Vec<u16> = "a".repeat(24).encode_utf16().collect();
+        let hit = rx.find_utf16(&good, 0, false).unwrap().expect("must match");
+        assert_eq!((hit.start, hit.end), (0, 24));
+
+        // A legitimate long linear scan is unaffected.
+        let long: Vec<u16> = "a".repeat(200_000).encode_utf16().collect();
+        let hit = Regex::compile("a+$", "").unwrap().find_utf16(&long, 0, false)
+            .unwrap().expect("long scan must match");
+        assert_eq!((hit.start, hit.end), (0, 200_000));
+    }
+
+    /// `compile_shared` hands back the *same* immutable program for the same
+    /// `(source, flags)` and distinct programs otherwise. It shares no mutable
+    /// state: `lastIndex` lives on the RegExp object, not on `Regex`.
+    #[test]
+    fn compile_shared_reuses_the_program_by_source_and_flags() {
+        let a = Regex::compile_shared("x+g", "g").unwrap();
+        let b = Regex::compile_shared("x+g", "g").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &Regex::compile_shared("x+g", "").unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &Regex::compile_shared("x*h", "g").unwrap()
+        ));
+        // A rejected pattern is never cached as a success.
+        assert!(Regex::compile_shared("(", "").is_err());
     }
 
     #[test]
@@ -2651,4 +3390,274 @@ mod tests {
         assert!(Regex::compile("(?g:a)", "").is_err());
         assert!(Regex::compile("(?i", "").is_err());
     }
+
+    /// `find_view_into` must answer exactly what `find_utf16_into` answers.
+    ///
+    /// It exists only so a loop that attempts many matches on one subject can
+    /// hoist the `u16 -> u32` widening; that widening is a cache, never a
+    /// different subject. Any divergence would be a wrong `split`/`replace`
+    /// answer, so this walks every start position, sticky and non-sticky, over
+    /// captures, empty matches, unicode mode, astral text and lone surrogates.
+    #[test]
+    fn hoisted_view_matches_the_rebuilding_path() {
+        let subjects: Vec<Vec<u16>> = vec![
+            Vec::new(),
+            "a".encode_utf16().collect(),
+            "a,b,,c".encode_utf16().collect(),
+            "aaa".encode_utf16().collect(),
+            "a1b22c".encode_utf16().collect(),
+            "\u{1F600}x\u{1F600}".encode_utf16().collect(),
+            // A lone high surrogate, then a lone low surrogate.
+            vec![0xd800, b'x' as u16, 0xdc00],
+            "éè-é".encode_utf16().collect(),
+            "line1\nline2\n".encode_utf16().collect(),
+        ];
+        let patterns = [
+            (",", ""),
+            (",", "g"),
+            (r"(\d)", ""),
+            (r"(\d)|(b)", ""),
+            (r"\d+", "g"),
+            ("(?:)", ""),
+            ("b?", ""),
+            (".", "u"),
+            ("(?:)", "u"),
+            (r"\u{1F600}", "u"),
+            (r"(?<n>\d)", ""),
+            ("^|$", "m"),
+            ("[0-9]", ""),
+            ("x", "y"),
+        ];
+        for units in subjects {
+            let view: Vec<u32> = units.iter().map(|u| *u as u32).collect();
+            for (pat, flags) in patterns {
+                let rx = Regex::compile(pat, flags).expect("test pattern compiles");
+                let mut rebuild_units: Vec<u32> = Vec::new();
+                let mut rebuild_caps: Vec<Option<(usize, usize)>> = Vec::new();
+                let mut view_caps: Vec<Option<(usize, usize)>> = Vec::new();
+                for start in 0..=units.len() + 1 {
+                    for sticky in [true, false] {
+                        let rebuilt = rx
+                            .find_utf16_into(
+                                &units,
+                                start,
+                                sticky,
+                                &mut rebuild_units,
+                                &mut rebuild_caps,
+                            )
+                            .expect("rebuilding path never fails here");
+                        let hoisted = rx
+                            .find_view_into(&units, &view, start, sticky, &mut view_caps)
+                            .expect("hoisted view never fails here");
+                        assert_eq!(
+                            rebuilt.map(|m| (m.start, m.end, m.groups)),
+                            hoisted.map(|m| (m.start, m.end, m.groups)),
+                            "pattern `{pat}` flags `{flags}` subject {units:?} \
+                             start {start} sticky {sticky}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn single_rep_scan_matches_the_engine() {
+        let subjects: Vec<Vec<u16>> = vec![
+            Vec::new(),
+            "aaa".encode_utf16().collect(),
+            "  a1  b22 ".encode_utf16().collect(),
+            "xyz".encode_utf16().collect(),
+            "a\nb\n".encode_utf16().collect(),
+            "\u{1F600}a".encode_utf16().collect(),
+        ];
+        let patterns = [
+            (r"[a-z]+", ""),
+            (r"[a-z]+", "g"),
+            (r"[a-z]+?", ""),
+            (r"\d+", "g"),
+            (r"\s+", "g"),
+            (r"\s*", "g"),
+            (r"\s*?", ""),
+            (r".+", ""),
+            (r".*", "s"),
+            (r"[^a ]+", "g"),
+            (r"[A-Za-z]+", "i"),
+            (r"[a-z]{2,}", ""),
+            (r"[a-z]{0,2}", ""),
+            (r"x+", "y"),
+            // Group-wrapped repetition: root is Group{body: Rep{Class|Any}}.
+            (r"([a-z]+)", ""),
+            (r"([a-z]+)", "g"),
+            (r"([a-z]+?)", ""),
+            (r"(\d+)", "g"),
+            (r"(\s+)", "g"),
+            (r"([^a ]+)", "g"),
+            (r"(?<w>[a-z]+)", "g"),
+            (r"([a-z]{2,})", ""),
+            // Leading non-multiline `^`: only position 0 can match.
+            (r"^[a-z]+", ""),
+            (r"^[a-z]+", "g"),
+            (r"^the ", ""),
+            (r"^\d+", "g"),
+            (r"^", ""),
+            (r"^.*", ""),
+            (r"^[^a]+", "g"),
+            (r"^a", "m"),
+            (r"^^a", ""),
+        ];
+        for units in subjects {
+            let view: Vec<u32> = units.iter().map(|u| *u as u32).collect();
+            for (pat, flags) in patterns {
+                let rx = Regex::compile(pat, flags).expect("test pattern compiles");
+                for start in 0..=units.len() + 1 {
+                    for sticky in [true, false] {
+                        SCAN_ON.with(|c| c.set(false));
+                        ANCHOR_ON.with(|c| c.set(false));
+                        let mut caps: Vec<Option<(usize, usize)>> = Vec::new();
+                        let engine = rx
+                            .find_view_into(&units, &view, start, sticky, &mut caps)
+                            .expect("engine path");
+                        SCAN_ON.with(|c| c.set(true));
+                        ANCHOR_ON.with(|c| c.set(true));
+                        let mut caps2: Vec<Option<(usize, usize)>> = Vec::new();
+                        let scan = rx
+                            .find_view_into(&units, &view, start, sticky, &mut caps2)
+                            .expect("scan path");
+                        assert_eq!(
+                            engine.map(|m| (m.start, m.end, m.groups)),
+                            scan.map(|m| (m.start, m.end, m.groups)),
+                            "pattern `{pat}` flags `{flags}` subject {units:?} start {start} sticky {sticky}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fixed-length atom scan (`try_fixed_scan`) must agree with the
+    /// recursive engine on every start/sticky combination.
+    #[test]
+    fn fixed_scan_matches_the_engine() {
+        let subjects: Vec<Vec<u16>> = vec![
+            Vec::new(),
+            "a1b2c3".encode_utf16().collect(),
+            "the quick 42 fox".encode_utf16().collect(),
+            "0x1f0xAB".encode_utf16().collect(),
+            "a\nb".encode_utf16().collect(),
+            "\u{1F600}x1".encode_utf16().collect(),
+            vec![0xd800, b'a' as u16, b'1' as u16, 0xdc00],
+            "A1 B2".encode_utf16().collect(),
+        ];
+        let patterns = [
+            (r"[a-z][0-9]", ""),
+            (r"[a-z][0-9]", "g"),
+            (r"[a-z][0-9]", "i"),
+            (r"a.b", ""),
+            (r"a.b", "s"),
+            (r".", ""),
+            (r".", "s"),
+            (r"..", ""),
+            (r"\d\d", "g"),
+            (r"0x[0-9a-f][0-9a-f]", ""),
+            (r"[^a]b", ""),
+            (r"([a-z][0-9])", ""),
+            (r"([a-z][0-9])", "g"),
+            (r"[a-z][0-9]", "y"),
+        ];
+        for units in subjects {
+            let view: Vec<u32> = units.iter().map(|u| *u as u32).collect();
+            for (pat, flags) in patterns {
+                let rx = Regex::compile(pat, flags).expect("test pattern compiles");
+                for start in 0..=units.len() + 1 {
+                    for sticky in [true, false] {
+                        FIXED_ON.with(|c| c.set(false));
+                        let mut caps: Vec<Option<(usize, usize)>> = Vec::new();
+                        let engine = rx
+                            .find_view_into(&units, &view, start, sticky, &mut caps)
+                            .expect("engine path");
+                        FIXED_ON.with(|c| c.set(true));
+                        let mut caps2: Vec<Option<(usize, usize)>> = Vec::new();
+                        let fast = rx
+                            .find_view_into(&units, &view, start, sticky, &mut caps2)
+                            .expect("fixed path");
+                        assert_eq!(
+                            engine.map(|m| (m.start, m.end, m.groups)),
+                            fast.map(|m| (m.start, m.end, m.groups)),
+                            "pattern `{pat}` flags `{flags}` subject {units:?} start {start} sticky {sticky}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The general first-atom skip (`JX_REGEXP_FIRSTU`) must agree with the
+    /// full engine sweep on every start/sticky combination. Patterns below are
+    /// *not* pure literal / pure repeat / fixed-length, so they reach the
+    /// engine loop where the skip lives; several have a literal- or class-first
+    /// atom that `first_atom_node` proves, so the skip is actually exercised.
+    #[test]
+    fn first_atom_skip_matches_the_engine() {
+        let subjects: Vec<Vec<u16>> = vec![
+            Vec::new(),
+            "the quick 42 fox".encode_utf16().collect(),
+            "0x1f0xAB tail".encode_utf16().collect(),
+            "the [a-z]+ here".encode_utf16().collect(),
+            "a\nb the x".encode_utf16().collect(),
+            "\u{1F600}the x1".encode_utf16().collect(),
+            vec![0xd800, b't' as u16, b'h' as u16, b'e' as u16, 0xdc00],
+            "THE the The".encode_utf16().collect(),
+        ];
+        let patterns = [
+            (r"the [a-z]+", ""),
+            (r"the [a-z]+", "g"),
+            (r"the [a-z]+", "i"),
+            (r"the [a-z]+", "u"),
+            (r"the [a-z]+", "y"),
+            (r"0x[0-9a-f]+", ""),
+            (r"\d+px", ""),
+            (r"\d+px", "y"),
+            (r"a+b", ""),
+            (r"ab*c", ""),
+            (r"(\w+)@", ""),
+            (r"x[^a]+", ""),
+            (r"a|b", ""),
+            (r"^the ", ""),
+            (r"^the ", "m"),
+        ];
+        // The skip must actually be reachable for at least the literal-first
+        // and class-first shapes (otherwise this test proves nothing).
+        assert!(first_atom_node(&Regex::compile("the [a-z]+", "").unwrap().root).is_some());
+        assert!(first_atom_node(&Regex::compile(r"\d+px", "").unwrap().root).is_some());
+        assert!(first_atom_node(&Regex::compile(r"a+b", "").unwrap().root).is_some());
+        assert!(first_atom_node(&Regex::compile(r"a|b", "").unwrap().root).is_none());
+        for units in subjects {
+            let view: Vec<u32> = units.iter().map(|u| *u as u32).collect();
+            for (pat, flags) in patterns {
+                let rx = Regex::compile(pat, flags).expect("test pattern compiles");
+                for start in 0..=units.len() + 1 {
+                    for sticky in [true, false] {
+                        FIRSTU_ON.with(|c| c.set(false));
+                        let mut caps: Vec<Option<(usize, usize)>> = Vec::new();
+                        let engine = rx
+                            .find_view_into(&units, &view, start, sticky, &mut caps)
+                            .expect("engine path");
+                        FIRSTU_ON.with(|c| c.set(true));
+                        let mut caps2: Vec<Option<(usize, usize)>> = Vec::new();
+                        let skip = rx
+                            .find_view_into(&units, &view, start, sticky, &mut caps2)
+                            .expect("skip path");
+                        assert_eq!(
+                            engine.map(|m| (m.start, m.end, m.groups)),
+                            skip.map(|m| (m.start, m.end, m.groups)),
+                            "pattern `{pat}` flags `{flags}` subject {units:?} start {start} sticky {sticky}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
 }
