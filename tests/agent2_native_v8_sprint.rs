@@ -21,6 +21,7 @@ fn eval(source: &str, tier: &str) -> (Output, Output) {
     let jx = Command::new(env!("CARGO_BIN_EXE_jx"))
         .arg(format!("--tier={tier}"))
         .arg(&path)
+        .env("JX_TRACE_TIER", "1")
         .env_remove("JX_BASELINE_NATIVE")
         .env_remove("JX_TIER2")
         .output()
@@ -92,8 +93,12 @@ fn pure_tagged_constant_dispatch_remains_eligible() {
     assert_parity(src, "hybrid", false);
 }
 #[test]
-#[ignore = "VM helpers::add still renders Symbol during implicit ToString; apply owner-approved patch"]
 fn symbol_implicit_tostring_throws_typeerror() {
+    // `+` applies ToString when either operand is a String, and ToString of a
+    // Symbol is a TypeError (ES §7.1.17). The VM's concat lane cannot throw,
+    // so `vm::coerce::needs_coercion` now routes a Symbol into the coercion
+    // machinery and `helpers::add` rejects it; the previous answer was the
+    // string "Symbol(1)" (the engine's internal id).
     let src = r#"try{print("x"+Symbol("s"))}catch(e){print(e.name)}"#;
     assert_parity(src, "vm-only", false);
     assert_parity(src, "hybrid", false);
