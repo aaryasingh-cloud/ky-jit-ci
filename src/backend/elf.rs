@@ -655,7 +655,7 @@ fn compile_runtime() -> Result<Vec<u8>, String> {
 /// symbol each must be rewritten to. Every entry is either an `extern
 /// "sysv64"` helper function or a static whose *address* generated code
 /// dereferences:
-///   * the six `print` helpers and `jx_trap_report` (trap stubs),
+///   * the seven `print` helpers and `jx_trap_report` (trap stubs),
 ///   * `jx_trap` (the Metal backends' trap site: report + clean exit, which
 ///     `runtime.c` defines next to `jx_trap_report`),
 ///   * `JX_STACK_LIMIT` (recursion-guard static, prologue dereferences it),
@@ -680,9 +680,9 @@ fn compile_runtime() -> Result<Vec<u8>, String> {
 /// address nothing defines.
 fn extern_symbols() -> Vec<(&'static str, usize)> {
     use crate::backend::x86_64::{
-        jx_eval_compile, jx_gc_safepoint_poll, jx_print_f64, jx_print_func, jx_print_func_or_int,
-        jx_print_i64, jx_print_obj, jx_print_str, jx_str_charat, jx_str_cmp, jx_str_concat,
-        jx_str_eq, jx_str_length, jx_trap_report, JX_GC_POLL_FLAG, JX_STACK_LIMIT,
+        jx_eval_compile, jx_gc_safepoint_poll, jx_now, jx_print_bool, jx_print_f64, jx_print_func,
+        jx_print_func_or_int, jx_print_i64, jx_print_obj, jx_print_str, jx_str_charat, jx_str_cmp,
+        jx_str_concat, jx_str_eq, jx_str_length, jx_trap_report, JX_GC_POLL_FLAG, JX_STACK_LIMIT,
     };
     // The Metal trap site is a Rust shim in the dispatcher rather than an
     // `x86_64` helper, so its host address comes from there. A standalone
@@ -719,6 +719,13 @@ fn extern_symbols() -> Vec<(&'static str, usize)> {
         ("jx_print_i64", jx_print_i64 as *const () as usize),
         ("jx_print_f64", jx_print_f64 as *const () as usize),
         ("jx_print_str", jx_print_str as *const () as usize),
+        // A proven-Bool `print` goes through the lowering's `FID_PRINT_BOOL`
+        // helper (a bool and the integer 1 are the same machine word, so the
+        // integer printer would show `1`). Without this entry the ELF writer
+        // left the baked host address in place and the driver refused the whole
+        // program — with a message that blamed a runtime `eval` the program did
+        // not contain.
+        ("jx_print_bool", jx_print_bool as *const () as usize),
         ("jx_print_obj", jx_print_obj as *const () as usize),
         ("jx_print_func", jx_print_func as *const () as usize),
         ("jx_print_func_or_int", jx_print_func_or_int as *const () as usize),
@@ -736,6 +743,11 @@ fn extern_symbols() -> Vec<(&'static str, usize)> {
         ("jx_str_eq", jx_str_eq as *const () as usize),
         ("jx_str_cmp", jx_str_cmp as *const () as usize),
         ("jx_str_length", jx_str_length as *const () as usize),
+        // The host clock (`Date.now()`): `runtime.c` defines the standalone
+        // half as the raw `clock_gettime` syscall, so an image that baked the
+        // in-process address is rewritten to it rather than left pointing into
+        // the build machine.
+        ("jx_now", jx_now as *const () as usize),
         ("jx_eval_compile", jx_eval_compile as *const () as usize),
         // The SPP parallel-loop helper. A certified-`Doall` loop is replaced by
         // a call to it, so every program the bridge acts on bakes its host
@@ -763,15 +775,116 @@ fn extern_symbols() -> Vec<(&'static str, usize)> {
     ]
 }
 
+/// The runtime symbol a host helper `FId` (`backend::x86_64`'s
+/// `HOST_HELPER_FID_BASE` family) resolves to inside an emitted image, or `None`
+/// when the freestanding runtime has no implementation for it.
+///
+/// This is the ELF writer's own answer to "can a standalone image call this?",
+/// and the driver must ask it rather than assuming: a helper the writer
+/// relocates is a helper `runtime.c` defines (the two tables are kept in step
+/// here, in one place), so a program that calls one is emittable. A helper this
+/// answers `None` for cannot be reached in an image at all — the baked address
+/// would be a jump into the driver process's address space — so the driver
+/// refuses the program, *naming the helper and the language feature it serves*
+/// (`host_helper_feature`).
+///
+/// Historically the driver refused every host helper whatsoever, including the
+/// five string helpers and the seven print helpers that `elf::extern_symbols`
+/// relocates and `runtime.c` implements: `var a="a"; print(a+"b");` was turned
+/// away with a message about runtime `eval`. That is the bug this function
+/// exists to close.
+pub fn relocated_host_helper(fid: u32) -> Option<&'static str> {
+    use crate::backend::x86_64 as x;
+    Some(match fid {
+        x::FID_STR_CONCAT => "jx_str_concat",
+        x::FID_STR_CHARAT => "jx_str_charat",
+        x::FID_STR_EQ => "jx_str_eq",
+        x::FID_STR_CMP => "jx_str_cmp",
+        x::FID_STR_LENGTH => "jx_str_length",
+        x::FID_PRINT_BOOL => "jx_print_bool",
+        x::FID_NOW => "jx_now",
+        // A runtime `eval` is *relocatable* — `runtime.c` defines a twin — but
+        // the twin is a decliner, because the thing being relocated is the whole
+        // T0 compiler. It is reported as unemittable for that reason, by
+        // `host_helper_feature`, which is the honest answer.
+        _ => return None,
+    })
+}
+
+/// What a host helper `FId` implements, as `(helper symbol, language feature)`,
+/// for the refusal message. Every FID in `backend::x86_64`'s reserved range is
+/// named here so a user is told *which* helper their program reached and *which
+/// construct* pulled it in — never a guess, and never a feature the program does
+/// not contain.
+pub fn host_helper_feature(fid: u32) -> (&'static str, &'static str) {
+    use crate::backend::x86_64 as x;
+    match fid {
+        x::FID_STR_CONCAT => ("jx_str_concat", "string concatenation"),
+        x::FID_STR_CHARAT => ("jx_str_charat", "string indexing (`s[i]`)"),
+        x::FID_STR_EQ => ("jx_str_eq", "string equality"),
+        x::FID_STR_CMP => ("jx_str_cmp", "string ordering"),
+        x::FID_STR_LENGTH => ("jx_str_length", "`s.length`"),
+        x::FID_MAP_NEW => ("jx_map_new", "`new Map()`"),
+        x::FID_SET_NEW => ("jx_set_new", "`new Set()`"),
+        x::FID_MAP_SET => ("jx_map_set", "`Map.prototype.set`"),
+        x::FID_MAP_GET => ("jx_map_get", "`Map.prototype.get`"),
+        x::FID_MAP_HAS => ("jx_map_has", "`Map.prototype.has`"),
+        x::FID_MAP_DELETE => ("jx_map_delete", "`Map.prototype.delete`"),
+        x::FID_MAP_CLEAR => ("jx_map_clear", "`Map.prototype.clear`"),
+        x::FID_MAP_SIZE => ("jx_map_size", "`Map.prototype.size`"),
+        x::FID_SET_ADD => ("jx_set_add", "`Set.prototype.add`"),
+        x::FID_MAP_KEY_AT => ("jx_map_key_at", "iterating a `Map`'s keys"),
+        x::FID_MAP_VAL_AT => ("jx_map_val_at", "iterating a `Map`'s values"),
+        x::FID_MAP_LIVE_AT => ("jx_map_live_at", "iterating a `Map`"),
+        x::FID_MAP_PRINT => ("jx_map_print", "printing a `Map`"),
+        x::FID_SET_PRINT => ("jx_set_print", "printing a `Set`"),
+        x::FID_PRINT_BOOL => ("jx_print_bool", "printing a boolean value"),
+        x::FID_MAP_PRINTVAL => ("jx_print_mapval", "printing a `Map` value"),
+        x::FID_MAP_PRINTVAL_KEY => ("jx_print_mapval_key", "printing a `Map` lookup"),
+        x::FID_EVAL_COMPILE => ("jx_eval_compile", "runtime `eval`"),
+        x::FID_OBJ_KEY_COUNT => ("jx_obj_key_count", "`for…in` over a union-shaped object"),
+        x::FID_OBJ_KEY_AT => ("jx_obj_key_at", "`for…in` over a union-shaped object"),
+        x::FID_NOW => ("jx_now", "`Date.now()`"),
+        _ => ("<unrecognised host helper>", "an unknown runtime helper"),
+    }
+}
+
 /// The driver-published tables the standalone runtime needs to reproduce the
 /// in-memory object/array/function `print` formatting. `shape_names` is indexed
 /// by shape id; `func_names` by `fid - 1` (parallel to the emitted functions).
 /// Both are serialized into the binary's .rodata and walked by offset at run
 /// time (see `runtime.c`'s print-table section).
+///
+/// `shape_ctors` is parallel to `shape_names` and carries each shape's
+/// class-instance prefix (`Point { x: 1 }`), empty when the shape is not a
+/// named class instance — the same `Option<String>` the in-memory
+/// `JxPrintShape::ctor` holds, flattened to `""` because the offset-walked
+/// format has no tag to spend.
+///
+/// The per-shape **field-kind block** and the `extends` link are not fields
+/// here: `emit_elf` asks `backend::x86_64` for them at serialisation time
+/// (`shape_field_kind_code` / `shape_parent_shape`), so the image is built from
+/// the same per-shape table the in-process renderer reads — there is no second
+/// copy to keep in step and no new input the driver has to supply.
 pub struct PrintTables {
     pub shape_names: Vec<Vec<String>>,
+    pub shape_ctors: Vec<String>,
     pub func_names: Vec<String>,
 }
+
+/// The bump heap `backend::x86_64` reserves at the end of every body that
+/// allocates: 8 bytes of bump pointer, then this many bytes of arena. Must match
+/// `x86_64::HEAP_SIZE` (and `runtime.c`'s `JX_DYN_HEAP_SIZE`); a body's pool
+/// length is `pool data + 8 + HEAP_SIZE` exactly, which is how the emitter
+/// recovers where the arena starts.
+const HEAP_SIZE: u64 = 16 * 1024 * 1024;
+
+/// First word of the body table `emit_elf` writes at the end of the data
+/// segment: `[u32 magic][u32 n]` then one `[u64 pool_lo][u64 pool_hi][u64
+/// heap_start]` per emitted function. `"BODY"` read as bytes.
+pub const BODY_TABLE_MAGIC: u32 = 0x5944_4F42;
+const BODY_TABLE_HEADER: u64 = 8;
+const BODY_TABLE_ENTRY: u64 = 24;
 
 // ------------------------- SPP out-of-line bodies ---------------------------
 //
@@ -1225,12 +1338,27 @@ pub fn emit_elf(
     // Two length-prefixed, offset-based tables (no embedded pointers, so no
     // relocations): the shape field-name table and the function
     // entry-address -> name table. `runtime.c` walks them by offset.
+    //
+    // A shape entry is `[u32 ctor_len][ctor bytes][u32 n_fields]` followed by
+    // that many `[u32 len][bytes]` field names. The constructor prefix leads the
+    // entry so the walk can reach the field names without a second table, and a
+    // shape with no prefix stores `ctor_len == 0`.
+    //
+    // **This layout is frozen**: a `-o` image bakes the `runtime.c` that exists
+    // at emit time, which need not be the one that matches this emitter (see
+    // `compile_runtime`), so a reader that predates a new block must keep
+    // parsing this table exactly as it always did. Everything new therefore goes
+    // in a table of its own with its own published pointer (the per-shape
+    // field-kind block below, and the body ranges in the data segment).
     let mut rodata: Vec<u8> = obj.rodata.clone();
     let shape_tbl_addr = rodata_base + rodata.len() as u64;
     {
         let mut b: Vec<u8> = Vec::new();
         b.extend_from_slice(&(tables.shape_names.len() as u32).to_le_bytes());
-        for names in &tables.shape_names {
+        for (i, names) in tables.shape_names.iter().enumerate() {
+            let ctor = tables.shape_ctors.get(i).map(String::as_str).unwrap_or("");
+            b.extend_from_slice(&(ctor.len() as u32).to_le_bytes());
+            b.extend_from_slice(ctor.as_bytes());
             b.extend_from_slice(&(names.len() as u32).to_le_bytes());
             for nm in names {
                 b.extend_from_slice(&(nm.len() as u32).to_le_bytes());
@@ -1239,6 +1367,40 @@ pub fn emit_elf(
         }
         rodata.extend_from_slice(&b);
     }
+
+    // ---- the per-shape field-kind block ------------------------------------
+    // One entry per shape id: `[u32 n_fields]`, then one `PK_*` rendering code
+    // per field, then the shape id of the class it `extends` (`0xFFFF` for
+    // none). Read by `runtime.c`'s `shape_kind_code` through
+    // `jx_shape_kinds_ptr`; a zero pointer means "no block", which degrades
+    // every field to the value probe.
+    //
+    // This is what makes a class instance's fields render the way node does in a
+    // *standalone* image. Their values are written by the constructor the
+    // lowering synthesises (`fn C(this)`) — a different function from the one
+    // that allocates the object — so `ensure_alloc_kinds`, which scans one
+    // function's stores, proves nothing for them; the image's `fmt_obj` would
+    // probe each word and print `true` as `1` and `2.5` as `4612811918334230528`
+    // (its IEEE-754 bit pattern). The in-memory renderer resolves those slots
+    // from the process-wide per-shape table (`x86_64::shape_field_kind`); this
+    // serialises exactly those answers — inherited slots included, resolved
+    // through the shape's `extends` link and the name-prefix rule — so the two
+    // renderers take the same decision from the same proof.
+    let shape_kinds_addr = rodata_base + rodata.len() as u64;
+    {
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(&(tables.shape_names.len() as u32).to_le_bytes());
+        for (i, names) in tables.shape_names.iter().enumerate() {
+            b.extend_from_slice(&(names.len() as u32).to_le_bytes());
+            for slot in 0..names.len() {
+                b.push(crate::backend::x86_64::shape_field_kind_code(i as u16, slot));
+            }
+            let parent = crate::backend::x86_64::shape_parent_shape(i as u16).unwrap_or(u16::MAX);
+            b.extend_from_slice(&parent.to_le_bytes());
+        }
+        rodata.extend_from_slice(&b);
+    }
+
     let func_tbl_addr = rodata_base + rodata.len() as u64;
     {
         let mut b: Vec<u8> = Vec::new();
@@ -1254,8 +1416,75 @@ pub fn emit_elf(
     let rodata_len = rodata.len() as u64;
 
     let data_off = align_up(rodata_off + rodata_len, PAGE);
-    let pool_total: u64 = (0..n).map(|i| pool_len[i] as u64).sum();
-    let data_payload = obj.data.len() as u64 + pool_total + globals_len as u64;
+
+    // ---- where each function's constant pool lands in the data segment -----
+    // **Every pool starts on a 16-byte boundary, and this is a correctness
+    // requirement, not a nicety.** A body that allocates carries its bump-heap
+    // arena as the tail of its own pool slice (`[pool data][8-byte bump
+    // pointer][HEAP_SIZE]`), and `backend::x86_64` 8-aligns the pool's *end*
+    // before appending that tail (`align_data(8)` before `pool_len` is read), so
+    // the arena begins at `pool_start + (a multiple of 8)`. The emitted code
+    // then requires every object address it hands to `GuardShape`/
+    // `GuardElemKind` to be 8-aligned — `guard_is_object` tests the low three
+    // bits, because the header word's low bits are the type tag — so a pool that
+    // starts off an 8-byte boundary makes *every* allocation in that body
+    // unaligned and the first shape guard of the first such program traps at run
+    // time.
+    //
+    // Measured, before this: `function f(){ return {a:null}; } print(f().a);`
+    // emitted an image that died with `runtime trap 0 (a guard failed)` while
+    // both in-memory tiers printed `null`. Cause: `"null"` is five bytes and
+    // `<main>`'s pool therefore ended three bytes off a boundary, so `f`'s pool
+    // (packed straight after it) started unaligned and `f`'s arena inherited it.
+    // The in-memory path never showed it because it does not execute this body
+    // (`tiers::dispatch` compiles it, but T2/T1 are what run), which is exactly
+    // how a "works in memory, traps as a standalone binary" divergence arises.
+    //
+    // The padding is internal to this writer: the pools' addresses are only ever
+    // reached through the `data_relocs` re-resolution below and the body-ranges
+    // table, both computed from these offsets, so no baked offset changes and an
+    // image written by an older emitter keeps its old layout (and an older
+    // `runtime.c` reading a new image learns the real addresses from the table).
+    let mut pool_rel = vec![0u64; n];
+    let mut pacc = align_up(obj.data.len() as u64, 16);
+    for i in 0..n {
+        // 16, not 8: the in-memory buffer places each pool at
+        // `Encoder::data_base()` (`x86_64.rs`), which rounds the code length up
+        // to 16, and the pool's own internal offsets are relative to that. Using
+        // the same alignment keeps every internal offset of an emitted pool on
+        // the boundary the compiler assumed, and 16-aligned is 8-aligned, which
+        // is what the bump arena and `guard_is_object` actually require.
+        pacc = align_up(pacc, 16);
+        pool_rel[i] = pacc;
+        pacc += pool_len[i] as u64;
+    }
+    // Fail closed rather than emit an image that traps on its first allocation.
+    // `pool_len` is `pool data + 8 + HEAP_SIZE` for a body that allocates, and
+    // the backend 8-aligns the pool's end, so the check below is satisfied by
+    // construction; it exists so that a future change to either side of that
+    // contract refuses the program instead of producing a silently-wrong image.
+    for i in 0..n {
+        if pool_len[i] as u64 >= 8 + HEAP_SIZE && (pool_rel[i] + pool_len[i] as u64) % 8 != 0 {
+            let name = tables.func_names.get(i).map(String::as_str).unwrap_or("<anonymous>");
+            return Err(format!(
+                "`{name}` cannot be emitted as a standalone `-o` image: its constant pool is \
+                 {} bytes, which does not end on an 8-byte boundary, so the bump-heap arena \
+                 appended to it would start misaligned and every object it allocates would be \
+                 rejected by the first shape guard (this program runs correctly in memory)",
+                pool_len[i]
+            ));
+        }
+    }
+    // The globals area follows the pools; the body table follows the globals.
+    let globals_rel = align_up(pacc, 8);
+
+    // The body table rides at the end of the data segment, after the pools and
+    // the globals area (see the `BODY_TABLE` block below): its entries are the
+    // pools' own addresses, which are fixed by `data_off` and the pool lengths
+    // alone, so nothing here is circular.
+    let body_tbl_rel = align_up(globals_rel + globals_len as u64, 8);
+    let body_tbl_size = BODY_TABLE_HEADER + BODY_TABLE_ENTRY * n as u64;
+    let data_payload = body_tbl_rel + body_tbl_size;
 
     let data_end = data_off + data_payload;
     let bss_vaddr = align_up(BASE + data_end, PAGE);
@@ -1278,14 +1507,11 @@ pub fn emit_elf(
         sec_base(shndx).map(|b| b + value)
     };
 
-    // JS function pool addresses (data).
-    let mut pool_addr = vec![0u64; n];
-    let mut pacc = data_base_addr + obj.data.len() as u64;
-    for i in 0..n {
-        pool_addr[i] = pacc;
-        pacc += pool_len[i] as u64;
-    }
-    let globals_addr = data_base_addr + obj.data.len() as u64 + pool_total;
+    // JS function pool addresses (data), from the 16-aligned placement computed
+    // before `data_off` needed the segment's full size.
+    let pool_addr: Vec<u64> = (0..n).map(|i| data_base_addr + pool_rel[i]).collect();
+    let globals_addr = data_base_addr + globals_rel;
+    let body_tbl_addr = data_base_addr + body_tbl_rel;
     let main_entry = func_addr[0];
     let entry = sym_addr("_start").ok_or_else(|| "runtime has no _start".to_string())?;
 
@@ -1339,6 +1565,71 @@ pub fn emit_elf(
                 text[base + x..base + x + 8].copy_from_slice(&rt.to_le_bytes());
             }
             x += 1;
+        }
+    }
+
+    // ---- fail closed: no unrelocatable host-helper address may survive ------
+    // The rewrite above can only resolve the names `extern_symbols` carries. Any
+    // *other* host helper the backend materialised — a `FuncAddr` in the
+    // reserved `HOST_HELPER_FID_BASE` range — is an address inside the driver
+    // process, and an image that kept it would jump into nothing the moment the
+    // call ran: a silently-broken build, the worst possible outcome, because the
+    // compile reports success. The driver refuses such a program up front
+    // (`bin/jx.rs`, with a message naming the helper), so this scan is the
+    // backstop for every other way a helper address can reach the code — a pass
+    // that clones a `FuncAddr`, an IC that bakes a helper, a new lowering path.
+    //
+    // It is a scan of the *emitted bytes*, which is the only statement that is
+    // true of the image by construction rather than by argument.
+    {
+        use crate::backend::x86_64::{host_helper_addr, FID_NOW, HOST_HELPER_FID_BASE};
+        let mut dangling: Vec<(u64, u32)> = Vec::new();
+        let last = FID_NOW - HOST_HELPER_FID_BASE;
+        for off in 0..=last {
+            let fid = HOST_HELPER_FID_BASE + off;
+            if relocated_host_helper(fid).is_some() {
+                continue;
+            }
+            // Two addresses mean the same thing here: the *host* address the
+            // backend baked (still there when nothing rewrote it), and the
+            // image-side address of the helper's own symbol (there when
+            // `extern_symbols` did rewrite it — `jx_eval_compile` is exactly that
+            // case, because `runtime.c` defines a decliner for it). Either one in
+            // the emitted code is a call this image cannot honour.
+            if let Some(host) = host_helper_addr(fid) {
+                dangling.push((host as u64, fid));
+            }
+            let (sym, _) = host_helper_feature(fid);
+            if let Some(rt) = sym_addr(sym) {
+                dangling.push((rt, fid));
+            }
+        }
+        for i in 0..n {
+            let base = (func_addr[i] - BASE) as usize;
+            let end = split[i];
+            if end < 8 {
+                continue;
+            }
+            let mut x = 0usize;
+            while x + 8 <= end {
+                let cur = rd_u64(&text, base + x);
+                if let Some(&(_, fid)) = dangling.iter().find(|(host, _)| *host == cur) {
+                    let (helper, feature) = host_helper_feature(fid);
+                    let name = tables
+                        .func_names
+                        .get(i)
+                        .map(String::as_str)
+                        .unwrap_or("<anonymous>");
+                    return Err(format!(
+                        "cannot emit a standalone `-o` image: `{name}` carries the address of the \
+                         runtime helper `{helper}` (needed for {feature}), which the freestanding \
+                         runtime an emitted image carries does not implement, so the image would \
+                         jump outside itself when that call ran. Run the program with \
+                         `jx <file>` to execute it on the in-memory tiers"
+                    ));
+                }
+                x += 1;
+            }
         }
     }
 
@@ -1423,9 +1714,60 @@ pub fn emit_elf(
         let dst = (a - data_base_addr) as usize;
         data[dst..dst + 8].copy_from_slice(&shape_tbl_addr.to_le_bytes());
     }
+    if let Some(a) = sym_addr("jx_shape_kinds_ptr") {
+        let dst = (a - data_base_addr) as usize;
+        data[dst..dst + 8].copy_from_slice(&shape_kinds_addr.to_le_bytes());
+    }
     if let Some(a) = sym_addr("jx_func_names_ptr") {
         let dst = (a - data_base_addr) as usize;
         data[dst..dst + 8].copy_from_slice(&func_tbl_addr.to_le_bytes());
+    }
+
+    // ---- the body table ---------------------------------------------------
+    // One entry per emitted function: its constant pool's slice of the data
+    // segment, and where its bump-heap arena starts (0 when the function never
+    // allocates). `runtime.c`'s probe classifies an unproven value word by these
+    // ranges — a live-heap pointer is an object or an array, a pool address is a
+    // string or a function — which is how the standalone renderer reproduces the
+    // in-memory helper's "which mapping is this word in" test. Two things depend
+    // on it being *exact* rather than a proximity guess:
+    //
+    //   * a value a constructor allocated lives in a *different* body from the
+    //     object being printed (its own pool and arena), which the old
+    //     ±16 MiB-around-the-container window missed — a nested object then
+    //     printed as its pointer;
+    //   * the arena is a 16 MiB zero-filled reserve inside the image's low
+    //     address range, so a plain integer such as 20 000 000 used to read a
+    //     zeroed header and print `[]`. The bump pointer (the arena's first 8
+    //     bytes, 0 until the body allocates) bounds the live part.
+    {
+        let mut b: Vec<u8> = Vec::with_capacity(body_tbl_size as usize);
+        b.extend_from_slice(&BODY_TABLE_MAGIC.to_le_bytes());
+        b.extend_from_slice(&(n as u32).to_le_bytes());
+        for i in 0..n {
+            let lo = pool_addr[i];
+            let end = lo + pool_len[i] as u64;
+            // A body that allocates carries the arena as the tail of its pool
+            // slice: `[pool data][8-byte bump][HEAP_SIZE]`. Everything before it
+            // is the constant pool.
+            let heap_start = if pool_len[i] as u64 >= 8 + HEAP_SIZE {
+                end - (8 + HEAP_SIZE)
+            } else {
+                0
+            };
+            let pool_hi = if heap_start != 0 { heap_start } else { end };
+            b.extend_from_slice(&lo.to_le_bytes());
+            b.extend_from_slice(&pool_hi.to_le_bytes());
+            b.extend_from_slice(&heap_start.to_le_bytes());
+        }
+        let dst = (body_tbl_addr - data_base_addr) as usize;
+        if dst + b.len() <= data.len() {
+            data[dst..dst + b.len()].copy_from_slice(&b);
+        }
+    }
+    if let Some(a) = sym_addr("jx_body_ranges_ptr") {
+        let dst = (a - data_base_addr) as usize;
+        data[dst..dst + 8].copy_from_slice(&body_tbl_addr.to_le_bytes());
     }
 
     // ---- assemble the file: header, phdrs, segments, shstrtab, shdrs -------
