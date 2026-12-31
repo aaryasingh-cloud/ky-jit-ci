@@ -480,17 +480,16 @@ fn isolated_module_eval_import_across_cycle() {
 #[test]
 fn isolated_module_missing_specifier_rejects_like_node() {
     // Host resolution failure rejects the import capability — the same
-    // TypeError the top-level dynamic-import route produces (node rejects
-    // too, with its ERR_MODULE_NOT_FOUND Error); execution continues and
-    // rc==0. The constructor name is pinned to jx's host convention, which
-    // the top-level route already uses.
+    // ERR_MODULE_NOT_FOUND `Error` the top-level dynamic-import route produces
+    // (node v22.24.0 rejects too, with that code). Execution continues and
+    // rc==0.
     ok_module(
         &[(
             "main.mjs",
             "const p = eval(\"import('./missing.js')\");\n\
-             p.then(ns => print('sa_missing:OK'), e => print('sa_missing:' + (e && e.constructor.name)));",
+             p.then(ns => print('sa_missing:OK'), e => print('sa_missing:' + (e && e.constructor.name) + '|' + e.code));",
         )],
-        "sa_missing:TypeError\n",
+        "sa_missing:Error|ERR_MODULE_NOT_FOUND\n",
     );
 }
 
@@ -667,9 +666,9 @@ fn script_missing_specifier_rejects_without_top_level_import() {
         &[(
             "main.js",
             "const p = eval(\"import('./missing.js')\");\n\
-             p.then(ns => print('scr_sa_missing:OK'), e => print('scr_sa_missing:' + (e && e.constructor.name)));",
+             p.then(ns => print('scr_sa_missing:OK'), e => print('scr_sa_missing:' + (e && e.constructor.name) + '|' + e.code));",
         )],
-        "scr_sa_missing:TypeError\n",
+        "scr_sa_missing:Error|ERR_MODULE_NOT_FOUND\n",
     );
 }
 
