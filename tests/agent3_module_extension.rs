@@ -34,7 +34,11 @@ fn fixture(files:&[(&str,&str)])->Fixture{
  let (mut r,base)=load_source_graph(&f.0.join("base.js"),&parse_module_program("export let n=7;").unwrap()).unwrap();
  r.set_status(base,ModuleStatus::Evaluating).unwrap();r.set_status(base,ModuleStatus::Evaluated).unwrap();
  let err=extend_source_graph(&mut r,&f.0.join("bad.js"),&parse_module_program("import './child.js';import './missing.js';").unwrap()).unwrap_err();
- assert!(matches!(err,jx_ir::vm::modules::GraphLoadError::HostResolution(_)));
+ // A missing child is `Unresolvable` with node's code (a dynamic import of
+ // this graph rejects with `code: "ERR_MODULE_NOT_FOUND"`); either way it is
+ // a host resolution failure, never an internal one.
+ assert!(matches!(err,jx_ir::vm::modules::GraphLoadError::Unresolvable{code:"ERR_MODULE_NOT_FOUND",..}
+     |jx_ir::vm::modules::GraphLoadError::HostResolution(_)));
  assert!(err.to_string().starts_with("TypeError: "));
  assert_eq!(r.records.len(),1);assert_eq!(r.get(base).unwrap().status,ModuleStatus::Evaluated);
  let good=extend_source_graph(&mut r,&f.0.join("good.js"),&parse_module_program("export let z=2;").unwrap()).unwrap();
