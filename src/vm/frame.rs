@@ -630,12 +630,15 @@ impl Frame {
                 CollectionCallback::Zip(s)=>s.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots)),
                 CollectionCallback::GroupBy(s)=>s.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots)),
                 CollectionCallback::CollectionCtor(s)=>s.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots)),
+                CollectionCallback::ArrayIterStep(s)=>s.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots)),
                 CollectionCallback::ArrayCopyWithin(s)=>{
                     for v in [&s.receiver,&s.target_arg,&s.start_arg,&s.end_arg]{
                         crate::vm::helpers::push_value_roots(v,&mut roots);
                     }
                     crate::vm::helpers::push_opt_value_roots(s.conversion_object.as_ref(),&mut roots);
                 }
+                CollectionCallback::ArrayMutation(s)=>
+                    s.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots)),
                 CollectionCallback::ArraySlice(s)=>{
                     for v in [&s.receiver,&s.start_arg,&s.end_arg]{
                         crate::vm::helpers::push_value_roots(v,&mut roots);
@@ -655,6 +658,12 @@ impl Frame {
                     crate::vm::helpers::push_opt_value_roots(s.conversion_object.as_ref(),&mut roots);
                     for v in s.elements.iter().chain(s.sorted.iter()){
                         crate::vm::helpers::push_value_roots(v,&mut roots);
+                    }
+                    // The non-resumable collect/order plan keeps every
+                    // collected value, both merge buffers and a comparator
+                    // result that is still being coerced.
+                    if let Some(plan)=&s.fast{
+                        plan.visit_values(|v|crate::vm::helpers::push_value_roots(v,&mut roots));
                     }
                 }
                 CollectionCallback::ArraySearch(s)=>{
@@ -800,12 +809,15 @@ impl Frame {
                 CollectionCallback::Zip(s)=>s.visit_values_mut(|v|ok &= remap_value_mut(v,remap)),
                 CollectionCallback::GroupBy(s)=>s.visit_values_mut(|v|ok &= remap_value_mut(v,remap)),
                 CollectionCallback::CollectionCtor(s)=>s.visit_values_mut(|v|ok &= remap_value_mut(v,remap)),
+                CollectionCallback::ArrayIterStep(s)=>s.visit_values_mut(|v|ok &= remap_value_mut(v,remap)),
                 CollectionCallback::ArrayCopyWithin(s)=>{
                     for v in [&mut s.receiver,&mut s.target_arg,&mut s.start_arg,&mut s.end_arg]{
                         ok &= remap_value_mut(v,remap);
                     }
                     ok &= remap_opt_value_mut(s.conversion_object.as_mut(),remap);
                 }
+                CollectionCallback::ArrayMutation(s)=>
+                    s.visit_values_mut(|v|ok &= remap_value_mut(v,remap)),
                 CollectionCallback::ArraySlice(s)=>{
                     for v in [&mut s.receiver,&mut s.start_arg,&mut s.end_arg]{
                         ok &= remap_value_mut(v,remap);
@@ -825,6 +837,11 @@ impl Frame {
                     ok &= remap_opt_value_mut(s.conversion_object.as_mut(),remap);
                     for v in s.elements.iter_mut().chain(s.sorted.iter_mut()){
                         ok &= remap_value_mut(v,remap);
+                    }
+                    // Same contract for the non-resumable plan's values: a
+                    // relocation must reach every slot the plan still owns.
+                    if let Some(plan)=&mut s.fast{
+                        plan.visit_values_mut(|v|ok &= remap_value_mut(v,remap));
                     }
                 }
                 CollectionCallback::ArraySearch(s)=>{
