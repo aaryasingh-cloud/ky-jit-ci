@@ -22,8 +22,129 @@
 
 use std::fmt;
 
-use crate::vm::bytecode::{BytecodeFunction, BytecodeModule, Constant, Pc, BYTECODE_VERSION};
+use crate::vm::bytecode::{
+    BytecodeFunction, BytecodeModule, Constant, MarkerKind, Pc, BYTECODE_VERSION,
+};
 use crate::vm::opcodes::{Instr, Opcode};
+
+/// Largest instruction count whose marker index is built.
+///
+/// The index is three `u8` counters per instruction, so this caps it at 12 MiB.
+/// A function past this size keeps the original linear scan: the verifier stays
+/// correct (the scan answers the same counts by construction) and a pathological
+/// input cannot make verification allocate without bound.
+const MAX_INDEXED_INSTRS: u64 = 4_000_000;
+
+/// Test-only switch that forces the unindexed marker scan, so the equivalence
+/// of the two paths is checked rather than assumed (`mod tests` below).
+///
+/// Thread-local, not global: `cargo test` runs tests in parallel and flipping a
+/// process-wide flag under another test's feet would make both meaningless.
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_LINEAR_MARKER_SCAN: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+#[cfg(test)]
+fn force_linear_marker_scan(on: bool) -> bool {
+    FORCE_LINEAR_MARKER_SCAN.with(|c| c.replace(on))
+}
+
+#[cfg(test)]
+fn marker_scan_is_forced_linear() -> bool {
+    FORCE_LINEAR_MARKER_SCAN.with(|c| c.get())
+}
+
+/// How many markers of a given kind sit at a given PC, answered in O(1).
+///
+/// Rule 5 of the verifier ("a marker is present exactly once per kind at every
+/// PC whose opcode requires it") derives one `(pc, kinds)` entry per
+/// instruction, then asked the marker table how many markers it held at that
+/// PC. Answering each question with `f.markers.iter().filter(..).count()` is
+/// O(instrs × markers) — quadratic for any single large block, and a script's
+/// top level is one block. This index makes the whole cross-check
+/// O(instrs + markers).
+///
+/// Scope, and why it is safe: only the three opcode-derived kinds
+/// (`Alloc`/`Call`/`Safepoint`) are indexed, because those are the only kinds
+/// the `required` table is built from. Anything else — another kind, a PC that
+/// is not an instruction of this function, or an index that was not built at
+/// all — falls through to the identical linear scan, so the count, the error
+/// text and the error order cannot differ from the unindexed verifier. Counts
+/// saturate at `u8::MAX`, which is exact for every question asked (`== 0` and
+/// `> 1`).
+struct MarkerIndex<'a> {
+    func: &'a BytecodeFunction,
+    /// Flat index at which each block's first instruction sits.
+    bases: Vec<u32>,
+    /// `counts[3 * flat + slot]`, `slot` = 0/1/2 for Alloc/Call/Safepoint.
+    counts: Vec<u8>,
+}
+
+impl<'a> MarkerIndex<'a> {
+    /// Build the index, or `None` when this function should keep the scan.
+    ///
+    /// Markers whose PC is not a real instruction are skipped: no `required`
+    /// entry can name such a PC (the `required` table is built from the live
+    /// instruction stream), so skipping them cannot change any count that is
+    /// ever asked — and those markers are rejected by their own check above.
+    fn build(f: &'a BytecodeFunction) -> Option<MarkerIndex<'a>> {
+        #[cfg(test)]
+        if marker_scan_is_forced_linear() {
+            return None;
+        }
+        let mut bases: Vec<u32> = Vec::with_capacity(f.blocks.len());
+        let mut total: u64 = 0;
+        for b in &f.blocks {
+            bases.push(total as u32);
+            total += b.instrs.len() as u64;
+            if total > MAX_INDEXED_INSTRS {
+                return None;
+            }
+        }
+        let mut counts = vec![0u8; (total as usize) * 3];
+        for m in &f.markers {
+            let Some(slot) = marker_kind_slot(m.kind) else { continue };
+            let Some(&base) = bases.get(m.pc.block as usize) else { continue };
+            if (m.pc.offset as usize) >= f.blocks[m.pc.block as usize].instrs.len() {
+                continue;
+            }
+            let at = (base as usize + m.pc.offset as usize) * 3 + slot;
+            if let Some(c) = counts.get_mut(at) {
+                *c = c.saturating_add(1);
+            }
+        }
+        Some(MarkerIndex { func: f, bases, counts })
+    }
+
+    /// `f.markers.iter().filter(|m| m.pc == pc && m.kind == kind).count()`.
+    fn count(&self, pc: Pc, kind: MarkerKind) -> usize {
+        if let Some(slot) = marker_kind_slot(kind) {
+            if let Some(&base) = self.bases.get(pc.block as usize) {
+                if (pc.offset as usize) < self.func.blocks[pc.block as usize].instrs.len() {
+                    let at = (base as usize + pc.offset as usize) * 3 + slot;
+                    if let Some(&c) = self.counts.get(at) {
+                        return c as usize;
+                    }
+                }
+            }
+        }
+        // Fail closed: keep the exact scan for every case the index does not
+        // represent.
+        self.func.markers.iter().filter(|m| m.pc == pc && m.kind == kind).count()
+    }
+}
+
+/// The index slot for `kind`, or `None` for a kind the index does not carry
+/// (fail closed — the caller scans).
+fn marker_kind_slot(kind: MarkerKind) -> Option<usize> {
+    match kind {
+        MarkerKind::Alloc => Some(0),
+        MarkerKind::Call => Some(1),
+        MarkerKind::Safepoint => Some(2),
+        MarkerKind::CatchHandler | MarkerKind::FinallyResume { .. } => None,
+    }
+}
 
 /// One structural verification failure, tagged with where it was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,9 +534,17 @@ pub fn verify_function(f: &BytecodeFunction, module: &BytecodeModule) -> Result<
         }
     }
     // Every required marker must be present (exactly once per kind per PC).
+    // The marker table is indexed once per function instead of being rescanned
+    // for every instruction: O(instrs + markers), not O(instrs × markers). The
+    // index answers exactly what the scan does (see `MarkerIndex`), and the
+    // errors below are pushed in the same order with the same text.
+    let marker_index = MarkerIndex::build(f);
     for (pc, kinds) in &required {
         for kind in kinds {
-            let count = f.markers.iter().filter(|m| m.pc == *pc && m.kind == *kind).count();
+            let count = match marker_index.as_ref() {
+                Some(ix) => ix.count(*pc, *kind),
+                None => f.markers.iter().filter(|m| m.pc == *pc && m.kind == *kind).count(),
+            };
             if count == 0 {
                 errors.push(VerifyError::new(
                     &ctx,
@@ -460,3 +589,219 @@ pub fn verify_encoded(bytes: &[u8]) -> Result<BytecodeModule, String> {
 // Silence unused-import warning pattern: Opcode is used via instr.opcode().
 #[allow(unused)]
 fn _opcode_type_marker(_o: Opcode) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::bytecode::{Block, Marker};
+
+    /// Run the verifier with the marker index disabled (`linear` = the original
+    /// scan) or enabled, and return its error list.
+    fn errors_with(linear: bool, f: &BytecodeFunction) -> Result<(), Vec<VerifyError>> {
+        let prev = force_linear_marker_scan(linear);
+        let m = BytecodeModule::new(vec![f.clone()], 0);
+        let out = verify_function(f, &m);
+        force_linear_marker_scan(prev);
+        out
+    }
+
+    /// The two paths must agree exactly — same accept/reject decision, same
+    /// errors, same order, same text.
+    fn assert_same(f: &BytecodeFunction, why: &str) {
+        let linear = errors_with(true, f);
+        let indexed = errors_with(false, f);
+        assert_eq!(linear.is_ok(), indexed.is_ok(), "{why}: decision differs");
+        assert_eq!(linear, indexed, "{why}: error set/order differs");
+    }
+
+    fn func(instrs: Vec<Instr>, register_count: u32) -> BytecodeFunction {
+        BytecodeFunction {
+            name: "<main>".into(),
+            param_count: 0,
+            register_count,
+            constants: vec![Constant::Int(1), Constant::Int(2)],
+            blocks: vec![Block { instrs }],
+            handlers: vec![],
+            markers: vec![],
+            src_map: vec![],
+        }
+    }
+
+    /// `n` `Add`s (each requires an `Alloc` marker) at offsets 2..2+n, then a
+    /// `Ret`.
+    fn adds(n: usize) -> BytecodeFunction {
+        let mut instrs = vec![
+            Instr::Const { dst: 0, k: 0 },
+            Instr::Const { dst: 1, k: 1 },
+        ];
+        for _ in 0..n {
+            instrs.push(Instr::Add { dst: 0, a: 0, b: 1 });
+        }
+        instrs.push(Instr::Ret { val: 0 });
+        func(instrs, 2)
+    }
+
+    /// The markers a correct `adds(n)` needs: one `Alloc` per `Add`.
+    fn alloc_markers(n: usize) -> Vec<Marker> {
+        (0..n)
+            .map(|i| Marker { pc: Pc::new(0, 2 + i as u32), kind: MarkerKind::Alloc })
+            .collect()
+    }
+
+    #[test]
+    fn index_and_scan_agree_on_a_correct_function() {
+        let mut f = adds(64);
+        f.markers = alloc_markers(64);
+        assert_same(&f, "all markers present");
+        assert!(errors_with(false, &f).is_ok(), "the indexed path must accept it");
+        // The index is really built for this size — otherwise the comparison
+        // above would be vacuous.
+        assert!(MarkerIndex::build(&f).is_some(), "index must be built");
+    }
+
+    #[test]
+    fn index_and_scan_agree_on_missing_markers() {
+        let mut f = adds(48);
+        f.markers = alloc_markers(48)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 != 0)
+            .map(|(_, m)| m)
+            .collect();
+        let errs = errors_with(false, &f).expect_err("missing markers must be rejected");
+        assert_eq!(errs.len(), 16, "one missing marker per skipped Add");
+        assert!(errs.iter().all(|e| e.message.starts_with("missing ")));
+        assert_same(&f, "missing markers");
+    }
+
+    #[test]
+    fn index_and_scan_agree_on_duplicate_markers() {
+        let mut f = adds(48);
+        f.markers = alloc_markers(48);
+        for i in [0u32, 7, 31] {
+            f.markers.push(Marker { pc: Pc::new(0, 2 + i), kind: MarkerKind::Alloc });
+        }
+        let errs = errors_with(false, &f).expect_err("duplicate markers must be rejected");
+        assert_eq!(errs.len(), 3);
+        assert!(errs.iter().all(|e| e.message.starts_with("duplicate ")));
+        assert_same(&f, "duplicate markers");
+    }
+
+    #[test]
+    fn index_and_scan_agree_on_spurious_and_out_of_range_markers() {
+        let mut f = adds(16);
+        f.markers = alloc_markers(16);
+        // On an instruction that does not require it (a `Const`).
+        f.markers.push(Marker { pc: Pc::new(0, 0), kind: MarkerKind::Alloc });
+        // Past the end of the block.
+        f.markers.push(Marker { pc: Pc::new(0, 999), kind: MarkerKind::Alloc });
+        // In a block that does not exist.
+        f.markers.push(Marker { pc: Pc::new(7, 0), kind: MarkerKind::Alloc });
+        assert_same(&f, "spurious / out-of-range markers");
+    }
+
+    #[test]
+    fn index_and_scan_agree_on_call_and_safepoint_kinds() {
+        let mut f = func(
+            vec![
+                Instr::Const { dst: 0, k: 0 },
+                Instr::Call { dst: 1, callee: 0, args: vec![0] },
+                Instr::Ret { val: 1 },
+            ],
+            2,
+        );
+        f.blocks.push(Block { instrs: vec![Instr::LoopPoll { target: 1 }] });
+        f.markers = vec![
+            Marker { pc: Pc::new(0, 1), kind: MarkerKind::Alloc },
+            Marker { pc: Pc::new(0, 1), kind: MarkerKind::Call },
+            Marker { pc: Pc::new(1, 0), kind: MarkerKind::Safepoint },
+        ];
+        assert_same(&f, "all three kinds present");
+        assert!(errors_with(false, &f).is_ok(), "three-kind block must verify");
+        // One duplicate, one missing, one on the wrong op.
+        f.markers.push(Marker { pc: Pc::new(0, 1), kind: MarkerKind::Call });
+        f.markers.retain(|m| m.kind != MarkerKind::Safepoint);
+        f.markers.push(Marker { pc: Pc::new(0, 0), kind: MarkerKind::Safepoint });
+        assert_same(&f, "three-kind block, wrong markers");
+    }
+
+    #[test]
+    fn index_and_scan_agree_on_unindexed_kinds() {
+        // `CatchHandler` / `FinallyResume` are outside the index, so those
+        // queries take the fail-closed scan in both configurations.
+        let mut f = func(vec![Instr::Const { dst: 0, k: 0 }, Instr::Ret { val: 0 }], 1);
+        f.markers = vec![
+            Marker { pc: Pc::new(0, 0), kind: MarkerKind::CatchHandler },
+            Marker {
+                pc: Pc::new(0, 1),
+                kind: MarkerKind::FinallyResume { handler: Pc::new(0, 1) },
+            },
+        ];
+        assert_same(&f, "unindexed kinds");
+        assert!(marker_kind_slot(MarkerKind::CatchHandler).is_none());
+        assert!(marker_kind_slot(MarkerKind::FinallyResume { handler: Pc::new(0, 0) }).is_none());
+        assert_eq!(marker_kind_slot(MarkerKind::Alloc), Some(0));
+        assert_eq!(marker_kind_slot(MarkerKind::Call), Some(1));
+        assert_eq!(marker_kind_slot(MarkerKind::Safepoint), Some(2));
+    }
+
+    #[test]
+    fn index_and_scan_agree_on_a_markerless_function() {
+        let f = func(vec![Instr::Ret { val: 0 }], 1);
+        assert_same(&f, "markerless function");
+        let mut f2 = adds(1);
+        f2.markers = alloc_markers(1);
+        assert_same(&f2, "single Add");
+    }
+
+    #[test]
+    fn index_reports_the_same_errors_the_scan_reported_exactly() {
+        // The text and the order are part of the verifier's contract: a caller
+        // (and `verify_encoded`'s rendered string) sees them verbatim. Pin them
+        // so neither path can drift.
+        let mut f = adds(3);
+        // Only the first Add keeps its marker: offsets 3 and 4 are missing.
+        f.markers = alloc_markers(3).into_iter().take(1).collect();
+        let errs = errors_with(false, &f).expect_err("missing markers must be rejected");
+        let got: Vec<(String, String)> =
+            errs.iter().map(|e| (e.context.clone(), e.message.clone())).collect();
+        let main = || "function `<main>`".to_string();
+        let want: Vec<(String, String)> = vec![
+            (main(), "missing Alloc marker at Pc { block: 0, offset: 3 }".to_string()),
+            (main(), "missing Alloc marker at Pc { block: 0, offset: 4 }".to_string()),
+        ];
+        assert_eq!(got, want, "the indexed path changed the errors or their order");
+
+        // Same function, with one Add's marker duplicated instead of missing.
+        let mut f2 = adds(3);
+        f2.markers = alloc_markers(3);
+        f2.markers.push(Marker { pc: Pc::new(0, 3), kind: MarkerKind::Alloc });
+        let errs2 = errors_with(false, &f2).expect_err("duplicate marker must be rejected");
+        let got2: Vec<(String, String)> =
+            errs2.iter().map(|e| (e.context.clone(), e.message.clone())).collect();
+        assert_eq!(
+            got2,
+            vec![(main(), "duplicate Alloc marker at Pc { block: 0, offset: 3 }".to_string())]
+        );
+    }
+
+    #[test]
+    fn index_and_scan_agree_on_a_long_block() {
+        // Past the point where the quadratic scan dominates a real program:
+        // 3 000 instructions, every 97th marker missing and every 211th
+        // duplicated.
+        let n = 3_000usize;
+        let mut f = adds(n);
+        let mut markers = alloc_markers(n);
+        markers.retain(|m| (m.pc.offset as usize - 2) % 97 != 0);
+        let dups: Vec<Marker> = (0..n)
+            .filter(|i| i % 211 == 0)
+            .map(|i| Marker { pc: Pc::new(0, 2 + i as u32), kind: MarkerKind::Alloc })
+            .collect();
+        markers.extend(dups);
+        f.markers = markers;
+        let indexed = errors_with(false, &f).expect_err("must be rejected");
+        assert_same(&f, "long block");
+        assert!(indexed.len() > 30, "the malformed set is a substantial one");
+    }
+}
