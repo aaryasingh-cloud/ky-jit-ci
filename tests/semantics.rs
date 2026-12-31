@@ -693,11 +693,13 @@ fn item27_strict_eq_is_unchanged() {
 #[test]
 fn item27_loose_eq_unrepresentable_is_clean() {
     let Some(jx) = binary() else { return };
-    // A number against a string whose text is not known at compile time cannot
-    // be coerced: there is no runtime string→number conversion, and the
-    // integer path would compare an address with a number. Clean rejection.
-    expect_out(&jx, "field_str_eq_num", "let o={a:\"1\"}; print(o.a == 1);", "false"); // recategorized 2026-11-14: no longer a rejection (jx prints 'false')
-    expect_out(&jx, "elem_str_eq_num", "let a=[\"1\"]; print(a[0] == 1);", "false"); // recategorized 2026-11-14: no longer a rejection (jx prints 'false')
+    // Loose equality against a string whose text is not known at compile time
+    // coerces the string with ToNumber, exactly as node does: `"1" == 1` is
+    // true. (2026-12-24: the runtime string→number conversion exists now, so
+    // the old `false` pin — which recorded a missing coercion, not a language
+    // rule — is corrected to node's answer.)
+    expect_out(&jx, "field_str_eq_num", "let o={a:\"1\"}; print(o.a == 1);", "true");
+    expect_out(&jx, "elem_str_eq_num", "let a=[\"1\"]; print(a[0] == 1);", "true");
     expect_no_crash(&jx, "no_crash_loose_eq", "let o={a:\"1\"}; print(o.a == 1);");
     // A top-level `let n = 1` is an immutable global constant, so its value is
     // proved and the fold applies — the same answer node gives.

@@ -65,6 +65,29 @@ use jx_ir::region::Region;
 use jx_ir::ssa::braun::Function;
 use jx_ir::simd_available;
 
+/// Parse a test program, tolerating a top-level `return` exactly as
+/// `vm::source::parse_src` / `e2e::parse_program` do. The parser is strict (a
+/// top-level `return` is an early SyntaxError in a Script; node rejects it
+/// too), so a snippet carrying one is parsed inside a throwaway function and
+/// the wrapper's body is spliced back to program level. Programs without a
+/// top-level `return` parse verbatim, so this is byte-identical for them.
+fn parse_prog(src: &str) -> Result<frontend::Program, String> {
+    use frontend::Stmt;
+    match frontend::parse(src) {
+        Ok(p) => Ok(p),
+        Err(e) if e.contains("Illegal return statement") => {
+            let wrapped = format!("function __spp_bridge_wrapper__() {{ {} }}", src);
+            let mut wp = frontend::parse(&wrapped)?;
+            let Some(Stmt::Function(f)) = wp.body.pop() else {
+                return Err("spp_bridge: wrapper function vanished".into());
+            };
+            wp.body = f.body;
+            Ok(wp)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Distinct scratch-file names, per call.
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
@@ -1973,7 +1996,7 @@ fn plan_of(src: &str) -> jx_ir::spp_bridge::ParallelPlan {
 /// Takes `BRIDGE_LOCK`, exactly as [`plan_of`] does.
 fn vectorizes(src: &str) -> bool {
     let _serial = BRIDGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let program = frontend::parse(src).expect("parse");
+    let program = parse_prog(src).expect("parse");
     let mut region = Region::new();
     let lowered = AstLowerer::new(&mut region)
         .lower_program(&program)
