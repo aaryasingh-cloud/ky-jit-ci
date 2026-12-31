@@ -1135,6 +1135,49 @@ pub fn machine_value_map(view: &PcssaFunctionView) -> BTreeMap<ValueId, u32> {
 /// transferred machine values).
 pub const ALIGNED_BASE_PC: u64 = 1 << 32;
 
+/// The entry function's name in every module [`build_aligned_receiver`] emits.
+///
+/// Nothing else in the engine names a function this, and the receiver's
+/// identity check (below) reads it: the name is the marker that tells a
+/// synthetic corridor from a program's own bytecode, which matters because the
+/// two use the *same* PC encoding and cannot be told apart by PC alone.
+pub const ALIGNED_RECEIVER_NAME: &str = "«aligned-receiver»";
+
+/// The name of the dummy function at index 0 of the same module.
+pub const ALIGNED_RECEIVER_DUMMY_NAME: &str = "unused";
+
+/// True when `module` is a synthetic aligned receiver built by
+/// [`build_aligned_receiver`] rather than a program's own bytecode.
+///
+/// The shape is checked as well as the name, so a program that happened to
+/// declare a function called `«aligned-receiver»` still reads as business as
+/// usual: the receiver is exactly two functions, entered at index 1, with the
+/// dummy at index 0 (a one-block `{ Const; Ret }`).
+///
+/// This is the discriminator the native→VM receiver uses to refuse a resume
+/// from a corridor, and it is deliberately conservative: a `false` answer for a
+/// receiver that *is* synthetic would be a wrong answer, so the test is only
+/// as narrow as the shape the builder emits. A `true` answer for a program's
+/// own module cannot arise — every field below is one the builder chose.
+pub fn is_aligned_receiver_module(module: &BytecodeModule) -> bool {
+    let entry = module.entry as usize;
+    if module.functions.len() != 2 || entry != 1 {
+        return false;
+    }
+    let Some(receiver) = module.functions.get(entry) else {
+        return false;
+    };
+    let Some(dummy) = module.functions.first() else {
+        return false;
+    };
+    receiver.name == ALIGNED_RECEIVER_NAME
+        && dummy.name == ALIGNED_RECEIVER_DUMMY_NAME
+        && dummy.param_count == 0
+        && dummy.register_count == 1
+        && dummy.blocks.len() == 1
+        && dummy.blocks[0].instrs.len() == 2
+}
+
 /// A bytecode module aligned with one admitted PC-SSA view.
 #[derive(Debug, Clone)]
 pub struct AlignedReceiver {
@@ -2309,6 +2352,27 @@ pub fn build_aligned_receiver(view: &PcssaFunctionView) -> Result<AlignedReceive
     //
     // One instruction per PC-SSA InstId, at offset = InstId, with
     // `base_pc = 1 << 32` so `Pc::from_u64(base_pc + i)` is `Pc{1, i}`.
+    //
+    // SEV-1 (2026-12-23) — read this before changing anything here. The
+    // corridor is published so a guarded admission can be *admitted* (the
+    // producer emits its C4 records only beside a published PC) and so a
+    // failed guard *declines* instead of trapping. It is **not** an answer
+    // path: `backend::metal_dispatch::receive_transfer` refuses every resume
+    // whose published receiver is one of these modules
+    // (`is_aligned_receiver_module`), because the corridor cannot reconstruct
+    // the program's value for the shape it was built for.
+    //
+    // The reason is a loss in the view, not in this lowering. A source `| 0`
+    // is `Op::I32Wrap`, and the bridge lowers `I32Wrap` of an int-typed value
+    // to the identity (`bin/jx/llvm_entry.rs`): sound where the machine word
+    // already *is* the i32, which is exactly what a failed guard disproves.
+    // `var t = (a*b)|0` and `var t = a*b` therefore produce byte-identical
+    // views (differing only by a dead `const 0`), and they need different
+    // answers — ToInt32(a*b) and a*b — precisely in the case the guard fires
+    // for. So a guard transfer must reach the JX-VM, which runs the program's
+    // own bytecode (with the `| 0` in it). When the bridge carries the
+    // truncation into the view as an explicit `Convert{I64, I32}`, this
+    // module's re-execution becomes faithful again and the gate can go.
     let max_guard = guards.iter().map(|&(g, _, _)| g.0).max().unwrap_or(0);
     let corridor_len = max_guard as usize + 2;
     let guard_at: BTreeMap<u32, (InstId, BlockId, InstId)> =
@@ -2357,7 +2421,7 @@ pub fn build_aligned_receiver(view: &PcssaFunctionView) -> Result<AlignedReceive
 
     // ---- 8. assemble -------------------------------------------------------
     let receiver_fn = BytecodeFunction {
-        name: "«aligned-receiver»".into(),
+        name: ALIGNED_RECEIVER_NAME.into(),
         param_count: 0,
         register_count,
         constants: consts,
@@ -2367,7 +2431,7 @@ pub fn build_aligned_receiver(view: &PcssaFunctionView) -> Result<AlignedReceive
         src_map: Vec::new(),
     };
     let dummy_fn = BytecodeFunction {
-        name: "unused".into(),
+        name: ALIGNED_RECEIVER_DUMMY_NAME.into(),
         param_count: 0,
         register_count: 1,
         constants: vec![Constant::Int(0)],
