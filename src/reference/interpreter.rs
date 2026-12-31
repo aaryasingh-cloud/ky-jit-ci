@@ -6492,7 +6492,7 @@ fn regexp_key_shadowed(&mut self, o: ObjectRef, key: &str) -> bool {
             Mul => a * b,
             Div => a / b,
             Mod => a % b,
-            Pow => a.powf(b),
+            Pow => crate::runtime::math::pow(a, b),
             _ => return Err(format!("type error in {:?}", op)),
         };
         Ok(Value::Number(result))
