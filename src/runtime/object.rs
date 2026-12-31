@@ -26,7 +26,7 @@ mod prototype_index_tests {
 
     #[test]
     fn prototype_index_zero_remains_distinct_from_null() {
-        let mut obj = HeapObject {shape_id:1,flags:0,aux:0,fields:vec![]};
+        let mut obj = HeapObject {shape_id:1,flags:0,aux:0,fields:vec![],identity:Default::default()};
         set_proto_link(&mut obj, Some(ObjectRef(0)));
         assert_eq!(obj.aux,1);
         assert_eq!(proto_of(&obj),Some(ObjectRef(0)));
@@ -38,7 +38,7 @@ mod prototype_index_tests {
     #[test]
     #[should_panic(expected = "prototype object index exceeds the encoded range")]
     fn prototype_reference_must_not_truncate_or_wrap() {
-        let mut obj = HeapObject {shape_id:1,flags:0,aux:0,fields:vec![]};
+        let mut obj = HeapObject {shape_id:1,flags:0,aux:0,fields:vec![],identity:Default::default()};
         set_proto_link(&mut obj,Some(ObjectRef(u32::MAX as usize)));
     }
 }
@@ -156,7 +156,7 @@ mod integrity_state_tests {
     use super::*;
     #[test]
     fn extensibility_is_per_object() {
-        let mut a = HeapObject {shape_id:1, flags:0, aux:0, fields:vec![]};
+        let mut a = HeapObject {shape_id:1, flags:0, aux:0, fields:vec![], identity:Default::default()};
         let b = a.clone();
         prevent_extensions(&mut a);
         assert!(!is_extensible(&a));
@@ -210,3 +210,106 @@ pub fn mapped_argument_names<'a>(params: impl DoubleEndedIterator<Item = (usize,
 pub(crate) const PROXY_INSTANCE:u16=0x0020;
 pub(crate) const ARRAY_LENGTH_OVERRIDE:u16=0x0040;
 pub(crate) const ARRAY_NAMED_PROPERTIES:u16=0x0080;
+
+// ---- Dense-array front gap ("shift head") -------------------------------
+//
+// A plain dense array whose element store is a `Vec<Value>` used to pay a
+// `Vec::remove(0)` — a memmove of the whole tail — on every
+// `Array.prototype.shift`, which makes draining an n-element array by shift
+// O(n²) (measured 5 100 ms at n = 60 000 against node's 1 029 ms).
+//
+// The front gap removes the memmove from the steady state: the consumed
+// prefix stays in the backing store as dead slots (`Value::TdzSentinel`, so
+// the collector sees holes and never a stale pointer), the logical element i
+// lives at `fields[head + i]`, and the logical length is recorded by the
+// existing `ARRAY_LENGTH_OVERRIDE` sidecar (`Heap::array_length` is then
+// exact without touching `runtime::value`). `shift` becomes one store and one
+// head bump; every other reader either adds `head` (indexed access) or calls
+// `ops_arrays::array_head_flush`, which materializes the gap with a single
+// memmove — the same cost that path pays today.
+//
+// The head rides in the per-object flag word's unused high bits. The low nine
+// bits are all taken (NON_EXTENSIBLE … PROTO_REGISTERED_FLAG), and the flag
+// word is otherwise untouched by arrays, so seven bits give a bounded
+// [0, 127] gap: a drain re-materializes once per 127 shifts, i.e. ~1/127 of
+// the old element traffic.
+const ARRAY_HEAD_SHIFT:u32=9;
+const ARRAY_HEAD_MASK:u16=0xFE00;
+/// Largest representable front gap. The field is seven bits wide.
+pub const ARRAY_HEAD_MAX:usize=0x7F;
+
+/// Dead prefix length of a dense array's backing store (`0` for every object
+/// that never entered the front-gap representation, including all non-arrays).
+#[inline]
+pub fn array_head(obj:&HeapObject)->usize{
+    ((obj.flags&ARRAY_HEAD_MASK)>>ARRAY_HEAD_SHIFT) as usize
+}
+
+/// Publish a front-gap length. `head` must be `<= ARRAY_HEAD_MAX`.
+#[inline]
+pub fn set_array_head(obj:&mut HeapObject,head:usize){
+    debug_assert!(head<=ARRAY_HEAD_MAX,"array front gap {head} exceeds the flag field");
+    obj.flags=(obj.flags&!ARRAY_HEAD_MASK)|((((head as u16)<<ARRAY_HEAD_SHIFT))&ARRAY_HEAD_MASK);
+}
+
+/// The live (logical) elements of a dense array backing store.
+#[inline]
+pub fn array_live_fields(obj:&HeapObject)->&[Value]{
+    &obj.fields[array_head(obj)..]
+}
+
+#[cfg(test)]
+mod array_head_tests {
+    use super::*;
+
+    fn array_object(flags:u16,fields:Vec<Value>)->HeapObject{
+        HeapObject{shape_id:1,flags,aux:0,fields,identity:Default::default()}
+    }
+
+    #[test]
+    fn front_gap_is_absent_unless_published(){
+        let obj=array_object(0,vec![Value::Int(1),Value::Int(2)]);
+        assert_eq!(array_head(&obj),0);
+        assert_eq!(array_live_fields(&obj).len(),2);
+    }
+
+    #[test]
+    fn front_gap_round_trips_and_leaves_other_flags_intact(){
+        let mut obj=array_object(ARRAY_LENGTH_OVERRIDE|INDEXED_DESCRIPTORS,vec![
+            Value::TdzSentinel,Value::TdzSentinel,Value::Int(7),
+        ]);
+        for head in [0usize,1,2,63,ARRAY_HEAD_MAX]{
+            set_array_head(&mut obj,head);
+            assert_eq!(array_head(&obj),head);
+            assert_eq!(obj.flags&ARRAY_LENGTH_OVERRIDE,ARRAY_LENGTH_OVERRIDE,"the length-override bit survives");
+            assert_eq!(obj.flags&INDEXED_DESCRIPTORS,INDEXED_DESCRIPTORS,"the descriptor bit survives");
+            assert!(is_extensible(&obj),"the gap never invents non-extensibility");
+        }
+        set_array_head(&mut obj,0);
+        assert_eq!(obj.flags&0xFE00,0);
+        assert_eq!(obj.fields.len(),3,"publishing a gap never touches the backing store");
+    }
+
+    #[test]
+    fn live_fields_skip_the_dead_prefix(){
+        let mut obj=array_object(0,vec![
+            Value::TdzSentinel,Value::TdzSentinel,Value::Int(3),Value::Int(4),
+        ]);
+        set_array_head(&mut obj,2);
+        let live=array_live_fields(&obj);
+        assert_eq!(live.len(),2);
+        assert_eq!(live[0],Value::Int(3));
+        assert_eq!(live[1],Value::Int(4));
+    }
+
+    #[test]
+    fn prototype_link_and_front_gap_coexist(){
+        // `aux` carries the prototype link and the flag word carries the gap;
+        // the two must stay independent (an array with a gap keeps its proto).
+        let mut obj=array_object(0,vec![Value::TdzSentinel,Value::Int(1)]);
+        set_proto_link(&mut obj,Some(ObjectRef(9)));
+        set_array_head(&mut obj,1);
+        assert_eq!(proto_of(&obj),Some(ObjectRef(9)));
+        assert_eq!(array_head(&obj),1);
+    }
+}
