@@ -253,10 +253,11 @@ impl Interpreter {
             if m.string_units().is_some_and(|u|u.is_empty()) {
                 self.advance_last_index_units(&rx,&s.string_units().ok_or("TypeError: invalid subject")?,full_unicode)?;
             }
+            // No cap: @@match collects until exec returns null, and the number
+            // of matches is the guest's business — node has no ceiling. An
+            // `exec` that never returns null spins in node too (a hang, not a
+            // divergence). Matches the VM path, which dropped the same cap.
             out.push(m);
-            if out.len() > 100_000 {
-                return Err("RangeError: too many RegExp matches".into());
-            }
         }
     }
 
