@@ -38,13 +38,72 @@ pub(crate) fn coll_hash(v: &Value) -> Option<u64> {
     key_hash(v).map(coll_mix)
 }
 
+/// Mixed key hash **including object keys and BigInt primitives**, for
+/// callers that hold the heap.
+///
+/// `coll_hash` declines every object (it has no heap to ask for an identity),
+/// which is why an object-keyed `Map`/`Set` had to treat a bucket miss as
+/// non-authoritative and therefore scanned the whole entries array on every
+/// `set`/`add` of a fresh object (O(n^2) over n inserts). With the heap in
+/// hand the object's stable identity hash is available, so an object key gets
+/// the same "equal keys hash equal, and a miss is a proof of absence"
+/// property primitives already had. `collections::key_hash_heap` carries the
+/// relocation-safety argument.
+///
+/// BigInt primitives are the one object representation `key_hash_heap` still
+/// declines: their SameValueZero relation is decimal-DIGIT equality, not
+/// identity (`helpers::same_value_heap` compares the digits string). That
+/// digits string therefore *is* the equality key, so hashing it under a
+/// domain tag disjoint from `String` gives the same "equal keys hash equal"
+/// property and turns a bucket miss into a proof of absence. Without it a
+/// BigInt-keyed `Map`/`Set` scanned the whole entries array on every insert
+/// (`Map.set(BigInt(i))` was O(n^2): 4 000 inserts took 668 ms vs node's
+/// 2 ms, growing 4x per doubling). Boxed `BigInt` OBJECTS are not primitives
+/// and keep their ordinary identity hash. This is the same refinement
+/// `ops_group_by::group_key_hash` already applies locally; centralising it
+/// here makes `Map`/`Set`/the collection constructor agree with it.
+#[inline]
+pub(crate) fn coll_hash_heap(heap: &crate::runtime::value::Heap, v: &Value) -> Option<u64> {
+    if let Some(h) = crate::runtime::collections::key_hash_heap(heap, v) {
+        return Some(coll_mix(h));
+    }
+    // BigInt primitive: `same_value_heap` equates two BigInts exactly when
+    // their digits strings are equal, so hashing that string is consistent
+    // with the equality relation. Domain tag 0x9 is disjoint from every tag
+    // in `key_hash`/`key_hash_heap`.
+    let digits = crate::vm::helpers::bigint_digits(heap, v)?;
+    use std::hash::Hasher;
+    let mut h = crate::vm::fast_hash::FxHasher::default();
+    h.write_u64(0x9);
+    h.write(digits.as_bytes());
+    Some(coll_mix(h.finish()))
+}
+
 /// Build a [`KeyIndex`] over `items` keyed on the MIXED hash, so numeric and
 /// string keys distribute uniformly across buckets. Equivalent to
 /// `KeyIndex::build` for membership; only the bucket layout differs.
+#[allow(dead_code)]
 pub(crate) fn coll_index_build(items: &[Value]) -> KeyIndex {
     let mut idx = KeyIndex::with_capacity(items.len());
     for (pos, v) in items.iter().enumerate() {
         if let Some(h) = coll_hash(v) {
+            idx.insert(h, pos);
+        }
+    }
+    idx
+}
+
+/// Heap-aware [`coll_index_build`]: also buckets object keys (stable identity
+/// hash) and BigInt primitives (digit hash) via [`coll_hash_heap`]. `coll_hash`
+/// declines both, so a Set algebra over object/BigInt keys used to fall back to
+/// a full SameValueZero scan per element — `union`/`intersection` of two
+/// n-element object-keyed Sets grew ~4x per doubling (O(n^2)). The heap hash is
+/// consistent with SameValueZero and stable for a key's lifetime, so a bucket
+/// miss stays authoritative, exactly as for `map_find`'s key index.
+pub(crate) fn coll_index_build_heap(heap: &crate::runtime::value::Heap, items: &[Value]) -> KeyIndex {
+    let mut idx = KeyIndex::with_capacity(items.len());
+    for (pos, v) in items.iter().enumerate() {
+        if let Some(h) = coll_hash_heap(heap, v) {
             idx.insert(h, pos);
         }
     }
@@ -165,7 +224,7 @@ impl Interpreter {
     /// `dead` marks tombstoned positions, which never match.
     fn vm_set_index_contains(&self,items:&[Value],idx:&KeyIndex,v:&Value,dead:Option<&[bool]>)->bool{
         let alive=|pos:usize|dead.map_or(true,|d|!d[pos]);
-        match coll_hash(v){
+        match coll_hash_heap(&self.heap, v){
             Some(h)=>{
                 for &slot in idx.bucket_slots(h){
                     let (_,pos)=idx.slots()[slot as usize];
@@ -181,12 +240,12 @@ impl Interpreter {
     }
 
     /// Rebuild `own`'s index from its contents (positions only; no GC roots).
-    fn vm_set_own_index(w:&mut SetAlgebraState){
-        w.own_idx=coll_index_build(&w.own);
+    fn vm_set_own_index(&self,w:&mut SetAlgebraState){
+        w.own_idx=coll_index_build_heap(&self.heap,&w.own);
     }
     /// Rebuild `output`'s index and its tombstone vector.
-    fn vm_set_output_index(w:&mut SetAlgebraState){
-        w.output_idx=coll_index_build(&w.output);
+    fn vm_set_output_index(&self,w:&mut SetAlgebraState){
+        w.output_idx=coll_index_build_heap(&self.heap,&w.output);
         w.output_dead=vec![false;w.output.len()];
     }
 
@@ -195,7 +254,7 @@ impl Interpreter {
         if self.vm_set_index_contains(&w.output,&w.output_idx,&candidate,w.output_dead.as_slice().into()){
             return;
         }
-        if let Some(h)=coll_hash(&candidate){
+        if let Some(h)=coll_hash_heap(&self.heap,&candidate){
             w.output_idx.insert(h,w.output.len());
         }
         w.output_dead.push(false);
@@ -205,9 +264,20 @@ impl Interpreter {
     /// Drop `v` from the output set, preserving order for every other entry.
     fn vm_set_output_remove(&mut self,w:&mut SetAlgebraState,v:&Value){
         if self.vm_set_index_contains(&w.output,&w.output_idx,v,w.output_dead.as_slice().into()){
-            if let Some(h)=coll_hash(v){
+            if let Some(h)=coll_hash_heap(&self.heap,v){
                 for &slot in w.output_idx.bucket_slots(h){
                     let (_,pos)=w.output_idx.slots()[slot as usize];
+                    if !w.output_dead[pos]&&self.vm_set_same_value(&w.output[pos],v){
+                        w.output_dead[pos]=true;
+                        return;
+                    }
+                }
+            } else {
+                // No heap hash (released object / builtin method): such a key
+                // is absent from the bucket index, so tombstone its first live
+                // SameValueZero match by a linear scan rather than drop the
+                // removal silently.
+                for pos in 0..w.output.len(){
                     if !w.output_dead[pos]&&self.vm_set_same_value(&w.output[pos],v){
                         w.output_dead[pos]=true;
                         return;
@@ -411,7 +481,7 @@ impl Interpreter {
                         return Err("TypeError: incompatible Set receiver".into());
                     };
                     w.own=self.vm_set_snapshot(*own_o)?;
-                    Self::vm_set_own_index(&mut w);
+                    self.vm_set_own_index(&mut w);
                     // Pristine fast path: a native-Set `other` with built-in
                     // has/keys runs no guest callback, so neither operand can
                     // be mutated mid-iteration and membership is a direct
@@ -419,7 +489,7 @@ impl Interpreter {
                     w.pristine=self.vm_set_other_pristine(&w);
                     if matches!(w.op.as_str(),"union"|"symmetricDifference"){
                         w.output=w.own.clone();
-                        Self::vm_set_output_index(&mut w);
+                        self.vm_set_output_index(&mut w);
                     }
                     let own_len=w.own.len() as f64;
                     let no_scan=match w.op.as_str(){
@@ -437,7 +507,7 @@ impl Interpreter {
                     };
                     if w.op=="difference" && !has_branch{
                         w.output=w.own.clone();
-                        Self::vm_set_output_index(&mut w);
+                        self.vm_set_output_index(&mut w);
                     }
                     // The has-branch answers "is own[k] in other?"; for a
                     // pristine other that is one index probe over a single
@@ -449,7 +519,7 @@ impl Interpreter {
                         };
                         let other_o=*other_o;
                         w.other_snap=self.vm_set_snapshot(other_o)?;
-                        w.other_idx=coll_index_build(&w.other_snap);
+                        w.other_idx=coll_index_build_heap(&self.heap,&w.other_snap);
                     }
                     w.phase=if has_branch{10}else{20};continue;
                 }
@@ -498,10 +568,10 @@ impl Interpreter {
                         return Err("TypeError: incompatible Set receiver".into());
                     };
                     let live=self.vm_set_snapshot(*receiver)?;
-                    let live_idx=coll_index_build(&live);
+                    let live_idx=coll_index_build_heap(&self.heap,&live);
                     for v in &live{
                         if !self.vm_set_index_contains(&w.own,&w.own_idx,v,None){
-                            if let Some(h)=coll_hash(v){w.own_idx.insert(h,w.own.len());}
+                            if let Some(h)=coll_hash_heap(&self.heap,v){w.own_idx.insert(h,w.own.len());}
                             w.own.push(v.clone());
                         }
                     }
@@ -569,9 +639,9 @@ impl Interpreter {
                             return Err("TypeError: incompatible Set receiver".into());
                         };
                         w.own=self.vm_set_snapshot(*receiver)?;
-                        Self::vm_set_own_index(&mut w);
+                        self.vm_set_own_index(&mut w);
                         w.output=w.own.clone();
-                        Self::vm_set_output_index(&mut w);
+                        self.vm_set_output_index(&mut w);
                     }
                     w.phase=24;continue;
                 }
