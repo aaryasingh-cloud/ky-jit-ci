@@ -225,7 +225,18 @@ impl Tok {
             Tok::TemplateInvalid(s) => format!("template literal `{}`", s),
             Tok::Regex(p, f) => format!("regular expression literal `/{}/{}`", p, f),
             Tok::At => "`@`".to_string(),
-            Tok::Ident(n) => format!("identifier `{}`", n),
+            Tok::Ident(n) => {
+                // The markers the source pre-pass substitutes for `#` (a
+                // private name) and for a `\uXXXX` escape inside an
+                // identifier are not part of the source spelling, so they
+                // must never leak into an error message
+                // ("found identifier `\u{fdd1}new`" → "found identifier `new`").
+                let shown = match n.strip_prefix(super::PRIVATE_SENTINEL) {
+                    Some(rest) => format!("#{}", rest),
+                    None => n.trim_start_matches(super::ESC_SENTINEL).to_string(),
+                };
+                format!("identifier `{}`", shown)
+            }
             Tok::Kw(k) => format!("keyword `{}`", k.as_str()),
             Tok::LParen => "`(`".to_string(),
             Tok::RParen => "`)`".to_string(),

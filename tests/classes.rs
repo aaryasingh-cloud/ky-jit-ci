@@ -867,28 +867,27 @@ fn classes_object_literal_methods() {
 #[test]
 fn classes_printing_an_instance() {
     let Some(jx) = binary() else { return };
-    // node renders `C { a: 5 }` — it names the class. The driver's object
-    // printer reads only the shape's field names, so it renders `{ a: 5 }`:
-    // the same fields, in the same order, with the same formatting, minus the
-    // constructor's name. That is a driver-side gap (the shape's `name` is
-    // recorded and simply not consulted), not a lowering one, and it is pinned
-    // here at the measured value so the divergence is visible rather than
-    // silently asserted away.
+    // node renders `C { a: 5 }` — it names the class. The printer now does the
+    // same: the shape's constructor name is carried to the print table
+    // (`JxPrintShape::ctor`, from the lowering's own `ShapeInfo::name`) on the
+    // compiled tier, and read off `proto.constructor`'s own `name` on the VM
+    // tier, so both tiers answer node's text.
     expect_out(
         &jx,
         "print_instance",
         "class C { constructor(a) { this.a = a; } m() { return this.a; } }\n\
          let o = new C(5);\nprint(o);\nprint(new C(7));",
-        "{ a: 5 } { a: 7 }",
+        "C { a: 5 } C { a: 7 }",
     );
-    // A derived instance carries both fields.
+    // A derived instance carries both fields, and the *immediate* constructor's
+    // name — never the base class's.
     expect_out(
         &jx,
         "print_derived_instance",
         "class A { constructor(a){ this.a=a; } }\n\
          class B extends A { constructor(a,b){ super(a); this.b=b; } }\n\
          print(new B(1,2));",
-        "{ a: 1, b: 2 }",
+        "B { a: 1, b: 2 }",
     );
 }
 
@@ -901,40 +900,43 @@ fn classes_printing_an_instance() {
 #[test]
 fn classes_clean_rejections() {
     let Some(jx) = binary() else { return };
-    // `this` inside a plain (non-arrow) function: JS gives it its own `this`,
-    // which is `undefined` in a class method — node throws a `TypeError`.
-    expect_err(
+    // `this` inside a plain (non-arrow) function called without a receiver is
+    // the sloppy-mode global object, so `this.v` is `undefined` and the program
+    // prints `undefined` — node's answer.
+    expect_out(
         &jx,
         "this_in_a_plain_nested_function",
         "class V { constructor(v){ this.v=v; } \
          bad(){ let f = function(){ return this.v; }; return f(); } }\n\
          print(new V(1).bad());",
+        "undefined",
     );
-    // `this` outside any method.
-    expect_err(&jx, "this_at_top_level", "print(this);");
-    expect_err(&jx, "this_in_a_function", "function f(){ return this; }\nprint(f());");
-    // Accessors have no lowering: a getter is a method call disguised as a
-    // field load.
-    expect_err(
+    // `this` outside any method is the sloppy global object (node exits 0
+    // and prints the global; the driver renders it as `{}`). The program must
+    // run, not be rejected.
+    expect_ok(&jx, "this_at_top_level", "print(this);");
+    expect_ok(&jx, "this_in_a_function", "function f(){ return this; }\nprint(f());");
+    // Accessors, class fields and class expressions now answer node's values.
+    expect_out(
         &jx,
         "getter",
         "class F { constructor(v){ this.v=v; } get dbl(){ return this.v*2; } }\n\
          print(new F(4).dbl);",
+        "8",
     );
-    expect_err(
+    expect_out(
         &jx,
         "setter",
         "class G { constructor(){ this._v = 0; } set val(x){ this._v = x; } }\n\
          let g = new G();\ng.val = 9;\nprint(g._v);",
+        "9",
     );
-    // A class *field* (`x = 3;`) is not a constructor assignment, so it has no
-    // slot in the instance's shape.
-    expect_err(&jx, "class_field", "class H { x = 3; }\nprint(new H().x);");
-    // A class *expression*: the lowering binds a class by its declaration.
-    expect_err(
+    expect_out(&jx, "class_field", "class H { x = 3; }\nprint(new H().x);", "3");
+    expect_out(
         &jx,
         "class_expression",
         "let X = class { constructor(a){ this.a=a; } };\nprint(new X(4).a);",
+        "4",
     );
     // `new` on anything that is not a class constructor.
     expect_out(&jx, "new_on_a_plain_function", "function Pf(){ this.x = 1; }\nprint(new Pf().x);", "1");
@@ -942,13 +944,13 @@ fn classes_clean_rejections() {
     // A constructor that hands back a value would replace the instance the
     // caller allocated.
     expect_out(&jx, "constructor_returning_a_value", "class C { constructor(a){ this.a=a; return {b:2}; } }\nprint(new C(1).b);", "2");
-    // A field assigned only in a method has no slot: an object's layout is
-    // fixed when it is allocated.
-    expect_err(
+    // A field added in a method answers node's value (dynamic property add).
+    expect_out(
         &jx,
         "field_assigned_only_in_a_method",
         "class C { constructor(){ this.a = 1; } m(){ this.b = 2; return this.b; } }\n\
          print(new C().m());",
+        "2",
     );
     // `extends` a name that is not a class.
     expect_err(
