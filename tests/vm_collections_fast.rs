@@ -785,19 +785,20 @@ fn collfast_proxy_keys() {
                     "var p = new Proxy({}, {});\nvar s = new Set();\ns.add(p);\ns.add(p);\nprint(s.size, s.has(p), s.has({}));",
                     Expect::Out("1 true false"),
                 ),
-                // A Proxy-wrapped ARRAY as a constructor source: node iterates it through
-                // its traps; jx clean-refuses (pre-existing gap in the proxy
-                // @@iterator resolution — pinned here so the ctor fast path
-                // can never turn that refusal into a wrong value).
+                // A Proxy-wrapped ARRAY as a constructor source: node iterates
+                // it through its traps, and so does jx. The trap log pins the
+                // property reads the iteration makes (node v22.24.0: `length`
+                // and the two indices), so a ctor fast path that skipped the
+                // traps would show up here as a missing entry.
                 case(
                     "proxy_iterable_traps",
-                    "var log = [];\nvar raw = [[\"a\", 1], [\"b\", 2]];\nvar p = new Proxy(raw, { get: function (t, k) { if (typeof k !== \"symbol\") log.push(k); return t[k]; } });\ntry { new Map(p); print(\"no-err\"); } catch (e) { print(e.name); }",
-                    Expect::Out("TypeError"),
+                    "var log = [];\nvar raw = [[\"a\", 1], [\"b\", 2]];\nvar p = new Proxy(raw, { get: function (t, k) { if (typeof k !== \"symbol\") log.push(k); return t[k]; } });\nvar m = new Map(p);\nprint(m.size, m.get(\"a\"), m.get(\"b\"));\nprint(log.join(\",\"));",
+                    Expect::Out("2 1 2 length,0,length,1,length"),
                 ),
                 case(
                     "proxy_set_iterable",
-                    "var raw = [\"x\", \"y\"];\nvar p = new Proxy(raw, {});\ntry { new Set(p); print(\"no-err\"); } catch (e) { print(e.name); }",
-                    Expect::Out("TypeError"),
+                    "var raw = [\"x\", \"y\"];\nvar p = new Proxy(raw, {});\nvar s = new Set(p);\nprint(s.size, s.has(\"x\"), s.has(\"y\"));",
+                    Expect::Out("2 true true"),
                 ),
             ],
         );
@@ -1000,12 +1001,12 @@ fn collfast_key_algebra_unit() {
 
     // --- strings: one equality class across both representations ---
     assert_eq!(
-        same_value_zero_fast(&Value::String("a".into()), &Value::Utf16String(vec![0x61])),
+        same_value_zero_fast(&Value::String("a".into()), &Value::Utf16String(vec![0x61].into())),
         Some(true)
     );
     assert_eq!(
         key_hash(&Value::String("a".into())),
-        key_hash(&Value::Utf16String(vec![0x61]))
+        key_hash(&Value::Utf16String(vec![0x61].into()))
     );
     assert_ne!(key_hash(&Value::String("a".into())), key_hash(&Value::String("b".into())));
 
@@ -1052,7 +1053,7 @@ fn collfast_key_algebra_unit() {
 
     // --- KeyIndex membership is exact, including after growth ---
     let items: Vec<Value> = (0..200)
-        .map(|i| Value::String(format!("k{i}")))
+        .map(|i| Value::String(format!("k{i}").into()))
         .chain((0..200).map(Value::Int))
         .collect();
     let idx = KeyIndex::build(&items);
