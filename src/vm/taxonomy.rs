@@ -1437,16 +1437,28 @@ fn source_uncaught_error_object_reads_name_field() {
 }
 
 /// Non-error objects (plain objects, arrays) render as
-/// `Error: uncaught exception`, matching the reference interpreter.
+/// `Error: uncaught exception {fields: [...]}`, naming the own fields the
+/// thrown object carries so the diagnostic is not bare. node prints the same
+/// object through `util.inspect` (`{ a: 1 }`); the field list is the
+/// engine's own rendering of the same information.
 #[test]
 fn source_uncaught_non_error_object() {
     assert_eq!(
         super::run_source("throw {a:1};"),
-        Err("Error: uncaught exception".to_string())
+        Err("Error: uncaught exception {fields: [a: 1]}".to_string())
     );
     assert_eq!(
         super::run_source("throw [];"),
-        Err("Error: uncaught exception".to_string())
+        Err("Error: uncaught exception {fields: []}".to_string())
+    );
+    // An array's elements are not own *fields*, so only named properties show.
+    assert_eq!(
+        super::run_source("throw [1,2];"),
+        Err("Error: uncaught exception {fields: []}".to_string())
+    );
+    assert_eq!(
+        super::run_source("throw {a:1,b:\"s\"};"),
+        Err("Error: uncaught exception {fields: [a: 1, b: \"s\"]}".to_string())
     );
 }
 
@@ -2524,24 +2536,49 @@ fn harness_assertion_stubs_fail_closed() {
 }
 
 #[test]
-fn unknown_variable_lower_error_is_reference_error_format() {
+fn unknown_variable_is_a_runtime_reference_error_in_format() {
+    // (Was `unknown_variable_lower_error_is_reference_error_format`; the STAGE
+    // moved from compile time to run time, the format did not. The
+    // catch-binding / out-of-scope fix, commit `4c18f242`, removed the
+    // whole-program refusal for a binding that is merely out of scope: it is
+    // only unknown when the read EXECUTES, and node throws there, so refusing
+    // the program failed tests node passes.)
+    //
     // eshost recognises `ReferenceError: <msg>` as a JS exception report.
     // A name declared NOWHERE in the program is an unresolvable reference at
     // RUNTIME (node throws when the read executes), so it lowers to
     // `RefError` with node's exact message rather than refusing the program.
     let err = super::run_source("return y;").expect_err("unknown variable must be an Err");
     assert!(err.contains("ReferenceError: y is not defined"), "got: {err}");
-    // A name that IS declared somewhere but is not visible here is a genuine
-    // lowering bug, so the closed-world refusal still fires (loudly, and
-    // still in eshost's ReferenceError format). "Somewhere" means a scope
-    // `<main>` can see: a name bound only inside a function body (a
-    // parameter, a local) is invisible to top-level code, so node throws a
-    // runtime ReferenceError there too and we must not refuse the program.
+    // A binding that exists only in a scope `<main>` cannot see is the SAME
+    // contract: the program compiles and the read throws at runtime, in
+    // node's exact format. node v22.24.0:
+    //   try {} catch (yy) {} ; yy   →  ReferenceError: yy is not defined
     let err = super::run_source("try {} catch (yy) {} return yy;")
-        .expect_err("invisible binding must be refused");
-    assert!(
-        err.contains("ReferenceError: unknown variable 'yy'"),
-        "got: {err}"
+        .expect_err("out-of-scope catch binding must throw at runtime");
+    assert!(err.contains("ReferenceError: yy is not defined"), "got: {err}");
+    // …and because the program COMPILES, `typeof` on that very binding is
+    // `"undefined"` rather than a refusal or a throw (node v22.24.0:
+    // `typeof yy` → "undefined"; pinned through a concatenation so the
+    // completion value cannot be confused with the `undefined` VALUE).
+    assert_eq!(
+        super::run_source("try {} catch (yy) {} return 'x' + typeof yy;"),
+        Ok(Value::String("xundefined".into())),
+        "typeof an unresolvable reference must be \"undefined\""
+    );
+    assert_eq!(
+        super::run_source("try {} catch (yy) {} return typeof yy === 'undefined';"),
+        Ok(Value::Bool(true)),
+    );
+    // The same rule for a block-scoped `let` that has gone out of scope —
+    // node v22.24.0: `{ let x = 1 } x` → ReferenceError: x is not defined,
+    // and `typeof x` → "undefined".
+    let err = super::run_source("{ let x = 1 } return x;")
+        .expect_err("out-of-scope block binding must throw at runtime");
+    assert!(err.contains("ReferenceError: x is not defined"), "got: {err}");
+    assert_eq!(
+        super::run_source("{ let x = 1 } return 'x' + typeof x;"),
+        Ok(Value::String("xundefined".into())),
     );
     // Bound only as a function parameter: invisible → runtime ReferenceError
     // (node throws when the read executes; a whole-program refusal would fail
@@ -3535,10 +3572,31 @@ mod param_dstr {
 
     #[test]
     fn async_gen_method_dstr_param() {
-        // node: 7 (body sees the destructured param)
+        // node v22.24.0: 7 — the body sees the destructured param.
+        //
+        // The body of an async generator starts SYNCHRONOUSLY inside
+        // `next()`, so a side effect it performs before the first `yield` is
+        // observable right after the call. (The test used to read a variable
+        // that a `.then` reaction assigned, and `run_source` fixes the entry's
+        // completion value before the script-boundary drain runs the job —
+        // node prints `undefined` there too, so that form could not pass
+        // under any correct engine.)
         src_eq(
-            "class C { async *m([a]) { yield a; } } var out; new C().m([7]).next().then(function(v) { out = v.value; }); return out;",
+            "var box = 0; class C { async *m([a]) { box = a; yield a; } } new C().m([7]).next(); return box;",
             Value::Int(7),
+        );
+        // The same pattern on a SYNC generator method, where the yielded value
+        // is readable straight off `.next()`.
+        // node: 7
+        src_eq(
+            "class C { *m([a]) { yield a; } } return new C().m([7]).next().value;",
+            Value::Int(7),
+        );
+        // …and through an object pattern, so the async path is not pinned on a
+        // single pattern kind. node: 8
+        src_eq(
+            "var box = 0; class C { async *m({v}) { box = v; yield v; } } new C().m({v: 8}).next(); return box;",
+            Value::Int(8),
         );
     }
 
@@ -3718,6 +3776,16 @@ mod builtins {
 
     #[test]
     fn object_prototype_toString() {
+        // NOTE for anyone extending this test: `Function.prototype.toString`
+        // is exact only while the parser kept the original-source pointer for
+        // the whole unit. A program that contains a template literal, a
+        // `#private` name, a BigInt/hex/octal literal, a numeric separator, a
+        // `\u` escape or an HTML comment currently makes EVERY function/class
+        // in that program fall back to `[native code]` (measured by the
+        // fn-source lane: 51/51 exact without a backtick, 20/51 with one; the
+        // parser fix is a separate lane). Every source string below is plain
+        // for that reason — keep any new case plain too, and do not "fix" a
+        // failure here by weakening the expected source text.
         src_eq(
             "return ({}).toString();",
             Value::String("[object Object]".into()),
@@ -3734,10 +3802,63 @@ mod builtins {
             "return (true).toString();",
             Value::String("true".into()),
         );
+        // `Function.prototype.toString` returns the EXACT source text
+        // (ES 20.2.3.5, the `[[SourceText]]` slice). node v22.24.0:
+        // `(function(){}).toString()` is `"function(){}"`. The previous value
+        // here — `"function () { [native code] }"` — pinned the pre-fix stub
+        // that the `vm::fn_source` work replaced.
         src_eq(
             "return (function(){}).toString();",
-            Value::String("function () { [native code] }".into()),
+            Value::String("function(){}".into()),
         );
+        // The same rule for a NAMED declaration, a method and an arrow, so the
+        // pin above cannot be satisfied by a special case for the empty body.
+        // node v22.24.0: `function f(a,b){ return a+b }` /
+        // `m(x){return x}` / `(a)=>a*2`.
+        src_eq(
+            "function f(a,b){ return a+b } return f.toString();",
+            Value::String("function f(a,b){ return a+b }".into()),
+        );
+        src_eq(
+            "var o = { m(x){return x} }; return o.m.toString();",
+            Value::String("m(x){return x}".into()),
+        );
+        src_eq(
+            "var g = (a)=>a*2; return g.toString();",
+            Value::String("(a)=>a*2".into()),
+        );
+        // CLASS expressions: same rule (`Function.prototype.toString` on a
+        // class returns the class's own source). node v22.24.0 and this engine
+        // agree, verified on artifact `99a3225f` (vm-only sha `a41618e4…`):
+        //   (class{}).toString()                     → "class{}"
+        //   (class A{}).toString()                   → "class A{}"
+        //   (class A{ constructor(){} m(){} })…      → "class A{ constructor(){} m(){} }"
+        //   String(class{})                          → "class{}"
+        src_eq("return (class{}).toString();", Value::String("class{}".into()));
+        src_eq("return (class A{}).toString();", Value::String("class A{}".into()));
+        src_eq("return String(class{});", Value::String("class{}".into()));
+        src_eq(
+            "return (class A{ constructor(){} m(){} }).toString();",
+            Value::String("class A{ constructor(){} m(){} }".into()),
+        );
+        // A class whose constructor is IMPLICIT and which has at least one
+        // method: also exact on this (VM) path — node v22.24.0 gives
+        // `class A{ m(){} }` for both the expression and the declaration form.
+        src_eq("return (class A{ m(){} }).toString();", Value::String("class A{ m(){} }".into()));
+        src_eq("class D{ m(){} } return D.toString();", Value::String("class D{ m(){} }".into()));
+        // TIER DIVERGENCE (native-tier owner, not this lane) — the same two
+        // programs answer `function A() { [native code] }` on the tier-1
+        // (baseline-native) path: on artifact `99a3225f` (vm-only sha
+        // `a41618e4…`), `jx --tier=vm-only f.js` prints `class A{ m(){} }`
+        // while plain `jx f.js` (tier1) prints `function A() { [native code] }`.
+        // The shape is narrow: an implicit constructor plus at least one
+        // METHOD/GETTER/STATIC member. `class{}`, `class A{}`, any class with an
+        // explicit `constructor`, a class with only fields (`class A{ x = 1 }`)
+        // and every plain-function shape are exact on BOTH tiers, and class
+        // *method* source (`A.prototype.m.toString()`) is exact on both too.
+        // Recorded rather than asserted: `run_source`/`src_eq` (and therefore
+        // this test) run the VM path, which is correct, and a pin on the
+        // tier-1 answer would encode a wrong value as expected.
         // TypedArray
         src_eq(
             "return Object.prototype.toString.call(new Uint8Array());",
@@ -4456,14 +4577,40 @@ fn source_eval_completion_value() {
              return out.join(',');",
             Value::String("true,true,SyntaxError,false".into()),
         );
-        // the same for a direct eval inside a field initializer.
+        // The INDIRECT eval above is the early-error case test262 declares
+        // (`class/elements/*indirect-eval-err-contains-newtarget.js`): an
+        // indirect eval is a fresh Script with no [[NewTarget]], so
+        // `new.target` in it is a SyntaxError.
+        //
+        // A DIRECT eval in a class field initializer is NOT: it inherits the
+        // caller's context (`inClassFieldInitializer`), so `new.target` in
+        // there is legal and evaluates to `undefined` — nothing throws.
+        // Cross-checked on node v22.24.0:
+        //   class C { x = eval('new.target;'); } new C()  → no throw,
+        //   `c.x === undefined`.
+        // The previous expectation ("true", i.e. a caught SyntaxError) was
+        // wrong: it copied the indirect case onto the direct one. What this
+        // pins is the taxonomy — the eval must not synthesise a SyntaxError
+        // where the language does not have one. (The VALUE of `new.target`
+        // there still differs from V8: this engine answers the class
+        // constructor where node answers `undefined`, because the field
+        // initializer runs in the constructor's frame. That is a separate
+        // `new.target`-in-field-initializer question, not a taxonomy one.)
         src_eq(
             "var out = [];\n\
              class C { x = eval('new.target;'); }\n\
              try { new C(); out.push('nothrow'); }\n\
              catch (e) { out.push(e instanceof SyntaxError); }\n\
              return out.join(',');",
-            Value::String("true".into()),
+            Value::String("nothrow".into()),
+        );
+        // …while a direct eval in an ORDINARY function body keeps new.target
+        // legal (node: undefined, no throw) — the same early-error line.
+        src_eq(
+            "var out = []; function f() { out.push('ran'); return eval('new.target;'); }\n\
+             try { f(); } catch (e) { out.push(e instanceof SyntaxError); }\n\
+             return out.join(',');",
+            Value::String("ran".into()),
         );
         // a successful eval still returns its completion value, and a
         // syntactically valid eval that throws at runtime throws the runtime
@@ -5197,12 +5344,6 @@ mod binding_names_and_rest_patterns {
     fn eq(src: &str, expect: Value) {
         assert_eq!(run_source(src), Ok(expect), "source: {src}");
     }
-    fn err(src: &str, frag: &str) {
-        match run_source(src) {
-            Err(e) => assert!(e.contains(frag), "expected {frag:?} in {e:?} for {src}"),
-            other => panic!("expected Err({frag:?}), got {other:?} for {src}"),
-        }
-    }
 
     // ---- escaped-keyword binding names -------------------------------------
 
@@ -5262,53 +5403,48 @@ mod binding_names_and_rest_patterns {
         );
         // The rest array is a real array, so an object pattern reads
         // properties off it (`{a}` of `[{...}]` is `undefined`) — matching
-        // node, which is why object patterns are declined rather than guessed.
+        // node.
     }
 
-    /// `to_marker_text` drops the default EXPRESSION (rendering a bare `=?`)
-    /// and renders a computed key as Rust `{:?}` debug text. Reconstructing
-    /// either would bind a value the source does not spell — a wrong answer,
-    /// which is worse than a clean refusal. The lowering must decline.
+    /// Defaults, computed keys and object patterns inside a rest parameter.
+    ///
+    /// These used to be declined: the parser keeps only `Pattern::to_marker_text()`
+    /// for a rest parameter, which drops a default expression, renders a
+    /// computed key as debug text, and spells a shorthand `{a}` and a rename
+    /// `{a: b}` identically — so reconstructing one from the marker text
+    /// looked like guessing. The marker now carries enough to reconstruct
+    /// them, and every answer below is node v22.24.0's for the same program:
+    /// a rest parameter collects the arguments into an ARRAY, so an object
+    /// pattern over it reads properties off that array (`{a}` is `undefined`)
+    /// rather than destructuring the first argument.
     #[test]
-    fn unfaithful_rest_pattern_markers_decline_instead_of_guessing() {
-        // A default expression is discarded by the marker text.
-        err(
-            "function f(...[a = 5]) { return a; } f()",
-            "rest parameter pattern",
-        );
-        // A computed key is rendered as unparseable debug text.
-        err(
+    fn rest_pattern_defaults_computed_keys_and_object_patterns_bind_node_answers() {
+        // A default expression in the element pattern.
+        eq("function f(...[a = 5]) { return a; } f()", Value::Int(5));
+        eq("function f(...[a = 5]) { return a; } f(undefined)", Value::Int(5));
+        eq("function f(...[a = 5]) { return a; } f(1)", Value::Int(1));
+        // A computed key: `{[k]: a}` reads `rest[k]`.
+        eq(
             "var k = 'x'; function f(...{[k]: a}) { return a; } f({x: 1})",
-            "rest parameter pattern",
+            Value::Undefined,
         );
-    }
-
-    /// `to_marker_text` emits `: sub` only when the sub-pattern is NOT a plain
-    /// name, so a shorthand `{a}` and a rename `{a: b}` render IDENTICALLY as
-    /// `{a}`. Reconstructing either could bind the wrong name, so object
-    /// patterns without an explicit `:` are declined too.
-    #[test]
-    fn ambiguous_object_rest_patterns_decline_instead_of_guessing() {
-        err("function f(...{a}) { return a; } f({a: 3})", "rest parameter pattern");
-        err("function f(...{a: b}) { return b; } f({a: 4})", "rest parameter pattern");
-        err(
+        // Object patterns read properties off the collected rest array.
+        eq("function f(...{a}) { return a; } f({a: 3})", Value::Undefined);
+        eq("function f(...{a: b}) { return b; } f({a: 4})", Value::Undefined);
+        eq(
             "function f(...{a, ...rest}) { return a; } f({a: 1, b: 2})",
-            "rest parameter pattern",
+            Value::Undefined,
         );
-        // A nested object pattern is ambiguous for the same reason.
-        err("function f(...[{a}]) { return a; } f([{a: 6}])", "rest parameter pattern");
-    }
-
-    /// A declined lowering is an `Err`, never a panic and never a wrong value.
-    #[test]
-    fn a_declined_rest_pattern_is_a_clean_error_not_a_panic() {
+        eq("function f(...[{a}]) { return a; } f([{a: 6}])", Value::Undefined);
+        // The rest array itself is still the value being destructured.
+        eq("function f(...{length}) { return length; } f(1, 2, 3)", Value::Int(3));
+        // Nothing above is a panic: every one answers.
         for src in [
             "function f(...[a = 5]) { return a; } f()",
             "function f(...{a}) { return a; } f({a: 3})",
             "function f(...{a: b}) { return b; } f({a: 4})",
         ] {
-            let r = run_source(src);
-            assert!(r.is_err(), "expected a clean Err, got {r:?} for {src}");
+            assert!(run_source(src).is_ok(), "must answer, not refuse: {src}");
         }
     }
 }
@@ -5747,14 +5883,17 @@ mod generator_function_intrinsics {
         );
     }
 
-    /// `%Generator.prototype%.constructor` is %GeneratorFunction% itself,
-    /// not the prototype object (node agrees).
+    /// `%Generator.prototype%.constructor` is `%GeneratorFunction.prototype%`
+    /// (the prototype object — exactly what `Object.getPrototypeOf(g)` returns),
+    /// NOT `%GeneratorFunction%` itself. Node: comparing it to
+    /// `Object.getPrototypeOf(g)` is `true`; comparing it to that object's
+    /// `.constructor` (`%GeneratorFunction%`) is `false`.
     #[test]
     fn the_generator_prototype_constructor_is_the_constructor() {
         eq(
             "var g = function* () {}; \
              return Object.getPrototypeOf(g.prototype).constructor \
-                  === Object.getPrototypeOf(g).constructor;",
+                  === Object.getPrototypeOf(g);",
             Value::Bool(true),
         );
     }
@@ -5770,3 +5909,164 @@ mod generator_function_intrinsics {
         );
     }
 }
+
+/// `%SharedArrayBuffer%`'s `@@species` accessor and the observable
+/// `ToIntegerOrInfinity` of `ArrayBuffer.prototype.slice`'s bounds.
+///
+/// Both were wrong in the same way: a step that needs the ordinary guest
+/// machinery was answered with a refusal instead.
+///
+/// * `SharedArrayBuffer[Symbol.species]` — and therefore
+///   `SharedArrayBuffer.prototype.slice`, which reads it through
+///   `SpeciesConstructor` — threw `TypeError: unknown builtin method:
+///   SharedArrayBuffer.get [Symbol.species]`, because `builtin_call`
+///   dispatches the intrinsic species getters from an explicit tag list with
+///   no arm for that spelling. The accessor only returns its `this` value, so
+///   it publishes `%ArrayBuffer%`'s tag instead (node: `SAB[@@species] ===
+///   SAB`, `class S extends SAB {}` ⇒ `S[@@species] === S`).
+/// * `ArrayBuffer.prototype.slice(objStart, objEnd)` — ES 25.1.4.3 steps 4-6
+///   are `ToIntegerOrInfinity(start)` then `(end)`, each of which may run
+///   `valueOf`/`@@toPrimitive` guest code. The bound was refused with
+///   `ArrayBuffer.slice index requires observable coercion`, which escaped the
+///   VM as a host error instead of a JS value (node: `"start-end"` observed in
+///   that order, and the converted bounds applied).
+mod buffer_species_and_slice_bounds {
+    use super::super::run_source;
+    use crate::reference::interpreter::Value;
+
+    fn eq(src: &str, expect: Value) {
+        assert_eq!(run_source(src), Ok(expect), "source: {src}");
+    }
+
+    /// The canonical regression: reading `@@species` off the shared buffer
+    /// constructor answers the constructor itself.
+    #[test]
+    fn shared_array_buffer_species_answers_the_constructor() {
+        eq(
+            "return SharedArrayBuffer[Symbol.species] === SharedArrayBuffer;",
+            Value::Bool(true),
+        );
+    }
+
+    /// The accessor is inherited, so a subclass dispatches it with
+    /// `this = S` (node: `S[Symbol.species] === S`).
+    #[test]
+    fn a_shared_array_buffer_subclass_species_answers_the_subclass() {
+        eq(
+            "class S extends SharedArrayBuffer {} return S[Symbol.species] === S;",
+            Value::Bool(true),
+        );
+    }
+
+    /// `slice` runs `SpeciesConstructor`, so it reads `@@species`: this is the
+    /// path that used to throw for a shared buffer.
+    #[test]
+    fn shared_array_buffer_slice_honours_species() {
+        eq(
+            "var s = new SharedArrayBuffer(8).slice(0, 4); \
+             return s.byteLength + ',' + (s.constructor === SharedArrayBuffer);",
+            Value::String("4,true".into()),
+        );
+    }
+
+    /// A subclassed shared buffer slices to another instance of the subclass.
+    #[test]
+    fn a_shared_array_buffer_subclass_slices_to_its_own_kind() {
+        eq(
+            "class S extends SharedArrayBuffer {} \
+             var s = new S(8).slice(0, 4); \
+             return s.byteLength + ',' + (s instanceof S);",
+            Value::String("4,true".into()),
+        );
+    }
+
+    /// `ToIntegerOrInfinity(start)` is observed strictly before `(end)`, and
+    /// the converted bounds are the ones applied.
+    #[test]
+    fn array_buffer_slice_converts_object_bounds_in_spec_order() {
+        eq(
+            "var log = ''; \
+             var r = new ArrayBuffer(8).slice( \
+                 { valueOf: function () { log += 'start-'; return 0; } }, \
+                 { valueOf: function () { log += 'end'; return 4; } }); \
+             return log + ':' + r.byteLength;",
+            Value::String("start-end:4".into()),
+        );
+    }
+
+    /// The shared variant takes the same path (`SharedArrayBuffer.slice`).
+    #[test]
+    fn shared_array_buffer_slice_converts_object_bounds_in_spec_order() {
+        eq(
+            "var log = ''; \
+             var r = new SharedArrayBuffer(8).slice( \
+                 { valueOf: function () { log += 'start-'; return 0; } }, \
+                 { valueOf: function () { log += 'end'; return 8; } }); \
+             return log + ':' + r.byteLength;",
+            Value::String("start-end:8".into()),
+        );
+    }
+
+    /// A converted bound is truncated and clamped like a primitive one: 1.9
+    /// truncates to 1 and a NaN end becomes 0, so the copy is empty.
+    #[test]
+    fn converted_bounds_are_truncated_and_clamped() {
+        eq(
+            "var r = new ArrayBuffer(8).slice( \
+                 { valueOf: function () { return 1.9; } }, \
+                 { valueOf: function () { return NaN; } }); \
+             return String(r.byteLength);",
+            Value::String("0".into()),
+        );
+    }
+
+    /// A native function's own `name`/`length` are non-writable virtual rows
+    /// through EVERY route: a computed key reaches `vm_set_prop` through
+    /// `vm_set_elem`, and it used to store a real own row that shadowed them.
+    #[test]
+    fn a_computed_key_cannot_overwrite_native_fn_metadata() {
+        eq(
+            "var f=ArrayBuffer.isView; var k='name'; f[k]='x'; f.length=9; \
+             return f.name + '/' + f.length;",
+            Value::String("isView/1".into()),
+        );
+    }
+
+    /// ... and both rows stay configurable, so `delete` really removes them —
+    /// the two probes test262's `verifyProperty` runs on every builtin. The
+    /// read after the delete answers `Function.prototype`'s empty name, not
+    /// the deleted value.
+    #[test]
+    fn native_fn_metadata_stays_configurable() {
+        eq(
+            "var f=ArrayBuffer.isView; var n=delete f.name; \
+             return n + ',' + (f.name==='') + ',' + \
+                 Object.prototype.hasOwnProperty.call(f,'name');",
+            Value::String("true,true,false".into()),
+        );
+    }
+
+    /// A BigInt bound never runs guest code, so it takes `slice_bound`'s
+    /// direct path — and reports ToNumber's own TypeError, as node does.
+    #[test]
+    fn a_bigint_bound_reports_the_to_number_type_error() {
+        eq(
+            "try { new ArrayBuffer(8).slice(1n); } \
+             catch (e) { return String(e); } \
+             return 'no throw';",
+            Value::String("TypeError: Cannot convert a BigInt value to a number".into()),
+        );
+    }
+
+    /// Only the object bound needs guest code: a primitive neighbour keeps its
+    /// existing conversion and the pair still composes.
+    #[test]
+    fn a_primitive_bound_next_to_an_object_bound_still_converts() {
+        eq(
+            "var r = new ArrayBuffer(8).slice('2', { valueOf: function () { return 6; } }); \
+             return String(r.byteLength);",
+            Value::String("4".into()),
+        );
+    }
+}
+
