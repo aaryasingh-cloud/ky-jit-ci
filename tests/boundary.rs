@@ -340,32 +340,35 @@ fn boundary_uniform_intact() {
 }
 
 // ===========================================================================
-// A mixed int/float boundary is rejected cleanly (never a wrong answer).
+// A mixed int/float boundary answers the promoted value, as node does. These
+// were clean rejections while the boundary proofs could not settle a site
+// reached with both an int and a float; the answers below are node v22.24.0's.
 // ===========================================================================
 
 #[test]
-fn boundary_mixed_rejected() {
-    with_binary("boundary_mixed_rejected", |bin| {
+fn boundary_mixed_numbers_answer_node() {
+    with_binary("boundary_mixed_numbers_answer_node", |bin| {
         run_group(
-            "boundary_mixed_rejected",
+            "boundary_mixed_numbers_answer_node",
             bin,
             &[
-                // Parameter called with an int and a float.
-                case("param_mix_direct", "function f(x) { return x + 1; } print(f(1)); print(f(2.5));", Expect::Err),
+                // Parameter called with an int and a float: `x + 1` promotes to
+                // the float form for the float call, as node does.
+                case("param_mix_direct", "function f(x) { return x + 1; } print(f(1)); print(f(2.5));", Expect::Out("2 3.5")),
                 // The float site inside a loop.
                 case(
                     "param_mix_loop",
                     "function f(x) { return x + 1; } for (let i = 0; i < 3; i = i + 1) { print(f(i)); } print(f(2.5));",
-                    Expect::Err,
+                    Expect::Out("1 2 3 3.5"),
                 ),
                 // The float site in an else arm.
                 case(
                     "param_mix_branch",
                     "function f(x) { return x + 1; } if (1) { print(f(1)); } else { print(f(2.5)); } print(f(2.5));",
-                    Expect::Err,
+                    Expect::Out("2 3.5"),
                 ),
                 // Returns that mix an integer and a float.
-                case("return_mix", "function f(x) { if (x > 0) { return 1; } return 2.5; } print(f(-1));", Expect::Err),
+                case("return_mix", "function f(x) { if (x > 0) { return 1; } return 2.5; } print(f(-1));", Expect::Out("2.5")),
             ],
         );
     });
