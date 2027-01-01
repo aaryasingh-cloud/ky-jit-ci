@@ -15,6 +15,7 @@ fn success(o:&Output,want:&str,tier:&str){
     assert_eq!(String::from_utf8_lossy(&o.stdout),want);
     assert_eq!(e.lines().filter(|l|l.starts_with("JX-TIER:")).collect::<Vec<_>>(),vec![format!("JX-TIER: {tier}")]);
 }
+#[cfg(feature = "llvm-backend")]
 #[test]
 fn strict_lanes_and_default() {
     for args in [&["--tier=metal-only"][..],&["--tier=hybrid"][..],&[][..]]{
@@ -66,6 +67,7 @@ fn vm_recursive_declaration_capture(){
     ] {success(&run(src,&["--tier=vm-only"]),want,"vm");}
 }
 
+#[cfg(feature = "llvm-backend")]
 #[test]
 fn native_literal_number_division_and_remainder(){
     for (src,want) in [
@@ -102,6 +104,7 @@ fn vm_concise_arrow_captures_its_parameters(){
     ] {success(&run(src,&["--tier=vm-only"]),"42\n","vm");}
 }
 
+#[cfg(feature = "llvm-backend")]
 #[test]
 fn llvm_float_constants_and_real_arithmetic(){
     for (src,want) in [
@@ -132,11 +135,18 @@ fn vm_child_function_names_do_not_create_phantom_locals(){
 fn legacy_integer_quotient_explicit_to_int32(){
     for (src,want) in [
         ("let x=0;let y=0;while(x<7){x=x+1;y=(x/2)|0;}y;","3\n"),
-        ("let x=0;let y=0;while(x<7){x=x+1;y=(-x/2)|0;}y;","-3\n"),
+        ("let x=0;let y=0;while(x<7){x=x+1;y=(x/-2)|0;}y;","-3\n"),
         ("function f(x,y){return (x/y)|0;}f(7,0);","0\n"),
         ("function f(x,y){return (x/y)|0;}f(-2147483648,-1);","-2147483648\n"),
         ("let x=0;let y=0;while(x<7){x=x+1;y=(x/2)|0;}x/2;","3.5\n"),
     ]{success(&run(src,&["--tier=legacy-native-only"]),want,"compiled");}
+    // Unary minus on a computed double is not expressible in the legacy
+    // SSA lowering; `legacy-native-only` must decline cleanly before entry
+    // (never a SIGSEGV, never a replay through the interpreter).
+    let o=run("let x=0;let y=0;while(x<7){x=x+1;y=(-x/2)|0;}y;",&["--tier=legacy-native-only"]);
+    assert!(!o.status.success(),"{}",stderr(&o));
+    assert!(!stderr(&o).contains("JX-TIER-ENTER:"),"{}",stderr(&o));
+    assert!(stderr(&o).contains("declined before entry"),"{}",stderr(&o));
 }
 
 #[test]

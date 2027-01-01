@@ -287,7 +287,8 @@ mod exp_object_density {
 
     // Measured (layout_census) / read-from-source constants.
     const VALUE_SIZE: usize = 32; // size_of::<Value>() — measured
-    const HEAP_OBJECT_SIZE: usize = 40; // size_of::<HeapObject>() — measured
+    const HEAP_OBJECT_SIZE: usize = 48; // size_of::<HeapObject>(): 40 + the 8 B
+    // `identity` word (write-once collection-key hash, see runtime/value.rs)
     const GC_HANDLE_SIZE: usize = 24; // size_of::<GcHandle>() — measured
     const SLOT_SIZE: usize = 8; // PhysicalObjectSlot (tag + u32)
     const FIELD_POOL_PRESIZE: usize = 4; // value.rs:166
@@ -300,7 +301,7 @@ mod exp_object_density {
 
     /// Current per-object footprint (physical path), matching the census.
     fn current_per_object() -> usize {
-        let gc_payload = GC_HEADER_SIZE + HEAP_OBJECT_SIZE; // 24 + 40 = 64
+        let gc_payload = GC_HEADER_SIZE + HEAP_OBJECT_SIZE; // 24 + 48 = 72
         let field_buffer = FIELD_POOL_PRESIZE * VALUE_SIZE; // 4 * 32 = 128
         let tables = SLOT_SIZE + GC_HANDLE_SIZE; // 8 + 24 = 32
         gc_payload + field_buffer + tables + MALLOC_HDR // 240
