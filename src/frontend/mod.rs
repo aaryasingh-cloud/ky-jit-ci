@@ -691,7 +691,33 @@ fn rewrite_range(chars: &[char], start: usize, end: usize, out: &mut String,html
                                 // reserved-word rejection instead of decoding
                                 // it into the keyword itself.
                                 || run == "true" || run == "false" || run == "null"
-                                || run == "undefined")
+                                || run == "undefined"
+                                // The rest of the reserved words need the same marker, and
+                                // their absence was an accept-invalid-program bug: because
+                                // these were decoded in place, the lexer turned `v\u0061r`
+                                // into `Kw::Var`, `\u0066unction` into `Kw::Function`, and so
+                                // on, so the grammar saw a real keyword where node raises
+                                // "Keyword must not contain escaped characters". That let
+                                // `\u0076ar a = 1;` (a declaration), `\u0069f (1) {}`,
+                                // `1 + \u0066unction f(){}` (value `1function f() {…}`) and
+                                // `1 + \u0074his` (value `NaN`) parse, i.e. invalid programs
+                                // produced values instead of a SyntaxError. Marking them makes
+                                // the parser reject them as reserved-word identifiers
+                                // (`var_expr`, `check_binding_name_str`, the label arm) while
+                                // IdentifierName positions (property keys, `o.name`, class
+                                // element names, import/export names) still accept them —
+                                // exactly node's split, as the already-marked `n\u0065w` /
+                                // `cl\u0061ss` spellings show.
+                                || run == "var" || run == "const" || run == "function"
+                                || run == "return" || run == "if" || run == "else"
+                                || run == "while" || run == "for" || run == "do"
+                                || run == "switch" || run == "case" || run == "break"
+                                || run == "continue" || run == "typeof" || run == "delete"
+                                || run == "void" || run == "in" || run == "instanceof"
+                                || run == "with" || run == "try" || run == "catch"
+                                || run == "finally" || run == "throw" || run == "this"
+                                || run == "super" || run == "debugger" || run == "enum"
+                                || run == "export")
                             {
                                 for _ in 0..back {
                                     out.pop();
@@ -1341,11 +1367,14 @@ mod tests {
     fn test_execute_arithmetic() {
         assert_eq!(run("let x = 2 + 3 * 4; x;").unwrap(), Value::Number(14.0));
         assert_eq!(run("let x = (2 + 3) * 4; x;").unwrap(), Value::Number(20.0));
-        // Integer-by-default division (the engine's declared contract, the
-        // one `emit_binop` lowers and every binary test pins: `7/2` is 3,
-        // `7.5/2` is 3.75). The old expectation `2.5` predates it and would
-        // make the interpreter answer differently from compiled code.
-        assert_eq!(run("let x = 10 / 4; x;").unwrap(), Value::Number(2.0));
+        // `/` is IEEE-754 division, never truncating integer division —
+        // ECMAScript Number::divide, and what node v22.23.5 answers
+        // (`10/4` is `2.5`). The engine's compiled path and this reference
+        // interpreter agree on that (verified against the shipped binary:
+        // `10/4`→2.5, `7/2`→3.5), and AGENTS.md lists the old int `/`
+        // truncation as an invalid measurement cell, so the earlier `2.0`
+        // expectation encoded a retracted non-JS contract.
+        assert_eq!(run("let x = 10 / 4; x;").unwrap(), Value::Number(2.5));
         assert_eq!(run("let x = 10.5 / 4; x;").unwrap(), Value::Number(2.625));
         assert_eq!(run("let x = 10 % 3; x;").unwrap(), Value::Number(1.0));
         assert_eq!(run("let x = 1.5 + 2.5; x;").unwrap(), Value::Number(4.0));
