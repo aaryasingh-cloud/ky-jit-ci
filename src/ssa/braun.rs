@@ -62,6 +62,19 @@ pub enum Op {
     F64Sub { left: VReg, right: VReg },
     F64Mul { left: VReg, right: VReg },
     F64Div { left: VReg, right: VReg },
+    /// ECMAScript `%` on doubles: the IEEE-754 *truncated* remainder
+    /// `left - trunc(left / right) * right`, computed exactly.
+    ///
+    /// This is not expressible from the other float ops: the textbook expansion
+    /// rounds (`trunc(left/right)` is a rounded quotient, so the product does
+    /// not cancel), and it disagrees with the specification on roughly half of
+    /// all fractional divisors. The semantics are exactly C `fmod`'s — the
+    /// result takes the dividend's sign, `|result| < |right|`, a zero divisor
+    /// or an infinite dividend answers NaN, an infinite divisor answers the
+    /// dividend, and the value is exact (never rounded). The backends implement
+    /// it with the hardware remainder (`fprem` on x86-64, `frem` elsewhere),
+    /// never by composition.
+    F64Mod { left: VReg, right: VReg },
     /// Sign-extend an integer to a double (`cvtsi2sd`). Needed when a mixed
     /// int/float comparison coerces its integer operand to f64.
     I32ToF64 { value: VReg },
@@ -868,6 +881,29 @@ impl<'a> BraunBuilder<'a> {
             .iter()
             .map(|(_, ty)| ty.clone())
             .collect()
+    }
+
+    /// The blocks built so far, in creation order.
+    ///
+    /// A lowering pass that emits several blocks and then has to check what it
+    /// emitted (see `AstLowerer::lower_try`) needs to read them back; the
+    /// builder's own accessors address one block at a time.
+    pub fn blocks_slice(&self) -> &[Block] {
+        self.blocks.as_slice()
+    }
+
+    /// Append one trailing parameter to an existing block and answer its VReg.
+    ///
+    /// A `try` body's catch block carries the thrown value as one parameter
+    /// beyond the live bindings `make_block_live` numbered, and the block has to
+    /// exist before the body is lowered because the `throw` sites are its
+    /// predecessors. Only valid while the block has no op yet: `Block::add_op`
+    /// numbers results from `params.len()`.
+    pub fn push_block_param(&mut self, bid: BId, ty: Type) -> VReg {
+        let block = &mut self.blocks[bid.0 as usize];
+        let v = VReg(block.params.len() as u32);
+        block.params.push((v, ty));
+        v
     }
 
     /// Replace a block's parameter types, keeping its parameter VRegs.
