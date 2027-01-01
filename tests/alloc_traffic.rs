@@ -189,6 +189,21 @@ fn concat_renders_the_old_text_in_one_buffer() {
             if !is_stringy(a) && !is_stringy(b) {
                 continue;
             }
+            // A Symbol operand no longer concatenates at all: `+` applies
+            // ToString (§7.1.17) when either side is a String, and ToString of
+            // a Symbol is a TypeError. `helpers::add` therefore answers the
+            // abrupt completion, so there is no concatenation text (and no
+            // allocation) to compare here — pin the rejection instead. Before
+            // the guard, the heap-free concat lane rendered the engine's
+            // internal symbol id (`Symbol(1)`) into a guest-visible string.
+            if matches!(a, Value::Symbol(_)) || matches!(b, Value::Symbol(_)) {
+                assert_eq!(
+                    helpers::add(a.clone(), b.clone()).expect_err("`+` must reject a Symbol"),
+                    helpers::SYMBOL_TO_STRING_ERROR,
+                    "`+` must reject a Symbol with node's ToString text for {a:?} + {b:?}"
+                );
+                continue;
+            }
             let (old_allocs, expect) = measure(|| old_add(a.clone(), b.clone()));
             let (allocs, got) = measure(|| helpers::add(a.clone(), b.clone()).unwrap());
             assert_eq!(
