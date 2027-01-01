@@ -474,6 +474,7 @@ fn op_may_invalidate(op: &Op) -> bool {
             | Op::F64Sub { .. }
             | Op::F64Mul { .. }
             | Op::F64Div { .. }
+            | Op::F64Mod { .. }
             | Op::I32ToF64 { .. }
             | Op::F64ToI32 { .. }
             | Op::I32Eq { .. }

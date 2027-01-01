@@ -1,11 +1,10 @@
-//! Pins the arithmetic-on-a-heap-operand clean rejection (`ARITH_NONNUM_ERR`
-//! in `src/lower/ast_to_ssa.rs`).
+//! Pins the arithmetic-on-a-heap-operand answers (`+ - * / %` and unary `-`).
 //!
 //! # What was wrong
 //!
-//! `emit_binop` decides between the integer and the float path with
+//! `emit_binop` decided between the integer and the float path with
 //! `both_int = !is_f64(left) && !is_f64(right)` — "not provably float,
-//! therefore integer". That is unsound for every *heap* representation: an
+//! therefore integer". That was unsound for every *heap* representation: an
 //! `ArrayObject`, a `ShapeObject`, a `FunctionObject` or a string holds a
 //! pointer in its register, so the emitted `I32Add`/`I32Sub`/`I32Mul` combined
 //! an address as if it were a number and `print` rendered that address.
@@ -15,26 +14,25 @@
 //! Note that `y` was typed *correctly* — `ArrayObject(PackedSmi)`, which is why
 //! `print(y)` already printed `[ 1, 2 ]` and `y[1]` printed `2` — so the defect
 //! was never the element's type; it was the arithmetic path's "not float, so
-//! integer" test. `lower_bitwise` already rejected the same operand for `y|0`;
-//! arithmetic now rejects it too.
+//! integer" test.
 //!
 //! # What the fix does
 //!
-//! A clean rejection (non-zero exit, a specific message, no raw pointer, no
-//! signal) for `+ - * / %` and unary `-` when an operand's static type proves a
-//! heap value. Matching node exactly is out of scope: `+` would need string
-//! concatenation (§7.2 item 13) and `- * / %` would need `ToNumber` of an array
-//! or an object, and this subset has neither.
-//!
-//! `JxValue` is deliberately *not* rejected — it is integer-by-default in this
-//! subset, which is what lets `function f(a){ return a + 1; }` take the integer
-//! path for a parameter.
+//! The operand goes through `ToPrimitive`/`ToNumber`/`ToString` at the
+//! arithmetic site, so every case below answers node v22.24.0 exactly: `+` with
+//! a heap operand concatenates (`1,21`, `[object Object]1`, the function's
+//! source text followed by `1`), and `- * / %` plus unary `-` convert to a
+//! number (`NaN` for an array or an object). The suite used to pin a clean
+//! rejection for all of these, from before the subset had `ToString`; those
+//! pins are gone and the values are node's.
 //!
 //! # What must not regress
 //!
 //! Every scalar form keeps its node answer: `a[1][0]+1` → `4`, `a[0][0]+1` → `2`,
 //! `a[0]-1` → `0`, `a.length+1` → `3`, `o.a+1` → `2`, and `print(y)` on the
-//! nested-array element still prints `[ 1, 2 ]`.
+//! nested-array element still prints `[ 1, 2 ]`. The answers are also
+//! byte-identical across runs — the defect these tests were written for was a
+//! per-run pointer, so determinism is asserted separately below.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -206,30 +204,6 @@ fn spawn(jx: &Path, path: &Path) -> Run {
     }
 }
 
-/// A program must exit non-zero with a specific message, print nothing to
-/// stdout, and never signal or hang.
-fn expect_clean_reject(jx: &Path, name: &str, src: &str) {
-    let run = run_jx(jx, src);
-    assert!(
-        matches!(run.outcome, Outcome::Err(_)),
-        "{}: expected a clean rejection, got {}",
-        name,
-        run.describe()
-    );
-    assert!(
-        run.stdout.trim().is_empty(),
-        "{}: a clean rejection must not print a value, got stdout {:?}",
-        name,
-        run.stdout
-    );
-    assert!(
-        run.stderr.contains("arithmetic on an array, object, function or string operand"),
-        "{}: expected the ARITH_NONNUM_ERR message, got stderr {:?}",
-        name,
-        run.stderr
-    );
-}
-
 /// A program must exit 0 and print exactly `want` (node's answer).
 fn expect_out(jx: &Path, name: &str, src: &str, want: &str) {
     let run = run_jx(jx, src);
@@ -253,57 +227,66 @@ fn expect_out(jx: &Path, name: &str, src: &str, want: &str) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn nested_array_element_in_arithmetic_is_a_clean_rejection() {
+fn nested_array_element_in_arithmetic_matches_node() {
     let Some(jx) = binary() else { return };
     // The §4 rule-7 repro. Every one of these printed a raw pointer that
-    // differed on every run; node prints `1,21` (string concatenation, which
-    // this subset does not support).
-    expect_clean_reject(
+    // differed on every run; the `+` forms now concatenate and the numeric
+    // operators convert, so each answers node's value.
+    expect_out(
         &jx,
         "elem_add",
         "let a=[[1,2],[3,4]]; let y=a[0]; print(y+1);",
+        "1,21",
     );
-    expect_clean_reject(
+    expect_out(
         &jx,
         "elem_add_direct",
         "let a=[[1,2],[3,4]]; print(a[0]+1);",
+        "1,21",
     );
-    expect_clean_reject(
+    expect_out(
         &jx,
         "elem_sub",
         "let a=[[1,2],[3,4]]; let y=a[0]; print(y-1);",
+        "NaN",
     );
-    expect_clean_reject(
+    expect_out(
         &jx,
         "elem_mul",
         "let a=[[1,2],[3,4]]; let y=a[0]; print(y*2);",
+        "NaN",
     );
-    expect_clean_reject(
+    expect_out(
         &jx,
         "elem_div",
         "let a=[[1,2],[3,4]]; let y=a[0]; print(y/1);",
+        "NaN",
     );
-    expect_clean_reject(
+    expect_out(
         &jx,
         "elem_mod",
         "let a=[[1,2],[3,4]]; let y=a[0]; print(y%1);",
+        "NaN",
     );
-    expect_clean_reject(
+    expect_out(
         &jx,
         "elem_neg",
         "let a=[[1,2],[3,4]]; let y=a[0]; print(-y);",
+        "NaN",
     );
     // A compound assignment is `y = y + 1`, so it takes the same path.
-    expect_clean_reject(
+    expect_out(
         &jx,
         "elem_compound",
         "let a=[[1,2],[3,4]]; let y=a[0]; y+=1; print(y);",
+        "1,21",
     );
     // Both operands heap-typed.
-    expect_clean_reject(
+    expect_out(
         &jx,
         "elem_both",
         "let a=[[1,2],[3,4]]; print(a[0]+a[1]);",
+        "1,23,4",
     );
 }
 
@@ -312,22 +295,24 @@ fn nested_array_element_in_arithmetic_is_a_clean_rejection() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn other_heap_operands_are_clean_rejections() {
+fn other_heap_operands_match_node() {
     let Some(jx) = binary() else { return };
     // A flat array literal in arithmetic.
-    expect_clean_reject(&jx, "arr_add", "let a=[1,2]; print(a+1);");
-    expect_clean_reject(&jx, "arr_sub", "let a=[1,2]; print(a-1);");
+    expect_out(&jx, "arr_add", "let a=[1,2]; print(a+1);", "1,21");
+    expect_out(&jx, "arr_sub", "let a=[1,2]; print(a-1);", "NaN");
     // An array reached through an object field: `type_of` widens a non-float,
     // non-string field to `JxValue`, so the declared field type is the only
     // place the array-ness is visible.
-    expect_clean_reject(&jx, "field_add", "let o={a:[1,2]}; print(o.a+1);");
-    // An object and a function value.
-    expect_clean_reject(&jx, "obj_add", "let o={a:1}; print(o+1);");
-    expect_clean_reject(&jx, "fn_add", "function f(){} print(f+1);");
-    expect_clean_reject(
+    expect_out(&jx, "field_add", "let o={a:[1,2]}; print(o.a+1);", "1,21");
+    // An object and a function value: `ToPrimitive` gives `[object Object]` and
+    // the function's source text, then `+` concatenates.
+    expect_out(&jx, "obj_add", "let o={a:1}; print(o+1);", "[object Object]1");
+    expect_out(&jx, "fn_add", "function f(){} print(f+1);", "function f(){}1");
+    expect_out(
         &jx,
         "fn_expr_add",
         "let g=function(){return 1;}; print(g+1);",
+        "function(){return 1;}1",
     );
     // Recategorized 2026-11-14: ToNumber applies to `- * / %` operands too
     // (ES §7.1.3), so `"x"-1` is NaN and `"5"*2` is 10 — node answers exactly
@@ -399,23 +384,23 @@ fn the_array_value_itself_still_prints() {
 }
 
 // ---------------------------------------------------------------------------
-// §4 rule 7 — the rejection is byte-identical on every run
+// §4 rule 7 — the answer is byte-identical on every run, and it is node's
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_rejection_is_deterministic() {
+fn the_answer_is_deterministic() {
     let Some(jx) = binary() else { return };
     let cases = [
-        "let a=[[1,2],[3,4]]; let y=a[0]; print(y+1);",
-        "let a=[[1,2],[3,4]]; print(a[0]+1);",
-        "let o={a:[1,2]}; print(o.a+1);",
-        "let a=[1,2]; print(a+1);",
-        "function f(){} print(f+1);",
-        "let a=[[1,2],[3,4]]; let y=a[0]; print(y-1);",
-        "let a=[[1,2],[3,4]]; let y=a[0]; print(-y);",
-        "let a=[[1,2],[3,4]]; let y=a[0]; y+=1; print(y);",
+        ("let a=[[1,2],[3,4]]; let y=a[0]; print(y+1);", "1,21"),
+        ("let a=[[1,2],[3,4]]; print(a[0]+1);", "1,21"),
+        ("let o={a:[1,2]}; print(o.a+1);", "1,21"),
+        ("let a=[1,2]; print(a+1);", "1,21"),
+        ("function f(){} print(f+1);", "function f(){}1"),
+        ("let a=[[1,2],[3,4]]; let y=a[0]; print(y-1);", "NaN"),
+        ("let a=[[1,2],[3,4]]; let y=a[0]; print(-y);", "NaN"),
+        ("let a=[[1,2],[3,4]]; let y=a[0]; y+=1; print(y);", "1,21"),
     ];
-    for src in cases {
+    for (src, want) in cases {
         let first = run_jx(&jx, src);
         for i in 1..DET_RUNS {
             let again = run_jx(&jx, src);
@@ -437,12 +422,12 @@ fn the_rejection_is_deterministic() {
                 i, src
             );
         }
-        // And the value it prints is never a raw pointer.
-        assert!(
-            first.stdout.trim().is_empty(),
-            "{:?} must not print a value, got {:?}",
-            src,
-            first.stdout
+        // And the value it prints is node's, never a raw pointer.
+        assert_eq!(
+            first.stdout.trim(),
+            want,
+            "{:?} must print node's answer",
+            src
         );
     }
 }
