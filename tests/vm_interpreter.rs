@@ -183,7 +183,11 @@ fn int_arithmetic_add_sub_mul_div_mod() {
         vec![],
     );
     let v = run(&one(f)).expect("run");
-    assert!(matches!(v, Value::Int(54)), "expected Int(54), got {v:?}");
+    // JS `/` is exact division to a double: 10/3 is 3.3333333333333335.
+    assert!(
+        matches!(v, Value::Float(x) if x == 54.333333333333336),
+        "expected Float(54.333333333333336), got {v:?}"
+    );
 }
 
 #[test]
@@ -659,7 +663,7 @@ fn uncaught_throw_is_err_not_panic() {
         vec![],
     );
     match run(&one(f)) {
-        Err(e) => assert!(e.contains("uncaught"), "expected uncaught error, got {e:?}"),
+        Err(e) => assert!(e.contains("Uncaught"), "expected uncaught error, got {e:?}"),
         Ok(v) => panic!("expected Err, got {v:?}"),
     }
 }
@@ -1195,7 +1199,9 @@ fn iterator_close_calls_return_method() {
             Instr::Str { dst: 1, k: kclosed },
             Instr::Bool { dst: 2, val: true },
             Instr::SetProp { dst: 3, obj: 0, key: 1, val: 2 },
-            Instr::Undef { dst: 4 },
+            // IteratorClose requires the return method to answer an object
+            // when the close is not itself unwinding a throw.
+            Instr::NewObject { dst: 4 },
             Instr::Ret { val: 4 },
         ]],
         vec![],
@@ -1414,7 +1420,9 @@ fn new_constructor_binds_this_and_returns_object() {
             Instr::Str { dst: 1, k: kv },
             Instr::Const { dst: 2, k: k7 },
             Instr::SetProp { dst: 3, obj: 0, key: 1, val: 2 },
-            Instr::Undef { dst: 4 },
+            // IteratorClose requires the return method to answer an object
+            // when the close is not itself unwinding a throw.
+            Instr::NewObject { dst: 4 },
             Instr::Ret { val: 4 },
         ]],
         vec![],
