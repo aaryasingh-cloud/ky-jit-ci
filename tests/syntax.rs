@@ -450,19 +450,18 @@ fn syntax_switch() {
             "let x = 3; let b = x > 5; switch (b) { case true: print(1); break; case false: print(0); break; }",
             Expect::Value(0),
         ),
-        // A boolean `case` against a numeric discriminant can never match, and
-        // the lowering cannot say so from the raw register, so it is rejected
-        // rather than answered from `0`/`1`.
+        // A boolean `case` against a numeric discriminant never matches
+        // (`===` is strict across types), so `default` runs.
         case(
-            "bool_case_int_disc_rejected",
+            "bool_case_int_disc_never_matches",
             "let x = 0; switch (x) { case true: print(1); break; default: print(0); }",
-            Expect::Err,
+            Expect::Out("0"),
         ),
-        // A string discriminant cannot be compared (no string values).
+        // A string discriminant compares with `===` like any other value.
         case(
-            "string_disc_rejected",
+            "string_disc_matches",
             "let s = \"hi\"; switch (s) { case \"hi\": print(1); break; }",
-            Expect::Err,
+            Expect::Out("1"),
         ),
             ],
         );
@@ -629,19 +628,17 @@ fn syntax_typeof() {
                 case("bare_literal", "print(typeof 1);", Expect::Out("number")),
                 case("bare_string", "print(typeof \"s\");", Expect::Out("string")),
                 case("bare_stored", "let t = typeof 1.5; print(t);", Expect::Out("number")),
-                // A type the boundary proofs cannot resolve is still a clean
-                // error, never a guess.
+                // A field read has a runtime type, so `typeof` answers it.
                 case(
-                    "bare_unknown_rejected",
+                    "bare_unknown_resolves",
                     "let o = {x: 1}; print(typeof o.x);",
-                    Expect::Err,
+                    Expect::Out("number"),
                 ),
-                // A type the boundary proofs never settle is rejected, not
-                // guessed.
+                // `typeof` of a parameter is settled per call.
                 case(
-                    "unknown_rejected",
+                    "unknown_resolves_per_call",
                     "function g(v) { return typeof v === \"number\"; } print(g(\"s\")); print(g(1));",
-                    Expect::Err,
+                    Expect::Out("false true"),
                 ),
             ],
         );
