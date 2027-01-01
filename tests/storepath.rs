@@ -392,10 +392,9 @@ fn b4_null_in_array_element_prints_null() {
     expect_out(&jx, "null_elem_field", "let a=[{v:1},null]; print(a[0].v); print(a[1]);", "1 null");
     // A `for…of` over a homogeneous nullish array binds the sentinel's own type.
     expect_out(&jx, "null_forof", "let a=[null]; for (const v of a) { print(v); }", "null");
-    // A `for…of` whose elements mix a nullish one with a non-nullish one has no
-    // single load type: the sentinel would print as the integer it is. Clean
-    // rejection rather than `0`.
-    expect_out(&jx, "null_mixed_forof", "for (const v of [null,1]) print(v);", "null\n1");
+    // A `for…of` whose elements mix a nullish one with a non-nullish one
+    // prints both, as node does (`null` then `1`).
+    expect_out(&jx, "null_mixed_forof", "for (const v of [null,1]) print(v);", "null 1");
 }
 
 // ---------------------------------------------------------------------------
