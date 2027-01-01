@@ -175,6 +175,31 @@ mod derived_pointer {
         matches!(op, Op::Call { .. } | Op::TailCall { .. })
     }
 
+    /// Host helpers that only *read*: `jx_str_eq` and `jx_str_cmp` walk two
+    /// NUL-terminated byte runs and answer an integer. Neither allocates, so
+    /// neither can move the heap, and a derived pointer held across one is
+    /// still valid when it returns — a call to one is not a MayGC point.
+    fn is_gc_free_helper(fid: u32) -> bool {
+        use crate::backend::x86_64::{FID_STR_CMP, FID_STR_EQ};
+        fid == FID_STR_EQ || fid == FID_STR_CMP
+    }
+
+    /// Does this op call a helper that cannot move the heap? Only a direct call
+    /// whose callee is a `FuncAddr` materialised in the same block qualifies:
+    /// such a callee is a fixed host-helper address, resolved at compile time.
+    /// A callee that arrives as a block parameter (or any other value) may be
+    /// arbitrary guest code, so it stays a MayGC point — fail closed.
+    fn is_gc_free_call(op: &Op, helper_fid: &[Option<u32>]) -> bool {
+        match op {
+            Op::Call { callee, .. } => helper_fid
+                .get(callee.0 as usize)
+                .copied()
+                .flatten()
+                .is_some_and(is_gc_free_helper),
+            _ => false,
+        }
+    }
+
     /// Every VReg an op reads. A terminator's edge arguments count as reads: they
     /// are values this block hands to a successor, so they are live up to it. The
     /// extraction is exact — an over-approximated use set would inflate liveness and
@@ -197,6 +222,7 @@ mod derived_pointer {
             | Op::F64Sub { left, right }
             | Op::F64Mul { left, right }
             | Op::F64Div { left, right }
+            | Op::F64Mod { left, right }
             | Op::I32Eq { left, right }
             | Op::I32Ne { left, right }
             | Op::I32Lt { left, right }
@@ -325,11 +351,15 @@ mod derived_pointer {
         let mut def: Vec<Vec<bool>> = Vec::with_capacity(n);
         let mut derived: Vec<Vec<bool>> = Vec::with_capacity(n);
         let mut use_: Vec<Vec<bool>> = Vec::with_capacity(n);
+        // Per block: vreg → the host-helper fid a `FuncAddr` put there, so the
+        // MayGC walk can tell a leaf read-only helper call from a guest call.
+        let mut helper_fid: Vec<Vec<Option<u32>>> = Vec::with_capacity(n);
         for blk in blocks {
             let sz = blk.params.len() + blk.ops.as_slice().len();
             let mut d = vec![false; sz];
             let mut dv = vec![false; sz];
             let mut u = vec![false; sz];
+            let mut hf = vec![None; sz];
             for i in 0..blk.params.len() {
                 d[i] = true; // a parameter is defined at block entry
             }
@@ -345,10 +375,14 @@ mod derived_pointer {
                 if derived_result(op) {
                     dv[my] = true;
                 }
+                if let Op::FuncAddr { fid } = op {
+                    hf[my] = Some(fid.0);
+                }
             }
             def.push(d);
             derived.push(dv);
             use_.push(u);
+            helper_fid.push(hf);
         }
 
         // Backward liveness fixpoint (greatest fixpoint of the may-equations).
@@ -410,7 +444,7 @@ mod derived_pointer {
             let mut live = live_out[b].clone();
             let mut found: Option<(usize, VReg)> = None;
             for j in (0..ops.len()).rev() {
-                if is_maygc(&ops[j]) {
+                if is_maygc(&ops[j]) && !is_gc_free_call(&ops[j], &helper_fid[b]) {
                     for v in 0..nvreg[b] {
                         if derived[b][v] && live[v] {
                             if found.map_or(true, |(oj, _)| j < oj) {
@@ -556,6 +590,52 @@ mod derived_pointer {
             assert_eq!(v.block, BId(0));
             assert_eq!(v.op_index, 3); // the Call, after the injected LoadElem
             assert_eq!(v.derived, VReg(4)); // the injected LoadElem result
+        }
+
+        /// A key string loaded out of the `for…in` key array is a derived
+        /// pointer that a shape key-lookup chain holds across each `jx_str_eq`
+        /// call. That helper only compares bytes, so it cannot move the heap and
+        /// the body must verify; the same body with an unresolved callee (a
+        /// parameter that may be guest code) is still rejected.
+        #[test]
+        fn verify_accepts_a_derived_pointer_across_a_str_eq_helper() {
+            fn build(region: &mut Region, helper_callee: bool) -> Function {
+                let mut b = BraunBuilder::new(region);
+                b.start_function(
+                    FId(1),
+                    "key_chain".into(),
+                    vec![
+                        ("keys".into(), Type::ArrayObject(ElemKind::PackedObject)),
+                        ("i".into(), i32()),
+                        ("callee".into(), i64()),
+                    ],
+                );
+                let key = b.emit(Op::LoadElem {
+                    object: VReg(0),
+                    index: VReg(1),
+                    offset: 0,
+                    ty: Type::Latin1String,
+                });
+                let callee = if helper_callee {
+                    b.emit(Op::FuncAddr {
+                        fid: FId(crate::backend::x86_64::FID_STR_EQ),
+                    })
+                } else {
+                    b.emit(Op::ConstInt { value: 0, ty: i64() })
+                };
+                let name = b.emit(Op::ConstString { value: "a".into() });
+                let _eq = b.emit(Op::Call { callee, args: vec![key, name] });
+                b.return_(key);
+                b.finish_function()
+            }
+
+            let mut r1 = Region::new();
+            assert!(verify(&build(&mut r1, true)).is_ok(), "read-only helper is not MayGC");
+
+            let mut r2 = Region::new();
+            let v = verify(&build(&mut r2, false)).unwrap_err();
+            assert_eq!(v.op_index, 3); // the Call through the unknown callee
+            assert_eq!(v.derived, VReg(3)); // the key LoadElem result
         }
     }
 }
