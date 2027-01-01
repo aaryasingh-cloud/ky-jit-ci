@@ -46,5 +46,5 @@ fn canonical_to_property_key_preserves_symbol_unicode_and_negative_zero(){
  assert_eq!(key(Value::Symbol(7)).unwrap(),Value::Symbol(7));
  assert_eq!(key(Value::Float(-0.0)).unwrap(),Value::String("0".into()));
  assert_eq!(key(Value::Number(2147483648.0)).unwrap(),Value::String("2147483648".into()));
- assert_eq!(key(Value::Utf16String(vec![0xd800])).unwrap(),Value::Utf16String(vec![0xd800]));
+ assert_eq!(key(Value::Utf16String(vec![0xd800].into())).unwrap(),Value::Utf16String(vec![0xd800].into()));
 }

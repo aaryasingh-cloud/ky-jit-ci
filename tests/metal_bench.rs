@@ -821,6 +821,10 @@ mod kernel_admission {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1319,6 +1323,10 @@ mod fact_side_channel {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1598,6 +1606,10 @@ mod boxed_branch_conditions {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1856,6 +1868,10 @@ mod realm_stable_shape_identity {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2087,6 +2103,10 @@ mod interval_widening_monotone {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2238,6 +2258,7 @@ fn the_nested_loop_families_admit_at_every_bound() {
 //    run, with only the clock varying.
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "llvm-backend")]
 mod metal_ledger {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -2671,6 +2692,7 @@ mod metal_ledger {
 /// answered `-0`. The bridge now rebuilds the completion as the Number
 /// `-0`, and the host echoes it through `format_f64_v8`, the renderer the
 /// VM's own completion echo uses.
+#[cfg(feature = "llvm-backend")]
 mod negzero_completion {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -2692,6 +2714,10 @@ mod negzero_completion {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2906,6 +2932,7 @@ mod negzero_completion {
 /// emitter re-lowers, verifies and optimizes *what was staged*. Off is the
 /// only state any existing caller has ever seen, so the default must stay
 /// byte-identical; on must still answer what the reference answers.
+#[cfg(feature = "llvm-backend")]
 mod proof_gated_emit_staging {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -3756,6 +3783,7 @@ mod metal_try_throw {
 // boundary the gate has to hold.
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "llvm-backend")]
 mod bridge_pipeline_admission {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -4063,6 +4091,7 @@ mod bridge_pipeline_admission {
 // cannot bound are all declined rather than guessed, because a wrong element
 // access is a wrong answer or a crash.
 // ---------------------------------------------------------------------------
+#[cfg(feature = "llvm-backend")]
 mod stack_buffer_protocol {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -5924,6 +5953,7 @@ mod guard_split_transfer_corpus {
 /// proof, and the machine still executes the real operation. A case the model
 /// cannot soundly range keeps the precise, named decline it always had — the
 /// generic path answers, which is always correct.
+#[cfg(feature = "llvm-backend")]
 mod own_data_interval_family {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -5945,6 +5975,10 @@ mod own_data_interval_family {
             .arg(format!("--tier={tier}"))
             .arg(path)
             .env_remove("JX_FORCE_VM")
+            // The tier trace is opt-in since 2026-12-24 (`--tier=…` no longer
+            // implies it, so stderr parallel to node stays empty); these tests
+            // assert WHICH tier answered, so they ask for the trace explicitly.
+            .env("JX_TRACE_TIER", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
