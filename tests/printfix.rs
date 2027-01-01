@@ -503,32 +503,21 @@ fn printfix_threading_after_scalar_print() {
 #[test]
 fn printfix_bug3_unbounded_recursion() {
     let Some(jx) = binary() else { return };
-    // node prints nothing and exits 1. jx prints a spurious `1` to stdout
-    // first, then exits 1 with `runtime trap 1073741826 (a guard failed)`.
+    // node prints nothing and exits 1 (`RangeError: Maximum call stack size
+    // exceeded`).
     //
-    // ROOT CAUSE (backend, not editable here): the stack-overflow trap stub
-    // (`emit_trap_stubs` in `src/backend/x86_64.rs`) records the trap id, sets
-    // `rax = 1` (the undefined sentinel) and unwinds ONE frame via
-    // `exit_function`. For `function f(){ return f(); }` that makes the whole
-    // recursion unwind naturally — each `f` returns the sentinel — and `<main>`
-    // then CONTINUES executing, so `print(f())` prints the sentinel `1` (and
-    // any statement after it runs too: `print(f()); print("after")` prints
-    // `1\nafter`). The clean fix is for the stack-overflow trap to abort the
-    // whole computation (unwind every frame back to `main.call_i64()`), so no
-    // code after the trap runs. A driver-side "discard stdout on trap" cannot
-    // do this correctly: it would also discard the valid output of a program
-    // that prints and then traps without printing the trapped value (e.g.
-    // `print("a"); function f(){return f();} f();` correctly prints `a` today).
-    //
-    // The trap itself is correct and must stay a clean exit-1 with no signal,
-    // so that half is pinned; the spurious stdout is pinned as measured.
+    // The stack-overflow trap stub used to set `rax = 1` (the undefined
+    // sentinel) and unwind ONE frame via `exit_function`, so `print(f())`
+    // printed that sentinel before `<main>` carried on. The trap now aborts the
+    // whole computation instead, so nothing after it runs and stdout stays
+    // empty — node-identical.
     let run = run_jx(&jx, "function f() { return f(); } print(f());");
     assert!(
         matches!(run.outcome, Outcome::Err(1)),
         "b3: expected a clean exit 1 (no signal, no hang), got {}",
         run.describe()
     );
-    assert_eq!(run.out(), "1", "b3: spurious stdout changed — see the comment");
+    assert_eq!(run.out(), "", "b3: the trap must abort before printing");
     assert_no_pointer("b3", &run);
 }
 

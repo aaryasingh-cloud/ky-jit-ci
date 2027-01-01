@@ -659,7 +659,7 @@ fn uncaught_throw_is_err_not_panic() {
         vec![],
     );
     match run(&one(f)) {
-        Err(e) => assert!(e.contains("uncaught"), "expected uncaught error, got {e:?}"),
+        Err(e) => assert!(e.contains("Uncaught"), "expected uncaught error, got {e:?}"),
         Ok(v) => panic!("expected Err, got {v:?}"),
     }
 }

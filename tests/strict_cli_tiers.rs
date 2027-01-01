@@ -15,6 +15,7 @@ fn success(o:&Output,want:&str,tier:&str){
     assert_eq!(String::from_utf8_lossy(&o.stdout),want);
     assert_eq!(e.lines().filter(|l|l.starts_with("JX-TIER:")).collect::<Vec<_>>(),vec![format!("JX-TIER: {tier}")]);
 }
+#[cfg(feature = "llvm-backend")]
 #[test]
 fn strict_lanes_and_default() {
     for args in [&["--tier=metal-only"][..],&["--tier=hybrid"][..],&[][..]]{
@@ -66,6 +67,7 @@ fn vm_recursive_declaration_capture(){
     ] {success(&run(src,&["--tier=vm-only"]),want,"vm");}
 }
 
+#[cfg(feature = "llvm-backend")]
 #[test]
 fn native_literal_number_division_and_remainder(){
     for (src,want) in [
@@ -102,6 +104,7 @@ fn vm_concise_arrow_captures_its_parameters(){
     ] {success(&run(src,&["--tier=vm-only"]),"42\n","vm");}
 }
 
+#[cfg(feature = "llvm-backend")]
 #[test]
 fn llvm_float_constants_and_real_arithmetic(){
     for (src,want) in [

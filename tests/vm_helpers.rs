@@ -14,8 +14,7 @@ use jx_ir::vm::helpers::{
     prop_key, proto_of, render, set_proto_link, strict_eq, to_boolean, CmpOp, NumOp, PropKey,
     FLAG_ARRAY, FLAG_CLOSURE,
 };
-use jx_ir::vm::interpreter::Interpreter;
-use jx_ir::vm::{Block, BytecodeFunction, BytecodeModule, Instr};
+use jx_ir::vm::Instr;
 use jx_ir::{ElemKind, Type};
 
 fn s(v: &str) -> Value {
@@ -38,9 +37,22 @@ fn render_all_value_kinds() {
     assert_eq!(render(&Value::Float(2.0)), "2"); // integral double: no decimal point
     assert_eq!(render(&Value::Float(f64::NAN)), "NaN");
     assert_eq!(render(&s("hi")), "hi");
-    assert_eq!(render(&Value::Symbol(3)), "Symbol(3)");
+    // A symbol has no ToString (ES §7.1.17 rejects it), so this heap-free
+    // renderer must never spell the engine's internal id (`Symbol(3)`): a
+    // well-known id keeps node's descriptive name, a local id renders bare.
+    // `String(sym)` / `sym.toString()` get the real description from the
+    // interpreter's SymbolRegistry, not from here.
+    assert_eq!(render(&Value::Symbol(3)), "Symbol()");
+    let iterator = jx_ir::runtime::symbol::well_known_symbol("iterator").unwrap();
+    assert_eq!(render(&Value::Symbol(iterator)), "Symbol(Symbol.iterator)");
     assert_eq!(render(&Value::Object(ObjectRef(0))), "[object Object]");
-    assert_eq!(render(&Value::Closure { func: 2, env: 0 }), "function () { [code] }");
+    // A callable with no interpreter in reach answers the ECMAScript
+    // §20.2.4.6 NativeFunction form (`function name() { [native code] }`),
+    // never a "[code]" placeholder no engine prints and no parser accepts.
+    assert_eq!(
+        render(&Value::Closure { func: 2, env: 0 }),
+        "function () { [native code] }"
+    );
     // Internal TDZ sentinel — never a normal JS value, but render must not panic.
     assert_eq!(render(&Value::TdzSentinel), "<tdz-sentinel>");
 }
@@ -57,8 +69,9 @@ fn js_number_to_string_edges() {
     // Integral doubles below 1e21 print without a decimal point.
     assert_eq!(js_number_to_string(1e15), "1000000000000000");
     assert_eq!(js_number_to_string(9007199254740992.0), "9007199254740992"); // 2^53
-    // At/above 1e21 the integral fast path is skipped; Display has no exponent.
-    assert_eq!(js_number_to_string(1e21), "1000000000000000000000");
+    // At/above 1e21 ECMAScript Number::toString uses exponential notation
+    // (node v22: String(1e21) === "1e+21").
+    assert_eq!(js_number_to_string(1e21), "1e+21");
     // Non-integral values use Display formatting.
     assert_eq!(js_number_to_string(-2.5), "-2.5");
 }
@@ -75,12 +88,15 @@ fn as_f64_to_number_edges() {
     assert_eq!(as_f64(&Value::Bool(false)).unwrap(), 0.0);
     assert_eq!(as_f64(&Value::Null).unwrap(), 0.0); // ToNumber(null) = +0
     assert!(as_f64(&Value::Undefined).unwrap().is_nan()); // ToNumber(undefined) = NaN
-    // Objects/symbols/strings route through ToPrimitive elsewhere (Phase 2
-    // ops_objects); the primitive helper rejects them with Err, never panics.
-    assert!(as_f64(&s("12")).is_err());
+    // ES ToNumber: a string parses per StringToNumber (`+"12"` is 12, node
+    // v22). Symbols and ordinary objects are TypeErrors; a function object's
+    // ToPrimitive answers its source text, which never parses, so a closure
+    // is NaN; the TDZ sentinel is a ReferenceError, never a panic.
+    assert_eq!(as_f64(&s("12")).unwrap(), 12.0);
+    assert!(as_f64(&s("nope")).unwrap().is_nan());
     assert!(as_f64(&Value::Symbol(1)).is_err());
     assert!(as_f64(&Value::Object(ObjectRef(0))).is_err());
-    assert!(as_f64(&Value::Closure { func: 0, env: 0 }).is_err());
+    assert!(as_f64(&Value::Closure { func: 0, env: 0 }).unwrap().is_nan());
     assert!(as_f64(&Value::TdzSentinel).is_err());
 }
 
@@ -171,11 +187,15 @@ fn abstract_eq_skeleton_matches_strict() {
         (Value::Bool(true), Value::Bool(true)),
     ];
     for (a, b) in &pairs {
-        assert_eq!(abstract_eq(a, b), strict_eq(a, b), "abstract_eq must match strict_eq for {a:?} == {b:?}");
+        assert_eq!(abstract_eq(a, b), strict_eq(a, b), "equal-representation pairs: {a:?} == {b:?}");
     }
-    assert!(!abstract_eq(&Value::Null, &Value::Undefined));
+    // ES Abstract Equality (node v22): null == undefined is true, and a
+    // number/string pair compares numerically (`"1" == 1` is true).
+    assert!(abstract_eq(&Value::Null, &Value::Undefined));
+    assert!(abstract_eq(&Value::Undefined, &Value::Null));
     assert!(abstract_eq(&Value::Int(1), &Value::Float(1.0)));
-    assert!(!abstract_eq(&s("1"), &Value::Int(1)));
+    assert!(abstract_eq(&s("1"), &Value::Int(1)));
+    assert!(abstract_eq(&s("0"), &Value::Bool(false)));
 }
 
 // ---------------------------------------------------------------------------
@@ -187,9 +207,9 @@ fn num_binop_int_ops_stay_int() {
     assert!(matches!(num_binop(NumOp::Add, Value::Int(2), Value::Int(3)).unwrap(), Value::Int(5)));
     assert!(matches!(num_binop(NumOp::Sub, Value::Int(2), Value::Int(3)).unwrap(), Value::Int(-1)));
     assert!(matches!(num_binop(NumOp::Mul, Value::Int(4), Value::Int(5)).unwrap(), Value::Int(20)));
-    // Int/Int division is integer division in the skeleton (wrapping_div).
-    assert!(matches!(num_binop(NumOp::Div, Value::Int(10), Value::Int(2)).unwrap(), Value::Int(5)));
-    assert!(matches!(num_binop(NumOp::Div, Value::Int(7), Value::Int(2)).unwrap(), Value::Int(3)));
+    // JS `/` always yields a double (10/2 === 5, 7/2 === 3.5).
+    assert!(matches!(num_binop(NumOp::Div, Value::Int(10), Value::Int(2)).unwrap(), Value::Float(f) if f == 5.0));
+    assert!(matches!(num_binop(NumOp::Div, Value::Int(7), Value::Int(2)).unwrap(), Value::Float(f) if f == 3.5));
     assert!(matches!(num_binop(NumOp::Mod, Value::Int(7), Value::Int(3)).unwrap(), Value::Int(1)));
     assert!(matches!(num_binop(NumOp::Mod, Value::Int(-7), Value::Int(3)).unwrap(), Value::Int(-1)));
 }
@@ -256,8 +276,13 @@ fn num_binop_float_mixed_and_errors() {
         Value::Float(f) => assert!(f.is_nan()),
         other => panic!("expected NaN, got {other:?}"),
     }
-    // Non-numeric operands are an Err, never a panic.
-    assert!(num_binop(NumOp::Add, s("a"), Value::Int(1)).is_err());
+    // A non-numeric string converts to NaN (node: `"a" * 1` is NaN); an
+    // ordinary object's ToPrimitive is an observable guest call, so the
+    // heap-free helper fails closed with a TypeError.
+    match num_binop(NumOp::Add, s("a"), Value::Int(1)).unwrap() {
+        Value::Float(f) => assert!(f.is_nan()),
+        other => panic!("expected NaN, got {other:?}"),
+    }
     assert!(num_binop(NumOp::Mul, Value::Object(ObjectRef(0)), Value::Int(1)).is_err());
 }
 
@@ -284,14 +309,16 @@ fn add_string_concat_vs_numeric() {
 #[test]
 fn neg_edges() {
     assert!(matches!(neg(Value::Int(5)).unwrap(), Value::Int(-5)));
-    assert!(matches!(neg(Value::Int(0)).unwrap(), Value::Int(0)));
+    // JS -0 is a negative zero.
+    assert!(matches!(neg(Value::Int(0)).unwrap(), Value::Float(f) if f == 0.0 && f.is_sign_negative()));
     // -i32::MIN overflows i32 → widens to Float.
     assert!(matches!(neg(Value::Int(i32::MIN)).unwrap(), Value::Float(f) if f == 2147483648.0));
     assert!(matches!(neg(Value::Float(2.5)).unwrap(), Value::Float(f) if f == -2.5));
     assert!(matches!(neg(Value::Float(-0.0)).unwrap(), Value::Float(f) if f == 0.0 && f.is_sign_positive()));
-    // Non-numbers are an Err.
-    assert!(neg(s("x")).is_err());
-    assert!(neg(Value::Null).is_err());
+    // ToNumber: a non-numeric string is NaN, null is -0; a Symbol throws.
+    assert!(matches!(neg(s("x")).unwrap(), Value::Float(f) if f.is_nan()));
+    assert!(matches!(neg(Value::Null).unwrap(), Value::Float(f) if f == 0.0 && f.is_sign_negative()));
+    assert!(neg(Value::Symbol(1)).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -311,8 +338,10 @@ fn compare_relational_numeric_and_string() {
     assert!(compare(CmpOp::Gt, &s("b"), &s("a")).unwrap());
     assert!(compare(CmpOp::Le, &s("a"), &s("a")).unwrap());
     assert!(!compare(CmpOp::Lt, &s("abc"), &s("ab")).unwrap());
-    // String vs number in the skeleton: no ToPrimitive coercion → Err.
-    assert!(compare(CmpOp::Lt, &s("10"), &Value::Int(2)).is_err());
+    // String vs number: the string converts to a number (node: "10" < 2 is
+    // false, "1" < 2 is true).
+    assert_eq!(compare(CmpOp::Lt, &s("10"), &Value::Int(2)).unwrap(), false);
+    assert_eq!(compare(CmpOp::Lt, &s("1"), &Value::Int(2)).unwrap(), true);
 }
 
 #[test]
@@ -321,7 +350,7 @@ fn compare_equality_ops() {
     assert!(!compare(CmpOp::Ne, &Value::Int(1), &Value::Float(1.0)).unwrap());
     assert!(compare(CmpOp::StrictEq, &Value::Int(1), &Value::Float(1.0)).unwrap());
     assert!(compare(CmpOp::StrictNe, &s("1"), &Value::Int(1)).unwrap());
-    assert!(!compare(CmpOp::Eq, &Value::Null, &Value::Undefined).unwrap());
+    assert!(compare(CmpOp::Eq, &Value::Null, &Value::Undefined).unwrap());
     assert!(compare(CmpOp::StrictEq, &Value::Object(ObjectRef(7)), &Value::Object(ObjectRef(7))).unwrap());
     assert!(compare(CmpOp::Ne, &Value::Object(ObjectRef(7)), &Value::Object(ObjectRef(8))).unwrap());
 }
@@ -351,7 +380,7 @@ fn prop_key_conversion_matrix() {
     assert_eq!(prop_key(&Value::Object(ObjectRef(0))).unwrap(), PropKey::Name("[object Object]".into()));
     assert_eq!(
         prop_key(&Value::Closure { func: 0, env: 0 }).unwrap(),
-        PropKey::Name("function () { [code] }".into())
+        PropKey::Name("function () { [native code] }".into())
     );
 }
 
@@ -404,7 +433,7 @@ fn heap_guarded_access_and_flags() {
 
 #[test]
 fn proto_link_roundtrip() {
-    let mut obj = HeapObject { shape_id: 1, flags: 0, aux: 0, fields: vec![] };
+    let mut obj = HeapObject { shape_id: 1, flags: 0, aux: 0, fields: vec![], identity: Default::default() };
     assert_eq!(proto_of(&obj), None); // aux == 0 → null proto
     // Index 0 must be representable (aux stores index + 1).
     set_proto_link(&mut obj, Some(ObjectRef(0)));
@@ -458,38 +487,24 @@ fn needs_iterator_close_matrix() {
 
 #[test]
 fn vm_iterator_close_callable_and_plain_paths() {
-    let mut interp = Interpreter::new();
-    let dummy = BytecodeFunction {
-        name: "ret".into(),
-        param_count: 0,
-        register_count: 1,
-        constants: vec![],
-        blocks: vec![Block {
-            instrs: vec![Instr::Undef { dst: 0 }, Instr::Ret { val: 0 }],
-        }],
-        handlers: vec![],
-        markers: vec![],
-        src_map: vec![],
-    };
-    let module = BytecodeModule::new(vec![dummy], 0);
+    // Drive the real VM: a plain object with no `return` method closes as a
+    // no-op; a callable `return` runs exactly once on break; and on an
+    // exception the original throw propagates after `return` has run.
+    let r = jx_ir::vm::run_source(
+        "var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; } }; } };          var log = 0; for (const x of it) { log = 1; break; } return log;",
+    )
+    .expect("plain iterator closes as a no-op");
+    assert_eq!(r, Value::Int(1));
 
-    // Primitive iterator: boxed lookup finds nothing → no-op Ok(false).
-    assert!(!interp.vm_iterator_close(&module, Value::Int(5), false).unwrap());
-    // Object without a `return` method → no-op Ok(false).
-    let shape = interp
-        .heap
-        .create_shape("Iter".into(), vec![], vec![], 0, ElemKind::PackedObject);
-    let plain_iter = interp.heap.allocate(shape, 0);
-    assert!(!interp.vm_iterator_close(&module, Value::Object(plain_iter), false).unwrap());
-    assert!(interp.frames.is_empty());
-    // Object with a callable `return` → frame pushed, Ok(true) (caller must not
-    // advance its own PC).
-    interp
-        .vm_set_prop(Value::Object(plain_iter), s("return"), Value::Closure { func: 0, env: 0 })
-        .unwrap();
-    assert!(interp.vm_iterator_close(&module, Value::Object(plain_iter), false).unwrap());
-    assert_eq!(interp.frames.len(), 1);
-    // `throwing` flag does not change the callable decision in the skeleton.
-    assert!(interp.vm_iterator_close(&module, Value::Object(plain_iter), true).unwrap());
-    assert_eq!(interp.frames.len(), 2);
+    let r = jx_ir::vm::run_source(
+        "var closed = 0;          var iter = { next() { return { value: 1, done: false }; }, return() { closed++; return { done: true }; } };          var it = { [Symbol.iterator]() { return iter; } };          for (const x of it) { break; } return closed;",
+    )
+    .expect("callable return is invoked on break");
+    assert_eq!(r, Value::Int(1));
+
+    let r = jx_ir::vm::run_source(
+        "var closed = 0;          var iter = { next() { return { value: 1, done: false }; }, return() { closed++; return { done: true }; } };          var it = { [Symbol.iterator]() { return iter; } };          try { for (const x of it) { throw 7; } } catch (e) { return e + (closed ? 10 : 0); }",
+    )
+    .expect("throw body closes and propagates the original value");
+    assert_eq!(r, Value::Int(17));
 }
