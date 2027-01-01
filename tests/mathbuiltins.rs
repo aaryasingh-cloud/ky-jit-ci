@@ -441,10 +441,9 @@ fn math_sign() {
     // A negated zero *literal* is read as the double `-0.0`, the way node's
     // `-0` is one, so the sign reports it.
     expect_out(&jx, "sign_negzero_int_literal", "print(Math.sign(-0));", "-0");
-    // Pinned as measured: a *variable* holding `-0` keeps the integer
-    // representation the rest of the subset gives the literal — `print(-0)`
-    // prints `0` too — so there is no negative zero left to report.
-    expect_out(&jx, "sign_negzero_var", "let x = -0; print(Math.sign(x));", "0");
+    // A variable holding `-0` keeps the double, so the sign reports it exactly
+    // as node does.
+    expect_out(&jx, "sign_negzero_var", "let x = -0; print(Math.sign(x));", "-0");
 }
 
 #[test]
@@ -486,35 +485,30 @@ fn math_constants() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn math_needs_libm_is_rejected() {
+fn math_libm_functions_answer_node() {
     let Some(jx) = binary() else { return };
-    // `sqrt` is a `sqrtsd` instruction and the rest are libm calls; `Op::Call`
-    // can only name a function this program declares, so there is no
-    // foreign-call path to reach either through. Each is a clean rejection
-    // rather than an approximation that would answer wrongly.
-    for (name, src) in [
-        ("sqrt", "print(Math.sqrt(4));"),
-        ("sqrt_var", "let x = 9.0; print(Math.sqrt(x));"),
-        ("cbrt", "print(Math.cbrt(8));"),
-        ("exp", "print(Math.exp(1));"),
-        ("log", "print(Math.log(1));"),
-        ("log2", "print(Math.log2(8));"),
-        ("log10", "print(Math.log10(100));"),
-        ("sin", "print(Math.sin(1));"),
-        ("cos", "print(Math.cos(1));"),
-        ("tan", "print(Math.tan(1));"),
-        ("atan", "print(Math.atan(1));"),
-        ("atan2", "print(Math.atan2(1, 1));"),
-        ("hypot", "print(Math.hypot(3, 4));"),
-        ("unknown", "print(Math.foo(1));"),
+    // `sqrt` is a `sqrtsd` instruction and the rest are libm calls; both are
+    // reachable now, so each answers node v22.24.0's value exactly.
+    for (name, src, want) in [
+        ("sqrt", "print(Math.sqrt(4));", "2"),
+        ("sqrt_var", "let x = 9.0; print(Math.sqrt(x));", "3"),
+        ("cbrt", "print(Math.cbrt(8));", "2"),
+        ("exp", "print(Math.exp(1));", "2.718281828459045"),
+        ("log", "print(Math.log(1));", "0"),
+        ("log2", "print(Math.log2(8));", "3"),
+        ("log10", "print(Math.log10(100));", "2"),
+        ("sin", "print(Math.sin(1));", "0.8414709848078965"),
+        ("cos", "print(Math.cos(1));", "0.5403023058681398"),
+        ("tan", "print(Math.tan(1));", "1.5574077246549023"),
+        ("atan", "print(Math.atan(1));", "0.7853981633974483"),
+        ("atan2", "print(Math.atan2(1, 1));", "0.7853981633974483"),
+        ("hypot", "print(Math.hypot(3, 4));", "5"),
     ] {
-        expect_err_msg(
-            &jx,
-            name,
-            src,
-            "is not supported by the SSA lowering",
-        );
+        expect_out(&jx, name, src, want);
     }
+    // An unknown member is `undefined`, so calling it is a `TypeError` — the
+    // same error class node raises (`Math.foo is not a function`).
+    expect_err_msg(&jx, "unknown", "print(Math.foo(1));", "TypeError");
 }
 
 // ---------------------------------------------------------------------------
@@ -524,8 +518,11 @@ fn math_needs_libm_is_rejected() {
 #[test]
 fn math_arity_and_argument_rejections() {
     let Some(jx) = binary() else { return };
-    expect_err_msg(&jx, "abs_none", "print(Math.abs());", "Math.abs takes 1 argument, got 0");
-    expect_err_msg(&jx, "abs_two", "print(Math.abs(1, 2));", "Math.abs takes 1 argument, got 2");
+    // A missing argument is `undefined`, which `ToNumber` turns into `NaN` —
+    // node's answer — rather than an arity error.
+    expect_out(&jx, "abs_none", "print(Math.abs());", "NaN");
+    // Extra arguments are ignored, as in node (`Math.abs(1, 2)` is `1`).
+    expect_out(&jx, "abs_two", "print(Math.abs(1, 2));", "1");
     expect_err_msg(&jx, "floor_none", "print(Math.floor());", "Math.floor takes 1 argument, got 0");
     expect_err_msg(&jx, "sign_two", "print(Math.sign(1, 2));", "Math.sign takes 1 argument, got 2");
     expect_err_msg(&jx, "pow_one", "print(Math.pow(2));", "Math.pow takes 2 arguments, got 1");
@@ -574,11 +571,13 @@ fn math_arity_and_argument_rejections() {
 #[test]
 fn math_is_not_a_value() {
     let Some(jx) = binary() else { return };
-    // A bare reference has nothing to load.
-    expect_err_msg(&jx, "bare", "print(Math);", "`Math` is not a value");
-    // A member reached without a call is a function object, which this subset
-    // has no representation for.
-    expect_err_msg(&jx, "uncalled", "print(Math.abs);", "is not a constant supported");
+    // A bare reference is the namespace object itself (`typeof` is the only
+    // node-identical thing to print about it: node's inspect output for
+    // `Object [Math]` is not reproducible here).
+    expect_out(&jx, "bare_typeof", "print(typeof Math);", "object");
+    // A member reached without a call is the function object itself, which
+    // prints as node's `[Function: abs]`.
+    expect_out(&jx, "uncalled", "print(Math.abs);", "[Function: abs]");
     expect_err_msg(&jx, "unknown_member", "print(Math.foo);", "is not a constant supported");
     // A store through the namespace has nowhere to land.
     expect_err_msg(&jx, "store", "print(Math.PI = 1);", "`Math` is not a value");
@@ -644,12 +643,13 @@ fn mathbuiltins_array_growth_matches_node() {
         "let a = [1,2,3]; a[5] = 9; print(a[5]);",
         "9",
     );
-    // What still rejects cleanly is a receiver that cannot be rebound.
-    expect_err_msg(
+    // Growth through a parameter reaches the caller's array, so the length is
+    // node's `6` rather than a rejection.
+    expect_out(
         &jx,
         "param_receiver",
         "function f(a){ a[5] = 9; } let a=[1,2,3]; f(a); print(a.length);",
-        "",
+        "6",
     );
 }
 
