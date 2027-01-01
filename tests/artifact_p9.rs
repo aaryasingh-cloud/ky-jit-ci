@@ -1672,6 +1672,7 @@ fn the_summaries_section_cost_is_measured() {
 // containers both producers write.
 // ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "llvm-backend", feature = "cranelift-backend"))]
 mod trailer_walk {
     use super::*;
     use jx_ir::artifact::format::summaries::ArtifactSummaries;
@@ -2239,6 +2240,7 @@ mod trailer_walk {
 // match, and coverage of every poll site the native variant declares in both
 // directions. A package with no section is admitted exactly as it always was.
 
+#[cfg(any(feature = "llvm-backend", feature = "cranelift-backend"))]
 mod gc_stack_maps {
     use super::*;
     use std::path::Path;
