@@ -33,6 +33,11 @@ impl Interpreter{
         for v in args.iter().take(7){nums.push(self.ta_to_number(v)?);}
         Ok(date::components(&nums))
     }
+    pub(super) fn date_components_utc(&mut self,args:&[Value])->Result<f64,String>{
+        let mut nums=Vec::new();
+        for v in args.iter().take(7){nums.push(self.ta_to_number(v)?);}
+        Ok(date::components_utc(&nums))
+    }
     pub(super) fn date_new_value(&mut self,args:&[Value])->Result<f64,String>{
         Ok(match args.len(){
             0=>now(),
@@ -47,7 +52,7 @@ impl Interpreter{
         match m{
             "now"=>Ok(Value::Number(now())),
             "parse"=>{let s=self.js_string_conversion(args.first().unwrap_or(&Value::Undefined))?;Ok(Value::Number(time_clip(date_parse(&s))))},
-            "UTC"=>self.date_components(args).map(Value::Number),
+            "UTC"=>self.date_components_utc(args).map(Value::Number),
             _=>Err("TypeError: unknown Date method".into())
         }
     }
