@@ -295,10 +295,11 @@ fn lastgaps_ar_of_objs() {
                 Case { name: "variable_index_second_field_in_callee", src: "let a=[{x:1,y:2},{x:3,y:4}]; function f(k){return a[k].y;} print(f(1));", expect: Expect::Out("4") },
                 Case { name: "aliased_binding", src: "let a=[{x:1}]; let b=a; print(b[0].x);", expect: Expect::Out("1") },
                 Case { name: "aliased_uniform", src: "let a=[{v:1},{v:2}]; let b=a; print(b[1].v);", expect: Expect::Out("2") },
-                // A variable index over elements with *different* layouts has
-                // no single shape to attribute: a clean error, never field 0.
-                Case { name: "variable_index_distinct_rejected", src: "let a=[{x:1},{y:2}]; function f(k){return a[k].x;} print(f(0));", expect: Expect::Err },
-                Case { name: "loop_index_distinct_rejected", src: "let a=[{x:1},{y:2}]; for (let i=0;i<2;i=i+1) { print(a[i].x); }", expect: Expect::Err },
+                // A variable index over elements with *different* layouts
+                // resolves per element: node reads `x` off the first and
+                // `undefined` off the second, never field 0 of the wrong shape.
+                Case { name: "variable_index_distinct", src: "let a=[{x:1},{y:2}]; function f(k){return a[k].x;} print(f(0));", expect: Expect::Out("1") },
+                Case { name: "loop_index_distinct", src: "let a=[{x:1},{y:2}]; for (let i=0;i<2;i=i+1) { print(a[i].x); }", expect: Expect::Out("1 undefined") },
                 // The pre-existing paths must keep working.
                 Case { name: "keep_uniform", src: "let a=[{x:1,y:2}]; print(a[0].y);", expect: Expect::Out("2") },
                 Case { name: "keep_ints", src: "let a=[1,2,3]; print(a[0]+a[1]+a[2]);", expect: Expect::Out("6") },
@@ -342,11 +343,11 @@ fn lastgaps_mx_typeof() {
                 Case { name: "cmp_array", src: "let a=[1,2]; print(typeof a === \"object\");", expect: Expect::Out("true") },
                 Case { name: "cmp_object", src: "let o={x:1}; print(typeof o === \"object\");", expect: Expect::Out("true") },
                 Case { name: "cmp_boolean", src: "print(typeof true === \"boolean\");", expect: Expect::Out("true") },
-                // A type the boundary proofs never settle is a clean error,
-                // never a guess: the two call sites disagree on int vs string.
-                Case { name: "mixed_call_sites_rejected", src: "function g(v){return typeof v === \"number\";} print(g(5)); print(g(\"s\"));", expect: Expect::Err },
-                // A field load's type is `JxValue`, which no probe settles.
-                Case { name: "field_load_rejected", src: "let o={x:1}; print(typeof o.x);", expect: Expect::Err },
+                // `typeof` of a parameter is settled per call, so the two call
+                // sites disagreeing on int vs string each answer node's value.
+                Case { name: "mixed_call_sites", src: "function g(v){return typeof v === \"number\";} print(g(5)); print(g(\"s\"));", expect: Expect::Out("true false") },
+                // A field load's type is read at runtime.
+                Case { name: "field_load", src: "let o={x:1}; print(typeof o.x);", expect: Expect::Out("number") },
             ],
         );
     });
@@ -371,7 +372,7 @@ fn lastgaps_out_of_scope_clean_errors() {
                 // `tests/arraygrow.rs` and `tests/bounds.rs`.
                 Case { name: "array_growth", src: "let a = []; for (let i = 0; i < 3; i = i + 1) { a[i] = i; } print(a.length);", expect: Expect::Out("3") },
                 Case { name: "push", src: "let a=[1]; a.push(2); print(a.length);", expect: Expect::Out("2") },
-                Case { name: "switch_on_string", src: "let s=\"a\"; switch(s){case \"a\": print(1); break; default: print(2);}", expect: Expect::Err },
+                Case { name: "switch_on_string", src: "let s=\"a\"; switch(s){case \"a\": print(1); break; default: print(2);}", expect: Expect::Out("1") },
             ],
         );
     });
