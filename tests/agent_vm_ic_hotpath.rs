@@ -102,5 +102,9 @@ fn empty_way_never_matches_reserved_zero_shape() {
 #[test]
 fn cache_layout_fits_fixed_sidecar_budget() {
     assert_eq!(std::mem::size_of::<OwnDataSiteEntry>(), 24);
-    assert_eq!(std::mem::size_of::<InlineCacheSlot>(), 104);
+    // 4 ways x 24 B + the exact-long-key box (16 B, one per SITE) + 3 state
+    // bytes padded to 8 = 120 B. The +16 over the old 104 B bound buys the
+    // long-key exactness proof in `src/ic/vm_ic.rs` (`exact_long_key`): a
+    // 32-bit fingerprint must never be allowed to pick another key's slot.
+    assert_eq!(std::mem::size_of::<InlineCacheSlot>(), 120);
 }
