@@ -481,7 +481,9 @@ fn new_constructor_binds_this_and_returns_object() {
             Instr::Str { dst: 1, k: kv },
             Instr::Const { dst: 2, k: k7 },
             Instr::SetProp { dst: 3, obj: 0, key: 1, val: 2 },
-            Instr::Undef { dst: 4 },
+            // IteratorClose requires the return method to answer an object
+            // when the close is not itself unwinding a throw.
+            Instr::NewObject { dst: 4 },
             Instr::Ret { val: 4 },
         ]],
         vec![],
@@ -649,7 +651,7 @@ fn uncaught_throw_is_err_not_panic() {
         vec![],
     );
     match run(&one(f)) {
-        Err(e) => assert!(e.contains("uncaught"), "expected uncaught error, got {e:?}"),
+        Err(e) => assert!(e.contains("Uncaught"), "expected uncaught error, got {e:?}"),
         Ok(v) => panic!("expected Err, got {v:?}"),
     }
 }
@@ -666,7 +668,9 @@ fn iterator_close_calls_return_method() {
             Instr::Str { dst: 1, k: kclosed },
             Instr::Bool { dst: 2, val: true },
             Instr::SetProp { dst: 3, obj: 0, key: 1, val: 2 },
-            Instr::Undef { dst: 4 },
+            // IteratorClose requires the return method to answer an object
+            // when the close is not itself unwinding a throw.
+            Instr::NewObject { dst: 4 },
             Instr::Ret { val: 4 },
         ]],
         vec![],
@@ -771,7 +775,8 @@ fn builtin_string_slice() {
     let v = run(&one(f)).expect("run");
     assert!(matches!(&v, Value::String(s) if s == "hello"), "slice(0,5) expected \"hello\", got {v:?}");
 
-    // Test slice with omitted end (end = length)
+    // Test slice(6): an omitted end is the `undefined` value in its
+    // register (the opcode reads register operands, not literal indices).
     let mut b = F::new("<main>", 0, 6);
     let khello = b.k(ks("hello world"));
     let k6 = b.k(Constant::Int(6));
@@ -779,8 +784,9 @@ fn builtin_string_slice() {
         vec![vec![
             Instr::Str { dst: 0, k: khello },
             Instr::Const { dst: 1, k: k6 },
-            Instr::StrSlice { dst: 2, src: 0, start: 1, end: 1 }, // end=1 means omitted -> len
-            Instr::Ret { val: 2 },
+            Instr::Undef { dst: 2 },
+            Instr::StrSlice { dst: 3, src: 0, start: 1, end: 2 },
+            Instr::Ret { val: 3 },
         ]],
         vec![],
     );
