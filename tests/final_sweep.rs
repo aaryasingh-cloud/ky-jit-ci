@@ -568,7 +568,9 @@ fn open_bugs() -> Vec<Case> {
         v.push(Case { cat, name, src, note })
     };
 
-    add("string", "st_forof_string", "let s = '';\nfor (let c of 'abc') { s = s + c; }\nprint(s);", "for-of over a string is rejected cleanly (no string concatenation in this subset)");
+    // `st_forof_string` (`let s = ''; for (let c of 'abc') { s = s + c; }`) was
+    // removed on 2027-01-01: for-of over a string yields its characters and
+    // `+` concatenates them, so it prints `abc` exactly as node does.
     v
 }
 
