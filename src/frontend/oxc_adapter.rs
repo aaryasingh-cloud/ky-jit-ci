@@ -80,7 +80,13 @@ pub fn parse_with_source_type(source: &str, source_type: SourceType) -> Result<S
     } else {
         SourceKind::Script
     };
-    let mut b = Builder { source, prog: SemanticProgram::new(source_kind), scope: 0 };
+    let mut b = Builder {
+        source,
+        line_starts: build_line_starts(source),
+        ascii: source.is_ascii(),
+        prog: SemanticProgram::new(source_kind),
+        scope: 0,
+    };
     for stmt in &program.body {
         b.stmt(stmt)?;
     }
@@ -105,17 +111,45 @@ fn line_col(source: &str, offset: u32) -> (u32, u32) {
     (line, col)
 }
 
+/// Byte offset of the start of every line in `source` (line 1 at 0). One pass,
+/// so per-node span construction is a binary search instead of an O(offset)
+/// rescan of the whole prefix.
+fn build_line_starts(source: &str) -> Vec<u32> {
+    let mut starts = Vec::with_capacity(1 + source.len() / 32);
+    starts.push(0u32);
+    for (i, b) in source.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push((i + 1) as u32);
+        }
+    }
+    starts
+}
+
 /// Stateful translator: walks the Oxc AST in source order, building the
 /// JX semantic model. `scope` is the current scope-arena index.
 struct Builder<'a> {
     source: &'a str,
     prog: SemanticProgram,
     scope: usize,
+    /// Byte offset at which each line starts (line 1 starts at 0). Built once
+    /// so `span` is a binary search, not an O(offset) rescan of the source per
+    /// AST node (which made compile O(functions^2)).
+    line_starts: Vec<u32>,
+    /// `source.is_ascii()` — when true the column is `offset - line_start`
+    /// (bytes == chars), otherwise it falls back to a char count to stay exact.
+    ascii: bool,
 }
 
 impl<'a> Builder<'a> {
     fn span(&self, s: Span) -> JxSpan {
-        let (line, column) = line_col(self.source, s.start);
+        let ls = &self.line_starts;
+        let idx = ls.partition_point(|&st| st <= s.start).saturating_sub(1);
+        let line = idx as u32 + 1;
+        let column = if self.ascii {
+            s.start - ls[idx] + 1
+        } else {
+            self.source[ls[idx] as usize..s.start as usize].chars().count() as u32 + 1
+        };
         JxSpan::new(s.start, s.end, line, column)
     }
 
