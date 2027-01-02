@@ -661,26 +661,27 @@ fn phitype_integer_merges_unchanged() {
 }
 
 // ===========================================================================
-// A boundary that genuinely mixes int and float is still a clean rejection,
-// never a silent miscompile.
+// A boundary that genuinely mixes int and float answers the promoted value —
+// node's answer, never a silent miscompile. Both sites below used to be clean
+// rejections while a phi seeded with an int could not later carry a float.
 // ===========================================================================
 
 #[test]
-fn phitype_mixed_boundary_rejected() {
-    with_binary("phitype_mixed_boundary_rejected", |bin| {
+fn phitype_mixed_boundary_answers_node() {
+    with_binary("phitype_mixed_boundary_answers_node", |bin| {
         run_group(
-            "phitype_mixed_boundary_rejected",
+            "phitype_mixed_boundary_answers_node",
             bin,
             &[
                 case(
                     "call_with_int_and_float",
                     "function f(x) { return x + 1; }\nprint(f(1));\nprint(f(2.5));",
-                    Expect::Err,
+                    Expect::Out("2 3.5"),
                 ),
                 case(
                     "return_int_and_float",
                     "function f(c) { if (c) { return 1; } return 2.5; }\nprint(f(1));",
-                    Expect::Err,
+                    Expect::Out("1"),
                 ),
             ],
         );
