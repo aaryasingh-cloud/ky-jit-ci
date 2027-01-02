@@ -138,7 +138,15 @@ impl Interpreter {
         self.advance_last_index_units(rx,&s.encode_utf16().collect::<Vec<_>>(),full_unicode)
     }
     pub(super) fn advance_last_index_units(&mut self,rx:&Value,utf16:&[u16],full_unicode:bool)->Result<(),String>{
-        let li = self.get_prop(rx.clone(), Value::String("lastIndex".into()))?;
+        // One `lastIndex` read per empty match. When the receiver provably owns
+        // a plain writable data slot (`regexp_last_index_slot`: real RegExp
+        // shape, no accessor, no dictionary-mode override), that slot holds the
+        // value the observable `Get` would answer, so the property walk is
+        // skipped; every other receiver keeps the observable `Get`.
+        let li = match self.regexp_last_index_data(rx) {
+            Some(v) => v,
+            None => self.get_prop(rx.clone(), Value::String("lastIndex".into()))?,
+        };
         let n = self.to_length(&li)?;
         // ToLength already clamped to [0, 2^53-1]; AdvanceStringIndex returns
         // index+1 (or index+2 across a surrogate pair) WITHOUT clamping to
@@ -232,6 +240,52 @@ impl Interpreter {
         self.regexp_set_last_index(re, Value::Number(v))
     }
 
+    /// `Some(true)` when `v` is the empty string, `Some(false)` when it is a
+    /// non-empty string, `None` when it is not a string.
+    ///
+    /// The empty-match step of `@@match` / `@@matchAll` asks this once per
+    /// match, and `string_units()` answered it by encoding the whole match to
+    /// UTF-16. `len_units` is the code-unit length the test actually wants and
+    /// is O(1) for every string representation (it never flattens a rope).
+    fn value_is_empty_string(v: &Value) -> Option<bool> {
+        match v {
+            Value::String(s) => Some(s.len_units() == 0),
+            Value::Utf16String(u) => Some(u.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// The `lastIndex` value read straight from the slot
+    /// `regexp_last_index_slot` proved is the only place an observable `Get`
+    /// could find it, or `None` to keep the full `[[Get]]`.
+    fn regexp_last_index_data(&self, rx: &Value) -> Option<Value> {
+        let idx = self.regexp_last_index_slot(rx)?;
+        match rx {
+            Value::Object(o) => self.heap.get(*o).fields.get(idx).cloned(),
+            _ => None,
+        }
+    }
+
+    /// `advance_last_index_units` for a subject that is still a `Value`.
+    ///
+    /// `AdvanceStringIndex` consults the subject only to detect a surrogate
+    /// pair, and only when `fullUnicode` is set — for every other regexp the
+    /// answer is `thisIndex + 1`. Encoding the subject first therefore made a
+    /// per-match step O(subject length) for no information at all.
+    pub(super) fn advance_last_index_value(&mut self, rx:&Value, s:&Value, full_unicode:bool) -> Result<(),String> {
+        // The subject is always a string here (`@@match`/`@@matchAll` convert
+        // it once); keep that a hard precondition even on the path that does
+        // not read it.
+        if !matches!(s, Value::String(_) | Value::Utf16String(_)) {
+            return Err("TypeError: invalid subject".into());
+        }
+        if !full_unicode {
+            return self.advance_last_index_units(rx, &[], false);
+        }
+        let units = s.string_units().ok_or("TypeError: invalid subject")?;
+        self.advance_last_index_units(rx, &units, true)
+    }
+
     /// `RegExp.prototype[Symbol.match] ( string )`.
     pub(crate) fn regexp_symbol_match(&mut self, rx: Value, s: &Value) -> Result<Value, String> {
         if !self.property_is_object(&rx) {
@@ -242,6 +296,12 @@ impl Interpreter {
         if !flags.contains(&103){return self.regexp_exec_abstract_value(&rx,s);}
         let full_unicode=flags.contains(&117)||flags.contains(&118);
         self.regexp_set_last_index_fast(&rx, 0.0)?;
+        // Per-match driver. The subject's UTF-16 view is needed only by the
+        // surrogate-pair step of an empty match under `u`/`v`, so it is built at
+        // most once per call and never at all for a non-unicode regexp; the old
+        // shape re-encoded the whole subject — a fresh `Vec<u16>` of it — on
+        // every empty match, i.e. O(len) work per match.
+        let mut units: Option<Vec<u16>> = None;
         let mut out: Vec<Value> = Vec::new();
         loop {
             let result = self.regexp_exec_abstract_value(&rx, s)?;
@@ -250,13 +310,20 @@ impl Interpreter {
             }
             let m0 = self.get_prop(result.clone(), Value::String("0".into()))?;
             let m = self.to_string_value(&m0)?;
-            if m.string_units().is_some_and(|u|u.is_empty()) {
-                self.advance_last_index_units(&rx,&s.string_units().ok_or("TypeError: invalid subject")?,full_unicode)?;
+            if Self::value_is_empty_string(&m) == Some(true) {
+                if full_unicode && units.is_none() {
+                    units = Some(s.string_units().ok_or("TypeError: invalid subject")?);
+                }
+                match units.as_ref() {
+                    Some(u) => self.advance_last_index_units(&rx, u, full_unicode)?,
+                    None => self.advance_last_index_value(&rx, s, full_unicode)?,
+                }
             }
+            // No cap: @@match collects until exec returns null, and the number
+            // of matches is the guest's business — node has no ceiling. An
+            // `exec` that never returns null spins in node too (a hang, not a
+            // divergence). Matches the VM path, which dropped the same cap.
             out.push(m);
-            if out.len() > 100_000 {
-                return Err("RangeError: too many RegExp matches".into());
-            }
         }
     }
 
@@ -330,8 +397,9 @@ impl Interpreter {
         }
         if global{
             let full=self.get_prop(result.clone(),Value::String("0".into()))?;
-            if self.to_string_units(&full)?.is_empty(){
-                self.advance_last_index_units(&matcher,&source.string_units().ok_or("TypeError: invalid RegExp subject")?,unicode)?;
+            let full=self.to_string_value(&full)?;
+            if Self::value_is_empty_string(&full)==Some(true){
+                self.advance_last_index_value(&matcher,&source,unicode)?;
             }
         }else{self.heap.get_mut(o).fields[4]=Value::Bool(true);}
         Ok(self.make_object_value(vec![("value".into(),result),("done".into(),Value::Bool(false))]))
