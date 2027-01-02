@@ -185,6 +185,51 @@ fn proven_guest_int_result(f: &crate::vm::bytecode::BytecodeFunction) -> Option<
     }
 }
 
+/// The register assignments the certified native guest-call handoff is
+/// admitted for.
+///
+/// This terminal is the ONLY V2 exit that re-enters the JX-VM from *inside*
+/// the live native activation (`jx_v2_guest_call` ->
+/// `Interpreter::execute_verified_guest_call_from_metal`), and it then hands
+/// the whole reconstructed register file back to the VM at the exact
+/// `AfterCall` bytecode PC. A hand-built but verifier-legal module may place
+/// the closure and the result in any two registers; the handoff is proven
+/// only for the assignments it has actually been executed against:
+///
+///   * `callee != 0` — register 0 of a JX lowered frame is the
+///     implicit-receiver slot: `BytecodeLowerer` seeds `register_count` with
+///     `param_count.max(1)` and `compile` already refuses any unit with
+///     parameters, so every register of an admitted lowered unit is `>= 1`
+///     and a closure in `r0` is a shape the producer can never see from real
+///     bytecode. Its handoff has therefore never been executed, and the
+///     closure-in-`r0` assignment is the one that faulted (SIGSEGV) on
+///     2026-12-22. It is unproven and declines.
+///   * `dst != callee` — the emitted code loads the callee slot and then
+///     stores the result into the result slot. A result written over its own
+///     callee register is a distinct, never-executed shape.
+///
+/// Both conditions are *vacuous for lowered programs* (an admitted unit has no
+/// parameters, so all of its registers are `>= 1`; and the lowerer allocates
+/// the call result in a fresh register), so this refuses only assignments that
+/// never reach the producer from source — zero admission cost, and no change
+/// to any existing unit's admission.
+///
+/// A refusal is always safe: `compile` returns `Err`, so the shared Metal
+/// dispatcher answers the same program on the JX-VM, which is the correctness
+/// floor. Widening the set requires a committed test that executes the new
+/// assignment end to end (see `tests/metal_v2_guestcall.rs`), not an argument.
+fn certified_guest_call_assignment(dst:u32,callee:u32)->Result<(),String>{
+    if callee==0 {
+        return Err("native V2 certified guest call refuses a closure in the reserved \
+                    implicit-receiver register r0 (unproven handoff assignment)".into());
+    }
+    if dst==callee {
+        return Err("native V2 certified guest call refuses an in-place result assignment \
+                    over its own callee register (unproven handoff assignment)".into());
+    }
+    Ok(())
+}
+
 /// A REAL sync-generator call that parks its guest frame at
 /// GenParamBound before ANY body operation. Only this exact closed-world,
 /// no-argument, scalar-only yield/return function is admitted. This proves
@@ -407,16 +452,25 @@ impl MetalV2ScalarRegion {
                     };
                     let target=module.functions.get(fid as usize)
                         .ok_or("native call target missing")?;
-                    if let Some(result)=proven_guest_int_result(target){
+                    // Target admissibility first: an unprovable callee keeps
+                    // its own (more specific) refusal message.
+                    let int_result=proven_guest_int_result(target);
+                    let sync_generator=proven_guest_sync_generator(target);
+                    if int_result.is_none() && !sync_generator {
+                        return Err("native guest callback target may allocate, suspend or throw".into());
+                    }
+                    // The handoff itself is admitted only for an executed
+                    // register assignment; anything else declines to the
+                    // JX-VM, which answers the same program exactly.
+                    certified_guest_call_assignment(dst,callee)?;
+                    if let Some(result)=int_result{
                         defined[dst as usize]=Some(Scalar::Int(result));
                         ops.push(NativeOp::GuestCall{dst:dst as usize,callee:callee as usize});
-                    }else if proven_guest_sync_generator(target){
+                    }else{
                         // Exactly one suspended generator per native entry,
                         // a semantic strong root, and NO native pointer cast.
                         defined[dst as usize]=Some(Scalar::GuestGeneratorToken(1));
                         ops.push(NativeOp::GuestGeneratorCall{dst:dst as usize,callee:callee as usize});
-                    }else{
-                        return Err("native guest callback target may allocate, suspend or throw".into());
                     }
                     last_guest_call=Some(Pc::new(0,offset as u32));
                 }
