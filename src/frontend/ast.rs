@@ -703,7 +703,12 @@ impl Pattern {
                         } else {
                             s.push_str(&p.key);
                         }
-                        if !matches!(p.pat, Pattern::Name(_)) || p.default.is_some() {
+                        // A rename (`{a: b}`) must not render as the shorthand
+                        // `{a}`: the reconstruction cannot otherwise tell which
+                        // name the property binds, and declines the whole
+                        // pattern rather than bind the wrong one.
+                        let rename = matches!(&p.pat, Pattern::Name(n) if n.as_str() != p.key.as_str());
+                        if rename || !matches!(p.pat, Pattern::Name(_)) || p.default.is_some() {
                             s.push(':');
                             s.push_str(&p.pat.to_marker_text());
                         }
