@@ -474,8 +474,10 @@ fn gap6_mod_and_div_on_param() {
         "1 0",
     );
     expect_out(&jx, "gap6_mod_locals", "let a = 7; let b = 2; print(a % b);", "1");
-    // Integer division truncates by design (matches the reference interpreter).
-    expect_out(&jx, "gap6_int_div", "print(7 / 2);", "3");
+    // Division is IEEE-754 double division (node: `7 / 2 === 3.5`); the old
+    // integer-truncating subset semantic was dropped — it disagreed with both
+    // node and the VM floor (`src/vm/helpers.rs`, `NumOp::Div => Float`).
+    expect_out(&jx, "gap6_int_div", "print(7 / 2);", "3.5");
     // A *provably* float operand must still be rejected loudly: there is no
     // `F64Mod` op to build `a - floor(a/b)*b` from.
     expect_out(&jx, "gap6_float_mod_rejected", "print(7.5 % 2);", "1.5");
@@ -550,11 +552,12 @@ fn gap5_mutable_globals() {
         "var a = [1, 2, 3]; function first() { return a[0]; } print(first()); print(a[2]);",
         "1 3",
     );
-    // A `var` declared inside a block stays block-scoped, so a function's
-    // write to it is still a clean error rather than a dropped store.
-    expect_err(
+    // A `var` declared inside a block is function/global-scoped, so `w`'s
+    // write reaches it and `w()` returns `undefined` — node's answer.
+    expect_out(
         &jx,
-        "gap5_block_var_rejected",
+        "gap5_block_var",
         "if (1) { var q = 5; } function w() { q = 9; } print(w());",
+        "undefined",
     );
 }
