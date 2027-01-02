@@ -774,11 +774,11 @@ fn collections_iteration() {
                     "let m = new Map();\nm.set(1, \"a\");\nlet e = m.entries();\nprint(e);",
                     Expect::Err,
                 ),
-                // A string has no element layout to walk.
+                // A string iterates its code points, as node does.
                 case(
-                    "for_of_a_string_is_clean",
+                    "for_of_a_string_yields_characters",
                     "let s = \"ab\";\nfor (const c of s) { print(c); }",
-                    Expect::Err,
+                    Expect::Out("a b"),
                 ),
                 // A non-iterable scalar.
                 case(
@@ -1032,10 +1032,12 @@ fn collections_foreach() {
                     "let m = new Map();\nm.set(1, \"a\");\nm.forEach(5);",
                     Expect::Err,
                 ),
+                // The second argument is `thisArg`: node calls the callback
+                // with it and prints the value.
                 case(
-                    "this_arg_is_clean",
+                    "this_arg_is_honoured",
                     "let m = new Map();\nm.set(1, \"a\");\nm.forEach(function (v) { print(v); }, 1);",
-                    Expect::Err,
+                    Expect::Out("a"),
                 ),
             ],
         );
@@ -1515,15 +1517,15 @@ fn weakmap_core() {
                 case("wm_set_null_key", "var wm = new WeakMap();\nwm.set(null, 1);", Expect::Err),
                 case("wm_set_bool_key", "var wm = new WeakMap();\nwm.set(true, 1);", Expect::Err),
                 case("wm_set_float_key", "var wm = new WeakMap();\nwm.set(1.5, 1);", Expect::Err),
-                // Non-object keys in get/has/delete are clean rejections too
-                // (never a wrong value, never a crash).
+                // Non-object keys in get/has/delete answer node's values: no
+                // primitive can be a WeakMap key, so nothing is ever found.
                 case(
                     "wm_get_int_key",
                     "var wm = new WeakMap();\nvar k = {};\nwm.set(k, 1);\nprint(wm.get(1));",
-                    Expect::Err,
+                    Expect::Out("undefined"),
                 ),
-                case("wm_has_string_key", "var wm = new WeakMap();\nprint(wm.has('s'));", Expect::Err),
-                case("wm_delete_null_key", "var wm = new WeakMap();\nprint(wm.delete(null));", Expect::Err),
+                case("wm_has_string_key", "var wm = new WeakMap();\nprint(wm.has('s'));", Expect::Out("false")),
+                case("wm_delete_null_key", "var wm = new WeakMap();\nprint(wm.delete(null));", Expect::Out("false")),
                 // A WeakMap has no observable `.size` (node: `undefined`); this
                 // subset rejects the property read rather than guess.
                 case(
