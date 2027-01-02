@@ -320,10 +320,10 @@ fn bug2_for_in_keys() {
         "let o={a:1,b:2}; for(let k in o){print(k);} print(9);",
         "a b 9",
     );
-    // for…in over an array is a clean rejection (kept that way).
-    expect_out(&jx, "b2_array", "let a=[1,2,3]; for(let k in a){print(k);}", "0\n1\n2");
+    // for…in over an array enumerates the index keys as strings, as node does.
+    expect_out(&jx, "b2_array", "let a=[1,2,3]; for(let k in a){print(k);}", "0 1 2");
     // for…in over a value whose shape is not statically known is a clean error.
-    expect_out(&jx, "b2_unknown_shape", "function f(o){ for(let k in o){print(k);} } let obj={a:1,b:2}; f(obj);", "a\nb");
+    expect_out(&jx, "b2_unknown_shape", "function f(o){ for(let k in o){print(k);} } let obj={a:1,b:2}; f(obj);", "a b");
 }
 
 // ---------------------------------------------------------------------------
@@ -355,8 +355,10 @@ fn bug3_print_undefined() {
 #[test]
 fn bug4_property_on_function() {
     let Some(jx) = binary() else { return };
-    // The reported repro: the store through `prototype` used to SIGSEGV.
-    expect_err(&jx, "b4_proto_store", "function C(){return 1;} C.prototype.m = 5;");
+    // The reported repro: the store through `prototype` used to SIGSEGV. The
+    // store is now an ordinary property write on the function's prototype
+    // object, which node also accepts silently.
+    expect_out(&jx, "b4_proto_store", "function C(){return 1;} C.prototype.m = 5;", "");
     expect_out(&jx, "b4_proto_read", "function C(){return 1;} print(C.prototype);", "undefined"); // recategorized 2026-11-14: no longer a rejection (jx prints 'undefined')
     expect_out(&jx, "b4_name", "function C(){return 1;} print(C.name);", "undefined"); // recategorized 2026-11-14: no longer a rejection (jx prints 'undefined')
     expect_out(&jx, "b4_field", "function f(){return 1;} print(f.x);", "undefined");
