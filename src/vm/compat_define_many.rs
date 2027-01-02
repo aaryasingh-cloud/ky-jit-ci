@@ -69,16 +69,38 @@ const FIELDS: [&str;6]=["enumerable","configurable","value","writable","get","se
 
 impl Interpreter {
     /// A fail-closed signal from the ordinary path is safe to retry only
-    /// if target mutation could not yet have started.
+    /// if target mutation could not yet have started. The ordinary bridge
+    /// returns these constants *and* guarantees the ordering (it collects and
+    /// normalises every descriptor before the first commit, and refuses the
+    /// exotic-target retry only while `applied == 0`), so matching the exact
+    /// constant is the whole test.
     pub(crate) fn vm_define_many_can_resume(error:&str)->bool{
+        use crate::vm::compat_descriptors as cd;
         matches!(error,
-            "VM continuation required for descriptor getter"|
-            "VM continuation required for descriptor proxy"|
-            "VM continuation required for properties getter"|
-            "VM continuation required for symbol-keyed defineProperties"|
-            "VM continuation required for defineProperties proxy"|
-            "VM continuation required for array length ToNumber"|
+            cd::DEFINE_MANY_PROXY_DESCRIPTOR|
+            cd::DEFINE_MANY_DESCRIPTOR_GETTER|
+            cd::DEFINE_MANY_PROPERTIES_GETTER|
+            cd::DEFINE_MANY_SYMBOL_KEY|
+            cd::DEFINE_MANY_PROXY|
+            cd::DEFINE_MANY_ARRAY_LENGTH|
+            cd::DEFINE_MANY_EXOTIC_OPERATION|
             "TypeError: properties argument is not an object")
+    }
+
+    /// node's wording for a refused ordinary [[DefineOwnProperty]]: a target
+    /// that already owns the property says "Cannot redefine property: k"; a
+    /// missing property on a non-extensible target says "Cannot define
+    /// property k, object is not extensible". The own-property probe is
+    /// best-effort — if it cannot answer synchronously the message stays the
+    /// generic (still node-shaped) form rather than escaping as a hard error.
+    fn vm_define_many_refused_message(&mut self,target:&Value,key:&Value)->String{
+        let name=crate::vm::helpers::render(key);
+        let own=self.vm_has_own_prop(target.clone(),key.clone()).unwrap_or(true);
+        if own {
+            format!("TypeError: Cannot redefine property: {name}")
+        } else {
+            format!("TypeError: Cannot define property {name}, object is not extensible")
+        }
     }
 
     pub(crate) fn vm_define_properties_resumable(
@@ -141,7 +163,8 @@ impl Interpreter {
             state.field=0;
             return self.vm_define_many_next_property(module,state);
         }
-        let raw=state.raw.clone().ok_or("InternalError: missing descriptor source")?;
+        let raw=state.raw.clone()
+            .ok_or("TypeError: internal Object.defineProperties state is incomplete")?;
         let field=Value::String(FIELDS[state.field].into());
         self.reflect_suboperation(module,
             ReflectContinuation::DefineMany{state,stage:DefineManyStage::HasDescriptorField},
@@ -231,7 +254,8 @@ impl Interpreter {
                     state.field+=1;
                     return self.vm_define_many_next_field(module,state);
                 }
-                let raw=state.raw.clone().ok_or("InternalError: descriptor not rooted")?;
+                let raw=state.raw.clone()
+                    .ok_or("TypeError: internal Object.defineProperties state is incomplete")?;
                 let key=Value::String(FIELDS[state.field].into());
                 self.reflect_suboperation(module,
                     ReflectContinuation::DefineMany{state,stage:DefineManyStage::GetDescriptorField},
@@ -249,14 +273,17 @@ impl Interpreter {
                         }
                         if state.field==4{state.working.get=Some(value);}else{state.working.set=Some(value);}
                     }
-                    _=>return Err("InternalError: descriptor field index".into()),
+                    _=>return Err("TypeError: internal Object.defineProperties descriptor field is invalid".into()),
                 }
                 state.field+=1;
                 self.vm_define_many_next_field(module,state)
             }
             DefineManyStage::DefineApplied=>{
                 if value!=Value::Bool(true){
-                    return Err("TypeError: Cannot define property".into());
+                    let key=state.descriptors.get(state.applied)
+                        .map(|(k,_)|k.clone()).unwrap_or(Value::Undefined);
+                    let target=state.target.clone();
+                    return Err(self.vm_define_many_refused_message(&target,&key));
                 }
                 state.applied+=1;
                 self.vm_define_many_next_apply(module,state)
