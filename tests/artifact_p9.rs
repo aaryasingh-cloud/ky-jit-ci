@@ -811,6 +811,16 @@ fn this_host() -> jx_ir::artifact::selection::HostCapabilities {
     jx_ir::artifact::selection::HostCapabilities::current([0x5A; 32], "llvm")
 }
 
+/// The same host, with `feature` guaranteed absent. A test that needs "a
+/// feature this host does not have" must not depend on the runner's CPU: an
+/// AVX-512 runner reports `avx512f`, which turns the expected decline into a
+/// recompile and makes the premise false rather than the code wrong.
+fn host_lacking(feature: &str) -> jx_ir::artifact::selection::HostCapabilities {
+    let mut host = this_host();
+    host.cpu_features.retain(|f| !f.to_ascii_lowercase().contains(feature));
+    host
+}
+
 /// A cached unit recorded as if `host` had built it: the same claim a
 /// packaged variant carries, filed under the content hash the cache
 /// authenticates against.
@@ -914,7 +924,7 @@ fn a_unit_needing_a_feature_the_host_lacks_is_declined_not_installed() {
     // The only variant for func 0 needs a feature this host does not have.
     pkg.native_variants[0].target_features.features = vec!["avx512f".to_string()];
 
-    let plan = cache.plan_unit_reuse(&pkg, &this_host());
+    let plan = cache.plan_unit_reuse(&pkg, &host_lacking("avx512f"));
     assert!(plan.reuse.is_empty());
     assert!(plan.recompile.is_empty(), "an unrunnable variant is never recompiled into a hit");
     assert_eq!(plan.decline.len(), 1);
@@ -947,7 +957,7 @@ fn a_unit_from_another_backend_is_a_miss_not_a_hit() {
 fn a_unit_needing_a_feature_the_host_lacks_is_a_miss_not_a_hit() {
     let dir = scratch("unit_cpu");
     let mut cache = ArtifactCache::new(dir.clone()).unwrap();
-    let host = this_host();
+    let host = host_lacking("avx512f");
     let pkg = make_package_with_native();
 
     let mut fancy = host.clone();
@@ -963,7 +973,7 @@ fn a_unit_needing_a_feature_the_host_lacks_is_a_miss_not_a_hit() {
 fn a_mixed_package_reuses_what_it_can_and_recompiles_the_rest() {
     let dir = scratch("mixed");
     let mut cache = ArtifactCache::new(dir.clone()).unwrap();
-    let host = this_host();
+    let host = host_lacking("avx512f");
 
     // A package with three functions: a usable variant for each.
     let mut pkg = make_package_with_native();
@@ -1672,6 +1682,7 @@ fn the_summaries_section_cost_is_measured() {
 // containers both producers write.
 // ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "llvm-backend", feature = "cranelift-backend"))]
 mod trailer_walk {
     use super::*;
     use jx_ir::artifact::format::summaries::ArtifactSummaries;
@@ -2239,6 +2250,7 @@ mod trailer_walk {
 // match, and coverage of every poll site the native variant declares in both
 // directions. A package with no section is admitted exactly as it always was.
 
+#[cfg(any(feature = "llvm-backend", feature = "cranelift-backend"))]
 mod gc_stack_maps {
     use super::*;
     use std::path::Path;
@@ -3967,7 +3979,7 @@ fn the_plan_is_exposed_through_the_cache_metrics() {
 fn a_selection_plan_never_admits_a_variant_the_cache_would_refuse() {
     let dir = sel_scratch("never-admits");
     let mut cache = ArtifactCache::new(dir.clone()).unwrap();
-    let host = this_host();
+    let host = host_lacking("avx512f");
 
     // A package whose only variant needs a feature this host does not have.
     let mut pkg = make_package_with_native();
@@ -4576,6 +4588,7 @@ fn the_kernel_corpus_ships_fewer_bytes_through_the_put_path() {
     assert!(shipped.contains(&1), "fib is the hottest kernel and ships: {shipped:?}");
 }
 
+#[cfg(any(feature = "llvm-backend", feature = "cranelift-backend"))]
 #[test]
 fn a_narrowed_artifact_drops_the_gc_section_of_a_frame_it_no_longer_ships() {
     use jx_ir::artifact::format::StackMap as ArtifactStackMap;
