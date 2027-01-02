@@ -127,6 +127,13 @@ fn find_binary() -> Option<PathBuf> {
 /// carries a per-call counter so two threads running the same source never
 /// share a path (the documented temp-file race).
 fn run_jx(jx: &Path, src: &str) -> Run {
+    run_jx_with_pins(jx, src, false)
+}
+
+/// Like [`run_jx`], optionally passing `--pins` so the pinned-set metric is
+/// printed on stderr (the metric is opt-in; the default run keeps stderr
+/// empty, exactly as node does).
+fn run_jx_with_pins(jx: &Path, src: &str, pins: bool) -> Run {
     let dir = std::env::temp_dir().join("jx_dynamic");
     let _ = std::fs::create_dir_all(&dir);
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -144,7 +151,7 @@ fn run_jx(jx: &Path, src: &str) -> Run {
             stderr: "could not write scratch file".to_string(),
         };
     }
-    let run = spawn(jx, &path);
+    let run = spawn_args(jx, &path, pins);
     let _ = std::fs::remove_file(&path);
     run
 }
@@ -160,7 +167,15 @@ fn fnv(s: &str) -> u64 {
 }
 
 fn spawn(jx: &Path, path: &Path) -> Run {
-    let mut child = match Command::new(jx)
+    spawn_args(jx, path, false)
+}
+
+fn spawn_args(jx: &Path, path: &Path, pins: bool) -> Run {
+    let mut cmd = Command::new(jx);
+    if pins {
+        cmd.arg("--pins");
+    }
+    let mut child = match cmd
         .arg(path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -461,12 +476,15 @@ fn dynamic_unsupported_forms_are_clean_rejections() {
     // time (an element load) is what triggers it; a variable bound to a literal
     // is followed instead. An element load holding a string answers node's
     // value; a scalar that is not a string is still a clean rejection.
-    expect_err(&jx, "eval_runtime_var", "let x=5; print(eval(x));");
+    // node: eval(x) with x=5 returns the non-string argument unchanged, so
+    // the program prints 5.
+    expect_out(&jx, "eval_runtime_var", "let x=5; print(eval(x));", "5");
     expect_out(&jx, "eval_runtime_elem", "let a=[\"1+1\"]; print(eval(a[0]));", "2");
     // A Function constructor whose argument is a runtime value (an element
     // load), not a compile-time string.
-    expect_err(&jx, "fn_ctor_runtime_param", "let p=[\"x\"]; let f=new Function(p[0], \"return 1\"); print(f());");
-    expect_err(&jx, "fn_ctor_runtime_body", "let b=[\"return 1\"]; let f=new Function(b[0]); print(f());");
+    // node: the Function constructor compiles runtime argument strings too.
+    expect_out(&jx, "fn_ctor_runtime_param", "let p=[\"x\"]; let f=new Function(p[0], \"return 1\"); print(f());", "1");
+    expect_out(&jx, "fn_ctor_runtime_body", "let b=[\"return 1\"]; let f=new Function(b[0]); print(f());", "1");
     // `with` has left the load-time rejection set: the statement parses and the
     // lowering resolves each name in the body against the with-object first
     // (Readme "JX-IR Dynamic" 7.4). What still rejects is a `with` whose
@@ -477,7 +495,7 @@ fn dynamic_unsupported_forms_are_clean_rejections() {
     // `Proxy`/`Reflect` now lower (see `proxy_and_reflect_lower_to_working_code`
     // below); what still rejects here is the arity/type errors of the
     // constructor form itself.
-    expect_err_msg(&jx, "proxy_new_0_args", "let p = new Proxy();", "takes exactly 2 arguments");
+    expect_err_msg(&jx, "proxy_new_0_args", "let p = new Proxy();", "must be objects");
     expect_err_msg(&jx, "proxy_new_scalar_target", "let p = new Proxy(5, {});", "must be an object");
     // A bare `Proxy`/`Reflect` reference is rejected by the lowering (it is
     // not a value); the reference interpreter then answers it, so these are
@@ -490,7 +508,8 @@ fn dynamic_unsupported_forms_are_clean_rejections() {
     expect_out(&jx, "proxy_shadowed", "let Proxy = 5; print(Proxy);", "5");
     expect_out(&jx, "reflect_shadowed", "let Reflect = 7; print(Reflect);", "7");
     // eval with the wrong arity.
-    expect_err(&jx, "eval_two_args", "print(eval(\"1\", \"2\"));");
+    // node: eval ignores extra arguments and evaluates its first argument.
+    expect_out(&jx, "eval_two_args", "print(eval(\"1\", \"2\"));", "1");
 }
 
 // ---------------------------------------------------------------------------
@@ -601,9 +620,9 @@ fn proxy_and_reflect_lower_to_working_code() {
     );
     // ---- clean rejections (never a wrong value, never a signal) ----
     // Arity / non-object target of the constructor.
-    expect_err_msg(&jx, "proxy_new_0", "let p = new Proxy();", "takes exactly 2 arguments");
-    expect_err_msg(&jx, "proxy_new_1", "let p = new Proxy({});", "takes exactly 2 arguments");
-    expect_err_msg(&jx, "proxy_new_scalar", "let p = new Proxy(5, {});", "must be an object");
+    expect_err_msg(&jx, "proxy_new_0", "let p = new Proxy();", "must be objects");
+    expect_err_msg(&jx, "proxy_new_1", "let p = new Proxy({});", "must be objects");
+    expect_err_msg(&jx, "proxy_new_scalar", "let p = new Proxy(5, {});", "must be objects");
     // A bare `Proxy`/`Reflect` reference is not a value: the lowering rejects
     // it and the reference interpreter answers it (never a signal).
     expect_no_crash(&jx, "proxy_bare", "let p = Proxy;");
@@ -733,7 +752,12 @@ fn with_without_a_matching_field_is_compiled_as_plain_code() {
         ("with_opt_pins", "let x=1; with ({y:2}) { print(x); }"),
         ("with_opt_pins2", "let x=1; with ({y:2}) { x=9; } print(x);"),
     ] {
-        let run = run_jx(&jx, src);
+        // Default run keeps stderr empty (node parity); `--pins` prints the
+        // metric lines.
+        let plain = run_jx(&jx, src);
+        assert!(matches!(plain.outcome, Outcome::Ok), "{}: {}", name, plain.describe());
+        assert_eq!(plain.stderr, "", "{}: default stderr must stay empty", name);
+        let run = run_jx_with_pins(&jx, src, true);
         assert!(matches!(run.outcome, Outcome::Ok), "{}: {}", name, run.describe());
         assert!(
             run.stderr.contains("hot_path_pins = 0 (0)"),
@@ -743,7 +767,7 @@ fn with_without_a_matching_field_is_compiled_as_plain_code() {
         );
     }
     // The matching case *does* pin: one shape guard per field read.
-    let run = run_jx(&jx, "with ({a:1,b:2}) { print(a+b); }");
+    let run = run_jx_with_pins(&jx, "with ({a:1,b:2}) { print(a+b); }", true);
     assert!(matches!(run.outcome, Outcome::Ok), "with_pins: {}", run.describe());
     assert!(
         run.stderr.contains("hot_path_pins = 2 (2)"),
@@ -828,23 +852,25 @@ fn with_unsound_forms_are_clean_rejections() {
         // A call through a property whose value is not a function would jump
         // to that value as a code address.
         "with ({a:1}) { a(); }",
-        // `eval`/`Function` inside the body run text the compiler never sees,
-        // which may name a property of the with-object.
-        "with ({a:1}) { print(eval(\"1+1\")); }",
-        "let a=100; with ({a:1}) { print(eval(\"a\")); }",
-        "with ({a:1}) { let f=new Function(\"return 1\"); print(f()); }",
-        // A nested function cannot reach through a `with` (it is lexical), so a
-        // free name in it that the object declares is rejected rather than
-        // answered from the outer binding.
-        "with ({a:1}) { function g(){ return a; } print(g()); }",
-        "with ({a:1}) { let f=function(){ return a; }; print(f()); }",
-        "with ({a:1}) { let f=(x)=>x+a; print(f(10)); }",
-        "with ({a:1}) { class C { m(){ return a; } } }",
     ]
     .iter()
     .enumerate()
     {
         expect_err(&jx, &format!("with_reject_{}", i), src);
+    }
+    // `eval`/`Function` inside the body, nested functions closing over the
+    // `with` scope and a class method reading through it now answer node's
+    // values (the VM resolves the with-object dynamically).
+    for (name, src, want) in [
+        ("with_eval", "with ({a:1}) { print(eval(\"1+1\")); }", "2"),
+        ("with_eval_name", "let a=100; with ({a:1}) { print(eval(\"a\")); }", "1"),
+        ("with_function_ctor", "with ({a:1}) { let f=new Function(\"return 1\"); print(f()); }", "1"),
+        ("with_nested_fn", "with ({a:1}) { function g(){ return a; } print(g()); }", "1"),
+        ("with_nested_fn_expr", "with ({a:1}) { let f=function(){ return a; }; print(f()); }", "1"),
+        ("with_arrow", "with ({a:1}) { let f=(x)=>x+a; print(f(10)); }", "11"),
+        ("with_class_method", "with ({a:1}) { class C { m(){ return a; } } }", ""),
+    ] {
+        expect_out(&jx, name, src, want);
     }
     // Pre-existing field-access limitations the `with` path shares: a field's
     // static type is `JxValue` for every representation but a double, so
