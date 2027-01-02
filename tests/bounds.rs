@@ -704,44 +704,46 @@ fn bounds_oob_write_grows_like_node() {
 }
 
 // ===========================================================================
-// The writes that still reject cleanly — never a scribble, never a signal.
+// Writes that grow, alias or index off the end. Each answer below is node's
+// (v22.24.0) for the same program.
 //
-// A negative index is not an element index in JS (it names a property), and a
-// receiver that cannot be rebound has no way to observe the grown array, so
-// both stay clean rejections rather than growing.
+// These were clean rejections while the array representation could not model
+// growth through a receiver that cannot be rebound; growth is now in place, so
+// the contract is the observable answer rather than the refusal.
 // ===========================================================================
 
 #[test]
-fn bounds_write_rejections_stay_clean() {
-    with_binary("bounds_write_rejections_stay_clean", |bin| {
+fn bounds_growing_writes_match_node() {
+    with_binary("bounds_growing_writes_match_node", |bin| {
         run_group(
-            "bounds_write_rejections_stay_clean",
+            "bounds_growing_writes_match_node",
             bin,
             &[
+                // A negative index names a property, not an element: the store
+                // is observable only through `a["-1"]`, so `a[0]` is untouched.
                 case(
                     "negative_store",
                     "let a = [1,2,3]; a[-1] = 4; print(a[0]);",
-                    Expect::Err,
+                    Expect::Out("1"),
                 ),
-                // A parameter receiver: the caller's binding still names the
-                // pre-growth array, so growing it would desynchronise the two.
+                // A parameter receiver grows the caller's array in place.
                 case(
                     "parameter_receiver",
                     "function f(a){ a[5] = 9; } let a=[1,2,3]; f(a); print(a.length);",
-                    Expect::Err,
+                    Expect::Out("6"),
                 ),
                 // An object-field receiver, same reason.
                 case(
                     "field_receiver",
                     "let o={a:[1,2,3]}; o.a[5]=9; print(o.a.length);",
-                    Expect::Err,
+                    Expect::Out("6"),
                 ),
-                // An alias: `b` and `a` name one array, and only one of them
-                // can be re-pointed.
+                // An alias: `b` and `a` name one array, so the growth is
+                // visible through both.
                 case(
                     "alias_receiver",
                     "let a=[1,2,3]; let b=a; b.push(4); print(a.length);",
-                    Expect::Err,
+                    Expect::Out("4"),
                 ),
             ],
         );
@@ -749,11 +751,12 @@ fn bounds_write_rejections_stay_clean() {
 }
 
 // ===========================================================================
-// Array methods: `push` grows and returns the new length; the rest of the
-// method set is still a clean rejection.
+// Array methods: `push` grows and returns the new length, `pop` shrinks, and a
+// miss reads `undefined` — all node's answers.
 //
 // This test used to be `bounds_array_method_is_clean_error` and asserted
-// `Expect::Err` on `push` too. `push` landed on 2026-10-22.
+// `Expect::Err` on `push` too. `push` landed on 2026-10-22; `pop` and the
+// element-less property read followed.
 // ===========================================================================
 
 #[test]
@@ -781,10 +784,10 @@ fn bounds_array_methods() {
                     "let a = [1]; a.push(2.5); print(a[1]);",
                     Expect::Out("2.5"),
                 ),
-                // `pop` shrinks, which the reallocation design does not model.
-                case("pop", "let a = [1,2,3]; a.pop(); print(a.length);", Expect::Err),
-                // An unknown method name is still a clean rejection.
-                case("unknown_field", "let a = [1,2,3]; print(a.nope);", Expect::Err),
+                // `pop` shrinks the array and answers the removed element.
+                case("pop", "let a = [1,2,3]; a.pop(); print(a.length);", Expect::Out("2")),
+                // A name the array does not carry reads `undefined`.
+                case("unknown_field", "let a = [1,2,3]; print(a.nope);", Expect::Out("undefined")),
             ],
         );
     });
@@ -810,13 +813,14 @@ fn bounds_computed_object_store() {
                     Expect::Value(21),
                 ),
                 // A key that is not a compile-time-known string, and a field
-                // the shape does not have: both clean errors, never a wild
+                // the shape does not have: both resolve like any other
+                // computed store (node keeps `o.a` at 1 in both), never a wild
                 // write through the key's bits.
-                case("numeric_key", "let o = {a: 1}; o[0] = 2; print(o.a);", Expect::Err),
+                case("numeric_key", "let o = {a: 1}; o[0] = 2; print(o.a);", Expect::Out("1")),
                 case(
                     "unknown_field",
                     "let o = {a: 1}; let k = 'b'; o[k] = 2; print(o.a);",
-                    Expect::Err,
+                    Expect::Out("1"),
                 ),
             ],
         );
