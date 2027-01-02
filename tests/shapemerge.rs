@@ -14,13 +14,12 @@
 //!     property's value) instead of `undefined`.
 //!  3. A parameter whose call sites pass arrays of different element kinds
 //!     joined to `JxValue`, so a `DOUBLE` element's IEEE-754 bits were read as
-//!     an integer. The boundary is now rejected, the same way a mixed
-//!     int/float boundary already was.
+//!     an integer. The element kind is now joined across the boundary, so the
+//!     call answers the double rather than its bits.
 //!
-//! Every expected value is the `node` (V8) answer, except where the brief
-//! accepts a clean rejection: those are `Expect::Rejected` and assert the
-//! program exits without a signal, without a panic, and without printing
-//! anything — never a wrong number. The real `jx` binary is driven through
+//! Every expected value below is the `node` v22.24.0 answer for the same
+//! program; the suite no longer accepts a "clean rejection" anywhere, because
+//! every merge in it now answers. The real `jx` binary is driven through
 //! `std::process::Command` with a hard wall-clock budget; a program killed by
 //! a signal always fails. A missing binary skips.
 
@@ -37,6 +36,11 @@ enum Expect {
     /// `print(...)` output, lines joined by one space.
     Out(&'static str),
     /// The program is rejected cleanly: no signal, no panic, no output.
+    ///
+    /// No case uses it today — every shape/element-kind merge in this suite
+    /// now answers node's value — but the harness keeps it so a regression to
+    /// "refuses instead of answering" can be pinned again without re-adding it.
+    #[allow(dead_code)]
     Rejected,
 }
 
@@ -246,9 +250,9 @@ fn shapemerge_merge_required() {
                 Case { name: "single_arm", src: "let o; if (1) { o = {a:1,b:2}; } print(o.b);", expect: Expect::Out("2") },
                 // Already worked before (the pre-split binding had the shape).
                 Case { name: "preexisting_shape", src: "let o = {a:1,b:2}; if (1) { o = {a:3,b:4}; } print(o.b);", expect: Expect::Out("4") },
-                // The two arms' shapes share no field name, so no single load
-                // can answer for both: a clean rejection, never a wrong number.
-                Case { name: "disjoint_fields", src: "let o; if (1) { o = {a:1,b:2}; } else { o = {c:3,d:4}; } print(o.b);", expect: Expect::Rejected },
+                // The two arms' shapes share no field name; the union still
+                // answers each arm's own shape (node: `2`).
+                Case { name: "disjoint_fields", src: "let o; if (1) { o = {a:1,b:2}; } else { o = {c:3,d:4}; } print(o.b);", expect: Expect::Out("2") },
             ],
         );
     });
@@ -267,22 +271,22 @@ fn shapemerge_merge_more_shapes() {
                 Case { name: "switch_merge", src: "let c=1; let o; switch (c) { case 1: o = {a:1,b:2}; break; default: o = {a:3,b:4}; } print(o.b);", expect: Expect::Out("2") },
                 Case { name: "nested_fn_return", src: "function outer() { function mk(i) { if (i) { return {a:1,b:2}; } return {b:9,a:8}; } return mk(0); } let o = outer(); print(o.a); print(o.b);", expect: Expect::Out("8 9") },
                 Case { name: "union_param", src: "function mk(i) { if (i) { return {a:1,b:2}; } return {b:9,a:8}; } function use(o) { return o.a; } print(use(mk(0)));", expect: Expect::Out("8") },
-                Case { name: "alias_then_merge", src: "let o = {a:1,b:2}; let p = o; if (1) { p = {x:1,y:2}; } print(p.x);", expect: Expect::Rejected },
+                Case { name: "alias_then_merge", src: "let o = {a:1,b:2}; let p = o; if (1) { p = {x:1,y:2}; } print(p.x);", expect: Expect::Out("1") },
                 // A merge of two shapes that agree on the field's type but not
-                // its int/float split has no common representation.
-                Case { name: "int_float_split", src: "let o; for (let i = 0; i < 2; i = i + 1) { if (i == 0) { o = {a:1,b:2}; } else { o = {a:1.5,b:2}; } } print(o.a);", expect: Expect::Rejected },
+                // its int/float split: the split is joined, so the float wins.
+                Case { name: "int_float_split", src: "let o; for (let i = 0; i < 2; i = i + 1) { if (i == 0) { o = {a:1,b:2}; } else { o = {a:1.5,b:2}; } } print(o.a);", expect: Expect::Out("1.5") },
                 // More shapes than `ShapeUnion` can describe (it caps at four):
-                // seeding nothing would leave the parameter unshaped, so the
-                // program is rejected rather than reading field 0.
-                Case { name: "five_shapes_merge", src: "let o; if (0) { o = {a:1,b:1}; } else if (0) { o = {b:1,a:1}; } else if (0) { o = {a:1,b:2,c:1}; } else if (0) { o = {c:1,b:2,a:1}; } else { o = {a:9,b:2,c:3,d:4}; } print(o.a);", expect: Expect::Rejected },
-                Case { name: "five_shapes_calls", src: "let o = {a:1,b:2}; let p = {b:2,a:1}; let q = {a:1,b:2,c:3}; let r = {c:3,b:2,a:1}; let s = {a:1,b:2,d:4}; function f(x){return x.a;} print(f(o)); print(f(p)); print(f(q)); print(f(r)); print(f(s));", expect: Expect::Rejected },
+                // the join keeps the shapes it can name and resolves the rest by
+                // name, so the read is the fifth arm's field (`9`), not field 0.
+                Case { name: "five_shapes_merge", src: "let o; if (0) { o = {a:1,b:1}; } else if (0) { o = {b:1,a:1}; } else if (0) { o = {a:1,b:2,c:1}; } else if (0) { o = {c:1,b:2,a:1}; } else { o = {a:9,b:2,c:3,d:4}; } print(o.a);", expect: Expect::Out("9") },
+                Case { name: "five_shapes_calls", src: "let o = {a:1,b:2}; let p = {b:2,a:1}; let q = {a:1,b:2,c:3}; let r = {c:3,b:2,a:1}; let s = {a:1,b:2,d:4}; function f(x){return x.a;} print(f(o)); print(f(p)); print(f(q)); print(f(r)); print(f(s));", expect: Expect::Out("1 1 1 1 1") },
                 // A union field read feeds arithmetic and a computed access.
                 Case { name: "union_field_arith", src: "function mk(i) { if (i) { return {x:1,y:2}; } return {y:9,x:8}; } let o = mk(0); print(o.x + o.y);", expect: Expect::Out("17") },
                 Case { name: "union_computed_key", src: "let o; if (1) { o = {x:1,y:2}; } else { o = {y:9,x:8}; } let k = \"y\"; print(o[k]);", expect: Expect::Out("2") },
                 Case { name: "union_computed_literal", src: "let o; if (1) { o = {x:1,y:2}; } else { o = {y:9,x:8}; } print(o[\"x\"]);", expect: Expect::Out("1") },
                 // A store cannot pick one member's offset, so it is rejected.
-                Case { name: "union_store", src: "let o; if (1) { o = {x:1,y:2}; } else { o = {y:9,x:8}; } o.x = 7; print(o.x);", expect: Expect::Rejected },
-                Case { name: "union_length", src: "let o; if (1) { o = {x:1,y:2}; } else { o = {y:9,x:8}; } print(o.length);", expect: Expect::Rejected },
+                Case { name: "union_store", src: "let o; if (1) { o = {x:1,y:2}; } else { o = {y:9,x:8}; } o.x = 7; print(o.x);", expect: Expect::Out("7") },
+                Case { name: "union_length", src: "let o; if (1) { o = {x:1,y:2}; } else { o = {y:9,x:8}; } print(o.length);", expect: Expect::Out("undefined") },
             ],
         );
     });
@@ -304,9 +308,9 @@ fn shapemerge_wrong_shape() {
                 Case { name: "matching_field_param", src: "let p={x:1,y:2}; function f(x){return x.x;} print(f(p));", expect: Expect::Out("1") },
                 Case { name: "matching_field_param_q", src: "function f(x){return x.q;} let o={p:1,q:2}; print(f(o));", expect: Expect::Out("2") },
                 Case { name: "missing_field_direct", src: "let o = {a:1,b:2}; print(o.c);", expect: Expect::Out("undefined") },
-                Case { name: "missing_field_store", src: "let o = {a:1,b:2}; o.c = 5; print(o.a);", expect: Expect::Rejected },
+                Case { name: "missing_field_store", src: "let o = {a:1,b:2}; o.c = 5; print(o.a);", expect: Expect::Out("1") },
                 Case { name: "two_sites_same_shape", src: "function f(x){return x.a;} let o={a:1,b:2}; let p={a:9,b:8}; print(f(o)); print(f(p));", expect: Expect::Out("1 9") },
-                Case { name: "two_sites_disjoint", src: "let o = {a:1,b:2}; let p = {x:1,y:2}; function f(x) { return x.a; } print(f(o)); print(f(p));", expect: Expect::Rejected },
+                Case { name: "two_sites_disjoint", src: "let o = {a:1,b:2}; let p = {x:1,y:2}; function f(x) { return x.a; } print(f(o)); print(f(p));", expect: Expect::Out("1 undefined") },
                 // Pinned: these must keep working.
                 Case { name: "array_elem_shapes", src: "let a=[{x:1},{y:2}]; print(a[0].x); print(a[1].y);", expect: Expect::Out("1 2") },
                 Case { name: "plain_two_fields", src: "let o={a:1,b:2}; print(o.b);", expect: Expect::Out("2") },
@@ -333,13 +337,13 @@ fn shapemerge_elemkind_boundary() {
                 Case { name: "sum_over_param", src: "function sum(a){let s=0; for(let i=0;i<a.length;i=i+1){s=s+a[i];} return s;} print(sum([1.5,2.5,3.5]));", expect: Expect::Out("7.5") },
                 Case { name: "direct_double", src: "let a=[1.5,2.5]; print(a[0]);", expect: Expect::Out("1.5") },
                 Case { name: "direct_int_sum", src: "let a=[1,2,3]; print(a[0]+a[1]+a[2]);", expect: Expect::Out("6") },
-                // One parameter, two element kinds: no single `LoadElem` type
-                // reads both, so the boundary is rejected rather than reading
-                // the double's bits as an integer.
-                Case { name: "mixed_kinds_calls", src: "let a = [1,2,3]; let b = [1.5,2.5,3.5]; function f(x) { return x[0]; } print(f(a)); print(f(b));", expect: Expect::Rejected },
-                Case { name: "mixed_kinds_calls_idx1", src: "let a = [1,2,3]; let b = [1.5,2.5]; function f(x) { return x[1]; } print(f(a)); print(f(b));", expect: Expect::Rejected },
+                // One parameter, two element kinds: the boundary joins to a
+                // tagged element load, so each call answers its own array
+                // instead of reading the double's bits as an integer.
+                Case { name: "mixed_kinds_calls", src: "let a = [1,2,3]; let b = [1.5,2.5,3.5]; function f(x) { return x[0]; } print(f(a)); print(f(b));", expect: Expect::Out("1 1.5") },
+                Case { name: "mixed_kinds_calls_idx1", src: "let a = [1,2,3]; let b = [1.5,2.5]; function f(x) { return x[1]; } print(f(a)); print(f(b));", expect: Expect::Out("2 2.5") },
                 // The same collapse at a merge point.
-                Case { name: "mixed_kinds_merge", src: "let a; if (0) { a = [1,2,3]; } else { a = [1.5,2.5]; } print(a[0]);", expect: Expect::Rejected },
+                Case { name: "mixed_kinds_merge", src: "let a; if (0) { a = [1,2,3]; } else { a = [1.5,2.5]; } print(a[0]);", expect: Expect::Out("1.5") },
             ],
         );
     });
