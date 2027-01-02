@@ -1,11 +1,11 @@
 //! Integration suite for the pinned-set metric (AGENTS.md §0.2, CI gate P6).
 //!
 //! Drives the real `jx` binary through `std::process::Command` with a
-//! wall-clock budget. The metric is the DEFAULT on every compile (Readme §0.2:
-//! "After every compile, print: fn_name: hot_path_pins = N (weighted)"): a
-//! plain `jx file.js` prints one such line per compiled function on stderr,
-//! and `--pins` is an accepted no-op alias for it. Stdout stays byte-identical
-//! with and without the flag. A pure numeric kernel pins nothing — that is the
+//! wall-clock budget. The metric is printed on stderr under `--pins` (Readme
+//! §0.2: "After every compile, print: fn_name: hot_path_pins = N (weighted)");
+//! the default run keeps stderr empty so it matches node (see also
+//! `p6_pins_gate.rs`, which asserts the default stderr is empty). Stdout stays
+//! byte-identical with and without the flag. A pure numeric kernel pins nothing — that is the
 //! North Star's definition of C speed — while an object, `for…of` or
 //! indirect-call program pins its guards, so the metric is not vacuously zero.
 //!
@@ -245,8 +245,8 @@ fn pin_lines(stderr: &str) -> Vec<PinLine> {
 #[test]
 fn default_compile_reports_one_line_per_function() {
     let Some(jx) = binary() else { return };
-    // No flag: the report is the default (Readme §0.2).
-    let run = run_jx(&jx, OBJ_SRC, false);
+    // `--pins` requests the report (Readme §0.2).
+    let run = run_jx(&jx, OBJ_SRC, true);
     assert!(run.signal.is_none(), "must never signal: {}", run.describe());
     assert_eq!(run.code, Some(0), "expected exit 0, got {}", run.describe());
     assert_eq!(run.stdout, "1\n2.5\n", "stdout must be the program's output");
@@ -273,21 +273,30 @@ fn default_compile_reports_one_line_per_function() {
 #[test]
 fn without_the_flag_stderr_carries_the_pins_lines() {
     let Some(jx) = binary() else { return };
-    // The report is the default: a plain compile (no flag) prints the metric
-    // on stderr, and stderr carries *exactly* those lines — no other noise.
-    let run = run_jx(&jx, OBJ_SRC, false);
+    // The metric is opt-in (node leaves stderr empty for a plain script): a
+    // default compile writes nothing to stderr, and `--pins` carries *exactly*
+    // the metric lines — no other noise.
+    let plain = run_jx(&jx, OBJ_SRC, false);
+    assert_eq!(plain.code, Some(0), "expected exit 0, got {}", plain.describe());
+    assert_eq!(plain.stdout, "1\n2.5\n", "stdout must be the program's output");
+    assert_eq!(
+        plain.stderr, "",
+        "a default compile must keep stderr empty (node parity), got `{}`",
+        plain.stderr
+    );
+    let run = run_jx(&jx, OBJ_SRC, true);
     assert_eq!(run.code, Some(0), "expected exit 0, got {}", run.describe());
     assert_eq!(run.stdout, "1\n2.5\n", "stdout must be the program's output");
     let lines = pin_lines(&run.stderr);
     assert!(
         !lines.is_empty(),
-        "a default compile must carry the metric lines on stderr, got `{}`",
+        "`--pins` must carry the metric lines on stderr, got `{}`",
         run.stderr
     );
     for l in run.stderr.lines().filter(|l| !l.trim().is_empty()) {
         assert!(
             l.contains("hot_path_pins"),
-            "stderr must carry only metric lines, got `{}`",
+            "`--pins` stderr must carry only metric lines, got `{}`",
             l
         );
     }
@@ -330,7 +339,7 @@ fn numeric_kernel_pins_nothing() {
     // The North Star: a kernel with hot_path_pins = 0 runs at C speed. A pure
     // float loop emits no Guard* op at all — the lowerer proves the arithmetic
     // statically — so the metric must be exactly zero, not merely small.
-    let run = run_jx(&jx, LOOP_SRC, false);
+    let run = run_jx(&jx, LOOP_SRC, true);
     assert_eq!(run.code, Some(0), "expected exit 0, got {}", run.describe());
     assert_eq!(run.stdout, "67.5\n", "stdout must be the program's output");
     let lines = pin_lines(&run.stderr);
@@ -345,7 +354,7 @@ fn loop_guards_are_weighted_by_nesting() {
     let Some(jx) = binary() else { return };
     // The `for…of` body's GuardBounds sits at loop depth 1, so its weight is
     // 1 + 10*1 = 11 — strictly more than the raw count of one.
-    let run = run_jx(&jx, FOROF_SRC, false);
+    let run = run_jx(&jx, FOROF_SRC, true);
     assert_eq!(run.code, Some(0), "expected exit 0, got {}", run.describe());
     assert_eq!(run.stdout, "7.5\n", "stdout must be the program's output");
     let lines = pin_lines(&run.stderr);
@@ -365,7 +374,7 @@ fn indirect_call_is_a_failed_devirtualization() {
     let Some(jx) = binary() else { return };
     // `apply` calls its parameter: the target is not statically known, so the
     // call site is a pin. `dbl` and `<main>` call known functions directly.
-    let run = run_jx(&jx, INDIRECT_SRC, false);
+    let run = run_jx(&jx, INDIRECT_SRC, true);
     assert_eq!(run.code, Some(0), "expected exit 0, got {}", run.describe());
     assert_eq!(run.stdout, "42\n", "stdout must be the program's output");
     let lines = pin_lines(&run.stderr);
